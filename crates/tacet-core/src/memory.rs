@@ -240,6 +240,65 @@ impl TurnScratchpad {
         folded_count
     }
 
+    /// Folding par paliers (KV-cache friendly) :
+    /// Ne modifie aucune entrée tant que le volume total du scratchpad reste sous `trigger_chars`
+    /// ou que le gain potentiel est inférieur à `min_savings_chars`, afin de garder le préfixe
+    /// strictement append-only le plus longtemps possible.
+    pub fn fold_if_over_budget(
+        &mut self,
+        trigger_chars: usize,
+        min_savings_chars: usize,
+        keep_recent_results: usize,
+        max_folded_chars: usize,
+    ) -> usize {
+        let result_indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                matches!(e, ScratchpadEntry::BoundedToolResult { .. }).then_some(idx)
+            })
+            .collect();
+
+        if result_indices.len() <= keep_recent_results {
+            return 0;
+        }
+
+        let total_chars: usize = result_indices
+            .iter()
+            .map(|&idx| match &self.entries[idx] {
+                ScratchpadEntry::BoundedToolResult {
+                    preview_for_llm, ..
+                } => preview_for_llm.chars().count(),
+                _ => 0,
+            })
+            .sum();
+
+        if total_chars < trigger_chars {
+            return 0;
+        }
+
+        let cutoff = result_indices.len() - keep_recent_results;
+        let potential_savings: usize = result_indices[..cutoff]
+            .iter()
+            .map(|&idx| match &self.entries[idx] {
+                ScratchpadEntry::BoundedToolResult {
+                    preview_for_llm, ..
+                } => preview_for_llm
+                    .chars()
+                    .count()
+                    .saturating_sub(max_folded_chars),
+                _ => 0,
+            })
+            .sum();
+
+        if potential_savings < min_savings_chars {
+            return 0;
+        }
+
+        self.fold_older_results(keep_recent_results, max_folded_chars)
+    }
+
     /// Consomme (`self` par valeur) le brouillon à la fin du tour :
     /// En Rust, cela garantit à la compilation que ce brouillon ne peut plus être réutilisé.
     pub fn purge_into_archive(self) -> ArchivedTurn {

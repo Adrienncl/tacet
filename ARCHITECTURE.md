@@ -15,12 +15,12 @@ This document is a strict contract. No feature or coding agent may violate the 4
 - **`SessionHistory` (Long-term memory)**: contains **ONLY** `System`, `User`, and final `Assistant` messages.
 - The Rust compiler **physically forbids** inserting tool calls or tool outputs into `SessionHistory` (`ConversationRole` has no `Tool` variant).
 - **`TurnScratchpad` (Ephemeral working memory)**: holds intermediate `ToolCall` and `BoundedToolResult` steps **only during the active turn**. Once the final answer is produced, `TurnScratchpad` is archived out-of-context (for audit/UI) and **consumed by value** (`purge_into_archive(self)`), guaranteeing zero leakage into subsequent prompts.
-- During multi-step turns, older already-read tool results are automatically folded into compact 1-line digests (*Scratchpad Folding*).
+- During multi-step turns, older already-read tool results are folded in batches only once the scratchpad exceeds a configured budget threshold (*KV-cache-friendly Scratchpad Folding*), keeping the prefix strictly append-only otherwise.
 
 ### 2. Strict Output Budget & `OutputVault` in Rust
 - No tool may inject an unbounded raw payload into the LLM prompt.
 - Rust executes, filters (e.g., native HTML -> clean text stripping), and caps outputs at native speed (0 tokens).
-- If an output exceeds `max_preview_chars`, the full payload is stored in `OutputVault` under a short ID (e.g. `vault#1`), and the LLM receives only a capped preview with the exact `read_vault` offset needed to inspect more. `read_vault` itself is lazily injected only when the vault is non-empty.
+- If an output exceeds `max_preview_chars`, the full payload is stored in `OutputVault` under a short ID (e.g. `vault#1`), and the LLM receives only a capped preview with the exact `read_vault` parameters needed to inspect more. `read_vault` is kept statically declared in the tool list so the KV-cache tool prefix never mutates mid-turn.
 
 ### 3. Mandatory Telemetry (`TurnMetrics`)
 You can only optimize what you measure. Every turn emits exact metrics:
