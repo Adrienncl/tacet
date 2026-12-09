@@ -19,7 +19,7 @@ Ce document fait office de contrat strict. Aucune fonctionnalité ni aucun agent
 ### 2. Plafond strict & `OutputVault` en Rust
 - Aucun outil n'a le droit d'injecter une sortie brute non bornée dans le LLM.
 - Rust exécute, filtre (ex: HTML -> texte pur) et tronque à vitesse native (0 token).
-- Si la sortie dépasse le budget (`max_preview_chars`), la sortie complète est stockée dans l'`OutputVault` avec un identifiant court (ex: `vault#1`), et le LLM ne reçoit qu'un aperçu plafonné avec les paramètres exacts pour lire la suite via `read_vault` (outil injecté uniquement quand le Vault n'est pas vide).
+- Si la sortie dépasse le budget (`max_preview_chars`), la sortie complète est stockée dans l'`OutputVault` avec un identifiant court (ex: `vault#1`), et le LLM ne reçoit qu'un aperçu plafonné avec les paramètres exacts pour lire la suite via `read_vault` (outil toujours déclaré dans la liste d'outils afin de ne jamais invalider le préfixe KV-cache en cours de tour).
 
 ### 3. Télémétrie obligatoire (`TurnMetrics`)
 On n'optimise que ce qu'on mesure. Chaque tâche retourne un bilan chiffré :

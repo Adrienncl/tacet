@@ -36,6 +36,7 @@ async fn main() {
     let engine_config = EngineConfig {
         max_steps,
         tool_max_chars,
+        ..default_cfg
     };
 
     let api_key = match env::var("TACET_API_KEY") {

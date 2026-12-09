@@ -28,6 +28,9 @@ const READ_VAULT_SPEC: ToolSpec = ToolSpec {
 pub struct EngineConfig {
     pub max_steps: usize,
     pub tool_max_chars: usize,
+    pub fold_trigger_chars: usize,
+    pub fold_min_savings_chars: usize,
+    pub fold_keep_recent: usize,
 }
 
 impl Default for EngineConfig {
@@ -35,6 +38,9 @@ impl Default for EngineConfig {
         Self {
             max_steps: 25,
             tool_max_chars: 3000,
+            fold_trigger_chars: 8000,
+            fold_min_savings_chars: 2500,
+            fold_keep_recent: 2,
         }
     }
 }
@@ -94,13 +100,16 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut metrics = TurnMetrics::default();
         let mut last_step_tool_count = 0usize;
 
-        for step in 0..self.config.max_steps {
-            // Opti #3 : compresse les anciens résultats d'outils déjà lus aux étapes précédentes
-            if step >= 2 {
-                scratchpad.fold_older_results(last_step_tool_count.max(1), 160);
-            }
+        for _step in 0..self.config.max_steps {
+            // Folding par paliers : préserve le KV-cache tant que le scratchpad reste sous le seuil
+            scratchpad.fold_if_over_budget(
+                self.config.fold_trigger_chars,
+                self.config.fold_min_savings_chars,
+                self.config.fold_keep_recent.max(last_step_tool_count),
+                160,
+            );
 
-            // Opti #1 (Lazy Tools) : n'injecte `read_vault` que si le Vault contient au moins 1 entrée
+            // Tableau d'outils stable dès le step 0 pour ne jamais invalider le préfixe KV-cache
             let specs = self.active_tool_specs();
 
             let llm_start = Instant::now();
@@ -212,9 +221,7 @@ impl<P: LlmProvider> TacetEngine<P> {
 
     fn active_tool_specs(&self) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self.tools.iter().map(|t| t.spec()).collect();
-        if self.vault.total_entries() > 0 {
-            specs.push(READ_VAULT_SPEC);
-        }
+        specs.push(READ_VAULT_SPEC);
         specs
     }
 

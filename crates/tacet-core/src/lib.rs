@@ -165,6 +165,7 @@ mod tests {
             EngineConfig {
                 max_steps: 4,
                 tool_max_chars: 300,
+                ..EngineConfig::default()
             },
         );
 
@@ -341,5 +342,27 @@ mod tests {
             elapsed_ms < 200,
             "expected concurrent execution (<200ms), got {elapsed_ms}ms"
         );
+    }
+
+    #[test]
+    fn fold_if_over_budget_stays_append_only_under_threshold() {
+        let mut scratchpad = TurnScratchpad::new();
+        for i in 1..=3 {
+            scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"a.txt"}"#);
+            scratchpad.record_result(format!("c{i}"), "read_file", "X".repeat(1_000), None);
+        }
+
+        // Total = 3 000 chars < trigger 8 000 -> aucun pliage (préfixe KV-cache intact)
+        assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
+
+        for i in 4..=6 {
+            scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"b.txt"}"#);
+            scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(2_000), None);
+        }
+
+        // Total = 9 000 >= 8 000, 4 entrées éligibles (avant les 2 dernières) -> plie en bloc
+        let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160);
+        assert_eq!(folded, 4);
+        assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
     }
 }
