@@ -39,6 +39,9 @@ This repository is designed to be public. Coding agents MUST strictly prevent an
   - Every change MUST start from an open GitHub Issue describing a single, focused scope.
   - Every Pull Request MUST target `main` and link its Issue via `Closes #<issue-number>`.
   - Never bundle unrelated refactors or extra features into a PR.
+- **Standard Issue Structure**:
+  - **Bug**: Current symptom → Targeted fix (affected files) → Test reproducing the bug.
+  - **Improvement / Optimization**: Expected gain → Precise plan (affected files + guardrails / *Do Not*) → Test for the new behavior + non-regression (`cargo test`).
 - **Never merge without green CI**:
   - Do NOT merge any PR unless all GitHub Actions checks (`privacy-guard`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test --workspace`) are green.
 
