@@ -72,8 +72,16 @@ mod tests {
         };
 
         assert_eq!(metrics.total_tokens(), 225);
+        assert_eq!(metrics.uncached_prompt_tokens(), 120);
+        assert!((metrics.cache_hit_rate() - (60.0 / 180.0)).abs() < 1e-6);
+        assert!((metrics.effective_prompt_tokens(0.1) - 126.0).abs() < 1e-6);
         assert_eq!(metrics.saved_tool_chars(), 9_520);
         assert_eq!(metrics.estimated_tokens_saved(), 2_380);
+
+        let empty = TurnMetrics::default();
+        assert_eq!(empty.cache_hit_rate(), 0.0);
+        assert_eq!(empty.uncached_prompt_tokens(), 0);
+        assert_eq!(empty.effective_prompt_tokens(0.1), 0.0);
     }
 
     struct HugeLogTool;
