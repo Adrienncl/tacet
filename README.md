@@ -25,19 +25,22 @@ flowchart LR
 
 - **Zero Tool Pollution**: `ConversationRole` only allows `System | User | Assistant`. `TurnScratchpad` is consumed by value (`purge_into_archive(self)`) at the end of every turn.
 - **Native Rust Speed & Filtering**: `list_files`, `read_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), and `run_shell` (timeout + safety guard).
-- **Lazy Tools & Scratchpad Folding**: `read_vault` is only injected when needed; older tool outputs inside multi-step turns are folded into 1-line stubs.
+- **KV-Cache Friendly Folding & Head+Tail Vault**: `read_vault` stays statically declared so the tool prefix never mutates mid-turn; older tool results fold in batches only above a budget threshold, and oversized outputs keep both head (45%) and tail (55%) with line/tail pagination.
 - **Headless Event Bus**: `tacet-core` emits `EngineEvent`s for CLI today, a 24/7 daemon next, and a Tauri dashboard later.
 
 ---
 
-## Live Benchmark (`tacet eval` on `deepseek-v4.1-flash`)
+## Live Benchmark (`tacet eval --mode compare --temp 0` on `deepseek-v4.1-flash`)
 
-| Metric | Baseline (4 tasks) | Optimized (same 4 tasks) | Full Suite (5 tasks incl. Web) |
+Evaluated across 7 tasks (code search, doc synthesis, `Cargo.lock` extraction, 2-turn & 4-turn sessions, live HTML strip, and >12k-char log overflow) against a **Raw Baseline** (same model & tools, no vault, no folding, no inter-turn purge):
+
+| Metric | Raw Baseline (7 tasks) | **Tacet (7 tasks)** | Delta |
 |---|---:|---:|---:|
-| **Task Accuracy** | 4/4 (100%) | **4/4 (100%)** | **5/5 (100%)** |
-| **Total Tokens** | 23,430 | **11,531 (-51%)** | **12,954** |
-| **Tool Calls** | 14 | **8 (-43%)** | **7** |
-| **Rust Execution Time** | 11 ms | **6 ms** | **71 ms** *(incl. live HTTPS fetch + HTML strip)* |
+| **Task Accuracy** | 7/7 (100%) | **7/7 (100%)** | = |
+| **KV-Cache Hit Rate** | 55.0% | **68.2%** | **+13.3 pt** |
+| **Effective Prompt Tokens (0.1x cache)** | 20,946 | **13,902** | **-33.6%** |
+| **Total Tokens** | 43,620 | **39,052** | **-10.5%** |
+| **Rust Execution Time** | 68 ms | **81 ms** | *(incl. live HTTPS fetch + HTML strip)* |
 
 ---
 

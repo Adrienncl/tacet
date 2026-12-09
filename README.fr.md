@@ -25,19 +25,22 @@ flowchart LR
 
 - **Zéro pollution par les outils** : `ConversationRole` n'autorise que `System | User | Assistant`. Le `TurnScratchpad` est consommé par valeur (`purge_into_archive(self)`) à la fin de chaque tâche.
 - **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust) et `run_shell` (timeout + garde-fou).
-- **Outils paresseux & *Scratchpad Folding*** : `read_vault` n'est injecté que si nécessaire ; les anciens retours d'outils d'un tour long sont repliés sur 1 ligne.
+- **Folding respectueux du KV-Cache & Vault Head+Tail** : `read_vault` reste déclaré statiquement pour ne jamais casser le préfixe cache ; le pliage ne se déclenche qu'au-delà d'un seuil de budget, et les grosses sorties conservent début (45 %) + fin (55 %) avec pagination par lignes/tail.
 - **Moteur Headless par événements** : `tacet-core` émet des `EngineEvent` utilisables par le CLI aujourd'hui, un daemon 24/7 demain et un dashboard Tauri ensuite.
 
 ---
 
-## Résultats du banc d'essai (`tacet eval` sur `deepseek-v4.1-flash`)
+## Résultats du banc d'essai (`tacet eval --mode compare --temp 0` sur `deepseek-v4.1-flash`)
 
-| Métrique | Baseline (4 tâches) | Optimisé (mêmes 4 tâches) | Suite complète (5 tâches dont Web) |
+Évalué sur 7 tâches (recherche code, synthèse doc, `Cargo.lock`, sessions 2 et 4 tours, filtrage HTML live et débordement de log > 12 000 chars) face à une **Baseline Raw** (mêmes modèle et outils, sans vault, sans folding et sans purge inter-tours) :
+
+| Métrique | Baseline Raw (7 tâches) | **Tacet (7 tâches)** | Delta |
 |---|---:|---:|---:|
-| **Taux de réussite** | 4/4 (100 %) | **4/4 (100 %)** | **5/5 (100 %)** |
-| **Tokens totaux** | 23 430 | **11 531 (-51 %)** | **12 954** |
-| **Appels outils** | 14 | **8 (-43 %)** | **7** |
-| **Temps d'exécution Rust** | 11 ms | **6 ms** | **71 ms** *(requête HTTPS + filtre HTML inclus)* |
+| **Taux de réussite** | 7/7 (100 %) | **7/7 (100 %)** | = |
+| **Taux de KV-Cache hit** | 55,0 % | **68,2 %** | **+13,3 pt** |
+| **Prompt équivalent (cache 0.1×)** | 20 946 | **13 902** | **-33,6 %** |
+| **Tokens totaux** | 43 620 | **39 052** | **-10,5 %** |
+| **Temps d'exécution Rust** | 68 ms | **81 ms** | *(requête HTTPS + filtre HTML inclus)* |
 
 ---
 
