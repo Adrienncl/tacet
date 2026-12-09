@@ -1,9 +1,9 @@
-//! Boucle centrale du moteur Tacet (`TacetEngine`).
-//! Garantit les 4 Règles d'Or :
-//! - `TurnScratchpad` purgé dès la réponse finale.
-//! - Toute sortie d'outil passe par `enforce_output_budget` + `OutputVault`.
-//! - Mesure exacte des tokens et des millisecondes dans `TurnMetrics`.
-//! - Émission d'`EngineEvent` indépendants de toute interface.
+//! Core loop of the Tacet engine (`TacetEngine`).
+//! Enforces the 4 Golden Rules:
+//! - `TurnScratchpad` purged as soon as the final answer is produced.
+//! - Every tool output goes through `enforce_output_budget` + `OutputVault`.
+//! - Exact measurement of tokens and milliseconds in `TurnMetrics`.
+//! - Interface-agnostic `EngineEvent` emission.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -27,8 +27,8 @@ const READ_VAULT_SPEC: ToolSpec = ToolSpec {
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub max_steps: usize,
-    /// Plafond dur d'appels d'outils par tour (les appels parallèles d'un même step comptent
-    /// chacun). `None` : seul `max_steps` borne le tour.
+    /// Hard cap on tool calls per turn (parallel calls within one step each count).
+    /// `None`: only `max_steps` bounds the turn.
     pub max_tool_calls: Option<usize>,
     pub tool_max_chars: usize,
     pub fold_trigger_chars: usize,
@@ -87,7 +87,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         self.vault.total_entries()
     }
 
-    /// Exécute une tâche complète et retourne la réponse finale + son ticket `TurnMetrics`.
+    /// Runs a full task and returns the final answer plus its `TurnMetrics` ticket.
     pub async fn run_turn<F>(
         &mut self,
         user_input: &str,
@@ -105,7 +105,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut last_step_tool_count = 0usize;
 
         for _step in 0..self.config.max_steps {
-            // Folding par paliers : préserve le KV-cache tant que le scratchpad reste sous le seuil
+            // Threshold-based folding: preserves the KV-cache while the scratchpad stays under the threshold
             scratchpad.fold_if_over_budget(
                 self.config.fold_trigger_chars,
                 self.config.fold_min_savings_chars,
@@ -113,7 +113,7 @@ impl<P: LlmProvider> TacetEngine<P> {
                 160,
             );
 
-            // Tableau d'outils stable dès le step 0 pour ne jamais invalider le préfixe KV-cache
+            // Tool array stable from step 0 so the KV-cache prefix is never invalidated
             let specs = self.active_tool_specs();
 
             let llm_start = Instant::now();
@@ -137,9 +137,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                     ));
                 }
                 LlmTurnOutput::ToolCalls(calls) => {
-                    // Budget d'appels : un step peut demander plusieurs outils en parallèle, donc
-                    // borner les steps ne borne pas les appels. On tronque la demande au reste
-                    // disponible, et on clôt le tour par une synthèse dès qu'il est consommé.
+                    // Call budget: one step may request several tools in parallel, so bounding
+                    // steps does not bound calls. The request is truncated to what remains, and the
+                    // turn is closed with a synthesis as soon as the budget is spent.
                     let calls = match self.config.max_tool_calls {
                         Some(cap) => {
                             let remaining = cap.saturating_sub(metrics.tool_calls_count as usize);
@@ -160,12 +160,12 @@ impl<P: LlmProvider> TacetEngine<P> {
                         .is_some_and(|cap| metrics.tool_calls_count as usize + calls.len() >= cap);
 
                     last_step_tool_count = calls.len();
-                    // Enregistre d'abord toutes les demandes d'outils de cette étape
+                    // Records every tool request of this step first
                     for call in &calls {
                         scratchpad.record_request(&call.id, &call.name, &call.arguments_json);
                     }
 
-                    // Émet ToolStarted puis exécute les outils du step en parallèle (0 dépendance externe)
+                    // Emits ToolStarted then runs the step's tools in parallel (0 external dependency)
                     for call in &calls {
                         on_event(EngineEvent::ToolStarted {
                             tool_name: call.name.clone(),
@@ -234,9 +234,9 @@ impl<P: LlmProvider> TacetEngine<P> {
             }
         }
 
-        // Budget d'étapes épuisé : le tour ne meurt pas sur une erreur. On retire les outils et on
-        // force la synthèse de ce qui a été rassemblé — un run qui a des preuves doit pouvoir
-        // répondre, et sans les outils le préfixe KV-cache reste stable.
+        // Budget exhausted: the turn does not die with an error. Tools are withdrawn and the
+        // engine forces a synthesis of what was gathered — a run that holds evidence must be able
+        // to answer, and without tools the KV-cache prefix stays stable.
         on_event(EngineEvent::ToolBudgetExhausted {
             calls_used: metrics.tool_calls_count as usize,
         });
@@ -267,8 +267,8 @@ impl<P: LlmProvider> TacetEngine<P> {
         }
     }
 
-    /// Clôt un tour : purge le scratchpad, archive les traces, écrit le couple propre
-    /// (user, assistant) dans l'historique permanent et émet `TurnCompleted`.
+    /// Closes a turn: purges the scratchpad, archives the traces, writes the clean
+    /// (user, assistant) pair into the permanent history and emits `TurnCompleted`.
     fn finish_turn<F>(
         &mut self,
         user_input: &str,
@@ -287,7 +287,7 @@ impl<P: LlmProvider> TacetEngine<P> {
             on_event(EngineEvent::ScratchpadPurged { entries_cleared });
         }
 
-        // Règle d'Or #1 : seuls les messages propres entrent dans SessionHistory.
+        // Golden Rule #1: only clean messages enter SessionHistory.
         self.history.push_user(user_input);
         self.history.push_assistant(&answer);
 
@@ -366,7 +366,7 @@ impl<P: LlmProvider> TacetEngine<P> {
     }
 }
 
-/// Exécute un ensemble de futures en parallèle tout en préservant l'ordre des résultats.
+/// Runs a set of futures in parallel while preserving the order of the results.
 struct JoinAllOrdered<F: Future + ?Sized> {
     futs: Vec<Option<Pin<Box<F>>>>,
     results: Vec<Option<F::Output>>,

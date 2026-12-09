@@ -1,11 +1,11 @@
-//! Contrat des outils Rust et plafonnement automatique des sorties.
+//! Rust tool contract and automatic output capping.
 
 use std::future::Future;
 use std::pin::Pin;
 
 use crate::memory::{OutputVault, VaultId};
 
-/// Définition compacte d'un outil (on évite les descriptions verbeuses qui brûlent des tokens).
+/// Compact tool definition (verbose descriptions that burn tokens are avoided).
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     pub name: &'static str,
@@ -13,7 +13,7 @@ pub struct ToolSpec {
     pub parameters_json_schema: &'static str,
 }
 
-/// Résultat d'un outil après passage par le filtre de budget Rust.
+/// A tool result after passing through the Rust budget filter.
 #[derive(Debug, Clone)]
 pub struct BoundedOutput {
     pub preview_for_llm: String,
@@ -22,7 +22,7 @@ pub struct BoundedOutput {
     pub vault_id: Option<VaultId>,
 }
 
-/// Contrat asynchrone que chaque outil Rust de `tacet-tools` implémente.
+/// Async contract implemented by every Rust tool in `tacet-tools`.
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     fn execute_raw<'a>(
@@ -31,8 +31,8 @@ pub trait Tool: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
 }
 
-/// Applique la Règle d'Or #2 : aucune sortie brute ne dépasse `max_preview_chars`.
-/// Le surplus est rangé dans l'`OutputVault` hors du contexte LLM.
+/// Applies Golden Rule #2: no raw output exceeds `max_preview_chars`.
+/// The overflow is stored in the `OutputVault`, outside the LLM context.
 pub fn enforce_output_budget(
     tool_name: &str,
     raw_output: String,
@@ -50,7 +50,7 @@ pub fn enforce_output_budget(
         };
     }
 
-    // Troncature Head (45%) + Tail (55%) pour préserver les stack traces et erreurs de fin de log.
+    // Head (45%) + tail (55%) truncation to preserve stack traces and end-of-log errors.
     let head_budget = (max_preview_chars * 45) / 100;
     let tail_budget = max_preview_chars.saturating_sub(head_budget);
     let head: String = raw_output.chars().take(head_budget).collect();

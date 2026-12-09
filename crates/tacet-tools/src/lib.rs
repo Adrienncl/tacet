@@ -1,4 +1,4 @@
-//! `tacet-tools` — Outils natifs Rust rapides (exécution en millisecondes, 0 token de filtrage).
+//! `tacet-tools` — fast native Rust tools (millisecond execution, 0 filtering tokens).
 
 pub mod shell;
 pub mod web;
@@ -13,7 +13,7 @@ pub use shell::RunShellTool;
 pub use tacet_core::tool::{BoundedOutput, Tool, ToolSpec};
 pub use web::HttpFetchTool;
 
-/// Retourne le pack d'outils natifs de Tacet (fichiers, recherche, web filtré, shell sécurisé).
+/// Returns Tacet's native tool pack (files, search, filtered web, guarded shell).
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(ListFilesTool),
@@ -24,7 +24,7 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
     ]
 }
 
-/// 1. Liste les fichiers et sous-dossiers d'un répertoire (ignore `.git` et `target`).
+/// 1. Lists the files and subdirectories of a directory (ignores `.git` and `target`).
 pub struct ListFilesTool;
 
 impl Tool for ListFilesTool {
@@ -67,7 +67,7 @@ impl Tool for ListFilesTool {
     }
 }
 
-/// 2. Lit un fichier texte (avec pagination par lignes optionnelle).
+/// 2. Reads a text file (with optional line pagination).
 pub struct ReadFileTool;
 
 impl Tool for ReadFileTool {
@@ -134,7 +134,7 @@ impl Tool for ReadFileTool {
     }
 }
 
-/// 3. Recherche rapide en Rust natif d'un mot-clé dans un fichier ou un dossier (avec 2 lignes de contexte).
+/// 3. Fast native Rust keyword search in a file or directory (with context lines).
 pub struct SearchTextTool;
 
 impl Tool for SearchTextTool {

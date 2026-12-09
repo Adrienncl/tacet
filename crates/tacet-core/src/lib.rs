@@ -1,4 +1,4 @@
-//! `tacet-core` — Cœur du harnais d'agent autonome Tacet.
+//! `tacet-core` — core of the Tacet autonomous agent harness.
 
 pub mod engine;
 pub mod events;
@@ -189,7 +189,7 @@ mod tests {
         assert!(metrics.estimated_tokens_saved() > 2_000);
         assert_eq!(engine.vault_entries_count(), 1);
         assert_eq!(engine.archived_turns().len(), 1);
-        // L'historique permanent ne garde que System + User + Assistant (0 trace d'outil)
+        // The permanent history keeps only System + User + Assistant (0 tool trace)
         assert_eq!(engine.history().messages().len(), 3);
     }
 
@@ -214,7 +214,7 @@ mod tests {
         let folded = scratchpad.fold_older_results(1, 160);
         assert_eq!(folded, 1);
 
-        // Le résultat #1 est compressé en 1 ligne, le résultat #2 reste intact
+        // Result #1 is compressed to 1 line, result #2 stays intact
         if let crate::memory::ScratchpadEntry::BoundedToolResult {
             preview_for_llm, ..
         } = &scratchpad.entries()[1]
@@ -234,8 +234,8 @@ mod tests {
         }
     }
 
-    /// Fournisseur qui ne s'arrête jamais seul : il demande un outil à chaque étape et ne répond
-    /// que lorsque le harnais lui retire les outils.
+    /// Provider that never stops on its own: it asks for a tool at every step and only answers
+    /// when the harness withdraws the tools.
     struct NeverStopsProvider {
         calls: Mutex<usize>,
         per_step: usize,
@@ -321,14 +321,14 @@ mod tests {
         assert_eq!(budget_event, Some(2));
         assert_eq!(metrics.tool_calls_count, 2, "aucun outil au-delà du budget");
         assert_eq!(metrics.total_tokens(), 520, "2 étapes + la synthèse forcée");
-        // La synthèse forcée ne laisse aucune trace d'outil dans l'historique permanent.
+        // The forced synthesis leaves no tool trace in the permanent history.
         assert_eq!(engine.history().messages().len(), 3);
         assert_eq!(engine.vault_entries_count(), 2);
     }
 
     #[tokio::test]
     async fn tool_call_budget_bounds_parallel_calls_within_a_step() {
-        // Deux appels par step : borner les steps (max_steps=10) ne bornerait pas les appels.
+        // Two calls per step: bounding steps (max_steps=10) would not bound calls.
         let provider = NeverStopsProvider {
             calls: Mutex::new(0),
             per_step: 2,
@@ -495,19 +495,19 @@ mod tests {
             scratchpad.record_result(format!("c{i}"), "read_file", "X".repeat(1_000), None);
         }
 
-        // Total = 3 000 chars < trigger 8 000 -> aucun pliage (préfixe KV-cache intact)
+        // Total = 3,000 chars < 8,000 trigger -> no folding (KV-cache prefix intact)
         assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
 
-        // Ajoute de gros résultats pour dépasser le seuil
+        // Adds large results to cross the threshold
         for i in 4..=6 {
             scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"b.txt"}"#);
             scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(2_000), None);
         }
 
-        // Total = 9 000 >= 8 000, 4 entrées éligibles (avant les 2 dernières) -> plie en bloc
+        // Total = 9,000 >= 8,000, 4 eligible entries (before the last 2) -> folded in one batch
         let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160);
         assert_eq!(folded, 4);
-        // Un second appel immédiat ne replie rien
+        // A second immediate call folds nothing
         assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
     }
 }

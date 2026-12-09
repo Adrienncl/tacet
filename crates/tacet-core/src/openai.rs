@@ -1,4 +1,4 @@
-//! Client HTTP compatible OpenAI (OpenCode Go, OpenRouter, Ollama, Grok...).
+//! OpenAI-compatible HTTP client (OpenCode Go, OpenRouter, Ollama, Grok...).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -52,7 +52,7 @@ impl OpenAiCompatibleClient {
         &self.model
     }
 
-    /// Interroge `GET /models` pour afficher les modèles réellement disponibles sur la clé API.
+    /// Queries `GET /models` to list the models actually available for the API key.
     pub async fn list_models(&self) -> Result<Vec<String>, String> {
         let url = format!("{}/models", self.base_url);
         let resp = self
@@ -80,10 +80,10 @@ impl OpenAiCompatibleClient {
         Ok(ids)
     }
 
-    /// Construit le tableau `messages` à partir de :
-    /// 1) `SessionHistory` (propre, sans outil)
+    /// Builds the `messages` array from:
+    /// 1) `SessionHistory` (clean, no tools)
     /// 2) `current_user_input`
-    /// 3) `TurnScratchpad` (uniquement les outils du tour actif)
+    /// 3) `TurnScratchpad` (only the tools of the active turn)
     fn build_messages(
         history: &SessionHistory,
         current_user_input: &str,
@@ -108,7 +108,7 @@ impl OpenAiCompatibleClient {
             "content": current_user_input,
         }));
 
-        // Regroupe les ToolRequest consécutifs en un seul message assistant `tool_calls`
+        // Groups consecutive ToolRequests into a single assistant `tool_calls` message
         let entries = scratchpad.entries();
         let mut i = 0;
         while i < entries.len() {
@@ -181,8 +181,8 @@ impl OpenAiCompatibleClient {
             })
             .collect()
     }
-    /// Envoie directement un tableau de messages OpenAI brut (utilisé en interne par `complete`
-    /// et par le harnais baseline `raw` de `tacet eval` pour comparaison A/B).
+    /// Sends a raw OpenAI messages array directly (used internally by `complete`
+    /// and by the `raw` baseline harness of `tacet eval` for A/B comparison).
     pub async fn complete_raw_messages(
         &self,
         messages: &[Value],

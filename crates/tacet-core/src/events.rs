@@ -1,5 +1,5 @@
-//! Événements émis par le moteur (Règle d'Or #4).
-//! Consommés aujourd'hui par le CLI, demain par le daemon 24/7 et Tauri.
+//! Events emitted by the engine (Golden Rule #4).
+//! Consumed today by the CLI, tomorrow by the 24/7 daemon and Tauri.
 
 use crate::memory::VaultId;
 use crate::metrics::TurnMetrics;
@@ -23,7 +23,7 @@ pub enum EngineEvent {
     ScratchpadPurged {
         entries_cleared: usize,
     },
-    /// Budget d'appels d'outils épuisé : le tour se clôt par une synthèse sans outil.
+    /// Tool-call budget exhausted: the turn closes with a tool-less synthesis.
     ToolBudgetExhausted {
         calls_used: usize,
     },

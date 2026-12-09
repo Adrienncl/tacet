@@ -1,4 +1,4 @@
-//! Télémétrie précise de chaque tâche (Règle d'Or #3).
+//! Exact telemetry for every task (Golden Rule #3).
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TurnMetrics {
@@ -17,12 +17,12 @@ impl TurnMetrics {
         self.prompt_tokens + self.completion_tokens
     }
 
-    /// Tokens de prompt non servis depuis le KV-cache.
+    /// Prompt tokens not served from the KV-cache.
     pub fn uncached_prompt_tokens(&self) -> u32 {
         self.prompt_tokens.saturating_sub(self.cached_tokens)
     }
 
-    /// Taux de cache hit du prompt dans `[0.0, 1.0]`.
+    /// Prompt cache hit rate in `[0.0, 1.0]`.
     pub fn cache_hit_rate(&self) -> f64 {
         if self.prompt_tokens == 0 {
             0.0
@@ -31,8 +31,8 @@ impl TurnMetrics {
         }
     }
 
-    /// Tokens de prompt équivalents facturés en tenant compte de la remise cache
-    /// (ex. `cache_discount = 0.1` pour une remise 10x sur les tokens cachés).
+    /// Equivalent billed prompt tokens, accounting for the cache discount
+    /// (e.g. `cache_discount = 0.1` for a 10x discount on cached tokens).
     pub fn effective_prompt_tokens(&self, cache_discount: f64) -> f64 {
         let discount = cache_discount.clamp(0.0, 1.0);
         let cached = self.cached_tokens.min(self.prompt_tokens) as f64;
@@ -40,12 +40,12 @@ impl TurnMetrics {
         uncached + cached * discount
     }
 
-    /// Nombre de caractères bruts bloqués par Rust avant d'atteindre le prompt LLM.
+    /// Number of raw characters blocked by Rust before reaching the LLM prompt.
     pub fn saved_tool_chars(&self) -> usize {
         self.raw_tool_chars.saturating_sub(self.sent_tool_chars)
     }
 
-    /// Estimation conservatrice des tokens économisés (~4 caractères par token).
+    /// Conservative estimate of saved tokens (~4 characters per token).
     pub fn estimated_tokens_saved(&self) -> usize {
         self.saved_tool_chars() / 4
     }
