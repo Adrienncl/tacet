@@ -75,8 +75,17 @@ cargo run -p tacet-cli
 # One-shot prompt
 cargo run -p tacet-cli -- ask "List the project crates and summarize ARCHITECTURE.md"
 
-# Run the automated accuracy + token benchmark
-cargo run -p tacet-cli -- eval
+# Run the realistic 15-task benchmark suite (isolated OrbitPay workspace)
+cargo run -p tacet-cli -- eval --runs 3 --temp 0 --json-out .tacet/baseline.json
+
+# Compare a new harness change against a saved baseline (pass@1, pass^k, median/P90 tokens)
+cargo run -p tacet-cli -- eval --runs 3 --temp 0 --baseline .tacet/baseline.json
+
+# Compare Tacet vs unoptimized Raw history runner, or filter by category/ID
+cargo run -p tacet-cli -- eval --mode compare --filter vault
+
+# List all available benchmark tasks offline (no API key required)
+cargo run -p tacet-cli -- eval --list --suite all
 ```
 
 ---
