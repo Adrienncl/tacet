@@ -10,6 +10,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  privacy-guard:
+    name: Privacy & Secrets Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Block tracked secret or local runtime files
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.[^e])|(^|/)\.tacet/'; then
+            echo "ERROR: Forbidden secret or local runtime file is tracked in Git!"
+            exit 1
+          fi
+
+      - name: Block hardcoded personal paths and API key patterns
+        run: |
+          # Fail on concrete local user paths (Windows/macOS/Linux) in tracked files
+          if git grep -n -E '([A-Za-z]:\\Users\\|/Users/|/home/)[A-Za-z0-9._-]+' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Hardcoded personal home directory path detected!"
+            exit 1
+          fi
+
+          # Fail on common leaked API key/token prefixes
+          if git grep -n -E '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Potential API key or secret token detected!"
+            exit 1
+          fi
+
   check:
     name: Rust fmt, clippy & test
     runs-on: ubuntu-latest
