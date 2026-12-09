@@ -28,8 +28,8 @@ impl Tool for HttpFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "http_fetch",
-            short_description: "Télécharge une URL HTTP/HTTPS et extrait son texte propre (sans bruit HTML/JS/CSS).",
-            parameters_json_schema: r#"{"type":"object","properties":{"url":{"type":"string","description":"URL complète (http:// ou https://)"}},"required":["url"]}"#,
+            short_description: "Fetch HTTP(S) URL as clean text.",
+            parameters_json_schema: r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}"#,
         }
     }
 
@@ -73,17 +73,13 @@ impl Tool for HttpFetchTool {
                 return Err(format!("HTTP {status} pour {url}"));
             }
 
-            let raw_len = body.chars().count();
             let cleaned = if content_type.contains("html") || body.trim_start().starts_with('<') {
                 strip_html_to_text(&body)
             } else {
                 body
             };
-            let clean_len = cleaned.chars().count();
 
-            Ok(format!(
-                "[HTTP {status} | HTML->Texte Rust: {raw_len} -> {clean_len} chars]\n{cleaned}"
-            ))
+            Ok(format!("[HTTP {status}]\n{cleaned}"))
         })
     }
 }
@@ -170,23 +166,40 @@ pub fn strip_html_to_text(html: &str) -> String {
 }
 
 fn skip_noisy_block(html: &str, start: usize) -> Option<usize> {
-    let lower_prefix: String = html[start..]
-        .chars()
-        .take(16)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    for tag in ["script", "style", "noscript", "svg"] {
-        let open = format!("<{tag}");
-        if lower_prefix.starts_with(&open) {
-            let after_open = html[start + open.len()..].chars().next();
-            if matches!(after_open, Some('>' | ' ' | '\t' | '\n' | '\r')) {
-                let close = format!("</{tag}>");
-                let lower_rest = html[start..].to_ascii_lowercase();
-                if let Some(pos) = lower_rest.find(&close) {
-                    return Some(start + pos + close.len());
+    let rest = &html.as_bytes()[start..];
+    const NOISY_TAGS: [(&[u8], &[u8]); 4] = [
+        (b"<script", b"</script>"),
+        (b"<style", b"</style>"),
+        (b"<noscript", b"</noscript>"),
+        (b"<svg", b"</svg>"),
+    ];
+
+    for (open, close) in NOISY_TAGS {
+        if rest.len() > open.len() && rest[..open.len()].eq_ignore_ascii_case(open) {
+            let after_open = rest[open.len()];
+            if matches!(after_open, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+                if let Some(pos) = find_ascii_case_insensitive(&rest[open.len()..], close) {
+                    return Some(start + open.len() + pos + close.len());
                 }
                 return Some(html.len());
             }
+        }
+    }
+    None
+}
+
+/// Recherche ASCII insensible à la casse en O(N) avec 0 allocation.
+fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    for i in 0..=limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(i);
         }
     }
     None
@@ -217,5 +230,29 @@ mod tests {
         assert!(!clean.contains("console.log"));
         assert!(!clean.contains("color: red"));
         assert!(!clean.contains("commentaire"));
+    }
+
+    #[test]
+    fn html_stripper_handles_large_noisy_html_linearly() {
+        let mut big_html = String::from("<html><body><h1>Title</h1>");
+        for i in 0..150 {
+            big_html.push_str("<SCRIPT type=\"text/javascript\">");
+            big_html.push_str(&"var x = 1234567890;".repeat(60));
+            big_html.push_str("</SCRIPT>");
+            big_html.push_str(&format!("<p>Paragraph {i}</p>"));
+        }
+        big_html.push_str("</body></html>");
+
+        let start = std::time::Instant::now();
+        let clean = strip_html_to_text(&big_html);
+        let elapsed_ms = start.elapsed().as_millis();
+
+        assert!(clean.contains("Title"));
+        assert!(clean.contains("Paragraph 149"));
+        assert!(!clean.contains("1234567890"));
+        assert!(
+            elapsed_ms < 200,
+            "expected linear-time HTML stripping (<200ms), got {elapsed_ms}ms"
+        );
     }
 }

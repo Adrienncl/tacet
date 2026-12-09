@@ -18,6 +18,7 @@ pub struct OpenAiCompatibleClient {
     api_key: String,
     model: String,
     session_id: String,
+    temperature: Option<f32>,
 }
 
 impl OpenAiCompatibleClient {
@@ -38,7 +39,13 @@ impl OpenAiCompatibleClient {
             api_key: api_key.into(),
             model: model.into(),
             session_id,
+            temperature: None,
         }
+    }
+
+    pub fn with_temperature(mut self, temperature: Option<f32>) -> Self {
+        self.temperature = temperature;
+        self
     }
 
     pub fn model(&self) -> &str {
@@ -192,6 +199,9 @@ impl LlmProvider for OpenAiCompatibleClient {
                 "model": self.model,
                 "messages": messages,
             });
+            if let Some(temp) = self.temperature {
+                payload["temperature"] = json!(temp);
+            }
 
             if !tools.is_empty() {
                 payload["tools"] = Value::Array(Self::build_tools(tools));
@@ -227,9 +237,17 @@ impl LlmProvider for OpenAiCompatibleClient {
 
             let usage = parsed
                 .usage
-                .map(|u| TokenUsage {
-                    prompt_tokens: u.prompt_tokens.unwrap_or(0),
-                    completion_tokens: u.completion_tokens.unwrap_or(0),
+                .map(|u| {
+                    let cached_tokens = u
+                        .prompt_tokens_details
+                        .and_then(|d| d.cached_tokens)
+                        .or(u.prompt_cache_hit_tokens)
+                        .unwrap_or(0);
+                    TokenUsage {
+                        prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                        completion_tokens: u.completion_tokens.unwrap_or(0),
+                        cached_tokens,
+                    }
                 })
                 .unwrap_or_default();
 
@@ -309,4 +327,38 @@ struct ApiFunctionCall {
 struct ApiUsage {
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    prompt_tokens_details: Option<ApiPromptTokensDetails>,
+    prompt_cache_hit_tokens: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ApiPromptTokensDetails {
+    cached_tokens: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ApiUsage;
+
+    #[test]
+    fn parses_cached_tokens_from_openai_and_deepseek_shapes() {
+        let openai_json = r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":128}}"#;
+        let u1: ApiUsage = serde_json::from_str(openai_json).unwrap();
+        let cached1 = u1
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or(u1.prompt_cache_hit_tokens)
+            .unwrap_or(0);
+        assert_eq!(cached1, 128);
+
+        let deepseek_json =
+            r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_cache_hit_tokens":64}"#;
+        let u2: ApiUsage = serde_json::from_str(deepseek_json).unwrap();
+        let cached2 = u2
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or(u2.prompt_cache_hit_tokens)
+            .unwrap_or(0);
+        assert_eq!(cached2, 64);
+    }
 }

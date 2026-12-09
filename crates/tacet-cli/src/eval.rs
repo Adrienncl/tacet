@@ -263,6 +263,7 @@ async fn run_multi_turn_task(
     let combined = TurnMetrics {
         prompt_tokens: m1.prompt_tokens + m2.prompt_tokens,
         completion_tokens: m1.completion_tokens + m2.completion_tokens,
+        cached_tokens: m1.cached_tokens + m2.cached_tokens,
         tool_calls_count: m1.tool_calls_count + m2.tool_calls_count,
         raw_tool_chars: m1.raw_tool_chars + m2.raw_tool_chars,
         sent_tool_chars: m1.sent_tool_chars + m2.sent_tool_chars,
@@ -308,6 +309,7 @@ fn print_summary(results: &[EvalResult], model: &str, config: &EngineConfig) {
     let passed = results.iter().filter(|r| r.passed).count();
     let total_tokens: u32 = results.iter().map(|r| r.metrics.total_tokens()).sum();
     let total_prompt: u32 = results.iter().map(|r| r.metrics.prompt_tokens).sum();
+    let total_cached: u32 = results.iter().map(|r| r.metrics.cached_tokens).sum();
     let total_completion: u32 = results.iter().map(|r| r.metrics.completion_tokens).sum();
     let total_saved: usize = results
         .iter()
@@ -334,7 +336,7 @@ fn print_summary(results: &[EvalResult], model: &str, config: &EngineConfig) {
         "Score global  : {passed}/{total} ({:.0} %)",
         (passed as f64 / total as f64) * 100.0
     );
-    println!("Tokens totaux : {total_tokens} ({total_prompt} prompt + {total_completion} réponse)");
+    println!("Tokens totaux : {total_tokens} ({total_prompt} prompt dont {total_cached} cachés + {total_completion} réponse)");
     println!("Tokens évités : ~{total_saved} (filtrage Rust / Vault)");
     println!(
         "Temps total   : Rust {total_rust_ms} ms | LLM {total_llm_ms} ms | {total_tools} outils"
@@ -354,7 +356,7 @@ fn print_summary(results: &[EvalResult], model: &str, config: &EngineConfig) {
             .unwrap_or(0);
         let _ = writeln!(
             f,
-            "ts={ts} model={model} max_chars={} score={passed}/{total} tokens={total_tokens} saved={total_saved} tools={total_tools} rust_ms={total_rust_ms} llm_ms={total_llm_ms}",
+            "ts={ts} model={model} max_chars={} score={passed}/{total} tokens={total_tokens} cached={total_cached} saved={total_saved} tools={total_tools} rust_ms={total_rust_ms} llm_ms={total_llm_ms}",
             config.tool_max_chars
         );
     }
