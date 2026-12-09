@@ -3,7 +3,7 @@ mod eval;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
@@ -39,6 +39,20 @@ async fn main() {
         ..default_cfg
     };
 
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(|s| s.as_str()) == Some("eval") {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            print_eval_help();
+            return;
+        }
+        let eval_opts = parse_eval_options(&args[1..]);
+        if eval_opts.list_only {
+            eval::print_task_list(&eval_opts);
+            return;
+        }
+    }
+
     let api_key = match env::var("TACET_API_KEY") {
         Ok(k) if !k.trim().is_empty() && !k.contains("colle_ta_cle") => k,
         _ => {
@@ -49,7 +63,6 @@ async fn main() {
     };
 
     let client = OpenAiCompatibleClient::new(base_url, api_key, model);
-    let args: Vec<String> = env::args().skip(1).collect();
 
     match args.first().map(|s| s.as_str()) {
         Some("models") => {
@@ -161,6 +174,18 @@ async fn run_and_print(engine: &mut TacetEngine<OpenAiCompatibleClient>, prompt:
     }
 }
 
+fn print_eval_help() {
+    println!("Usage: tacet eval [OPTIONS]");
+    println!("  --suite <realistic|quick|all>  Task suite to run (default: realistic)");
+    println!("  --mode <tacet|raw|compare>     Runner mode (default: tacet)");
+    println!("  --runs <N>                     Number of passes for pass@1 / pass^k (default: 1)");
+    println!("  --temp <float>                 Sampling temperature (default: 0.0)");
+    println!("  --filter <pattern>             Filter tasks by ID or category substring");
+    println!("  --json-out <path>              Save structured JSON report to <path>");
+    println!("  --baseline <path>              Compare against a saved baseline JSON report");
+    println!("  --list                         List selected tasks without calling the LLM");
+}
+
 fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
     let mut opts = eval::EvalOptions::default();
     let mut i = 0;
@@ -174,6 +199,14 @@ fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
                 };
                 i += 2;
             }
+            "--suite" if i + 1 < args.len() => {
+                opts.suite = match args[i + 1].as_str() {
+                    "quick" => eval::EvalSuite::Quick,
+                    "all" => eval::EvalSuite::All,
+                    _ => eval::EvalSuite::Realistic,
+                };
+                i += 2;
+            }
             "--runs" if i + 1 < args.len() => {
                 if let Ok(n) = args[i + 1].parse::<usize>() {
                     opts.runs = n.max(1);
@@ -183,6 +216,22 @@ fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
             "--temp" if i + 1 < args.len() => {
                 opts.temperature = args[i + 1].parse::<f32>().ok();
                 i += 2;
+            }
+            "--filter" if i + 1 < args.len() => {
+                opts.filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json-out" if i + 1 < args.len() => {
+                opts.json_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--baseline" if i + 1 < args.len() => {
+                opts.baseline = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--list" => {
+                opts.list_only = true;
+                i += 1;
             }
             _ => {
                 i += 1;

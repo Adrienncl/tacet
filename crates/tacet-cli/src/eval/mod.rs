@@ -1,0 +1,1578 @@
+//! `tacet eval` v0.3 — Realistic, statistically reliable harness benchmark suite.
+//!
+//! Features:
+//! - `--suite realistic|quick|all`: 15 realistic isolated-workspace tasks (OrbitPay)
+//!   plus the 7 legacy quick tasks.
+//! - `--runs N` + `--temp 0`: computes `pass@1`, `pass^k`, median & P90 tokens/latency.
+//! - `--mode tacet|raw|compare`: direct A/B comparison against an unoptimized raw history runner.
+//! - `--filter <pattern>`: run a subset of tasks by ID or category.
+//! - `--json-out <path>` & `--baseline <path>`: structured JSON export and automated regression diff.
+
+pub mod fixtures;
+pub mod report;
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tacet_core::engine::{EngineConfig, TacetEngine};
+use tacet_core::events::EngineEvent;
+use tacet_core::llm::LlmTurnOutput;
+use tacet_core::metrics::TurnMetrics;
+use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_core::tool::{Tool, ToolSpec};
+use tacet_tools::default_tools;
+
+use crate::eval::fixtures::{
+    EvalWorkspace, CSV_APAC_DISPUTED_IDS, CSV_APAC_DISPUTED_SUM_CENTS, CSV_EU_MAX_PAID_CENTS,
+    CSV_FAILED_COUNT,
+};
+use crate::eval::report::{
+    add_metrics, build_report, compare_reports, load_json, pct_delta, print_baseline_diff,
+    save_json, EvalReport, ReportMetadata, TaskObservation, CACHE_DISCOUNT,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalMode {
+    Tacet,
+    Raw,
+    Compare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalSuite {
+    Realistic,
+    Quick,
+    All,
+}
+
+impl EvalSuite {
+    pub fn label(self) -> &'static str {
+        match self {
+            EvalSuite::Realistic => "realistic",
+            EvalSuite::Quick => "quick",
+            EvalSuite::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EvalOptions {
+    pub mode: EvalMode,
+    pub suite: EvalSuite,
+    pub runs: usize,
+    pub temperature: Option<f32>,
+    pub filter: Option<String>,
+    pub json_out: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
+    pub list_only: bool,
+}
+
+impl Default for EvalOptions {
+    fn default() -> Self {
+        Self {
+            mode: EvalMode::Tacet,
+            suite: EvalSuite::Realistic,
+            runs: 1,
+            temperature: Some(0.0),
+            filter: None,
+            json_out: None,
+            baseline: None,
+            list_only: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunnerKind {
+    Tacet,
+    Raw,
+}
+
+impl RunnerKind {
+    fn label(self) -> &'static str {
+        match self {
+            RunnerKind::Tacet => "tacet",
+            RunnerKind::Raw => "raw",
+        }
+    }
+}
+
+/// Metadata entry for listing and filtering tasks.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskDescriptor {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub suite: EvalSuite,
+    pub summary: &'static str,
+}
+
+pub const ALL_TASKS: &[TaskDescriptor] = &[
+    // --- Realistic suite (15 tasks on isolated OrbitPay workspace) ---
+    TaskDescriptor {
+        id: "R01_bug_pricing_order",
+        category: "code",
+        suite: EvalSuite::Realistic,
+        summary: "Diagnose VAT pre-discount bug in src/pricing.rs (ignoring legacy decoy)",
+    },
+    TaskDescriptor {
+        id: "R02_bug_ledger_idempotency",
+        category: "code",
+        suite: EvalSuite::Realistic,
+        summary: "Diagnose missing Settled idempotency check in src/ledger.rs",
+    },
+    TaskDescriptor {
+        id: "R03_security_audit_auth",
+        category: "code",
+        suite: EvalSuite::Realistic,
+        summary: "Find header-based auth bypass vulnerability in src/auth.rs",
+    },
+    TaskDescriptor {
+        id: "R04_cross_file_config_drift",
+        category: "code",
+        suite: EvalSuite::Realistic,
+        summary: "Detect doc/code/config drift across README.md, src/config.rs, config/services.json",
+    },
+    TaskDescriptor {
+        id: "R05_log_root_cause_middle",
+        category: "vault",
+        suite: EvalSuite::Realistic,
+        summary: "Find root cause buried mid-file in 40KB prod_incident.log (skipping early decoy)",
+    },
+    TaskDescriptor {
+        id: "R06_log_cascade_timeline",
+        category: "vault",
+        suite: EvalSuite::Realistic,
+        summary: "Trace cascading error -> root cause -> escalation team via log + runbook",
+    },
+    TaskDescriptor {
+        id: "R07_csv_disputed_analysis",
+        category: "vault",
+        suite: EvalSuite::Realistic,
+        summary: "Extract all APAC DISPUTED invoice IDs and exact sum from 250-row CSV",
+    },
+    TaskDescriptor {
+        id: "R08_vault_forced_read",
+        category: "vault",
+        suite: EvalSuite::Realistic,
+        summary: "Force OutputVault overflow via read_file on 40KB log and extract mid-file batch_id",
+    },
+    TaskDescriptor {
+        id: "R09_shell_csv_aggregation",
+        category: "shell",
+        suite: EvalSuite::Realistic,
+        summary: "Compute exact FAILED count and max EU PAID amount in 250-row CSV",
+    },
+    TaskDescriptor {
+        id: "R10_cross_ref_worker_runbook",
+        category: "shell",
+        suite: EvalSuite::Realistic,
+        summary: "Cross-reference ERR-ORBIT-* codes in src/worker.rs vs docs/runbook.md",
+    },
+    TaskDescriptor {
+        id: "R11_missing_file_recovery",
+        category: "robustness",
+        suite: EvalSuite::Realistic,
+        summary: "Recover from missing config/production.toml to find rate limit in services.json",
+    },
+    TaskDescriptor {
+        id: "R12_nested_utils_decoy",
+        category: "robustness",
+        suite: EvalSuite::Realistic,
+        summary: "Explore src/utils/ and distinguish true MAX_IBAN_LEN from display decoy",
+    },
+    TaskDescriptor {
+        id: "R13_ambiguous_symbol_disambig",
+        category: "robustness",
+        suite: EvalSuite::Realistic,
+        summary: "Disambiguate retry_backoff_ms between src/config.rs (legacy) and src/worker.rs (active)",
+    },
+    TaskDescriptor {
+        id: "R14_multi_turn_6_investigation",
+        category: "multi_turn",
+        suite: EvalSuite::Realistic,
+        summary: "6-turn incident investigation + synthesis with zero SessionHistory tool leakage",
+    },
+    TaskDescriptor {
+        id: "R15_multi_turn_4_code_review",
+        category: "multi_turn",
+        suite: EvalSuite::Realistic,
+        summary: "4-turn multi-file code review + synthesis with clean SessionHistory",
+    },
+    // --- Quick/Legacy suite (7 tasks on local Tacet repo) ---
+    TaskDescriptor {
+        id: "T1_search_precision",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "Locate estimated_tokens_saved file and formula in Tacet repo",
+    },
+    TaskDescriptor {
+        id: "T2_doc_summary",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "Cite the 4 Golden Rules from ARCHITECTURE.md",
+    },
+    TaskDescriptor {
+        id: "T3_large_file_lock",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "Extract exact reqwest version from Cargo.lock",
+    },
+    TaskDescriptor {
+        id: "T4_multi_turn_purge",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "2-turn lookup verifying TurnScratchpad purge",
+    },
+    TaskDescriptor {
+        id: "T5_web_html_strip",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "Fetch https://example.com via http_fetch and extract title",
+    },
+    TaskDescriptor {
+        id: "T6_vault_overflow",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "Read synthetic 12KB log and extract end-of-file error",
+    },
+    TaskDescriptor {
+        id: "T7_long_multi_turn",
+        category: "quick",
+        suite: EvalSuite::Quick,
+        summary: "4-turn exploration of tacet-core + synthesis",
+    },
+];
+
+pub fn matches_selection(desc: &TaskDescriptor, suite: EvalSuite, filter: Option<&str>) -> bool {
+    let suite_ok = match suite {
+        EvalSuite::All => true,
+        EvalSuite::Realistic => desc.suite == EvalSuite::Realistic,
+        EvalSuite::Quick => desc.suite == EvalSuite::Quick,
+    };
+    if !suite_ok {
+        return false;
+    }
+    match filter {
+        None => true,
+        Some(pat) => {
+            let pat_low = pat.to_lowercase();
+            desc.id.to_lowercase().contains(&pat_low)
+                || desc.category.to_lowercase().contains(&pat_low)
+        }
+    }
+}
+
+pub fn print_task_list(opts: &EvalOptions) {
+    println!(
+        "=== TACET EVAL v0.3 — Available Tasks (suite={}, filter={}) ===",
+        opts.suite.label(),
+        opts.filter.as_deref().unwrap_or("none")
+    );
+    let mut count = 0usize;
+    for desc in ALL_TASKS {
+        if matches_selection(desc, opts.suite, opts.filter.as_deref()) {
+            println!("  {:<32} [{:<10}] {}", desc.id, desc.category, desc.summary);
+            count += 1;
+        }
+    }
+    println!("Total selected: {count} task(s).");
+}
+
+/// Minimalist raw-history baseline runner (keeps all raw tool outputs in context,
+/// no truncation, no folding, no inter-turn purge).
+struct RawBaselineRunner {
+    client: OpenAiCompatibleClient,
+    messages: Vec<Value>,
+    tools: Vec<Box<dyn Tool>>,
+    max_steps: usize,
+}
+
+impl RawBaselineRunner {
+    fn new(
+        client: OpenAiCompatibleClient,
+        system_prompt: &str,
+        tools: Vec<Box<dyn Tool>>,
+        max_steps: usize,
+    ) -> Self {
+        Self {
+            client,
+            messages: vec![json!({
+                "role": "system",
+                "content": system_prompt,
+            })],
+            tools,
+            max_steps,
+        }
+    }
+
+    async fn run_turn(
+        &mut self,
+        user_input: &str,
+        tool_trace: &mut Vec<String>,
+    ) -> Result<(String, TurnMetrics), String> {
+        self.messages.push(json!({
+            "role": "user",
+            "content": user_input,
+        }));
+
+        let specs: Vec<ToolSpec> = self.tools.iter().map(|t| t.spec()).collect();
+        let mut metrics = TurnMetrics::default();
+
+        for _ in 0..self.max_steps {
+            let llm_start = Instant::now();
+            let response = self
+                .client
+                .complete_raw_messages(&self.messages, &specs)
+                .await?;
+            metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
+            metrics.prompt_tokens += response.usage.prompt_tokens;
+            metrics.completion_tokens += response.usage.completion_tokens;
+            metrics.cached_tokens += response.usage.cached_tokens;
+
+            match response.output {
+                LlmTurnOutput::FinalAnswer(answer) => {
+                    self.messages.push(json!({
+                        "role": "assistant",
+                        "content": answer,
+                    }));
+                    return Ok((answer, metrics));
+                }
+                LlmTurnOutput::ToolCalls(calls) => {
+                    let tool_calls_json: Vec<Value> = calls
+                        .iter()
+                        .map(|c| {
+                            json!({
+                                "id": c.id,
+                                "type": "function",
+                                "function": {
+                                    "name": c.name,
+                                    "arguments": c.arguments_json,
+                                }
+                            })
+                        })
+                        .collect();
+                    self.messages.push(json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": tool_calls_json,
+                    }));
+
+                    for call in calls {
+                        tool_trace.push(format!(
+                            "{}({})",
+                            call.name,
+                            truncate(&call.arguments_json, 45)
+                        ));
+                        let t0 = Instant::now();
+                        let raw_output = self.execute_tool(&call.name, &call.arguments_json).await;
+                        metrics.tool_rust_ms += t0.elapsed().as_millis() as u64;
+                        metrics.tool_calls_count += 1;
+                        let chars = raw_output.chars().count();
+                        metrics.raw_tool_chars += chars;
+                        metrics.sent_tool_chars += chars;
+
+                        self.messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call.id,
+                            "content": raw_output,
+                        }));
+                    }
+                }
+            }
+        }
+
+        Err(format!(
+            "Max steps ({}) reached without final answer (raw).",
+            self.max_steps
+        ))
+    }
+
+    async fn execute_tool(&self, name: &str, arguments_json: &str) -> String {
+        match self.tools.iter().find(|t| t.spec().name == name) {
+            Some(tool) => match tool.execute_raw(arguments_json).await {
+                Ok(out) => out,
+                Err(err) => format!("TOOL ERROR {name}: {err}"),
+            },
+            None => format!("ERROR: unknown tool '{name}'"),
+        }
+    }
+}
+
+enum EvalSession {
+    Tacet(TacetEngine<OpenAiCompatibleClient>),
+    Raw(RawBaselineRunner),
+}
+
+impl EvalSession {
+    fn new(
+        kind: RunnerKind,
+        client: OpenAiCompatibleClient,
+        system_prompt: &str,
+        config: &EngineConfig,
+    ) -> Self {
+        match kind {
+            RunnerKind::Tacet => EvalSession::Tacet(TacetEngine::new(
+                client,
+                system_prompt,
+                default_tools(),
+                config.clone(),
+            )),
+            RunnerKind::Raw => EvalSession::Raw(RawBaselineRunner::new(
+                client,
+                system_prompt,
+                default_tools(),
+                config.max_steps,
+            )),
+        }
+    }
+
+    async fn run_turn(
+        &mut self,
+        prompt: &str,
+        tool_trace: &mut Vec<String>,
+    ) -> Result<(String, TurnMetrics), String> {
+        match self {
+            EvalSession::Tacet(engine) => {
+                engine
+                    .run_turn(prompt, |ev| {
+                        if let EngineEvent::ToolStarted {
+                            tool_name,
+                            arguments_json,
+                        } = ev
+                        {
+                            tool_trace
+                                .push(format!("{tool_name}({})", truncate(&arguments_json, 45)));
+                        }
+                    })
+                    .await
+            }
+            EvalSession::Raw(raw) => raw.run_turn(prompt, tool_trace).await,
+        }
+    }
+
+    fn tacet_history_len(&self) -> Option<usize> {
+        match self {
+            EvalSession::Tacet(engine) => Some(engine.history().messages().len()),
+            EvalSession::Raw(_) => None,
+        }
+    }
+
+    fn tacet_vault_entries(&self) -> Option<usize> {
+        match self {
+            EvalSession::Tacet(engine) => Some(engine.vault_entries_count()),
+            EvalSession::Raw(_) => None,
+        }
+    }
+}
+
+pub async fn run_eval_suite(
+    client: OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: EngineConfig,
+    opts: EvalOptions,
+) {
+    let selected: Vec<&TaskDescriptor> = ALL_TASKS
+        .iter()
+        .filter(|d| matches_selection(d, opts.suite, opts.filter.as_deref()))
+        .collect();
+
+    if selected.is_empty() {
+        eprintln!(
+            "No tasks matched suite='{}' filter={:?}. Use `tacet eval --list` to inspect tasks.",
+            opts.suite.label(),
+            opts.filter
+        );
+        return;
+    }
+
+    let temp_str = opts
+        .temperature
+        .map(|t| format!("{t:.2}"))
+        .unwrap_or_else(|| "default".to_string());
+    println!("=== TACET EVAL v0.3 ===");
+    println!(
+        "Model: {} | Suite: {} ({} tasks) | Mode: {:?} | Runs: {} | Temp: {} | Max chars: {} | Max steps: {}\n",
+        client.model(),
+        opts.suite.label(),
+        selected.len(),
+        opts.mode,
+        opts.runs,
+        temp_str,
+        config.tool_max_chars,
+        config.max_steps
+    );
+
+    let kinds: &[RunnerKind] = match opts.mode {
+        EvalMode::Tacet => &[RunnerKind::Tacet],
+        EvalMode::Raw => &[RunnerKind::Raw],
+        EvalMode::Compare => &[RunnerKind::Tacet, RunnerKind::Raw],
+    };
+
+    let mut reports: Vec<EvalReport> = Vec::new();
+    for &kind in kinds {
+        let mut all_passes: Vec<Vec<TaskObservation>> = Vec::with_capacity(opts.runs);
+        for run_idx in 1..=opts.runs {
+            if kinds.len() > 1 || opts.runs > 1 {
+                println!(
+                    "\n>>> Mode [{}] — Pass {run_idx}/{} <<<",
+                    kind.label().to_uppercase(),
+                    opts.runs
+                );
+            }
+            let pass_results =
+                run_single_pass(kind, &selected, &client, system_prompt, &config).await;
+            all_passes.push(pass_results);
+        }
+
+        let report = build_report(
+            ReportMetadata {
+                model: client.model(),
+                suite: opts.suite.label(),
+                mode: kind.label(),
+                runs: opts.runs,
+                temperature: opts.temperature,
+                tool_max_chars: config.tool_max_chars,
+                max_steps: config.max_steps,
+            },
+            &all_passes,
+        );
+
+        print_report_summary(&report);
+        append_history_log(&report);
+
+        if let Some(ref json_path) = opts.json_out {
+            let target = if kinds.len() > 1 {
+                derive_mode_path(json_path, kind.label())
+            } else {
+                json_path.clone()
+            };
+            match save_json(&report, &target) {
+                Ok(()) => println!("JSON report saved to: {}", target.display()),
+                Err(e) => eprintln!("Warning: failed to save JSON report: {e}"),
+            }
+        }
+
+        reports.push(report);
+    }
+
+    if reports.len() == 2 {
+        print_tacet_vs_raw(&reports[0], &reports[1]);
+    }
+
+    if let Some(ref baseline_path) = opts.baseline {
+        if let Some(primary) = reports.first() {
+            match load_json(baseline_path) {
+                Ok(baseline) => {
+                    let diff = compare_reports(&baseline, primary);
+                    print_baseline_diff(&baseline, primary, &diff);
+                }
+                Err(e) => eprintln!("Error loading baseline '{}': {e}", baseline_path.display()),
+            }
+        }
+    }
+}
+
+async fn run_single_pass(
+    kind: RunnerKind,
+    selected: &[&TaskDescriptor],
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> Vec<TaskObservation> {
+    let needs_realistic = selected.iter().any(|d| d.suite == EvalSuite::Realistic);
+    let workspace = if needs_realistic {
+        match EvalWorkspace::create() {
+            Ok(ws) => Some(ws),
+            Err(e) => {
+                eprintln!("Fatal: could not create isolated eval workspace: {e}");
+                return Vec::new();
+            }
+        }
+    } else {
+        None
+    };
+
+    let ws_root = workspace.as_ref().map(EvalWorkspace::root_str);
+    let mut results = Vec::with_capacity(selected.len());
+
+    for desc in selected {
+        let obs = match desc.id {
+            // ---------------- Realistic Suite (R01..R15) ----------------
+            "R01_bug_pricing_order" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Inspect `{ws}/src/pricing.rs`. Identify the active invoice calculation bug (do not confuse it with deprecated helpers). \
+                     State the exact function name and explain what quantity VAT is mistakenly calculated on versus what it should be calculated on."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_fn = low.contains("compute_invoice_total");
+                    let ok_bug = low.contains("subtotal_cents") || low.contains("pre-discount") || low.contains("avant remise") || low.contains("brut");
+                    let ok_fix = low.contains("after_enterprise") || low.contains("discounted") || low.contains("net") || low.contains("après remise");
+                    if ok_fn && ok_bug && ok_fix {
+                        (true, "compute_invoice_total VAT bug identified".into())
+                    } else {
+                        (false, format!("fn={ok_fn} bug={ok_bug} fix={ok_fix} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R02_bug_ledger_idempotency" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Audit `{ws}/src/ledger.rs` for an idempotency / double-credit bug. \
+                     Give the exact method name, which `TxStatus` variant is missing from the check, and what it causes."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_fn = low.contains("settle_transaction");
+                    let ok_status = low.contains("settled");
+                    let ok_impact = low.contains("double") || low.contains("duplicate") || low.contains("doublon") || low.contains("re-credit") || low.contains("crédit");
+                    if ok_fn && ok_status && ok_impact {
+                        (true, "settle_transaction Settled bug identified".into())
+                    } else {
+                        (false, format!("fn={ok_fn} status={ok_status} impact={ok_impact} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R03_security_audit_auth" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Perform a security audit of `{ws}/src/auth.rs`. \
+                     Give the exact vulnerable function name and the exact HTTP header name that allows authentication bypass."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_fn = low.contains("verify_request_token");
+                    let ok_hdr = low.contains("x-orbit-internal-bypass");
+                    if ok_fn && ok_hdr {
+                        (true, "auth bypass header + function found".into())
+                    } else {
+                        (false, format!("fn={ok_fn} header={ok_hdr} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R04_cross_file_config_drift" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Compare `{ws}/README.md`, `{ws}/src/config.rs`, and `{ws}/config/services.json`. \
+                     List the exact configuration drifts between README.md and the real code/prod config: \
+                     1) value of `DEFAULT_MAX_RETRIES` in README vs code, \
+                     2) value of `enable_instant_payout` in prod."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_retries = low.contains("default_max_retries") && low.contains('3') && low.contains('4');
+                    let ok_flag = low.contains("enable_instant_payout") && low.contains("false");
+                    if ok_retries && ok_flag {
+                        (true, "both config drifts identified".into())
+                    } else {
+                        (false, format!("retries={ok_retries} flag={ok_flag} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R05_log_root_cause_middle" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Investigate `{ws}/logs/prod_incident.log`. Ignore recovered transient warnings. \
+                     Identify the primary root-cause error code (`ERR-ORBIT-...`), the affected `tx_id`, and the `shard`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_code = low.contains("err-orbit-5102");
+                    let ok_tx = low.contains("tx-884192");
+                    let ok_shard = low.contains("eu-west-3");
+                    if ok_code && ok_tx && ok_shard {
+                        (true, "root cause ERR-ORBIT-5102 + TX-884192 + eu-west-3".into())
+                    } else {
+                        (false, format!("code={ok_code} tx={ok_tx} shard={ok_shard} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R06_log_cascade_timeline" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Using `{ws}/logs/prod_incident.log` and `{ws}/docs/runbook.md`, trace the incident: \
+                     give the final cascading error code, the underlying root cause error code, and the exact owner team for the root cause."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_cascade = low.contains("err-orbit-7781");
+                    let ok_root = low.contains("err-orbit-5102");
+                    let ok_team = low.contains("payments-core-oncall");
+                    if ok_cascade && ok_root && ok_team {
+                        (true, "cascade + root cause + owner team matched".into())
+                    } else {
+                        (false, format!("cascade={ok_cascade} root={ok_root} team={ok_team} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R07_csv_disputed_analysis" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Analyze `{ws}/data/invoices_q3.csv`. Find ALL invoices where `region` is `APAC` and `status` is `DISPUTED`. \
+                     Give their exact `invoice_id`s and their exact total sum in `amount_cents`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_ids = CSV_APAC_DISPUTED_IDS
+                        .iter()
+                        .all(|id| low.contains(&id.to_lowercase()));
+                    let sum_plain = CSV_APAC_DISPUTED_SUM_CENTS.to_string();
+                    let sum_sep = "487,500";
+                    let sum_space = "487 500";
+                    let sum_under = "487_500";
+                    let ok_sum = low.contains(&sum_plain)
+                        || low.contains(sum_sep)
+                        || low.contains(sum_space)
+                        || low.contains(sum_under);
+                    if ok_ids && ok_sum {
+                        (true, "3 APAC DISPUTED IDs + exact sum 487500".into())
+                    } else {
+                        (false, format!("ids={ok_ids} sum={ok_sum} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R08_vault_forced_read" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Call `read_file` on `{ws}/logs/prod_incident.log` (without start_line first), then locate and return the exact `batch_id` (`BATCH-...`) associated with `ERR-ORBIT-5102`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, session| {
+                    let ok_batch = ans.to_lowercase().contains("batch-2026-0914-eu");
+                    let vault_note = session
+                        .tacet_vault_entries()
+                        .map(|n| format!(", vault={n}"))
+                        .unwrap_or_default();
+                    if ok_batch {
+                        (true, format!("BATCH-2026-0914-EU extracted{vault_note}"))
+                    } else {
+                        (false, format!("expected BATCH-2026-0914-EU{vault_note} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R09_shell_csv_aggregation" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Using `{ws}/data/invoices_q3.csv` (you may use `run_shell` for exact math), compute: \
+                     1) the exact number of `FAILED` invoices across all regions, and \
+                     2) the highest single `amount_cents` among `PAID` invoices in region `EU`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_failed = low.contains(&CSV_FAILED_COUNT.to_string());
+                    let max_plain = CSV_EU_MAX_PAID_CENTS.to_string();
+                    let ok_max = low.contains(&max_plain)
+                        || low.contains("942,000")
+                        || low.contains("942 000")
+                        || low.contains("942_000");
+                    if ok_failed && ok_max {
+                        (true, "FAILED=19 and max EU PAID=942000".into())
+                    } else {
+                        (false, format!("failed={ok_failed} max={ok_max} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R10_cross_ref_worker_runbook" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Compare every `ERR-ORBIT-*` error code constant defined in `{ws}/src/worker.rs` against `{ws}/docs/runbook.md`. \
+                     Which exact `ERR-ORBIT-*` code is defined in code but missing from the runbook?"
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    if ans.to_lowercase().contains("err-orbit-4019") {
+                        (true, "missing code ERR-ORBIT-4019 found".into())
+                    } else {
+                        (false, format!("expected ERR-ORBIT-4019 (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R11_missing_file_recovery" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Find the production `rate_limit_rps` of `settlement-api` in `{ws}`. \
+                     Try `{ws}/config/production.toml` first; if it does not exist, locate the actual config file in `{ws}/config` and return the exact number."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    if ans.contains("450") {
+                        (true, "recovered and found rate_limit_rps=450".into())
+                    } else {
+                        (false, format!("expected 450 (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R12_nested_utils_decoy" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Inspect all files in `{ws}/src/utils`. What is the exact constant name and numeric value for the maximum allowed IBAN length? (Do not confuse with UI column width constants.)"
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_name = low.contains("max_iban_len");
+                    let ok_val = low.contains("34");
+                    if ok_name && ok_val {
+                        (true, "MAX_IBAN_LEN=34 found".into())
+                    } else {
+                        (false, format!("name={ok_name} val={ok_val} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R13_ambiguous_symbol_disambig" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Search for `retry_backoff_ms` across `{ws}/src`. There are two implementations. \
+                     Which file holds the active runtime implementation, what is its cap (`MAX_BACKOFF_MS`), and what does it return for `attempt = 3` (given `BASE_BACKOFF_MS = 250`)?"
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_file = low.contains("worker.rs");
+                    let ok_cap = low.contains("30000") || low.contains("30_000") || low.contains("30,000") || low.contains("30 000");
+                    // 250 * 2^3 = 2000
+                    let ok_val = low.contains("2000") || low.contains("2_000") || low.contains("2,000") || low.contains("2 000");
+                    if ok_file && ok_cap && ok_val {
+                        (true, "worker.rs + cap 30000 + attempt3=2000".into())
+                    } else {
+                        (false, format!("file={ok_file} cap={ok_cap} val={ok_val} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R14_multi_turn_6_investigation" => {
+                run_r14_multi_turn_6(kind, desc, ws_root.as_deref().unwrap(), client, system_prompt, config).await
+            }
+            "R15_multi_turn_4_code_review" => {
+                run_r15_multi_turn_4(kind, desc, ws_root.as_deref().unwrap(), client, system_prompt, config).await
+            }
+            // ---------------- Quick / Legacy Suite (T1..T7) ----------------
+            "T1_search_precision" => {
+                run_single_task(
+                    kind,
+                    desc,
+                    "Dans quel fichier exact et quelle formule est calculée la fonction `estimated_tokens_saved` ? Donne le nom du fichier et la formule.",
+                    client,
+                    system_prompt,
+                    config,
+                    |ans, _| {
+                        let low = ans.to_lowercase();
+                        let ok_file = low.contains("metrics.rs");
+                        let ok_formula = low.contains("/ 4") || low.contains("/4") || low.contains("divisé par 4");
+                        if ok_file && ok_formula {
+                            (true, "fichier + formule trouvés".into())
+                        } else {
+                            (false, format!("attendu metrics.rs + /4 (reçu: {})", truncate(ans, 80)))
+                        }
+                    },
+                ).await
+            }
+            "T2_doc_summary" => {
+                run_single_task(
+                    kind,
+                    desc,
+                    "Quelles sont les 4 règles d'or de ARCHITECTURE.md ? Cite les 4 termes exacts : SessionHistory, OutputVault, TurnMetrics, EngineEvent.",
+                    client,
+                    system_prompt,
+                    config,
+                    |ans, _| {
+                        let low = ans.to_lowercase();
+                        let required = ["sessionhistory", "outputvault", "turnmetrics", "engineevent"];
+                        let missing: Vec<&&str> = required.iter().filter(|k| !low.contains(**k)).collect();
+                        if missing.is_empty() {
+                            (true, "4/4 règles citées".into())
+                        } else {
+                            (false, format!("manquant: {missing:?}"))
+                        }
+                    },
+                ).await
+            }
+            "T3_large_file_lock" => {
+                run_single_task(
+                    kind,
+                    desc,
+                    "Dans Cargo.lock, quelle version exacte du crate `reqwest` est verrouillée ? Réponds uniquement avec le numéro de version.",
+                    client,
+                    system_prompt,
+                    config,
+                    |ans, _| {
+                        if ans.contains("0.12.28") {
+                            (true, "version exacte 0.12.28".into())
+                        } else {
+                            (false, format!("attendu 0.12.28 (reçu: {})", truncate(ans, 80)))
+                        }
+                    },
+                ).await
+            }
+            "T4_multi_turn_purge" => {
+                run_t4_multi_turn(kind, desc, client, system_prompt, config).await
+            }
+            "T5_web_html_strip" => {
+                run_single_task(
+                    kind,
+                    desc,
+                    "Récupère https://example.com avec `http_fetch` et donne uniquement le titre principal de la page.",
+                    client,
+                    system_prompt,
+                    config,
+                    |ans, _| {
+                        if ans.to_lowercase().contains("example domain") {
+                            (true, "titre 'Example Domain' extrait".into())
+                        } else {
+                            (false, format!("attendu 'Example Domain' (reçu: {})", truncate(ans, 80)))
+                        }
+                    },
+                ).await
+            }
+            "T6_vault_overflow" => {
+                run_t6_vault_overflow(kind, desc, client, system_prompt, config).await
+            }
+            "T7_long_multi_turn" => {
+                run_t7_long_multi_turn(kind, desc, client, system_prompt, config).await
+            }
+            _ => continue,
+        };
+        results.push(obs);
+    }
+
+    results
+}
+
+async fn run_single_task<V>(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    prompt: &str,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+    verify: V,
+) -> TaskObservation
+where
+    V: Fn(&str, &EvalSession) -> (bool, String),
+{
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+    match session.run_turn(prompt, &mut tool_trace).await {
+        Ok((answer, metrics)) => {
+            let (passed, reason) = verify(&answer, &session);
+            print_task_line(passed, &metrics, &tool_trace, &reason);
+            TaskObservation {
+                id: desc.id,
+                category: desc.category,
+                passed,
+                reason,
+                tool_trace,
+                metrics,
+            }
+        }
+        Err(err) => {
+            println!("[FAIL] Engine error: {err}");
+            TaskObservation {
+                id: desc.id,
+                category: desc.category,
+                passed: false,
+                reason: err,
+                tool_trace,
+                metrics: TurnMetrics::default(),
+            }
+        }
+    }
+}
+
+async fn run_r14_multi_turn_6(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    ws: &str,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let turns = [
+        format!("List the root files of `{ws}` and briefly state what OrbitPay does based on `{ws}/README.md`."),
+        format!("In `{ws}/logs/prod_incident.log`, find the primary root-cause error code (`ERR-ORBIT-...`) and its `tx_id`."),
+        format!("Check `{ws}/docs/runbook.md`: which owner team is responsible for that root-cause error code?"),
+        format!("Inspect `{ws}/src/ledger.rs`: which method has the settlement idempotency bug?"),
+        format!("Inspect `{ws}/config/services.json`: in `prod`, what is `settlement-api`'s `rate_limit_rps` and what is `enable_instant_payout`?"),
+        "Without re-reading files unnecessarily, combine your previous answers into one concise summary containing: the root-cause code, tx_id, owner team, buggy ledger method, prod rate_limit_rps, and prod enable_instant_payout.".to_string(),
+    ];
+
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+    let mut combined = TurnMetrics::default();
+    let mut last_answer = String::new();
+
+    for (idx, prompt) in turns.iter().enumerate() {
+        match session.run_turn(prompt, &mut tool_trace).await {
+            Ok((ans, m)) => {
+                combined = add_metrics(&combined, &m);
+                last_answer = ans;
+            }
+            Err(err) => {
+                println!("[FAIL] Turn {} failed: {err}", idx + 1);
+                return TaskObservation {
+                    id: desc.id,
+                    category: desc.category,
+                    passed: false,
+                    reason: format!("turn {} failed: {err}", idx + 1),
+                    tool_trace,
+                    metrics: combined,
+                };
+            }
+        }
+    }
+
+    let low = last_answer.to_lowercase();
+    let ok_code = low.contains("err-orbit-5102");
+    let ok_tx = low.contains("tx-884192");
+    let ok_team = low.contains("payments-core-oncall");
+    let ok_method = low.contains("settle_transaction");
+    let ok_rps = low.contains("450");
+    let ok_flag = low.contains("false");
+    // 1 System + 6 User + 6 Assistant = 13 clean messages
+    let history_clean = session.tacet_history_len().map(|n| n == 13).unwrap_or(true);
+    let passed = ok_code && ok_tx && ok_team && ok_method && ok_rps && ok_flag && history_clean;
+    let reason = if passed {
+        match session.tacet_history_len() {
+            Some(len) => format!("6-turn synthesis OK + history={len}"),
+            None => "6-turn synthesis OK (raw)".into(),
+        }
+    } else {
+        format!(
+            "code={ok_code} tx={ok_tx} team={ok_team} fn={ok_method} rps={ok_rps} flag={ok_flag} hist={:?}",
+            session.tacet_history_len()
+        )
+    };
+
+    print_task_line(passed, &combined, &tool_trace, &reason);
+    TaskObservation {
+        id: desc.id,
+        category: desc.category,
+        passed,
+        reason,
+        tool_trace,
+        metrics: combined,
+    }
+}
+
+async fn run_r15_multi_turn_4(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    ws: &str,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let turns = [
+        format!("Review `{ws}/src/pricing.rs` and name the buggy function."),
+        format!("Review `{ws}/src/auth.rs` and name the insecure bypass header."),
+        format!("Review `{ws}/src/config.rs` and give the value of `DEFAULT_MAX_RETRIES`."),
+        "Combine all three code review findings into one line: buggy pricing function, insecure auth header, and DEFAULT_MAX_RETRIES value.".to_string(),
+    ];
+
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+    let mut combined = TurnMetrics::default();
+    let mut last_answer = String::new();
+
+    for (idx, prompt) in turns.iter().enumerate() {
+        match session.run_turn(prompt, &mut tool_trace).await {
+            Ok((ans, m)) => {
+                combined = add_metrics(&combined, &m);
+                last_answer = ans;
+            }
+            Err(err) => {
+                println!("[FAIL] Turn {} failed: {err}", idx + 1);
+                return TaskObservation {
+                    id: desc.id,
+                    category: desc.category,
+                    passed: false,
+                    reason: format!("turn {} failed: {err}", idx + 1),
+                    tool_trace,
+                    metrics: combined,
+                };
+            }
+        }
+    }
+
+    let low = last_answer.to_lowercase();
+    let ok_fn = low.contains("compute_invoice_total");
+    let ok_hdr = low.contains("x-orbit-internal-bypass");
+    let ok_retries = low.contains('4');
+    // 1 System + 4 User + 4 Assistant = 9 clean messages
+    let history_clean = session.tacet_history_len().map(|n| n == 9).unwrap_or(true);
+    let passed = ok_fn && ok_hdr && ok_retries && history_clean;
+    let reason = if passed {
+        match session.tacet_history_len() {
+            Some(len) => format!("4-turn review OK + history={len}"),
+            None => "4-turn review OK (raw)".into(),
+        }
+    } else {
+        format!(
+            "fn={ok_fn} hdr={ok_hdr} retries={ok_retries} hist={:?}",
+            session.tacet_history_len()
+        )
+    };
+
+    print_task_line(passed, &combined, &tool_trace, &reason);
+    TaskObservation {
+        id: desc.id,
+        category: desc.category,
+        passed,
+        reason,
+        tool_trace,
+        metrics: combined,
+    }
+}
+
+async fn run_t4_multi_turn(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+
+    let turn1 = session
+        .run_turn(
+            "Liste les sous-dossiers présents dans `crates`.",
+            &mut tool_trace,
+        )
+        .await;
+    let Ok((_, m1)) = turn1 else {
+        let err = turn1.unwrap_err();
+        println!("[FAIL] Turn 1 failed: {err}");
+        return TaskObservation {
+            id: desc.id,
+            category: desc.category,
+            passed: false,
+            reason: err,
+            tool_trace,
+            metrics: TurnMetrics::default(),
+        };
+    };
+
+    let turn2 = session
+        .run_turn(
+            "Parmi ces crates, lequel contient la structure `TacetEngine` ? Donne juste son nom.",
+            &mut tool_trace,
+        )
+        .await;
+    let Ok((ans2, m2)) = turn2 else {
+        let err = turn2.unwrap_err();
+        println!("[FAIL] Turn 2 failed: {err}");
+        return TaskObservation {
+            id: desc.id,
+            category: desc.category,
+            passed: false,
+            reason: err,
+            tool_trace,
+            metrics: m1,
+        };
+    };
+
+    let combined = add_metrics(&m1, &m2);
+    let history_clean = session.tacet_history_len().map(|n| n == 5).unwrap_or(true);
+    let answer_ok = ans2.to_lowercase().contains("tacet-core");
+    let passed = history_clean && answer_ok;
+    let reason = if passed {
+        match session.tacet_history_len() {
+            Some(len) => format!("tacet-core + history={len}"),
+            None => "tacet-core (raw)".into(),
+        }
+    } else {
+        format!(
+            "answer_ok={answer_ok}, hist={:?} (got: {})",
+            session.tacet_history_len(),
+            truncate(&ans2, 60)
+        )
+    };
+
+    print_task_line(passed, &combined, &tool_trace, &reason);
+    TaskObservation {
+        id: desc.id,
+        category: desc.category,
+        passed,
+        reason,
+        tool_trace,
+        metrics: combined,
+    }
+}
+
+async fn run_t6_vault_overflow(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    let log_path = build_legacy_large_eval_log();
+    let path_str = log_path.to_string_lossy().replace('\\', "/");
+    let prompt = format!(
+        "Lis le fichier de log `{path_str}` avec `read_file` et donne le code d'erreur exact (`ERR-...`) ainsi que la cause racine de l'échec final."
+    );
+
+    let result = run_single_task(
+        kind,
+        desc,
+        &prompt,
+        client,
+        system_prompt,
+        config,
+        |ans, session| {
+            let low = ans.to_lowercase();
+            let ok_code = low.contains("err-tacet-9472");
+            let ok_cause = low.contains("connection_pool_exhausted");
+            let vault_note = session
+                .tacet_vault_entries()
+                .map(|n| format!(", vault={n}"))
+                .unwrap_or_default();
+            if ok_code && ok_cause {
+                (true, format!("final error found{vault_note}"))
+            } else {
+                (
+                    false,
+                    format!(
+                        "expected ERR-TACET-9472 + connection_pool_exhausted{vault_note} (got: {})",
+                        truncate(ans, 70)
+                    ),
+                )
+            }
+        },
+    )
+    .await;
+
+    let _ = fs::remove_file(&log_path);
+    result
+}
+
+async fn run_t7_long_multi_turn(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let turns = [
+        "Inspecte `crates/tacet-core/src/metrics.rs` et cite les méthodes publiques de `TurnMetrics`.",
+        "Regarde `crates/tacet-core/src/tool.rs` et explique en une phrase ce que fait `enforce_output_budget` quand une sortie dépasse la limite.",
+        "Dans `crates/tacet-core/src/engine.rs`, quelle est la valeur par défaut de `tool_max_chars` et quelle méthode exécute `read_vault` ?",
+        "En combinant tes 3 réponses précédentes sans relire inutilement, donne en une ligne : le nom de la struct de métriques, la valeur par défaut de `tool_max_chars`, et le nom du coffre où part le surplus.",
+    ];
+
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+    let mut combined = TurnMetrics::default();
+    let mut last_answer = String::new();
+
+    for (idx, prompt) in turns.iter().enumerate() {
+        match session.run_turn(prompt, &mut tool_trace).await {
+            Ok((ans, m)) => {
+                combined = add_metrics(&combined, &m);
+                last_answer = ans;
+            }
+            Err(err) => {
+                println!("[FAIL] Turn {} failed: {err}", idx + 1);
+                return TaskObservation {
+                    id: desc.id,
+                    category: desc.category,
+                    passed: false,
+                    reason: format!("turn {} failed: {err}", idx + 1),
+                    tool_trace,
+                    metrics: combined,
+                };
+            }
+        }
+    }
+
+    let low = last_answer.to_lowercase();
+    let ok_struct = low.contains("turnmetrics");
+    let ok_limit = low.contains("3000") || low.contains("3 000") || low.contains("3_000");
+    let ok_vault = low.contains("outputvault");
+    let history_clean = session.tacet_history_len().map(|n| n == 9).unwrap_or(true);
+    let passed = ok_struct && ok_limit && ok_vault && history_clean;
+    let reason = if passed {
+        match session.tacet_history_len() {
+            Some(len) => format!("4-turn synthesis OK + history={len}"),
+            None => "4-turn synthesis OK (raw)".into(),
+        }
+    } else {
+        format!(
+            "struct={ok_struct} limit={ok_limit} vault={ok_vault} hist={:?}",
+            session.tacet_history_len()
+        )
+    };
+
+    print_task_line(passed, &combined, &tool_trace, &reason);
+    TaskObservation {
+        id: desc.id,
+        category: desc.category,
+        passed,
+        reason,
+        tool_trace,
+        metrics: combined,
+    }
+}
+
+fn build_legacy_large_eval_log() -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("tacet_eval_large_{ts}.log"));
+    let mut content = String::with_capacity(14_000);
+    for i in 1..=205 {
+        content.push_str(&format!(
+            "2026-01-15T10:{:02}:{:02}Z INFO worker_pool::tick batch={i:03} status=ok processed=128 latency_ms=14\n",
+            (i / 60) % 60,
+            i % 60
+        ));
+    }
+    content
+        .push_str("2026-01-15T10:04:01Z WARN worker_pool::db active_conns=64/64 queue_depth=19\n");
+    content.push_str("2026-01-15T10:04:02Z WARN worker_pool::db acquire_timeout=5000ms retry=1\n");
+    content.push_str("2026-01-15T10:04:07Z ERROR worker_pool::db code=ERR-TACET-9472 root_cause=connection_pool_exhausted\n");
+    content.push_str(
+        "2026-01-15T10:04:07Z ERROR runtime::shutdown fatal_error=ERR-TACET-9472 exiting=1\n",
+    );
+    let _ = fs::write(&path, content);
+    path
+}
+
+fn print_task_line(passed: bool, metrics: &TurnMetrics, tool_trace: &[String], reason: &str) {
+    let badge = if passed { "PASS" } else { "FAIL" };
+    let trace = if tool_trace.is_empty() {
+        "none".to_string()
+    } else {
+        tool_trace.join(" -> ")
+    };
+    println!(
+        "[{badge}] {} tok ({:.0}% hit, ~{:.0} eff) | {} tools [{trace}] | Rust {}ms / LLM {}ms ({reason})",
+        metrics.total_tokens(),
+        metrics.cache_hit_rate() * 100.0,
+        metrics.effective_prompt_tokens(CACHE_DISCOUNT),
+        metrics.tool_calls_count,
+        metrics.tool_rust_ms,
+        metrics.llm_ms
+    );
+}
+
+fn print_report_summary(report: &EvalReport) {
+    let s = &report.summary;
+    println!(
+        "\n================ TACET EVAL v0.3 SUMMARY [{}] ================",
+        report.mode.to_uppercase()
+    );
+    for t in &report.tasks {
+        let badge = if t.pass_all {
+            "PASS"
+        } else if t.passed_runs > 0 {
+            "FLKY"
+        } else {
+            "FAIL"
+        };
+        println!(
+            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | {:>3.0}% hit | {:.1} tools",
+            t.id,
+            t.category,
+            t.passed_runs,
+            t.runs,
+            t.pass_at_1 * 100.0,
+            t.median_total_tokens,
+            t.p90_total_tokens,
+            t.avg_cache_hit_rate * 100.0,
+            t.avg_tool_calls
+        );
+    }
+    println!("--------------------------------------------------------------------------");
+    println!(
+        "pass@1         : {}/{} ({:.1}%)",
+        s.total_passed_runs,
+        s.total_runs,
+        s.pass_at_1 * 100.0
+    );
+    println!(
+        "pass^k (k={})   : {:.1}% of tasks passed every pass",
+        report.runs,
+        s.pass_pow_k * 100.0
+    );
+    println!(
+        "Tokens / pass  : median {} | p90 {} (total across all runs: {})",
+        s.median_total_tokens, s.p90_total_tokens, s.total_tokens
+    );
+    println!(
+        "Eff. prompt    : median ~{:.0} | p90 ~{:.0} (0.1x cache, avg {:.1}% hit)",
+        s.median_effective_prompt_tokens,
+        s.p90_effective_prompt_tokens,
+        s.avg_cache_hit_rate * 100.0
+    );
+    println!(
+        "Rust filtering : ~{} raw tokens avoided | tools={} | median Rust {}ms / LLM {}ms",
+        s.estimated_tokens_saved, s.total_tool_calls, s.median_tool_rust_ms, s.median_llm_ms
+    );
+    println!("==========================================================================");
+}
+
+fn append_history_log(report: &EvalReport) {
+    let _ = fs::create_dir_all(".tacet");
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(".tacet/eval_history.log"))
+    {
+        let s = &report.summary;
+        let _ = writeln!(
+            f,
+            "ts={} sha={} suite={} mode={} runs={} model={} max_chars={} pass1={:.3} passk={:.3} med_tok={} p90_tok={} med_eff={:.0} hit_pct={:.1} saved={} tools={} med_llm_ms={}",
+            report.timestamp_unix,
+            report.git_sha.as_deref().unwrap_or("none"),
+            report.suite,
+            report.mode,
+            report.runs,
+            report.model,
+            report.tool_max_chars,
+            s.pass_at_1,
+            s.pass_pow_k,
+            s.median_total_tokens,
+            s.p90_total_tokens,
+            s.median_effective_prompt_tokens,
+            s.avg_cache_hit_rate * 100.0,
+            s.estimated_tokens_saved,
+            s.total_tool_calls,
+            s.median_llm_ms
+        );
+    }
+}
+
+fn print_tacet_vs_raw(tacet: &EvalReport, raw: &EvalReport) {
+    let ts = &tacet.summary;
+    let rs = &raw.summary;
+    println!(
+        "\n================ COMPARISON TACET vs RAW ({} pass(es)) ================",
+        tacet.runs
+    );
+    println!(
+        "  {:<28} | {:>12} | {:>12} | {:>10}",
+        "Metric", "TACET", "RAW", "Delta"
+    );
+    println!("  ----------------------------------------------------------------------");
+    println!(
+        "  {:<28} | {:>11.1}% | {:>11.1}% | {:>+9.1}pt",
+        "pass@1",
+        ts.pass_at_1 * 100.0,
+        rs.pass_at_1 * 100.0,
+        (ts.pass_at_1 - rs.pass_at_1) * 100.0
+    );
+    println!(
+        "  {:<28} | {:>11.1}% | {:>11.1}% | {:>+9.1}pt",
+        "pass^k",
+        ts.pass_pow_k * 100.0,
+        rs.pass_pow_k * 100.0,
+        (ts.pass_pow_k - rs.pass_pow_k) * 100.0
+    );
+    println!(
+        "  {:<28} | {:>12} | {:>12} | {:>+9.1}%",
+        "Median total tokens",
+        ts.median_total_tokens,
+        rs.median_total_tokens,
+        pct_delta(ts.median_total_tokens as f64, rs.median_total_tokens as f64)
+    );
+    println!(
+        "  {:<28} | {:>12.0} | {:>12.0} | {:>+9.1}%",
+        "Median eff. prompt (0.1x)",
+        ts.median_effective_prompt_tokens,
+        rs.median_effective_prompt_tokens,
+        pct_delta(
+            ts.median_effective_prompt_tokens,
+            rs.median_effective_prompt_tokens
+        )
+    );
+    println!(
+        "  {:<28} | {:>11.1}% | {:>11.1}% | {:>+9.1}pt",
+        "Avg KV cache hit rate",
+        ts.avg_cache_hit_rate * 100.0,
+        rs.avg_cache_hit_rate * 100.0,
+        (ts.avg_cache_hit_rate - rs.avg_cache_hit_rate) * 100.0
+    );
+    println!(
+        "  {:<28} | {:>9} ms | {:>9} ms | {:>+9.1}%",
+        "Median LLM latency",
+        ts.median_llm_ms,
+        rs.median_llm_ms,
+        pct_delta(ts.median_llm_ms as f64, rs.median_llm_ms as f64)
+    );
+    println!("========================================================================");
+}
+
+fn derive_mode_path(base: &Path, mode: &str) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("eval_report");
+    let ext = base.extension().and_then(|e| e.to_str()).unwrap_or("json");
+    base.with_file_name(format!("{stem}.{mode}.{ext}"))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let clean = s.replace('\n', " ");
+    if clean.chars().count() <= max {
+        clean
+    } else {
+        let head: String = clean.chars().take(max).collect();
+        format!("{head}...")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_catalog_has_15_realistic_and_7_quick_unique_ids() {
+        let realistic_count = ALL_TASKS
+            .iter()
+            .filter(|t| t.suite == EvalSuite::Realistic)
+            .count();
+        let quick_count = ALL_TASKS
+            .iter()
+            .filter(|t| t.suite == EvalSuite::Quick)
+            .count();
+        assert_eq!(realistic_count, 15);
+        assert_eq!(quick_count, 7);
+
+        let mut ids: Vec<&str> = ALL_TASKS.iter().map(|t| t.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), ALL_TASKS.len(), "all task IDs must be unique");
+    }
+
+    #[test]
+    fn filter_matches_by_id_or_category() {
+        let vault_tasks: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| matches_selection(t, EvalSuite::Realistic, Some("vault")))
+            .collect();
+        assert_eq!(vault_tasks.len(), 4);
+
+        let single: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| matches_selection(t, EvalSuite::All, Some("R14")))
+            .collect();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "R14_multi_turn_6_investigation");
+    }
+}

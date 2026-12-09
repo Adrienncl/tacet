@@ -75,8 +75,17 @@ cargo run -p tacet-cli
 # Question rapide (one-shot)
 cargo run -p tacet-cli -- ask "Liste les crates du projet et résume ARCHITECTURE.md"
 
-# Lancer le banc d'essai automatisé (taux de réussite + coût en tokens)
-cargo run -p tacet-cli -- eval
+# Lancer la suite réaliste de 15 tâches (workspace isolé OrbitPay) et sauvegarder une baseline
+cargo run -p tacet-cli -- eval --runs 3 --temp 0 --json-out .tacet/baseline.json
+
+# Comparer une modification du harnais contre la baseline (pass@1, pass^k, médiane/P90)
+cargo run -p tacet-cli -- eval --runs 3 --temp 0 --baseline .tacet/baseline.json
+
+# Comparer Tacet vs baseline Raw sans optimisation, ou filtrer par catégorie/ID
+cargo run -p tacet-cli -- eval --mode compare --filter vault
+
+# Lister toutes les tâches disponibles hors-ligne (sans clé API)
+cargo run -p tacet-cli -- eval --list --suite all
 ```
 
 ---
