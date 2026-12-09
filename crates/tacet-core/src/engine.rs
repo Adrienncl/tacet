@@ -13,7 +13,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::events::EngineEvent;
-use crate::llm::{LlmProvider, LlmTurnOutput};
+use crate::llm::{contains_tool_call_markup, LlmProvider, LlmTurnOutput};
 use crate::memory::{ArchivedTurn, OutputVault, SessionHistory, TurnScratchpad, VaultId};
 use crate::metrics::TurnMetrics;
 use crate::tool::{enforce_output_budget, Tool, ToolSpec};
@@ -252,6 +252,10 @@ impl<P: LlmProvider> TacetEngine<P> {
         metrics.cached_tokens += forced.usage.cached_tokens;
 
         match forced.output {
+            LlmTurnOutput::FinalAnswer(answer) if contains_tool_call_markup(&answer) => Err(format!(
+                "Budget de {} étapes épuisé : le fournisseur renvoie du markup d'appel d'outil à la place d'une réponse finale, alors qu'aucun outil ne lui est proposé.",
+                self.config.max_steps
+            )),
             LlmTurnOutput::FinalAnswer(answer) => Ok(self.finish_turn(
                 user_input,
                 answer,
