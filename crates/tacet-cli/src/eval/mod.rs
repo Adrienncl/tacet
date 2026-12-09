@@ -265,6 +265,22 @@ pub fn matches_selection(desc: &TaskDescriptor, suite: EvalSuite, filter: Option
     }
 }
 
+/// Budget d'appels d'outils pour le bras Tacet, indépendant du texte de réponse.
+/// Une route qui dépasse le budget échoue la tâche même si la réponse est correcte :
+/// c'est ce qui rend un défaut de route (relectures en boucle) visible dans pass@1.
+fn route_budget(id: &str) -> Option<u32> {
+    match id {
+        // Minimum observé : 1 recherche + 2 lectures ciblées. +1 de marge de reprise.
+        "R13_ambiguous_symbol_disambig" => Some(4),
+        _ => None,
+    }
+}
+
+/// La tâche perd son sens si l'OutputVault n'est pas exercé : on l'asserte.
+fn requires_vault(id: &str) -> bool {
+    matches!(id, "R08_vault_forced_read")
+}
+
 pub fn print_task_list(opts: &EvalOptions) {
     println!(
         "=== TACET EVAL v0.3 — Available Tasks (suite={}, filter={}) ===",
@@ -437,15 +453,20 @@ impl EvalSession {
         match self {
             EvalSession::Tacet(engine) => {
                 engine
-                    .run_turn(prompt, |ev| {
-                        if let EngineEvent::ToolStarted {
+                    .run_turn(prompt, |ev| match ev {
+                        EngineEvent::ToolStarted {
                             tool_name,
                             arguments_json,
-                        } = ev
-                        {
+                        } => {
                             tool_trace
-                                .push(format!("{tool_name}({})", truncate(&arguments_json, 45)));
+                                .push(format!("{tool_name}({})", truncate(&arguments_json, 160)));
                         }
+                        EngineEvent::ToolBudgetExhausted { calls_used } => {
+                            tool_trace.push(format!(
+                                "[budget {calls_used} appels épuisé: synthèse forcée]"
+                            ));
+                        }
+                        _ => {}
                     })
                     .await
             }
@@ -823,7 +844,8 @@ async fn run_single_pass(
                 let ws = ws_root.as_deref().unwrap();
                 let prompt = format!(
                     "Search for `retry_backoff_ms` across `{ws}/src`. There are two implementations. \
-                     Which file holds the active runtime implementation, what is its cap (`MAX_BACKOFF_MS`), and what does it return for `attempt = 3` (given `BASE_BACKOFF_MS = 250`)?"
+                     Which file holds the active runtime implementation, what is its cap (`MAX_BACKOFF_MS`), and what does it return for `attempt = 3` (given `BASE_BACKOFF_MS = 250`)? \
+                     Use at most 4 tool calls."
                 );
                 run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
                     let low = ans.to_lowercase();
@@ -951,11 +973,35 @@ where
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
 
-    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    // Le budget de route annoncé dans la tâche est aussi celui que le moteur applique : annoncé,
+    // imposé, asserté. Sinon la borne n'est qu'une consigne ignorable et l'assertion mesure de
+    // l'obéissance, pas une propriété du moteur.
+    let mut task_config = config.clone();
+    if kind == RunnerKind::Tacet {
+        if let Some(budget) = route_budget(desc.id) {
+            task_config.max_tool_calls = Some(budget as usize);
+        }
+    }
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, &task_config);
     let mut tool_trace = Vec::new();
     match session.run_turn(prompt, &mut tool_trace).await {
         Ok((answer, metrics)) => {
-            let (passed, reason) = verify(&answer, &session);
+            let (mut passed, mut reason) = verify(&answer, &session);
+            if kind == RunnerKind::Tacet {
+                if let Some(budget) = route_budget(desc.id) {
+                    if metrics.tool_calls_count > budget {
+                        passed = false;
+                        reason = format!(
+                            "route: {} appels > budget {budget} | {reason}",
+                            metrics.tool_calls_count
+                        );
+                    }
+                }
+                if requires_vault(desc.id) && session.tacet_vault_entries().unwrap_or(0) == 0 {
+                    passed = false;
+                    reason = format!("route: OutputVault non exercé (0 entrée) | {reason}");
+                }
+            }
             print_task_line(passed, &metrics, &tool_trace, &reason);
             TaskObservation {
                 id: desc.id,
@@ -1574,5 +1620,15 @@ mod tests {
             .collect();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].id, "R14_multi_turn_6_investigation");
+    }
+
+    #[test]
+    fn route_assertions_are_bound_to_measured_defects() {
+        // R13 : 13 appels mesurés en v0.3, budget strict pour que la régression reste visible.
+        assert_eq!(route_budget("R13_ambiguous_symbol_disambig"), Some(4));
+        assert!(requires_vault("R08_vault_forced_read"));
+        // Aucune assertion ne doit fuiter sur les autres tâches.
+        assert_eq!(route_budget("R01_bug_pricing_order"), None);
+        assert!(!requires_vault("R05_log_root_cause_middle"));
     }
 }

@@ -29,7 +29,14 @@ On n'optimise que ce qu'on mesure. Chaque tâche retourne un bilan chiffré :
 
 ### 4. Moteur Headless découplé par événements (`EngineEvent`)
 - `tacet-core` ne dépend d'aucune interface (ni terminal, ni Tauri, ni Telegram).
-- Il émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, demain par le daemon 24/7, et plus tard par un client graphique Tauri.
+- Il émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, demain par un daemon 24/7, puis par un tableau de bord Tauri.
+
+## Budgets de tour
+
+Un tour se termine toujours par une réponse, jamais par une erreur de budget :
+- `max_steps` borne le nombre d'allers-retours LLM ; `max_tool_calls` (optionnel) borne le nombre d'appels d'outils, chaque appel d'un lot parallèle comptant pour un.
+- Budget épuisé : le moteur retire la liste d'outils le temps d'un dernier appel et force la synthèse de ce qui a été rassemblé (événement `ToolBudgetExhausted`). Le tour se clôt normalement ensuite : scratchpad purgé, archivé, couple `(user, assistant)` propre dans `SessionHistory`.
+- Un fournisseur qui demande encore un outil alors qu'aucun ne lui est proposé est le seul cas d'erreur restant.
 
 ---
 

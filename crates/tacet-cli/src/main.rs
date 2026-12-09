@@ -33,8 +33,12 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default_cfg.max_steps);
+    let max_tool_calls: Option<usize> = env::var("TACET_MAX_TOOL_CALLS")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let engine_config = EngineConfig {
         max_steps,
+        max_tool_calls,
         tool_max_chars,
         ..default_cfg
     };
@@ -157,6 +161,11 @@ async fn run_and_print(engine: &mut TacetEngine<OpenAiCompatibleClient>, prompt:
             EngineEvent::ScratchpadPurged { entries_cleared } => {
                 println!(
                     "  [mémoire] Scratchpad purgé ({entries_cleared} étapes d'outils retirées du contexte LLM)"
+                );
+            }
+            EngineEvent::ToolBudgetExhausted { calls_used } => {
+                println!(
+                    "  [budget] {calls_used} appels d'outils atteints : synthèse forcée sans outil"
                 );
             }
             EngineEvent::TurnStarted { .. } | EngineEvent::TurnCompleted { .. } => {}
