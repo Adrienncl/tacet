@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tacet-core",
+    "crates/tacet-tools",
+    "crates/tacet-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

@@ -1,0 +1,14 @@
+[package]
+name = "tacet-cli"
+version.workspace = true
+edition.workspace = true
+description = "Interface terminal et banc d'essai (eval) pour le moteur Tacet."
+
+[[bin]]
+name = "tacet"
+path = "src/main.rs"
+
+[dependencies]
+tacet-core = { path = "../tacet-core" }
+tacet-tools = { path = "../tacet-tools" }
+tokio.workspace = true

@@ -1,0 +1,312 @@
+//! Client HTTP compatible OpenAI (OpenCode Go, OpenRouter, Ollama, Grok...).
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
+use crate::memory::{ConversationRole, ScratchpadEntry, SessionHistory, TurnScratchpad};
+use crate::tool::ToolSpec;
+
+#[derive(Debug, Clone)]
+pub struct OpenAiCompatibleClient {
+    http: reqwest::Client,
+    base_url: String,
+    api_key: String,
+    model: String,
+    session_id: String,
+}
+
+impl OpenAiCompatibleClient {
+    pub fn new(
+        base_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+    ) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let session_id = format!("tacet-{}-{nanos}", std::process::id());
+        Self {
+            http: reqwest::Client::new(),
+            base_url,
+            api_key: api_key.into(),
+            model: model.into(),
+            session_id,
+        }
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Interroge `GET /models` pour afficher les modèles réellement disponibles sur la clé API.
+    pub async fn list_models(&self) -> Result<Vec<String>, String> {
+        let url = format!("{}/models", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| format!("Erreur réseau GET {url}: {e}"))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Erreur lecture réponse /models: {e}"))?;
+
+        if !status.is_success() {
+            return Err(format!("API {status}: {body}"));
+        }
+
+        let parsed: ModelsResponse =
+            serde_json::from_str(&body).map_err(|e| format!("JSON /models invalide: {e}"))?;
+        let mut ids: Vec<String> = parsed.data.into_iter().map(|m| m.id).collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Construit le tableau `messages` à partir de :
+    /// 1) `SessionHistory` (propre, sans outil)
+    /// 2) `current_user_input`
+    /// 3) `TurnScratchpad` (uniquement les outils du tour actif)
+    fn build_messages(
+        history: &SessionHistory,
+        current_user_input: &str,
+        scratchpad: &TurnScratchpad,
+    ) -> Vec<Value> {
+        let mut messages = Vec::new();
+
+        for msg in history.messages() {
+            let role = match msg.role {
+                ConversationRole::System => "system",
+                ConversationRole::User => "user",
+                ConversationRole::Assistant => "assistant",
+            };
+            messages.push(json!({
+                "role": role,
+                "content": msg.content,
+            }));
+        }
+
+        messages.push(json!({
+            "role": "user",
+            "content": current_user_input,
+        }));
+
+        // Regroupe les ToolRequest consécutifs en un seul message assistant `tool_calls`
+        let entries = scratchpad.entries();
+        let mut i = 0;
+        while i < entries.len() {
+            match &entries[i] {
+                ScratchpadEntry::ToolRequest { .. } => {
+                    let mut tool_calls = Vec::new();
+                    while i < entries.len() {
+                        if let ScratchpadEntry::ToolRequest {
+                            call_id,
+                            tool_name,
+                            arguments_json,
+                        } = &entries[i]
+                        {
+                            tool_calls.push(json!({
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name,
+                                    "arguments": arguments_json,
+                                }
+                            }));
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": Value::Null,
+                        "tool_calls": tool_calls,
+                    }));
+                }
+                ScratchpadEntry::BoundedToolResult {
+                    call_id,
+                    preview_for_llm,
+                    ..
+                } => {
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": preview_for_llm,
+                    }));
+                    i += 1;
+                }
+            }
+        }
+
+        messages
+    }
+
+    fn build_tools(tools: &[ToolSpec]) -> Vec<Value> {
+        tools
+            .iter()
+            .map(|spec| {
+                let params: Value = serde_json::from_str(spec.parameters_json_schema)
+                    .unwrap_or_else(|_| {
+                        json!({
+                            "type": "object",
+                            "properties": {}
+                        })
+                    });
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.short_description,
+                        "parameters": params,
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+impl LlmProvider for OpenAiCompatibleClient {
+    fn complete<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let url = format!("{}/chat/completions", self.base_url);
+            let messages = Self::build_messages(history, current_user_input, scratchpad);
+
+            let mut payload = json!({
+                "model": self.model,
+                "messages": messages,
+            });
+
+            if !tools.is_empty() {
+                payload["tools"] = Value::Array(Self::build_tools(tools));
+                payload["tool_choice"] = json!("auto");
+            }
+
+            let mut req = self
+                .http
+                .post(&url)
+                .bearer_auth(&self.api_key)
+                .json(&payload);
+            if self.base_url.contains("opencode.ai") {
+                req = req.header("x-opencode-session", &self.session_id);
+            }
+
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("Erreur réseau POST {url}: {e}"))?;
+
+            let status = resp.status();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("Erreur lecture réponse LLM: {e}"))?;
+
+            if !status.is_success() {
+                return Err(format!("API LLM {status}: {body}"));
+            }
+
+            let parsed: ChatCompletionResponse = serde_json::from_str(&body)
+                .map_err(|e| format!("Réponse JSON LLM invalide: {e}\nBrut: {body}"))?;
+
+            let usage = parsed
+                .usage
+                .map(|u| TokenUsage {
+                    prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                    completion_tokens: u.completion_tokens.unwrap_or(0),
+                })
+                .unwrap_or_default();
+
+            let message = parsed
+                .choices
+                .into_iter()
+                .next()
+                .map(|c| c.message)
+                .ok_or_else(|| "Réponse LLM vide (0 choice)".to_string())?;
+
+            if let Some(calls) = message.tool_calls {
+                if !calls.is_empty() {
+                    let mapped = calls
+                        .into_iter()
+                        .map(|c| ToolCall {
+                            id: c.id,
+                            name: c.function.name,
+                            arguments_json: c.function.arguments,
+                        })
+                        .collect();
+                    return Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(mapped),
+                        usage,
+                    });
+                }
+            }
+
+            let answer = message.content.unwrap_or_default();
+            Ok(LlmResponse {
+                output: LlmTurnOutput::FinalAnswer(answer),
+                usage,
+            })
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelItem>,
+}
+
+#[derive(Deserialize)]
+struct ModelItem {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionResponse {
+    choices: Vec<Choice>,
+    usage: Option<ApiUsage>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    message: ApiMessage,
+}
+
+#[derive(Deserialize)]
+struct ApiMessage {
+    content: Option<String>,
+    tool_calls: Option<Vec<ApiToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct ApiToolCall {
+    id: String,
+    function: ApiFunctionCall,
+}
+
+#[derive(Deserialize)]
+struct ApiFunctionCall {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Deserialize)]
+struct ApiUsage {
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
+}

@@ -1,0 +1,11 @@
+[package]
+name = "tacet-tools"
+version.workspace = true
+edition.workspace = true
+description = "Outils natifs Rust rapides et bornés en tokens pour le moteur Tacet."
+
+[dependencies]
+tacet-core = { path = "../tacet-core" }
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true

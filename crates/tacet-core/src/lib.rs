@@ -1,0 +1,223 @@
+//! `tacet-core` — Cœur du harnais d'agent autonome Tacet.
+
+pub mod engine;
+pub mod events;
+pub mod llm;
+pub mod memory;
+pub mod metrics;
+pub mod openai;
+pub mod tool;
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use crate::engine::{EngineConfig, TacetEngine};
+    use crate::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
+    use crate::memory::{ConversationRole, OutputVault, SessionHistory, TurnScratchpad};
+    use crate::metrics::TurnMetrics;
+    use crate::tool::{enforce_output_budget, Tool, ToolSpec};
+
+    #[test]
+    fn scratchpad_is_purged_and_never_pollutes_session_history() {
+        let mut history = SessionHistory::with_system_prompt("Tu es Tacet.");
+        history.push_user("Combien de fichiers y a-t-il dans le dossier ?");
+
+        let mut scratchpad = TurnScratchpad::new();
+        scratchpad.record_request("call_1", "list_files", r#"{"path":"."}"#);
+        scratchpad.record_result("call_1", "list_files", "3 fichiers trouvés", None);
+        assert_eq!(scratchpad.entries().len(), 2);
+
+        let archived = scratchpad.purge_into_archive();
+        history.push_assistant("Il y a 3 fichiers dans le dossier.");
+
+        assert_eq!(archived.entries.len(), 2);
+        assert_eq!(history.messages().len(), 3);
+        assert!(history.messages().iter().all(|m| matches!(
+            m.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+    }
+
+    #[test]
+    fn large_tool_output_is_capped_and_stored_in_vault() {
+        let mut vault = OutputVault::new();
+        let huge_output = "A".repeat(10_000);
+
+        let bounded = enforce_output_budget("read_file", huge_output, 400, &mut vault);
+
+        assert_eq!(bounded.raw_chars, 10_000);
+        assert!(bounded.sent_chars < 550);
+        assert!(bounded.vault_id.is_some());
+        assert_eq!(vault.total_entries(), 1);
+
+        let id = bounded.vault_id.unwrap();
+        let slice = vault.read_slice(id, 0, 10).unwrap();
+        assert_eq!(slice, "AAAAAAAAAA");
+    }
+
+    #[test]
+    fn metrics_accurately_estimate_saved_tokens() {
+        let metrics = TurnMetrics {
+            prompt_tokens: 180,
+            completion_tokens: 45,
+            tool_calls_count: 1,
+            raw_tool_chars: 10_000,
+            sent_tool_chars: 480,
+            tool_rust_ms: 3,
+            llm_ms: 620,
+        };
+
+        assert_eq!(metrics.total_tokens(), 225);
+        assert_eq!(metrics.saved_tool_chars(), 9_520);
+        assert_eq!(metrics.estimated_tokens_saved(), 2_380);
+    }
+
+    struct HugeLogTool;
+    impl Tool for HugeLogTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "huge_log",
+                short_description: "Retourne un gros log de test",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async { Ok("LOG_LINE ".repeat(1_000)) })
+        }
+    }
+
+    struct MockProvider {
+        step: Mutex<usize>,
+    }
+
+    impl LlmProvider for MockProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let current_step = {
+                let mut guard = self.step.lock().unwrap();
+                let val = *guard;
+                *guard += 1;
+                val
+            };
+
+            let scratchpad_len = scratchpad.entries().len();
+
+            Box::pin(async move {
+                if current_step == 0 {
+                    assert_eq!(scratchpad_len, 0);
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_mock_1".to_string(),
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage {
+                            prompt_tokens: 120,
+                            completion_tokens: 20,
+                        },
+                    })
+                } else {
+                    assert_eq!(scratchpad_len, 2);
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Analyse terminée.".to_string()),
+                        usage: TokenUsage {
+                            prompt_tokens: 210,
+                            completion_tokens: 15,
+                        },
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_loop_caps_tool_output_and_purges_scratchpad() {
+        let provider = MockProvider {
+            step: Mutex::new(0),
+        };
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 4,
+                tool_max_chars: 300,
+            },
+        );
+
+        let mut purged = false;
+        let (answer, metrics) = engine
+            .run_turn("Analyse le log", |ev| {
+                if let crate::events::EngineEvent::ScratchpadPurged { entries_cleared } = ev {
+                    assert_eq!(entries_cleared, 2);
+                    purged = true;
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "Analyse terminée.");
+        assert!(purged);
+        assert_eq!(metrics.tool_calls_count, 1);
+        assert_eq!(metrics.total_tokens(), 365);
+        assert_eq!(metrics.raw_tool_chars, 9_000);
+        assert!(metrics.estimated_tokens_saved() > 2_000);
+        assert_eq!(engine.vault_entries_count(), 1);
+        assert_eq!(engine.archived_turns().len(), 1);
+        // L'historique permanent ne garde que System + User + Assistant (0 trace d'outil)
+        assert_eq!(engine.history().messages().len(), 3);
+    }
+
+    #[test]
+    fn scratchpad_folding_compresses_old_results_and_keeps_latest_intact() {
+        let mut scratchpad = TurnScratchpad::new();
+        scratchpad.record_request("c1", "read_file", r#"{"path":"a.txt"}"#);
+        scratchpad.record_result(
+            "c1",
+            "read_file",
+            "X".repeat(1_000),
+            Some(crate::memory::VaultId(1)),
+        );
+        scratchpad.record_request("c2", "read_file", r#"{"path":"b.txt"}"#);
+        scratchpad.record_result(
+            "c2",
+            "read_file",
+            "Y".repeat(1_000),
+            Some(crate::memory::VaultId(2)),
+        );
+
+        let folded = scratchpad.fold_older_results(1, 160);
+        assert_eq!(folded, 1);
+
+        // Le résultat #1 est compressé en 1 ligne, le résultat #2 reste intact
+        if let crate::memory::ScratchpadEntry::BoundedToolResult {
+            preview_for_llm, ..
+        } = &scratchpad.entries()[1]
+        {
+            assert!(preview_for_llm.starts_with("[déjà lu:"));
+            assert!(preview_for_llm.len() < 200);
+        } else {
+            panic!("attendu BoundedToolResult à l'index 1");
+        }
+        if let crate::memory::ScratchpadEntry::BoundedToolResult {
+            preview_for_llm, ..
+        } = &scratchpad.entries()[3]
+        {
+            assert_eq!(preview_for_llm.len(), 1_000);
+        } else {
+            panic!("attendu BoundedToolResult à l'index 3");
+        }
+    }
+}

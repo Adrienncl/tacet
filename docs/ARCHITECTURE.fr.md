@@ -1,0 +1,42 @@
+# TACET — Constitution Architecturale (Anti-Dérive)
+
+> 🇬🇧 **English version**: [ARCHITECTURE.md](../ARCHITECTURE.md)
+
+> *En musique, « Tacet » indique qu'un instrument garde le silence.*
+> Dans ce harnais d'agent autonome en Rust, **les outils travaillent en silence hors du contexte permanent du LLM** afin de ne jamais brûler de tokens inutilement, même en tournant 24h/24 et 7j/7.
+
+Ce document fait office de contrat strict. Aucune fonctionnalité ni aucun agent de code ne doit violer les 4 règles ci-dessous.
+
+---
+
+## Les 4 Règles d'Or du Moteur
+
+### 1. Séparation physique `SessionHistory` vs `TurnScratchpad`
+- **`SessionHistory` (Mémoire long terme)** : ne contient **QUE** les messages `System`, `User` et la réponse finale `Assistant`.
+- Il est **interdit par le compilateur Rust** d'insérer un appel d'outil ou une sortie d'outil dans `SessionHistory` (`ConversationRole` n'a pas de variante `Tool`).
+- **`TurnScratchpad` (Brouillon jetable)** : stocke les étapes intermédiaires (`ToolCall` -> `BoundedToolResult`) **uniquement pendant la tâche en cours**. Dès que la réponse finale est produite, le `TurnScratchpad` est archivé hors-contexte (pour audit/UI) et **purgé à 100 % du prompt LLM** (consommation par valeur `purge_into_archive(self)`).
+
+### 2. Plafond strict & `OutputVault` en Rust
+- Aucun outil n'a le droit d'injecter une sortie brute non bornée dans le LLM.
+- Rust exécute, filtre (ex: HTML -> texte pur) et tronque à vitesse native (0 token).
+- Si la sortie dépasse le budget (`max_preview_chars`), la sortie complète est stockée dans l'`OutputVault` avec un identifiant court (ex: `vault#1`), et le LLM ne reçoit qu'un aperçu plafonné avec les paramètres exacts pour lire la suite via `read_vault` (outil injecté uniquement quand le Vault n'est pas vide).
+
+### 3. Télémétrie obligatoire (`TurnMetrics`)
+On n'optimise que ce qu'on mesure. Chaque tâche retourne un bilan chiffré :
+- Tokens consommés (`prompt_tokens`, `completion_tokens`).
+- Caractères bruts produits par les outils vs caractères réellement envoyés au LLM (**estimation directe des tokens économisés**).
+- Temps d'exécution natif Rust (`tool_rust_ms`) vs temps d'attente réseau LLM (`llm_ms`).
+
+### 4. Moteur Headless découplé par événements (`EngineEvent`)
+- `tacet-core` ne dépend d'aucune interface (ni terminal, ni Tauri, ni Telegram).
+- Il émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, demain par le daemon 24/7, et plus tard par un client graphique Tauri.
+
+---
+
+## Feuille de route
+
+- [x] **Étape 0** : Squelette Cargo Workspace + Contrats de types Rust + Tests d'isolation mémoire.
+- [x] **Étape 1** : Client HTTP OpenCode Go (OpenAI-compatible) + Premiers outils Rust + CLI interactif avec ticket de télémétrie.
+- [x] **Étape 1.5** : Banc d'essai (`tacet eval`) + Optimisations tokens (`-51 %`) + Outils async (`http_fetch` HTML->texte, `run_shell` sécurisé).
+- [ ] **Étape 2** : Persistance SQLite + Daemon 24/7 (Timers/Cron, Messageries).
+- [ ] **Étape 3** : Dashboard Tauri connecté en client au daemon.

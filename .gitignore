@@ -1,0 +1,12 @@
+# Build Rust
+/target/
+
+# Secrets & Configuration locale (NE JAMAIS COMMITER)
+.env
+.env.local
+
+# Données locales d'exécution (Vault hors-contexte, SQLite, logs de benchmark)
+.tacet/
+*.db
+*.sqlite
+*.sqlite3
