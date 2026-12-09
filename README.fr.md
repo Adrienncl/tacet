@@ -30,17 +30,19 @@ flowchart LR
 
 ---
 
-## Résultats du banc d'essai (`tacet eval --mode compare --temp 0` sur `deepseek-v4.1-flash`)
+## Résultats du banc d'essai (`tacet eval --mode compare --runs 1 --temp 0` sur `deepseek-v4.1-flash`)
 
-Évalué sur 7 tâches (recherche code, synthèse doc, `Cargo.lock`, sessions 2 et 4 tours, filtrage HTML live et débordement de log > 12 000 chars) face à une **Baseline Raw** (mêmes modèle et outils, sans vault, sans folding et sans purge inter-tours) :
+Évalué sur 15 tâches réalistes en workspace isolé (diagnostic de bug, audit de sécurité, log de 40 Ko avec débordement vault, agrégation d'un CSV de 250 lignes, récupération de fichier absent, sessions de 4 et 6 tours) face à une **Baseline Raw** (mêmes modèle et outils, sans troncature, sans vault, sans folding, sans purge inter-tours), une passe à température 0 (`9eba255`) :
 
-| Métrique | Baseline Raw (7 tâches) | **Tacet (7 tâches)** | Delta |
+| Métrique | Baseline Raw (15 tâches) | **Tacet (15 tâches)** | Delta |
 |---|---:|---:|---:|
-| **Taux de réussite** | 7/7 (100 %) | **7/7 (100 %)** | = |
-| **Taux de KV-Cache hit** | 55,0 % | **68,2 %** | **+13,3 pt** |
-| **Prompt équivalent (cache 0.1×)** | 20 946 | **13 902** | **-33,6 %** |
-| **Tokens totaux** | 43 620 | **39 052** | **-10,5 %** |
-| **Temps d'exécution Rust** | 68 ms | **81 ms** | *(requête HTTPS + filtre HTML inclus)* |
+| **Taux de réussite** | 15/15 (100 %) | **15/15 (100 %)** | = |
+| **Taux de KV-Cache hit** | 65,8 % | **71,3 %** | **+5,4 pt** |
+| **Prompt équivalent (cache 0.1×)** | 137 621 | **40 835** | **-70,3 %** |
+| **Tokens totaux** | 345 685 | **124 393** | **-64,0 %** |
+| **Appels d'outils** | 39 | **57** | +18 |
+
+Les deux bras réussissent toutes les tâches : le score ne les sépare pas, seul le coût le fait. L'agrégat est porté par la session de 6 tours, où la baseline raw renvoie le log de 40 Ko à chaque tour (193 971 tokens contre 20 648) ; sans elle, le delta tombe à **-31,6 %**. Le détail par tâche sort en `--json-out`, et une tâche de désambiguïsation reste en régression (+305 % sous troncature).
 
 ---
 

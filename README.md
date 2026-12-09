@@ -30,17 +30,19 @@ flowchart LR
 
 ---
 
-## Live Benchmark (`tacet eval --mode compare --temp 0` on `deepseek-v4.1-flash`)
+## Live Benchmark (`tacet eval --mode compare --runs 1 --temp 0` on `deepseek-v4.1-flash`)
 
-Evaluated across 7 tasks (code search, doc synthesis, `Cargo.lock` extraction, 2-turn & 4-turn sessions, live HTML strip, and >12k-char log overflow) against a **Raw Baseline** (same model & tools, no vault, no folding, no inter-turn purge):
+Evaluated across 15 realistic tasks in an isolated workspace (bug diagnosis, security audit, 40 KB log with vault overflow, 250-row CSV aggregation, missing-file recovery, 4-turn and 6-turn sessions) against a **Raw Baseline** (same model & tools, no truncation, no vault, no folding, no inter-turn purge), single pass at temperature 0 (`9eba255`):
 
-| Metric | Raw Baseline (7 tasks) | **Tacet (7 tasks)** | Delta |
+| Metric | Raw Baseline (15 tasks) | **Tacet (15 tasks)** | Delta |
 |---|---:|---:|---:|
-| **Task Accuracy** | 7/7 (100%) | **7/7 (100%)** | = |
-| **KV-Cache Hit Rate** | 55.0% | **68.2%** | **+13.3 pt** |
-| **Effective Prompt Tokens (0.1x cache)** | 20,946 | **13,902** | **-33.6%** |
-| **Total Tokens** | 43,620 | **39,052** | **-10.5%** |
-| **Rust Execution Time** | 68 ms | **81 ms** | *(incl. live HTTPS fetch + HTML strip)* |
+| **Task Accuracy** | 15/15 (100%) | **15/15 (100%)** | = |
+| **KV-Cache Hit Rate** | 65.8% | **71.3%** | **+5.4 pt** |
+| **Effective Prompt Tokens (0.1x cache)** | 137,621 | **40,835** | **-70.3%** |
+| **Total Tokens** | 345,685 | **124,393** | **-64.0%** |
+| **Tool Calls** | 39 | **57** | +18 |
+
+Both arms pass every task, so accuracy does not separate them — cost does. The aggregate is carried by the 6-turn session, where the raw baseline re-sends a 40 KB log on every turn (193,971 tokens vs 20,648); excluding it, the token delta is **-31.6%**. Per-task figures come from `--json-out`, and one disambiguation task still regresses (+305% under truncation).
 
 ---
 
