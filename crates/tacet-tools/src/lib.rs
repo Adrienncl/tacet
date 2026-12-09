@@ -137,11 +137,16 @@ impl Tool for ReadFileTool {
 /// 3. Fast native Rust keyword search in a file or directory (with context lines).
 pub struct SearchTextTool;
 
+/// Files above this size are not read by the search: scanning them costs more than the answer is
+/// worth. The cap is reported to the model instead of being silently applied.
+const SEARCH_FILE_CAP_BYTES: u64 = 2_000_000;
+
 impl Tool for SearchTextTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search_text",
-            short_description: "Search text in file/dir (path default '.').",
+            short_description:
+                "Search text in file/dir (path default '.'; files >2MB are reported, not searched).",
             parameters_json_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}"#,
         }
     }
@@ -162,29 +167,62 @@ impl Tool for SearchTextTool {
 
             let query_lower = query.to_lowercase();
             let mut matches = Vec::new();
+            let mut skipped: Vec<String> = Vec::new();
             if root.is_file() {
-                search_file(root, &query_lower, &mut matches, 25);
+                search_file(root, &query_lower, &mut matches, 25, &mut skipped);
             } else {
-                search_recursive(root, &query_lower, &mut matches, 25);
+                search_recursive(root, &query_lower, &mut matches, 25, &mut skipped);
             }
 
-            if matches.is_empty() {
-                Ok(format!(
-                    "Aucune occurrence pour '{query}' dans '{root_str}'."
-                ))
+            let skipped_note = if skipped.is_empty() {
+                String::new()
             } else {
+                format!(
+                    "Fichiers non parcourus (> {SEARCH_FILE_CAP_BYTES} octets, recherche non effectuée, un résultat peut s'y trouver): {}. Utilise read_file (tail_lines) ou run_shell (grep).",
+                    skipped.join(", ")
+                )
+            };
+
+            if matches.is_empty() {
+                if skipped.is_empty() {
+                    Ok(format!(
+                        "Aucune occurrence pour '{query}' dans '{root_str}'."
+                    ))
+                } else {
+                    Ok(format!(
+                        "Aucune occurrence dans les fichiers parcourus de '{root_str}'. {skipped_note}"
+                    ))
+                }
+            } else if skipped.is_empty() {
                 Ok(matches.join("\n"))
+            } else {
+                Ok(format!("{}\n{skipped_note}", matches.join("\n")))
             }
         })
     }
 }
 
-fn search_file(path: &Path, query_lower: &str, matches: &mut Vec<String>, limit: usize) {
+fn search_file(
+    path: &Path,
+    query_lower: &str,
+    matches: &mut Vec<String>,
+    limit: usize,
+    skipped: &mut Vec<String>,
+) {
     if matches.len() >= limit {
         return;
     }
-    if path.metadata().map(|m| m.len() > 2_000_000).unwrap_or(true) {
-        return;
+    match path.metadata() {
+        Ok(meta) if meta.len() > SEARCH_FILE_CAP_BYTES => {
+            skipped.push(format!(
+                "{} ({} octets)",
+                path.to_string_lossy().replace('\\', "/"),
+                meta.len()
+            ));
+            return;
+        }
+        Ok(_) => {}
+        Err(_) => return,
     }
     if let Ok(content) = fs::read_to_string(path) {
         let lines: Vec<&str> = content.lines().collect();
@@ -258,7 +296,13 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool
     false
 }
 
-fn search_recursive(dir: &Path, query_lower: &str, matches: &mut Vec<String>, limit: usize) {
+fn search_recursive(
+    dir: &Path,
+    query_lower: &str,
+    matches: &mut Vec<String>,
+    limit: usize,
+    skipped: &mut Vec<String>,
+) {
     if matches.len() >= limit {
         return;
     }
@@ -277,9 +321,9 @@ fn search_recursive(dir: &Path, query_lower: &str, matches: &mut Vec<String>, li
         }
 
         if path.is_dir() {
-            search_recursive(&path, query_lower, matches, limit);
+            search_recursive(&path, query_lower, matches, limit, skipped);
         } else if path.is_file() {
-            search_file(&path, query_lower, matches, limit);
+            search_file(&path, query_lower, matches, limit, skipped);
         }
     }
 }
@@ -288,7 +332,74 @@ fn search_recursive(dir: &Path, query_lower: &str, matches: &mut Vec<String>, li
 mod tests {
     use std::fs;
 
-    use super::{search_file, ReadFileTool, Tool};
+    use super::{search_file, ReadFileTool, SearchTextTool, Tool};
+
+    /// Builds a text file just above the search size cap, with a marker at the end.
+    fn write_oversize_log(path: &std::path::Path) -> u64 {
+        let mut content = String::with_capacity(2_100_000);
+        while content.len() < 2_000_050 {
+            content.push_str(
+                "2026-01-01T00:00:00Z INFO padding line for the oversize search fixture\n",
+            );
+        }
+        content.push_str("NEEDLE_OVERSIZE_MARKER\n");
+        fs::write(path, content).unwrap();
+        std::fs::metadata(path).unwrap().len()
+    }
+
+    /// A file the tool refuses to read must be reported as such: "no occurrence" is a lie the
+    /// model then acts on (it re-searches, or falls back to the shell, and burns its budget).
+    #[tokio::test]
+    async fn search_text_reports_an_oversize_file_instead_of_claiming_absence() {
+        let dir = std::env::temp_dir().join("tacet_test_search_oversize_single");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("oversize_incident.log");
+        let size = write_oversize_log(&big);
+
+        let args = serde_json::json!({
+            "query": "NEEDLE_OVERSIZE_MARKER",
+            "path": big.to_string_lossy()
+        })
+        .to_string();
+        let out = SearchTextTool.execute_raw(&args).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            !out.contains("Aucune occurrence pour"),
+            "search must not claim the string is absent from a file it never read: {out}"
+        );
+        assert!(
+            out.contains("oversize_incident.log") && out.contains(&size.to_string()),
+            "the report must name the skipped file and its size: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_text_reports_skipped_files_when_scanning_a_directory() {
+        let dir = std::env::temp_dir().join("tacet_test_search_oversize_dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("small.log"), "unrelated line\n").unwrap();
+        write_oversize_log(&dir.join("oversize_incident.log"));
+
+        let args = serde_json::json!({
+            "query": "NEEDLE_OVERSIZE_MARKER",
+            "path": dir.to_string_lossy()
+        })
+        .to_string();
+        let out = SearchTextTool.execute_raw(&args).await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            !out.contains("Aucune occurrence pour"),
+            "a directory scan that skipped a file must not report absence: {out}"
+        );
+        assert!(
+            out.contains("oversize_incident.log"),
+            "the skipped file must be named: {out}"
+        );
+    }
 
     #[tokio::test]
     async fn read_file_uses_compact_line_prefixes() {
@@ -328,7 +439,9 @@ mod tests {
         .unwrap();
 
         let mut matches = Vec::new();
-        search_file(&path, "match", &mut matches, 25);
+        let mut skipped = Vec::new();
+        search_file(&path, "match", &mut matches, 25, &mut skipped);
+        assert!(skipped.is_empty());
         let _ = fs::remove_file(&path);
 
         assert_eq!(matches.len(), 1);
