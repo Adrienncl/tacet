@@ -33,7 +33,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            max_steps: 8,
+            max_steps: 25,
             tool_max_chars: 3000,
         }
     }

@@ -9,6 +9,7 @@ name = "tacet"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 tacet-core = { path = "../tacet-core" }
 tacet-tools = { path = "../tacet-tools" }
 tokio.workspace = true

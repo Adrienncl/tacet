@@ -23,10 +23,20 @@ async fn main() {
     let base_url =
         env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
     let model = env::var("TACET_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".into());
+    let default_cfg = EngineConfig::default();
     let tool_max_chars: usize = env::var("TACET_TOOL_MAX_CHARS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3000);
+        .unwrap_or(default_cfg.tool_max_chars);
+    let max_steps: usize = env::var("TACET_MAX_STEPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cfg.max_steps);
+    let engine_config = EngineConfig {
+        max_steps,
+        tool_max_chars,
+    };
 
     let api_key = match env::var("TACET_API_KEY") {
         Ok(k) if !k.trim().is_empty() && !k.contains("colle_ta_cle") => k,
@@ -56,15 +66,9 @@ async fn main() {
             }
         }
         Some("eval") => {
-            eval::run_eval_suite(
-                client,
-                SYSTEM_PROMPT,
-                EngineConfig {
-                    max_steps: 8,
-                    tool_max_chars,
-                },
-            )
-            .await;
+            let eval_opts = parse_eval_options(&args[1..]);
+            let eval_client = client.with_temperature(eval_opts.temperature);
+            eval::run_eval_suite(eval_client, SYSTEM_PROMPT, engine_config, eval_opts).await;
         }
         Some("ask") => {
             let prompt = args[1..].join(" ");
@@ -72,35 +76,22 @@ async fn main() {
                 eprintln!("Usage : tacet ask \"ta question\"");
                 std::process::exit(1);
             }
-            let mut engine = TacetEngine::new(
-                client,
-                SYSTEM_PROMPT,
-                default_tools(),
-                EngineConfig {
-                    max_steps: 8,
-                    tool_max_chars,
-                },
-            );
+            let mut engine =
+                TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
             run_and_print(&mut engine, &prompt).await;
         }
         _ => {
             println!("=== TACET v0.1.0 (Étape 1 — Banc d'essai CLI) ===");
             println!(
-                "Modèle : {} | Plafond outil Rust : {} chars",
+                "Modèle : {} | Plafond outil Rust : {} chars | Max étapes : {}",
                 client.model(),
-                tool_max_chars
+                engine_config.tool_max_chars,
+                engine_config.max_steps
             );
             println!("Commandes : tape ta demande, ou 'exit' pour quitter.\n");
 
-            let mut engine = TacetEngine::new(
-                client,
-                SYSTEM_PROMPT,
-                default_tools(),
-                EngineConfig {
-                    max_steps: 8,
-                    tool_max_chars,
-                },
-            );
+            let mut engine =
+                TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
 
             let stdin = io::stdin();
             loop {
@@ -169,17 +160,50 @@ async fn run_and_print(engine: &mut TacetEngine<OpenAiCompatibleClient>, prompt:
     }
 }
 
+fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
+    let mut opts = eval::EvalOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" if i + 1 < args.len() => {
+                opts.mode = match args[i + 1].as_str() {
+                    "raw" => eval::EvalMode::Raw,
+                    "compare" => eval::EvalMode::Compare,
+                    _ => eval::EvalMode::Tacet,
+                };
+                i += 2;
+            }
+            "--runs" if i + 1 < args.len() => {
+                if let Ok(n) = args[i + 1].parse::<usize>() {
+                    opts.runs = n.max(1);
+                }
+                i += 2;
+            }
+            "--temp" if i + 1 < args.len() => {
+                opts.temperature = args[i + 1].parse::<f32>().ok();
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    opts
+}
+
 fn print_ticket(metrics: &TurnMetrics, history_len: usize) {
     println!("--- Ticket Télémétrie Tacet ---");
     println!(
-        "Tokens LLM    : {} prompt ({} cachés) + {} réponse = {} total",
+        "Tokens LLM    : {} prompt ({} cachés, {:.0}% hit, ~{:.0} équiv. 0.1x) + {} réponse = {} total",
         metrics.prompt_tokens,
         metrics.cached_tokens,
+        metrics.cache_hit_rate() * 100.0,
+        metrics.effective_prompt_tokens(0.1),
         metrics.completion_tokens,
         metrics.total_tokens()
     );
     println!(
-        "Économie Rust : {} chars filtrés (~{} tokens évités)",
+        "Filtrage Rust : {} chars filtrés (~{} tokens bruts évités)",
         metrics.saved_tool_chars(),
         metrics.estimated_tokens_saved()
     );

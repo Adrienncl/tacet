@@ -181,6 +181,101 @@ impl OpenAiCompatibleClient {
             })
             .collect()
     }
+    /// Envoie directement un tableau de messages OpenAI brut (utilisé en interne par `complete`
+    /// et par le harnais baseline `raw` de `tacet eval` pour comparaison A/B).
+    pub async fn complete_raw_messages(
+        &self,
+        messages: &[Value],
+        tools: &[ToolSpec],
+    ) -> Result<LlmResponse, String> {
+        let url = format!("{}/chat/completions", self.base_url);
+
+        let mut payload = json!({
+            "model": self.model,
+            "messages": messages,
+        });
+        if let Some(temp) = self.temperature {
+            payload["temperature"] = json!(temp);
+        }
+
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(Self::build_tools(tools));
+            payload["tool_choice"] = json!("auto");
+        }
+
+        let mut req = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&payload);
+        if self.base_url.contains("opencode.ai") {
+            req = req.header("x-opencode-session", &self.session_id);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Erreur réseau POST {url}: {e}"))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Erreur lecture réponse LLM: {e}"))?;
+
+        if !status.is_success() {
+            return Err(format!("API LLM {status}: {body}"));
+        }
+
+        let parsed: ChatCompletionResponse = serde_json::from_str(&body)
+            .map_err(|e| format!("Réponse JSON LLM invalide: {e}\nBrut: {body}"))?;
+
+        let usage = parsed
+            .usage
+            .map(|u| {
+                let cached_tokens = u
+                    .prompt_tokens_details
+                    .and_then(|d| d.cached_tokens)
+                    .or(u.prompt_cache_hit_tokens)
+                    .unwrap_or(0);
+                TokenUsage {
+                    prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                    completion_tokens: u.completion_tokens.unwrap_or(0),
+                    cached_tokens,
+                }
+            })
+            .unwrap_or_default();
+
+        let message = parsed
+            .choices
+            .into_iter()
+            .next()
+            .map(|c| c.message)
+            .ok_or_else(|| "Réponse LLM vide (0 choice)".to_string())?;
+
+        if let Some(calls) = message.tool_calls {
+            if !calls.is_empty() {
+                let mapped = calls
+                    .into_iter()
+                    .map(|c| ToolCall {
+                        id: c.id,
+                        name: c.function.name,
+                        arguments_json: c.function.arguments,
+                    })
+                    .collect();
+                return Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(mapped),
+                    usage,
+                });
+            }
+        }
+
+        let answer = message.content.unwrap_or_default();
+        Ok(LlmResponse {
+            output: LlmTurnOutput::FinalAnswer(answer),
+            usage,
+        })
+    }
 }
 
 impl LlmProvider for OpenAiCompatibleClient {
@@ -192,94 +287,8 @@ impl LlmProvider for OpenAiCompatibleClient {
         tools: &'a [ToolSpec],
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         Box::pin(async move {
-            let url = format!("{}/chat/completions", self.base_url);
             let messages = Self::build_messages(history, current_user_input, scratchpad);
-
-            let mut payload = json!({
-                "model": self.model,
-                "messages": messages,
-            });
-            if let Some(temp) = self.temperature {
-                payload["temperature"] = json!(temp);
-            }
-
-            if !tools.is_empty() {
-                payload["tools"] = Value::Array(Self::build_tools(tools));
-                payload["tool_choice"] = json!("auto");
-            }
-
-            let mut req = self
-                .http
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&payload);
-            if self.base_url.contains("opencode.ai") {
-                req = req.header("x-opencode-session", &self.session_id);
-            }
-
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("Erreur réseau POST {url}: {e}"))?;
-
-            let status = resp.status();
-            let body = resp
-                .text()
-                .await
-                .map_err(|e| format!("Erreur lecture réponse LLM: {e}"))?;
-
-            if !status.is_success() {
-                return Err(format!("API LLM {status}: {body}"));
-            }
-
-            let parsed: ChatCompletionResponse = serde_json::from_str(&body)
-                .map_err(|e| format!("Réponse JSON LLM invalide: {e}\nBrut: {body}"))?;
-
-            let usage = parsed
-                .usage
-                .map(|u| {
-                    let cached_tokens = u
-                        .prompt_tokens_details
-                        .and_then(|d| d.cached_tokens)
-                        .or(u.prompt_cache_hit_tokens)
-                        .unwrap_or(0);
-                    TokenUsage {
-                        prompt_tokens: u.prompt_tokens.unwrap_or(0),
-                        completion_tokens: u.completion_tokens.unwrap_or(0),
-                        cached_tokens,
-                    }
-                })
-                .unwrap_or_default();
-
-            let message = parsed
-                .choices
-                .into_iter()
-                .next()
-                .map(|c| c.message)
-                .ok_or_else(|| "Réponse LLM vide (0 choice)".to_string())?;
-
-            if let Some(calls) = message.tool_calls {
-                if !calls.is_empty() {
-                    let mapped = calls
-                        .into_iter()
-                        .map(|c| ToolCall {
-                            id: c.id,
-                            name: c.function.name,
-                            arguments_json: c.function.arguments,
-                        })
-                        .collect();
-                    return Ok(LlmResponse {
-                        output: LlmTurnOutput::ToolCalls(mapped),
-                        usage,
-                    });
-                }
-            }
-
-            let answer = message.content.unwrap_or_default();
-            Ok(LlmResponse {
-                output: LlmTurnOutput::FinalAnswer(answer),
-                usage,
-            })
+            self.complete_raw_messages(&messages, tools).await
         })
     }
 }
