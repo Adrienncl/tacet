@@ -20,6 +20,9 @@ To keep `main` clean, reviewable, and safe for parallel development:
    git worktree remove ../tacet-worktrees/issue-<N>-<short-name>
    ```
 
+## Language
+Issues, Pull Requests, commit messages, and all code comments (`//`, `///`, `//!`) are written in **English**. User-facing CLI strings and the French docs (`README.fr.md`, `docs/ARCHITECTURE.fr.md`) stay French.
+
 ## Privacy & Zero-PII Rules
 - Never commit `.env`, `.tacet/`, API keys, personal emails, or hardcoded local home paths.
 - Use relative paths, `std::env::temp_dir()`, and synthetic placeholders (`your_api_key_here`, `example.com`) in all tests and docs.

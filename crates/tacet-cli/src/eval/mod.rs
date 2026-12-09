@@ -265,18 +265,18 @@ pub fn matches_selection(desc: &TaskDescriptor, suite: EvalSuite, filter: Option
     }
 }
 
-/// Budget d'appels d'outils pour le bras Tacet, indépendant du texte de réponse.
-/// Une route qui dépasse le budget échoue la tâche même si la réponse est correcte :
-/// c'est ce qui rend un défaut de route (relectures en boucle) visible dans pass@1.
+/// Tool-call budget for the Tacet arm, independent of the answer text.
+/// A route that exceeds the budget fails the task even when the answer is correct:
+/// that is what makes a route defect (read loops) visible in pass@1.
 fn route_budget(id: &str) -> Option<u32> {
     match id {
-        // Minimum observé : 1 recherche + 2 lectures ciblées. +1 de marge de reprise.
+        // Observed minimum: 1 search + 2 targeted reads. +1 as recovery margin.
         "R13_ambiguous_symbol_disambig" => Some(4),
         _ => None,
     }
 }
 
-/// La tâche perd son sens si l'OutputVault n'est pas exercé : on l'asserte.
+/// The task is meaningless unless the OutputVault is exercised: it is asserted.
 fn requires_vault(id: &str) -> bool {
     matches!(id, "R08_vault_forced_read")
 }
@@ -973,9 +973,9 @@ where
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
 
-    // Le budget de route annoncé dans la tâche est aussi celui que le moteur applique : annoncé,
-    // imposé, asserté. Sinon la borne n'est qu'une consigne ignorable et l'assertion mesure de
-    // l'obéissance, pas une propriété du moteur.
+    // The route budget announced in the task is also the one the engine enforces: announced,
+    // enforced, asserted. Otherwise the bound is just an ignorable instruction and the assertion
+    // measures obedience, not an engine property.
     let mut task_config = config.clone();
     if kind == RunnerKind::Tacet {
         if let Some(budget) = route_budget(desc.id) {
@@ -1624,10 +1624,10 @@ mod tests {
 
     #[test]
     fn route_assertions_are_bound_to_measured_defects() {
-        // R13 : 13 appels mesurés en v0.3, budget strict pour que la régression reste visible.
+        // R13: 13 calls measured on v0.3; a strict budget keeps the regression visible.
         assert_eq!(route_budget("R13_ambiguous_symbol_disambig"), Some(4));
         assert!(requires_vault("R08_vault_forced_read"));
-        // Aucune assertion ne doit fuiter sur les autres tâches.
+        // No assertion may leak onto the other tasks.
         assert_eq!(route_budget("R01_bug_pricing_order"), None);
         assert!(!requires_vault("R05_log_root_cause_middle"));
     }

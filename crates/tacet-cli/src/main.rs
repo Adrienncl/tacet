@@ -277,7 +277,7 @@ fn print_ticket(metrics: &TurnMetrics, history_len: usize) {
     println!("-------------------------------");
 }
 
-/// Charge un fichier `.env` simple (`CLE=VALEUR`) sans dépendance externe.
+/// Loads a simple `.env` file (`KEY=VALUE`) with no external dependency.
 fn load_dotenv() {
     let candidates = [Path::new(".env"), Path::new("../../.env")];
     for path in candidates {

@@ -1,6 +1,6 @@
-//! Outil `http_fetch` : télécharge une page web et filtre le HTML en Rust pur
-//! (supprime `<script>`, `<style>`, `<svg>`, commentaires et balises) pour économiser
-//! jusqu'à 95 % des tokens avant que la donnée n'atteigne le LLM.
+//! `http_fetch` tool: downloads a web page and filters the HTML in pure Rust
+//! (strips `<script>`, `<style>`, `<svg>`, comments and tags) to save
+//! up to 95% of the tokens before the data reaches the LLM.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -84,7 +84,7 @@ impl Tool for HttpFetchTool {
     }
 }
 
-/// Nettoyeur HTML -> texte ultra-rapide en Rust pur (0 dépendance externe).
+/// Ultra-fast HTML -> text cleaner in pure Rust (0 external dependency).
 pub fn strip_html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len() / 4);
     let bytes = html.as_bytes();
@@ -92,7 +92,7 @@ pub fn strip_html_to_text(html: &str) -> String {
 
     while i < bytes.len() {
         if bytes[i] == b'<' {
-            // Commentaire HTML <!-- ... -->
+            // HTML comment <!-- ... -->
             if html[i..].starts_with("<!--") {
                 if let Some(end) = html[i + 4..].find("-->") {
                     i += 4 + end + 3;
@@ -100,13 +100,13 @@ pub fn strip_html_to_text(html: &str) -> String {
                 }
             }
 
-            // Blocs bruyants à ignorer intégralement : <script>, <style>, <noscript>, <svg>
+            // Noisy blocks to skip entirely: <script>, <style>, <noscript>, <svg>
             if let Some(skip_to) = skip_noisy_block(html, i) {
                 i = skip_to;
                 continue;
             }
 
-            // Saut de ligne sur les balises de bloc courantes
+            // Line break on common block tags
             let rest = &html[i + 1..];
             if let Some(gt) = rest.find('>') {
                 let tag_raw = rest[..gt].trim();
@@ -137,7 +137,7 @@ pub fn strip_html_to_text(html: &str) -> String {
             }
         }
 
-        // Caractère UTF-8 normal
+        // Regular UTF-8 character
         if let Some(ch) = html[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
@@ -146,7 +146,7 @@ pub fn strip_html_to_text(html: &str) -> String {
         }
     }
 
-    // Décodage rapide des entités HTML les plus fréquentes + normalisation des espaces
+    // Fast decoding of the most common HTML entities + whitespace normalization
     let decoded = out
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
@@ -188,7 +188,7 @@ fn skip_noisy_block(html: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Recherche ASCII insensible à la casse en O(N) avec 0 allocation.
+/// Case-insensitive ASCII search in O(N) with 0 allocation.
 fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
         return None;

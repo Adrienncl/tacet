@@ -1,5 +1,5 @@
-//! Outil `run_shell` : exécute une commande système courte avec timeout (10 s)
-//! et garde-fou anti-commandes destructrices.
+//! `run_shell` tool: runs a short system command with a timeout (10 s)
+//! and a guard against destructive commands.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -75,7 +75,7 @@ impl Tool for RunShellTool {
     }
 }
 
-/// Garde-fou simple contre les commandes destructrices évidentes.
+/// Simple guard against obviously destructive commands.
 pub fn check_safety(command: &str) -> Option<&'static str> {
     let low = command.to_lowercase();
     let blocked = [

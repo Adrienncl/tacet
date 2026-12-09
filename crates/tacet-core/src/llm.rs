@@ -1,4 +1,4 @@
-//! Structures et trait d'échange avec un fournisseur LLM (compatible OpenAI / OpenCode Go).
+//! Types and trait for exchanging with an LLM provider (OpenAI / OpenCode Go compatible).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -22,9 +22,9 @@ pub struct TokenUsage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmTurnOutput {
-    /// Le LLM a terminé sa réflexion et répond à l'utilisateur.
+    /// The LLM finished reasoning and answers the user.
     FinalAnswer(String),
-    /// Le LLM demande au harnais Rust d'exécuter un ou plusieurs outils.
+    /// The LLM asks the Rust harness to run one or more tools.
     ToolCalls(Vec<ToolCall>),
 }
 
@@ -34,7 +34,7 @@ pub struct LlmResponse {
     pub usage: TokenUsage,
 }
 
-/// Contrat asynchrone pour tout fournisseur LLM (OpenCode Go, Ollama, Mock de test...).
+/// Async contract for any LLM provider (OpenCode Go, Ollama, test mock...).
 pub trait LlmProvider: Send + Sync {
     fn complete<'a>(
         &'a self,

@@ -24,7 +24,7 @@ This repository is designed to be public. Coding agents MUST strictly prevent an
 - **Automated Enforcement**: The CI job `privacy-guard` automatically fails any PR containing tracked `.env` files, personal home paths, or leaked secret patterns.
 
 ## 3. Repository Workflow Rules (1 Issue = 1 Worktree = 1 PR)
-- **Language**: Issues, Pull Requests, commit messages, and code/CI governance MUST be written in **English**. Keep `README.md` (EN) and `README.fr.md` (FR) in sync when user-facing features change.
+- **Language**: Issues, Pull Requests, commit messages, and code/CI governance MUST be written in **English**, including every code comment, doc comment (`///`, `//!`) and module header. Keep `README.md` (EN) and `README.fr.md` (FR) in sync when user-facing features change; CLI output strings may stay French.
 - **Always work in an isolated Git Worktree** — NEVER develop directly on `main`:
   ```bash
   # 1. Start from an open Issue #<N> and create an isolated worktree

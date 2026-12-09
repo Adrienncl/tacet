@@ -1,14 +1,14 @@
-//! Séparation physique de la mémoire :
-//! 1. `SessionHistory` : mémoire long terme envoyée au LLM (jamais d'outils dedans).
-//! 2. `TurnScratchpad` : brouillon jetable le temps d'une tâche, détruit à la fin du tour.
-//! 3. `OutputVault` : coffre hors-contexte qui garde les sorties brutes complètes côté Rust.
+//! Physical separation of memory:
+//! 1. `SessionHistory`: long-term memory sent to the LLM (never any tools inside).
+//! 2. `TurnScratchpad`: throwaway draft for the duration of a task, destroyed at the end of the turn.
+//! 3. `OutputVault`: out-of-context store keeping the full raw outputs on the Rust side.
 
 use std::collections::HashMap;
 use std::fmt;
 
-/// Rôles autorisés dans l'historique permanent.
-/// Note : Il n'y a PAS de variante `Tool`. Le compilateur Rust interdit
-/// physiquement d'insérer un résultat d'outil dans `SessionHistory`.
+/// Roles allowed in the permanent history.
+/// Note: there is NO `Tool` variant. The Rust compiler physically forbids
+/// inserting a tool result into `SessionHistory`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationRole {
     System,
@@ -22,7 +22,7 @@ pub struct ConversationMessage {
     pub content: String,
 }
 
-/// Mémoire long terme de la conversation (ultra-légère en tokens).
+/// Long-term memory of the conversation (ultra-light in tokens).
 #[derive(Debug, Default, Clone)]
 pub struct SessionHistory {
     messages: Vec<ConversationMessage>,
@@ -65,7 +65,7 @@ impl SessionHistory {
     }
 }
 
-/// Identifiant court d'une sortie brute stockée hors du contexte LLM (ex: `vault#1`).
+/// Short identifier of a raw output stored outside the LLM context (e.g. `vault#1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VaultId(pub u64);
 
@@ -82,8 +82,8 @@ pub struct VaultEntry {
     pub raw_output: String,
 }
 
-/// Coffre hors-contexte : conserve les sorties complètes des outils côté Rust
-/// sans jamais les envoyer entières dans le prompt du LLM.
+/// Out-of-context store: keeps the complete tool outputs on the Rust side
+/// without ever sending them whole into the LLM prompt.
 #[derive(Debug, Default)]
 pub struct OutputVault {
     next_id: u64,
@@ -109,7 +109,7 @@ impl OutputVault {
         id
     }
 
-    /// Permet d'inspecter une tranche précise (en caractères UTF-8) d'une sortie archivée.
+    /// Lets you inspect an exact slice (in UTF-8 characters) of an archived output.
     pub fn read_slice(&self, id: VaultId, offset_chars: usize, max_chars: usize) -> Option<String> {
         let entry = self.entries.get(&id)?;
         let slice: String = entry
@@ -121,7 +121,7 @@ impl OutputVault {
         Some(slice)
     }
 
-    /// Permet d'inspecter une plage de lignes numérotées (1-based) d'une sortie archivée.
+    /// Lets you inspect a numbered line range (1-based) of an archived output.
     pub fn read_lines(&self, id: VaultId, start_line: usize, max_lines: usize) -> Option<String> {
         let entry = self.entries.get(&id)?;
         let skip = start_line.saturating_sub(1);
@@ -147,7 +147,7 @@ impl OutputVault {
         ))
     }
 
-    /// Permet d'inspecter les `tail_lines` dernières lignes numérotées d'une sortie archivée.
+    /// Lets you inspect the last `tail_lines` numbered lines of an archived output.
     pub fn read_tail_lines(&self, id: VaultId, tail_lines: usize) -> Option<String> {
         let entry = self.entries.get(&id)?;
         let all_lines: Vec<&str> = entry.raw_output.lines().collect();
@@ -173,7 +173,7 @@ impl OutputVault {
     }
 }
 
-/// Étape intermédiaire stockée uniquement dans le brouillon du tour en cours.
+/// Intermediate step stored only in the draft of the active turn.
 #[derive(Debug, Clone)]
 pub enum ScratchpadEntry {
     ToolRequest {
@@ -189,13 +189,13 @@ pub enum ScratchpadEntry {
     },
 }
 
-/// Archive hors-contexte d'un brouillon terminé (servira pour les logs SQLite et Tauri).
+/// Out-of-context archive of a finished draft (used later for SQLite logs and Tauri).
 #[derive(Debug, Clone)]
 pub struct ArchivedTurn {
     pub entries: Vec<ScratchpadEntry>,
 }
 
-/// Brouillon jetable : vit uniquement pendant l'exécution d'une tâche.
+/// Throwaway draft: lives only for the duration of a task.
 #[derive(Debug, Default)]
 pub struct TurnScratchpad {
     entries: Vec<ScratchpadEntry>,
@@ -238,9 +238,9 @@ impl TurnScratchpad {
         &self.entries
     }
 
-    /// Opti #3 (Scratchpad Folding intra-tour) :
-    /// Compresse les résultats d'outils des étapes *précédentes* (déjà lus par le LLM)
-    /// tout en gardant intacts les `keep_recent_results` derniers résultats.
+    /// Opti #3 (intra-turn Scratchpad Folding):
+    /// Compresses the tool results of *previous* steps (already read by the LLM)
+    /// while keeping the last `keep_recent_results` results intact.
     pub fn fold_older_results(
         &mut self,
         keep_recent_results: usize,
@@ -287,10 +287,10 @@ impl TurnScratchpad {
         folded_count
     }
 
-    /// Folding par paliers (KV-cache friendly) :
-    /// Ne modifie aucune entrée tant que le volume total du scratchpad reste sous `trigger_chars`
-    /// ou que le gain potentiel est inférieur à `min_savings_chars`, afin de garder le préfixe
-    /// strictement append-only le plus longtemps possible.
+    /// Threshold-based folding (KV-cache friendly):
+    /// Touches no entry while the total scratchpad volume stays under `trigger_chars`
+    /// or while the potential gain is below `min_savings_chars`, so the prefix stays
+    /// strictly append-only for as long as possible.
     pub fn fold_if_over_budget(
         &mut self,
         trigger_chars: usize,
@@ -346,8 +346,8 @@ impl TurnScratchpad {
         self.fold_older_results(keep_recent_results, max_folded_chars)
     }
 
-    /// Consomme (`self` par valeur) le brouillon à la fin du tour :
-    /// En Rust, cela garantit à la compilation que ce brouillon ne peut plus être réutilisé.
+    /// Consumes (`self` by value) the draft at the end of the turn:
+    /// in Rust this guarantees at compile time that the draft can never be reused.
     pub fn purge_into_archive(self) -> ArchivedTurn {
         ArchivedTurn {
             entries: self.entries,
