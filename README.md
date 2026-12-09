@@ -42,7 +42,7 @@ Evaluated across 15 realistic tasks in an isolated workspace (bug diagnosis, sec
 | **Total Tokens** | 345,685 | **124,393** | **-64.0%** |
 | **Tool Calls** | 39 | **57** | +18 |
 
-Both arms pass every task, so accuracy does not separate them — cost does. The aggregate is carried by the 6-turn session, where the raw baseline re-sends a 40 KB log on every turn (193,971 tokens vs 20,648); excluding it, the token delta is **-31.6%**. Per-task figures come from `--json-out`, and one disambiguation task still regresses (+305% under truncation).
+Both arms pass every task, so accuracy does not separate them — cost does. The aggregate is carried by the 6-turn session, where the raw baseline re-sends a 40 KB log on every turn (193,971 tokens vs 20,648). That is a single pass and carries no error bar, so the number to quote is the k=3 vault subset below: −29.6 % median per pass, with two tasks where the delta reverses. Per-task figures come from `--json-out`. The +305 % regression this table was known for (`R13`) is gone: the route is capped and asserted since v0.4 (see next paragraph).
 
 Since v0.4 the harness announces, enforces and asserts the *route*, not only the answer: `R13` is capped at 4 tool calls (`max_tool_calls`), and an exhausted budget closes the turn with a synthesis of what was gathered instead of an error; `R08` must actually exercise the `OutputVault` (Tacet arm only). The table above is the pre-assertion baseline. Measured at k=3 on the capped engine: `R13` holds 4 calls and 4,506 median tokens, against 25,977 in the table (−82.7%) and 6,412 for the raw baseline (−29.7%).
 

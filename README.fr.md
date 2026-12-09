@@ -42,7 +42,7 @@ flowchart LR
 | **Tokens totaux** | 345 685 | **124 393** | **-64,0 %** |
 | **Appels d'outils** | 39 | **57** | +18 |
 
-Les deux bras réussissent toutes les tâches : le score ne les sépare pas, seul le coût le fait. L'agrégat est porté par la session de 6 tours, où la baseline raw renvoie le log de 40 Ko à chaque tour (193 971 tokens contre 20 648) ; sans elle, le delta tombe à **-31,6 %**. Le détail par tâche sort en `--json-out`, et une tâche de désambiguïsation reste en régression (+305 % sous troncature).
+Les deux bras réussissent toutes les tâches : le score ne les sépare pas, seul le coût le fait. L'agrégat est porté par la session de 6 tours, où la baseline raw renvoie le log de 40 Ko à chaque tour (193 971 tokens contre 20 648). C'est une passe unique, sans barre d'erreur : le chiffre à citer est le sous-ensemble vault à k=3 ci-dessous (−29,6 % de médiane par passe, avec deux tâches où le delta s'inverse). Le détail par tâche sort en `--json-out`. La régression de +305 % que ce tableau portait (`R13`) n'existe plus : la route est bornée et assertée depuis la v0.4 (paragraphe suivant).
 
 Depuis la v0.4, le harnais annonce, impose et asserte la **route** et plus seulement la réponse : `R13` est plafonnée à 4 appels d'outils (`max_tool_calls`), et un budget épuisé clôt le tour par une synthèse de ce qui a été rassemblé au lieu d'une erreur ; `R08` doit réellement exercer l'`OutputVault` (bras Tacet uniquement). Le tableau ci-dessus est la base d'avant assertion. Mesuré à k=3 sur le moteur plafonné : `R13` tient 4 appels et 4 506 tokens médians, contre 25 977 dans le tableau (−82,7 %) et 6 412 pour la baseline raw (−29,7 %).
 
