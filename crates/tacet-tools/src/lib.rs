@@ -31,8 +31,8 @@ impl Tool for ListFilesTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list_files",
-            short_description: "Liste les fichiers et dossiers d'un chemin.",
-            parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Chemin du dossier (ex: '.')"}},"required":["path"]}"#,
+            short_description: "List files/dirs in path.",
+            parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
         }
     }
 
@@ -74,7 +74,7 @@ impl Tool for ReadFileTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file",
-            short_description: "Lit un fichier texte (optionnel: start_line, max_lines).",
+            short_description: "Read text file (optional start_line, max_lines).",
             parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}"#,
         }
     }
@@ -109,7 +109,7 @@ impl Tool for ReadFileTool {
                 .enumerate()
                 .skip(start_line)
                 .take(max_lines.unwrap_or(usize::MAX))
-                .map(|(idx, line)| format!("{:>4} | {line}", idx + 1))
+                .map(|(idx, line)| format!("{}:{line}", idx + 1))
                 .collect();
 
             Ok(lines.join("\n"))
@@ -124,8 +124,8 @@ impl Tool for SearchTextTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "search_text",
-            short_description: "Cherche un texte dans un fichier ou dossier (retourne fichier:ligne + 2 lignes de contexte).",
-            parameters_json_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string","description":"Fichier ou dossier (défaut: '.')"}},"required":["query"]}"#,
+            short_description: "Search text in file/dir (path default '.').",
+            parameters_json_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"}},"required":["query"]}"#,
         }
     }
 
@@ -174,29 +174,71 @@ fn search_file(path: &Path, query_lower: &str, matches: &mut Vec<String>, limit:
         let clean_path = path.to_string_lossy().replace('\\', "/");
         let clean_path = clean_path.trim_start_matches("./");
 
-        let mut file_hits = Vec::new();
+        let is_ascii_query = query_lower.is_ascii();
+        let query_bytes = query_lower.as_bytes();
+        let mut merged_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut hit_count = 0usize;
         for (idx, line) in lines.iter().enumerate() {
-            if line.to_lowercase().contains(query_lower) {
+            let matched = if is_ascii_query {
+                contains_ascii_case_insensitive(line.as_bytes(), query_bytes)
+            } else {
+                line.to_lowercase().contains(query_lower)
+            };
+            if matched {
                 let end = (idx + 3).min(lines.len());
-                let block: Vec<String> = lines[idx..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, l)| format!("  {:>4} | {}", idx + offset + 1, l.trim()))
-                    .collect();
-                file_hits.push(block.join("\n"));
-                if matches.len() + file_hits.len() >= limit {
+                if let Some(last) = merged_ranges.last_mut() {
+                    if idx <= last.1 {
+                        last.1 = last.1.max(end);
+                    } else {
+                        merged_ranges.push((idx, end));
+                    }
+                } else {
+                    merged_ranges.push((idx, end));
+                }
+                hit_count += 1;
+                if matches.len() + hit_count >= limit {
                     break;
                 }
             }
         }
 
-        if !file_hits.is_empty() {
+        if !merged_ranges.is_empty() {
+            let file_hits: Vec<String> = merged_ranges
+                .into_iter()
+                .map(|(start, end)| {
+                    lines[start..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, l)| format!("{}:{}", start + offset + 1, l.trim()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect();
             matches.push(format!(
                 "=== {clean_path} ===\n{}",
                 file_hits.join("\n---\n")
             ));
         }
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    for i in 0..=limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn search_recursive(dir: &Path, query_lower: &str, matches: &mut Vec<String>, limit: usize) {
@@ -222,5 +264,47 @@ fn search_recursive(dir: &Path, query_lower: &str, matches: &mut Vec<String>, li
         } else if path.is_file() {
             search_file(&path, query_lower, matches, limit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::{search_file, ReadFileTool, Tool};
+
+    #[tokio::test]
+    async fn read_file_uses_compact_line_prefixes() {
+        let path = std::env::temp_dir().join("tacet_test_read_file_compact.txt");
+        fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+
+        let args = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
+        let out = ReadFileTool.execute_raw(&args).await.unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(out, "1:alpha\n2:beta\n3:gamma");
+    }
+
+    #[test]
+    fn search_file_merges_overlapping_context_ranges() {
+        let path = std::env::temp_dir().join("tacet_test_search_merge.txt");
+        fs::write(
+            &path,
+            "match_one\nmatch_two\nline_three\nline_four\nline_five\nline_six\nmatch_far\nline_eight\n",
+        )
+        .unwrap();
+
+        let mut matches = Vec::new();
+        search_file(&path, "match", &mut matches, 25);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(matches.len(), 1);
+        let output = &matches[0];
+        // Lines 1..=4 merged into one contiguous block (no duplicate line 2 or 3)
+        assert_eq!(output.matches("2:match_two").count(), 1);
+        assert_eq!(output.matches("3:line_three").count(), 1);
+        assert!(output.contains("4:line_four"));
+        // Separate non-overlapping match separated by ---
+        assert!(output.contains("---\n7:match_far\n8:line_eight"));
     }
 }

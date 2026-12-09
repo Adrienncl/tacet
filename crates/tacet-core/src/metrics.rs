@@ -4,6 +4,7 @@
 pub struct TurnMetrics {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    pub cached_tokens: u32,
     pub tool_calls_count: u32,
     pub raw_tool_chars: usize,
     pub sent_tool_chars: usize,

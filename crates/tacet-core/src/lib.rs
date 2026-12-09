@@ -63,6 +63,7 @@ mod tests {
         let metrics = TurnMetrics {
             prompt_tokens: 180,
             completion_tokens: 45,
+            cached_tokens: 60,
             tool_calls_count: 1,
             raw_tool_chars: 10_000,
             sent_tool_chars: 480,
@@ -126,6 +127,7 @@ mod tests {
                         usage: TokenUsage {
                             prompt_tokens: 120,
                             completion_tokens: 20,
+                            cached_tokens: 40,
                         },
                     })
                 } else {
@@ -135,6 +137,7 @@ mod tests {
                         usage: TokenUsage {
                             prompt_tokens: 210,
                             completion_tokens: 15,
+                            cached_tokens: 100,
                         },
                     })
                 }
@@ -172,6 +175,7 @@ mod tests {
         assert!(purged);
         assert_eq!(metrics.tool_calls_count, 1);
         assert_eq!(metrics.total_tokens(), 365);
+        assert_eq!(metrics.cached_tokens, 140);
         assert_eq!(metrics.raw_tool_chars, 9_000);
         assert!(metrics.estimated_tokens_saved() > 2_000);
         assert_eq!(engine.vault_entries_count(), 1);
@@ -219,5 +223,115 @@ mod tests {
         } else {
             panic!("attendu BoundedToolResult à l'index 3");
         }
+    }
+
+    struct SlowTool;
+    impl Tool for SlowTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow_tool",
+                short_description: "Sleeps 80ms and echoes input.",
+                parameters_json_schema: r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let args = arguments_json.to_string();
+            Box::pin(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                Ok(format!("done:{args}"))
+            })
+        }
+    }
+
+    struct ParallelMockProvider {
+        step: Mutex<usize>,
+    }
+
+    impl LlmProvider for ParallelMockProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let current_step = {
+                let mut guard = self.step.lock().unwrap();
+                let val = *guard;
+                *guard += 1;
+                val
+            };
+            let entries: Vec<_> = scratchpad.entries().to_vec();
+
+            Box::pin(async move {
+                if current_step == 0 {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![
+                            ToolCall {
+                                id: "p1".into(),
+                                name: "slow_tool".into(),
+                                arguments_json: r#"{"id":"first"}"#.into(),
+                            },
+                            ToolCall {
+                                id: "p2".into(),
+                                name: "slow_tool".into(),
+                                arguments_json: r#"{"id":"second"}"#.into(),
+                            },
+                            ToolCall {
+                                id: "p3".into(),
+                                name: "slow_tool".into(),
+                                arguments_json: r#"{"id":"third"}"#.into(),
+                            },
+                        ]),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    // Verify deterministic result ordering: p1, p2, p3
+                    assert_eq!(entries.len(), 6);
+                    let result_ids: Vec<&str> = entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            crate::memory::ScratchpadEntry::BoundedToolResult {
+                                call_id, ..
+                            } => Some(call_id.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(result_ids, vec!["p1", "p2", "p3"]);
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("ok".into()),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_calls_run_concurrently_and_preserve_order() {
+        let mut engine = TacetEngine::new(
+            ParallelMockProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(SlowTool)],
+            EngineConfig::default(),
+        );
+
+        let start = std::time::Instant::now();
+        let (answer, metrics) = engine.run_turn("run 3 tools", |_| {}).await.unwrap();
+        let elapsed_ms = start.elapsed().as_millis();
+
+        assert_eq!(answer, "ok");
+        assert_eq!(metrics.tool_calls_count, 3);
+        // 3 x 80ms sequentially would be >= 240ms; concurrently it finishes well under 200ms
+        assert!(
+            elapsed_ms < 200,
+            "expected concurrent execution (<200ms), got {elapsed_ms}ms"
+        );
     }
 }

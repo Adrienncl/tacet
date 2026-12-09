@@ -12,7 +12,8 @@ use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_tools::default_tools;
 
 const SYSTEM_PROMPT: &str = "Tu es Tacet, assistant autonome rapide et sobre en tokens. \
-Va droit au but : si un nom de fichier est déjà connu, lis-le directement sans lister le dossier ; pour trouver un symbole ou une version dans un gros fichier, utilise `search_text`. \
+Les fichiers du projet sont dans le dossier courant ('.'). \
+Si un nom de fichier est connu, appelle `read_file` directement ; pour un symbole ou une version, utilise `search_text` ; n'utilise `run_shell` que si aucun outil fichier/recherche/web ne suffit. \
 Réponds de façon concise.";
 
 #[tokio::main]
@@ -171,8 +172,9 @@ async fn run_and_print(engine: &mut TacetEngine<OpenAiCompatibleClient>, prompt:
 fn print_ticket(metrics: &TurnMetrics, history_len: usize) {
     println!("--- Ticket Télémétrie Tacet ---");
     println!(
-        "Tokens LLM    : {} prompt + {} réponse = {} total",
+        "Tokens LLM    : {} prompt ({} cachés) + {} réponse = {} total",
         metrics.prompt_tokens,
+        metrics.cached_tokens,
         metrics.completion_tokens,
         metrics.total_tokens()
     );

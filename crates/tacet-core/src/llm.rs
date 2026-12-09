@@ -17,6 +17,7 @@ pub struct ToolCall {
 pub struct TokenUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    pub cached_tokens: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

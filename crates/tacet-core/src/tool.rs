@@ -55,7 +55,7 @@ pub fn enforce_output_budget(
     let vault_id = vault.store(tool_name, raw_output);
 
     let preview_for_llm = format!(
-        "{head}\n...[TACET: tronqué à {max_preview_chars}/{raw_chars} chars ({hidden_chars} masqués -> {vault_id}). Suite: read_vault(vault_id={}, offset_chars={max_preview_chars})]",
+        "{head}\n...[truncated {max_preview_chars}/{raw_chars} ({hidden_chars} in {vault_id}). More: read_vault(vault_id={}, offset_chars={max_preview_chars})]",
         vault_id.0
     );
     let sent_chars = preview_for_llm.chars().count();

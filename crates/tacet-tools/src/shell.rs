@@ -17,8 +17,8 @@ impl Tool for RunShellTool {
         ToolSpec {
             name: "run_shell",
             short_description:
-                "Exécute une commande shell locale (timeout 10s, lecture/diagnostic).",
-            parameters_json_schema: r#"{"type":"object","properties":{"command":{"type":"string","description":"Commande à exécuter"}},"required":["command"]}"#,
+                "Run shell command (10s timeout; only if file/search/http tools cannot).",
+            parameters_json_schema: r#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#,
         }
     }
 

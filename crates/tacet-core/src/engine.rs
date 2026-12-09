@@ -5,6 +5,9 @@
 //! - Mesure exacte des tokens et des millisecondes dans `TurnMetrics`.
 //! - Émission d'`EngineEvent` indépendants de toute interface.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -17,8 +20,8 @@ use crate::tool::{enforce_output_budget, Tool, ToolSpec};
 
 const READ_VAULT_SPEC: ToolSpec = ToolSpec {
     name: "read_vault",
-    short_description: "Lit une tranche d'une sortie tronquée dans le vault (ex: vault#1).",
-    parameters_json_schema: r#"{"type":"object","properties":{"vault_id":{"type":"integer","description":"Numéro du vault (ex: 1 pour vault#1)"},"offset_chars":{"type":"integer","description":"Position de départ en caractères"},"max_chars":{"type":"integer","description":"Nombre max de caractères à lire"}},"required":["vault_id"]}"#,
+    short_description: "Read slice of vaulted output (vault#N).",
+    parameters_json_schema: r#"{"type":"object","properties":{"vault_id":{"type":"integer"},"offset_chars":{"type":"integer"},"max_chars":{"type":"integer"}},"required":["vault_id"]}"#,
 };
 
 #[derive(Debug, Clone)]
@@ -108,6 +111,7 @@ impl<P: LlmProvider> TacetEngine<P> {
             metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
             metrics.prompt_tokens += response.usage.prompt_tokens;
             metrics.completion_tokens += response.usage.completion_tokens;
+            metrics.cached_tokens += response.usage.cached_tokens;
 
             match response.output {
                 LlmTurnOutput::FinalAnswer(answer) => {
@@ -135,17 +139,40 @@ impl<P: LlmProvider> TacetEngine<P> {
                         scratchpad.record_request(&call.id, &call.name, &call.arguments_json);
                     }
 
-                    // Exécute chaque outil en Rust et applique le plafond de tokens
-                    for call in calls {
+                    // Émet ToolStarted puis exécute les outils du step en parallèle (0 dépendance externe)
+                    for call in &calls {
                         on_event(EngineEvent::ToolStarted {
                             tool_name: call.name.clone(),
                             arguments_json: call.arguments_json.clone(),
                         });
+                    }
 
-                        let tool_start = Instant::now();
-                        let raw_output = self.execute_tool(&call.name, &call.arguments_json).await;
-                        let duration_ms = tool_start.elapsed().as_millis() as u64;
-                        metrics.tool_rust_ms += duration_ms;
+                    let step_start = Instant::now();
+                    let raw_results: Vec<(String, u64)> = if calls.len() == 1 {
+                        let c = &calls[0];
+                        let t0 = Instant::now();
+                        let out = self.execute_tool(&c.name, &c.arguments_json).await;
+                        vec![(out, t0.elapsed().as_millis() as u64)]
+                    } else {
+                        let engine_ref: &Self = &*self;
+                        let futs: Vec<_> = calls
+                            .iter()
+                            .map(|c| {
+                                let name = c.name.as_str();
+                                let args = c.arguments_json.as_str();
+                                Box::pin(async move {
+                                    let t0 = Instant::now();
+                                    let out = engine_ref.execute_tool(name, args).await;
+                                    (out, t0.elapsed().as_millis() as u64)
+                                })
+                                    as Pin<Box<dyn Future<Output = (String, u64)> + Send + '_>>
+                            })
+                            .collect();
+                        join_all_ordered(futs).await
+                    };
+                    metrics.tool_rust_ms += step_start.elapsed().as_millis() as u64;
+
+                    for (call, (raw_output, duration_ms)) in calls.into_iter().zip(raw_results) {
                         metrics.tool_calls_count += 1;
 
                         let bounded = enforce_output_budget(
@@ -227,5 +254,55 @@ impl<P: LlmProvider> TacetEngine<P> {
             Some(slice) => slice,
             None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
         }
+    }
+}
+
+/// Exécute un ensemble de futures en parallèle tout en préservant l'ordre des résultats.
+struct JoinAllOrdered<F: Future + ?Sized> {
+    futs: Vec<Option<Pin<Box<F>>>>,
+    results: Vec<Option<F::Output>>,
+}
+
+impl<F: Future + ?Sized> Unpin for JoinAllOrdered<F> {}
+
+impl<F: Future + ?Sized> Future for JoinAllOrdered<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut all_done = true;
+
+        for (slot, res) in this.futs.iter_mut().zip(this.results.iter_mut()) {
+            if let Some(fut) = slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(val) => {
+                        *res = Some(val);
+                        *slot = None;
+                    }
+                    Poll::Pending => {
+                        all_done = false;
+                    }
+                }
+            }
+        }
+
+        if all_done {
+            let out = this
+                .results
+                .iter_mut()
+                .map(|r| r.take().expect("all futures completed"))
+                .collect();
+            Poll::Ready(out)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+fn join_all_ordered<F: Future + ?Sized>(futs: Vec<Pin<Box<F>>>) -> JoinAllOrdered<F> {
+    let len = futs.len();
+    JoinAllOrdered {
+        futs: futs.into_iter().map(Some).collect(),
+        results: (0..len).map(|_| None).collect(),
     }
 }
