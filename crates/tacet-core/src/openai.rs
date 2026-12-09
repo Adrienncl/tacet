@@ -348,6 +348,37 @@ struct ApiPromptTokensDetails {
 #[cfg(test)]
 mod tests {
     use super::ApiUsage;
+    use super::OpenAiCompatibleClient;
+    use crate::memory::{SessionHistory, TurnScratchpad};
+
+    /// The provider caches on an exact prefix match: any rewrite of an already-sent message
+    /// repays the whole suffix at full price. This test pins the append-only property of the
+    /// prompt between two steps of the same turn (it is what the old per-step folding broke).
+    #[test]
+    fn messages_stay_append_only_between_steps() {
+        let history = SessionHistory::with_system_prompt("You are Tacet.");
+        let user_input = "Find MAX_BACKOFF_MS.";
+
+        let mut scratchpad = TurnScratchpad::new();
+        scratchpad.record_request("c1", "search_text", r#"{"pattern":"MAX_BACKOFF_MS"}"#);
+        scratchpad.record_result("c1", "search_text", "config.rs:12: MAX_BACKOFF_MS", None);
+        let step_one = OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad);
+
+        scratchpad.record_request("c2", "read_file", r#"{"path":"config.rs","start_line":8}"#);
+        scratchpad.record_result("c2", "read_file", "const MAX_BACKOFF_MS: u64 = 300;", None);
+        let step_two = OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad);
+
+        assert!(
+            step_two.len() > step_one.len(),
+            "a step appends the new tool exchange after the previous one"
+        );
+        assert_eq!(
+            &step_two[..step_one.len()],
+            &step_one[..],
+            "the prompt prefix must not change between steps: rewriting an earlier message \
+             invalidates the provider cache and repays everything after it"
+        );
+    }
 
     #[test]
     fn parses_cached_tokens_from_openai_and_deepseek_shapes() {

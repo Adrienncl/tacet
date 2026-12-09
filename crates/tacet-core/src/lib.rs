@@ -12,7 +12,7 @@ pub mod tool;
 mod tests {
     use std::future::Future;
     use std::pin::Pin;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use crate::engine::{EngineConfig, TacetEngine};
     use crate::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
@@ -353,6 +353,98 @@ mod tests {
             "le plafond porte sur les appels, pas sur les steps"
         );
         assert_eq!(engine.history().messages().len(), 3);
+    }
+
+    /// Records the tool array seen at each call: its position in the payload makes it part of
+    /// the cached prefix, so adding or reordering a tool mid-turn invalidates the cache.
+    struct ToolArrayRecorder {
+        seen: Arc<Mutex<Vec<Vec<String>>>>,
+        calls: Mutex<usize>,
+    }
+
+    impl LlmProvider for ToolArrayRecorder {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(tools.iter().map(|t| t.name.to_string()).collect());
+            let forced = tools.is_empty();
+            let call_id = {
+                let mut guard = self.calls.lock().unwrap();
+                *guard += 1;
+                format!("call_{}", *guard)
+            };
+            Box::pin(async move {
+                if forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Synthèse forcée.".to_string()),
+                        usage: TokenUsage {
+                            prompt_tokens: 300,
+                            completion_tokens: 10,
+                            cached_tokens: 250,
+                        },
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: call_id,
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage {
+                            prompt_tokens: 100,
+                            completion_tokens: 5,
+                            cached_tokens: 0,
+                        },
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_array_is_stable_across_steps_until_the_forced_synthesis() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = ToolArrayRecorder {
+            seen: Arc::clone(&seen),
+            calls: Mutex::new(0),
+        };
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 10,
+                max_tool_calls: Some(3),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Analyse le log", |_| {}).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "three tool steps then the forced synthesis");
+        let first = &seen[0];
+        assert!(
+            first.iter().any(|name| name == "read_vault"),
+            "read_vault must be offered from step 0, not injected mid-turn"
+        );
+        assert!(
+            seen[..3].iter().all(|specs| specs == first),
+            "the tool array is part of the cached prefix: it must not change between steps"
+        );
+        assert!(
+            seen[3].is_empty(),
+            "only the forced synthesis withdraws the tools, and it is the single intended \
+             prefix break of a turn"
+        );
     }
 
     struct SlowTool;
