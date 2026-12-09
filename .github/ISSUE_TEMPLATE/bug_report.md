@@ -5,21 +5,19 @@ title: "[bug]: "
 labels: bug
 ---
 
-## Description
-A clear and concise description of the bug.
+## 1. Current Symptom
+Describe the observed bug clearly and concisely.
+- Command run (e.g., `tacet ask "..."` or `tacet eval`):
+- Observed error or unexpected behavior:
+- Relevant logs / telemetry (no API keys or personal paths):
 
-## Steps to Reproduce
-1. Command run (e.g., `tacet ask "..."` or `tacet eval`)
-2. Model / API provider used
-3. Observed error or unexpected behavior
+## 2. Targeted Fix
+List the affected files and the focused fix (remember: **1 Issue = 1 PR**).
+- Affected files:
+  - `path/to/file.rs`
+- Planned change:
 
-## Expected Behavior
-What should have happened instead.
-
-## Telemetry / Logs (No API keys!)
-Paste the relevant tool trace or `Ticket Télémétrie Tacet` output here.
-
-## Environment
-- OS: (Windows / Linux / macOS)
-- Rust version (`rustc --version`):
-- Model (`TACET_MODEL`):
+## 3. Reproducing Test
+Describe the test that reproduces the bug (fails before the fix, passes after):
+- [ ] New test reproducing the bug
+- [ ] `cargo test --workspace` passes with zero warnings
