@@ -44,6 +44,8 @@ Evaluated across 15 realistic tasks in an isolated workspace (bug diagnosis, sec
 
 Both arms pass every task, so accuracy does not separate them — cost does. The aggregate is carried by the 6-turn session, where the raw baseline re-sends a 40 KB log on every turn (193,971 tokens vs 20,648); excluding it, the token delta is **-31.6%**. Per-task figures come from `--json-out`, and one disambiguation task still regresses (+305% under truncation).
 
+Since v0.4 the harness asserts the *route*, not only the answer: `R13` must stay within 4 tool calls and `R08` must actually exercise the `OutputVault` (Tacet arm only). The table above is the pre-assertion baseline; under the assertion `R13` fails on the Tacet arm (median 5 calls over 3 passes, 33% pass@1), which is the defect being worked on rather than a regression in cost.
+
 ---
 
 ## Quickstart
