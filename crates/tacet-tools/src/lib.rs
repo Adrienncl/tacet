@@ -74,8 +74,8 @@ impl Tool for ReadFileTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read_file",
-            short_description: "Read text file (optional start_line, max_lines).",
-            parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"}},"required":["path"]}"#,
+            short_description: "Read text file (optional start_line, max_lines, tail_lines).",
+            parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"},"tail_lines":{"type":"integer"}},"required":["path"]}"#,
         }
     }
 
@@ -93,6 +93,23 @@ impl Tool for ReadFileTool {
 
             let content = fs::read_to_string(path_str)
                 .map_err(|e| format!("Impossible de lire '{path_str}': {e}"))?;
+
+            if let Some(tail_lines) = args.get("tail_lines").and_then(|v| v.as_u64()) {
+                let all_lines: Vec<&str> = content.lines().collect();
+                let total = all_lines.len();
+                let take_n = tail_lines as usize;
+                let start_idx = total.saturating_sub(take_n);
+                let rendered: Vec<String> = all_lines[start_idx..]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, line)| format!("{}:{line}", start_idx + offset + 1))
+                    .collect();
+                return Ok(format!(
+                    "[lines {}..{total} / {total}]\n{}",
+                    (start_idx + 1).min(total),
+                    rendered.join("\n")
+                ));
+            }
 
             let start_line = args
                 .get("start_line")
@@ -283,6 +300,22 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         assert_eq!(out, "1:alpha\n2:beta\n3:gamma");
+    }
+
+    #[tokio::test]
+    async fn read_file_supports_tail_lines() {
+        let path = std::env::temp_dir().join("tacet_test_read_file_tail.txt");
+        fs::write(&path, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "tail_lines": 2
+        })
+        .to_string();
+        let out = ReadFileTool.execute_raw(&args).await.unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(out, "[lines 4..5 / 5]\n4:l4\n5:l5");
     }
 
     #[test]

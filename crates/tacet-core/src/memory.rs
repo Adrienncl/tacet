@@ -121,6 +121,53 @@ impl OutputVault {
         Some(slice)
     }
 
+    /// Permet d'inspecter une plage de lignes numérotées (1-based) d'une sortie archivée.
+    pub fn read_lines(&self, id: VaultId, start_line: usize, max_lines: usize) -> Option<String> {
+        let entry = self.entries.get(&id)?;
+        let skip = start_line.saturating_sub(1);
+        let total_lines = entry.raw_output.lines().count();
+        let lines: Vec<String> = entry
+            .raw_output
+            .lines()
+            .enumerate()
+            .skip(skip)
+            .take(max_lines)
+            .map(|(idx, line)| format!("{}:{line}", idx + 1))
+            .collect();
+        if lines.is_empty() {
+            return Some(format!(
+                "[lines empty; total_lines={total_lines}, start_line={start_line}]"
+            ));
+        }
+        let first = skip + 1;
+        let last = skip + lines.len();
+        Some(format!(
+            "[lines {first}..{last} / {total_lines}]\n{}",
+            lines.join("\n")
+        ))
+    }
+
+    /// Permet d'inspecter les `tail_lines` dernières lignes numérotées d'une sortie archivée.
+    pub fn read_tail_lines(&self, id: VaultId, tail_lines: usize) -> Option<String> {
+        let entry = self.entries.get(&id)?;
+        let all_lines: Vec<&str> = entry.raw_output.lines().collect();
+        let total = all_lines.len();
+        if total == 0 || tail_lines == 0 {
+            return Some(format!("[lines empty; total_lines={total}]"));
+        }
+        let start_idx = total.saturating_sub(tail_lines);
+        let rendered: Vec<String> = all_lines[start_idx..]
+            .iter()
+            .enumerate()
+            .map(|(offset, line)| format!("{}:{line}", start_idx + offset + 1))
+            .collect();
+        Some(format!(
+            "[lines {}..{total} / {total}]\n{}",
+            start_idx + 1,
+            rendered.join("\n")
+        ))
+    }
+
     pub fn total_entries(&self) -> usize {
         self.entries.len()
     }

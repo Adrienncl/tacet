@@ -20,8 +20,8 @@ use crate::tool::{enforce_output_budget, Tool, ToolSpec};
 
 const READ_VAULT_SPEC: ToolSpec = ToolSpec {
     name: "read_vault",
-    short_description: "Read slice of vaulted output (vault#N).",
-    parameters_json_schema: r#"{"type":"object","properties":{"vault_id":{"type":"integer"},"offset_chars":{"type":"integer"},"max_chars":{"type":"integer"}},"required":["vault_id"]}"#,
+    short_description: "Read slice or lines of vaulted output (vault#N).",
+    parameters_json_schema: r#"{"type":"object","properties":{"vault_id":{"type":"integer"},"start_line":{"type":"integer"},"max_lines":{"type":"integer"},"tail_lines":{"type":"integer"},"offset_chars":{"type":"integer"},"max_chars":{"type":"integer"}},"required":["vault_id"]}"#,
 };
 
 #[derive(Debug, Clone)]
@@ -248,6 +248,29 @@ impl<P: LlmProvider> TacetEngine<P> {
         let Some(id_num) = parsed.get("vault_id").and_then(|v| v.as_u64()) else {
             return "ERREUR read_vault: paramètre 'vault_id' (entier) requis.".to_string();
         };
+        let id = VaultId(id_num);
+        if let Some(tail_lines) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
+            return match self.vault.read_tail_lines(id, tail_lines as usize) {
+                Some(slice) => slice,
+                None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
+            };
+        }
+
+        if parsed.get("start_line").is_some() || parsed.get("max_lines").is_some() {
+            let start_line = parsed
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1) as usize;
+            let max_lines = parsed
+                .get("max_lines")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80) as usize;
+            return match self.vault.read_lines(id, start_line, max_lines) {
+                Some(slice) => slice,
+                None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
+            };
+        }
+
         let offset = parsed
             .get("offset_chars")
             .and_then(|v| v.as_u64())
@@ -257,7 +280,7 @@ impl<P: LlmProvider> TacetEngine<P> {
             .and_then(|v| v.as_u64())
             .unwrap_or(self.config.tool_max_chars as u64) as usize;
 
-        match self.vault.read_slice(VaultId(id_num), offset, max_chars) {
+        match self.vault.read_slice(id, offset, max_chars) {
             Some(slice) => slice,
             None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
         }

@@ -345,6 +345,28 @@ mod tests {
     }
 
     #[test]
+    fn head_and_tail_truncation_preserves_start_and_end_errors() {
+        let mut vault = OutputVault::new();
+        let mut raw = String::from("HEADER_START\n");
+        for i in 1..=200 {
+            raw.push_str(&format!("line {i} padding_data_here\n"));
+        }
+        raw.push_str("FATAL_END_ERROR: connection_pool_exhausted\n");
+
+        let bounded = enforce_output_budget("run_shell", raw, 400, &mut vault);
+        assert!(bounded.preview_for_llm.contains("HEADER_START"));
+        assert!(bounded
+            .preview_for_llm
+            .contains("FATAL_END_ERROR: connection_pool_exhausted"));
+        let id = bounded.vault_id.unwrap();
+
+        let tail = vault.read_tail_lines(id, 2).unwrap();
+        assert!(tail.contains("FATAL_END_ERROR: connection_pool_exhausted"));
+        let mid = vault.read_lines(id, 10, 3).unwrap();
+        assert!(mid.contains("[lines 10..12 / 202]"));
+    }
+
+    #[test]
     fn fold_if_over_budget_stays_append_only_under_threshold() {
         let mut scratchpad = TurnScratchpad::new();
         for i in 1..=3 {
@@ -355,6 +377,7 @@ mod tests {
         // Total = 3 000 chars < trigger 8 000 -> aucun pliage (préfixe KV-cache intact)
         assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
 
+        // Ajoute de gros résultats pour dépasser le seuil
         for i in 4..=6 {
             scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"b.txt"}"#);
             scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(2_000), None);
@@ -363,6 +386,7 @@ mod tests {
         // Total = 9 000 >= 8 000, 4 entrées éligibles (avant les 2 dernières) -> plie en bloc
         let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160);
         assert_eq!(folded, 4);
+        // Un second appel immédiat ne replie rien
         assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
     }
 }
