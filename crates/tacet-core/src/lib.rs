@@ -234,6 +234,127 @@ mod tests {
         }
     }
 
+    /// Fournisseur qui ne s'arrête jamais seul : il demande un outil à chaque étape et ne répond
+    /// que lorsque le harnais lui retire les outils.
+    struct NeverStopsProvider {
+        calls: Mutex<usize>,
+        per_step: usize,
+    }
+
+    impl LlmProvider for NeverStopsProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let (call_ids, forced) = {
+                let mut guard = self.calls.lock().unwrap();
+                *guard += 1;
+                let base = *guard * 10;
+                let ids = (0..self.per_step)
+                    .map(|i| format!("call_{}", base + i))
+                    .collect::<Vec<_>>();
+                (ids, tools.is_empty())
+            };
+            Box::pin(async move {
+                if forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Synthèse forcée.".to_string()),
+                        usage: TokenUsage {
+                            prompt_tokens: 300,
+                            completion_tokens: 10,
+                            cached_tokens: 250,
+                        },
+                    })
+                } else {
+                    let calls = call_ids
+                        .into_iter()
+                        .map(|id| ToolCall {
+                            id,
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        })
+                        .collect();
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(calls),
+                        usage: TokenUsage {
+                            prompt_tokens: 100,
+                            completion_tokens: 5,
+                            cached_tokens: 0,
+                        },
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_step_budget_forces_a_final_answer_instead_of_an_error() {
+        let provider = NeverStopsProvider {
+            calls: Mutex::new(0),
+            per_step: 1,
+        };
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 2,
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let mut budget_event = None;
+        let (answer, metrics) = engine
+            .run_turn("Analyse le log", |ev| {
+                if let crate::events::EngineEvent::ToolBudgetExhausted { calls_used } = ev {
+                    budget_event = Some(calls_used);
+                }
+            })
+            .await
+            .expect("budget épuisé : réponse attendue, pas une erreur");
+
+        assert_eq!(answer, "Synthèse forcée.");
+        assert_eq!(budget_event, Some(2));
+        assert_eq!(metrics.tool_calls_count, 2, "aucun outil au-delà du budget");
+        assert_eq!(metrics.total_tokens(), 520, "2 étapes + la synthèse forcée");
+        // La synthèse forcée ne laisse aucune trace d'outil dans l'historique permanent.
+        assert_eq!(engine.history().messages().len(), 3);
+        assert_eq!(engine.vault_entries_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn tool_call_budget_bounds_parallel_calls_within_a_step() {
+        // Deux appels par step : borner les steps (max_steps=10) ne bornerait pas les appels.
+        let provider = NeverStopsProvider {
+            calls: Mutex::new(0),
+            per_step: 2,
+        };
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 10,
+                max_tool_calls: Some(3),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (answer, metrics) = engine.run_turn("Analyse le log", |_| {}).await.unwrap();
+
+        assert_eq!(answer, "Synthèse forcée.");
+        assert_eq!(
+            metrics.tool_calls_count, 3,
+            "le plafond porte sur les appels, pas sur les steps"
+        );
+        assert_eq!(engine.history().messages().len(), 3);
+    }
+
     struct SlowTool;
     impl Tool for SlowTool {
         fn spec(&self) -> ToolSpec {

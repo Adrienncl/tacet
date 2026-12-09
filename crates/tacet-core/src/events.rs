@@ -23,6 +23,10 @@ pub enum EngineEvent {
     ScratchpadPurged {
         entries_cleared: usize,
     },
+    /// Budget d'appels d'outils épuisé : le tour se clôt par une synthèse sans outil.
+    ToolBudgetExhausted {
+        calls_used: usize,
+    },
     TurnCompleted {
         final_answer: String,
         metrics: TurnMetrics,

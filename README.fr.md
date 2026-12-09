@@ -44,7 +44,7 @@ flowchart LR
 
 Les deux bras réussissent toutes les tâches : le score ne les sépare pas, seul le coût le fait. L'agrégat est porté par la session de 6 tours, où la baseline raw renvoie le log de 40 Ko à chaque tour (193 971 tokens contre 20 648) ; sans elle, le delta tombe à **-31,6 %**. Le détail par tâche sort en `--json-out`, et une tâche de désambiguïsation reste en régression (+305 % sous troncature).
 
-Depuis la v0.4, le banc asserte la **route** et plus seulement la réponse : `R13` doit tenir en 4 appels d'outils et `R08` doit réellement exercer l'`OutputVault` (bras Tacet uniquement). Le tableau ci-dessus est la base d'avant assertion ; sous assertion, `R13` échoue côté Tacet (médiane 5 appels sur 3 passes, 33 % de pass@1) — c'est le défaut en cours de correction, pas une régression de coût.
+Depuis la v0.4, le harnais annonce, impose et asserte la **route** et plus seulement la réponse : `R13` est plafonnée à 4 appels d'outils (`max_tool_calls`), et un budget épuisé clôt le tour par une synthèse de ce qui a été rassemblé au lieu d'une erreur ; `R08` doit réellement exercer l'`OutputVault` (bras Tacet uniquement). Le tableau ci-dessus est la base d'avant assertion. Mesuré à k=3 sur le moteur plafonné : `R13` tient 4 appels et 4 506 tokens médians, contre 25 977 dans le tableau (−82,7 %) et 6 412 pour la baseline raw (−29,7 %).
 
 ---
 

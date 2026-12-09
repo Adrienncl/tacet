@@ -453,15 +453,20 @@ impl EvalSession {
         match self {
             EvalSession::Tacet(engine) => {
                 engine
-                    .run_turn(prompt, |ev| {
-                        if let EngineEvent::ToolStarted {
+                    .run_turn(prompt, |ev| match ev {
+                        EngineEvent::ToolStarted {
                             tool_name,
                             arguments_json,
-                        } = ev
-                        {
+                        } => {
                             tool_trace
                                 .push(format!("{tool_name}({})", truncate(&arguments_json, 160)));
                         }
+                        EngineEvent::ToolBudgetExhausted { calls_used } => {
+                            tool_trace.push(format!(
+                                "[budget {calls_used} appels épuisé: synthèse forcée]"
+                            ));
+                        }
+                        _ => {}
                     })
                     .await
             }
@@ -968,7 +973,16 @@ where
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
 
-    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    // Le budget de route annoncé dans la tâche est aussi celui que le moteur applique : annoncé,
+    // imposé, asserté. Sinon la borne n'est qu'une consigne ignorable et l'assertion mesure de
+    // l'obéissance, pas une propriété du moteur.
+    let mut task_config = config.clone();
+    if kind == RunnerKind::Tacet {
+        if let Some(budget) = route_budget(desc.id) {
+            task_config.max_tool_calls = Some(budget as usize);
+        }
+    }
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, &task_config);
     let mut tool_trace = Vec::new();
     match session.run_turn(prompt, &mut tool_trace).await {
         Ok((answer, metrics)) => {

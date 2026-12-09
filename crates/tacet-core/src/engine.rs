@@ -27,6 +27,9 @@ const READ_VAULT_SPEC: ToolSpec = ToolSpec {
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub max_steps: usize,
+    /// Plafond dur d'appels d'outils par tour (les appels parallèles d'un même step comptent
+    /// chacun). `None` : seul `max_steps` borne le tour.
+    pub max_tool_calls: Option<usize>,
     pub tool_max_chars: usize,
     pub fold_trigger_chars: usize,
     pub fold_min_savings_chars: usize,
@@ -37,6 +40,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             max_steps: 25,
+            max_tool_calls: None,
             tool_max_chars: 3000,
             fold_trigger_chars: 8000,
             fold_min_savings_chars: 2500,
@@ -124,24 +128,37 @@ impl<P: LlmProvider> TacetEngine<P> {
 
             match response.output {
                 LlmTurnOutput::FinalAnswer(answer) => {
-                    let entries_cleared = scratchpad.entries().len();
-                    let archived = scratchpad.purge_into_archive();
-                    if entries_cleared > 0 {
-                        self.archived_turns.push(archived);
-                        on_event(EngineEvent::ScratchpadPurged { entries_cleared });
-                    }
-
-                    // Règle d'Or #1 : seuls les messages propres entrent dans SessionHistory.
-                    self.history.push_user(user_input);
-                    self.history.push_assistant(&answer);
-
-                    on_event(EngineEvent::TurnCompleted {
-                        final_answer: answer.clone(),
-                        metrics: metrics.clone(),
-                    });
-                    return Ok((answer, metrics));
+                    return Ok(self.finish_turn(
+                        user_input,
+                        answer,
+                        scratchpad,
+                        metrics,
+                        &mut on_event,
+                    ));
                 }
                 LlmTurnOutput::ToolCalls(calls) => {
+                    // Budget d'appels : un step peut demander plusieurs outils en parallèle, donc
+                    // borner les steps ne borne pas les appels. On tronque la demande au reste
+                    // disponible, et on clôt le tour par une synthèse dès qu'il est consommé.
+                    let calls = match self.config.max_tool_calls {
+                        Some(cap) => {
+                            let remaining = cap.saturating_sub(metrics.tool_calls_count as usize);
+                            if remaining == 0 {
+                                break;
+                            }
+                            if calls.len() > remaining {
+                                calls[..remaining].to_vec()
+                            } else {
+                                calls
+                            }
+                        }
+                        None => calls,
+                    };
+                    let budget_exhausted_after_step = self
+                        .config
+                        .max_tool_calls
+                        .is_some_and(|cap| metrics.tool_calls_count as usize + calls.len() >= cap);
+
                     last_step_tool_count = calls.len();
                     // Enregistre d'abord toutes les demandes d'outils de cette étape
                     for call in &calls {
@@ -209,14 +226,76 @@ impl<P: LlmProvider> TacetEngine<P> {
                             vault_id: bounded.vault_id,
                         });
                     }
+
+                    if budget_exhausted_after_step {
+                        break;
+                    }
                 }
             }
         }
 
-        Err(format!(
-            "Limite de {} étapes d'outils atteinte sans réponse finale.",
-            self.config.max_steps
-        ))
+        // Budget d'étapes épuisé : le tour ne meurt pas sur une erreur. On retire les outils et on
+        // force la synthèse de ce qui a été rassemblé — un run qui a des preuves doit pouvoir
+        // répondre, et sans les outils le préfixe KV-cache reste stable.
+        on_event(EngineEvent::ToolBudgetExhausted {
+            calls_used: metrics.tool_calls_count as usize,
+        });
+
+        let llm_start = Instant::now();
+        let forced = self
+            .provider
+            .complete(&self.history, user_input, &scratchpad, &[])
+            .await?;
+        metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
+        metrics.prompt_tokens += forced.usage.prompt_tokens;
+        metrics.completion_tokens += forced.usage.completion_tokens;
+        metrics.cached_tokens += forced.usage.cached_tokens;
+
+        match forced.output {
+            LlmTurnOutput::FinalAnswer(answer) => Ok(self.finish_turn(
+                user_input,
+                answer,
+                scratchpad,
+                metrics,
+                &mut on_event,
+            )),
+            LlmTurnOutput::ToolCalls(calls) => Err(format!(
+                "Budget de {} étapes épuisé : le fournisseur demande encore {} outil(s) alors qu'aucun ne lui est proposé.",
+                self.config.max_steps,
+                calls.len()
+            )),
+        }
+    }
+
+    /// Clôt un tour : purge le scratchpad, archive les traces, écrit le couple propre
+    /// (user, assistant) dans l'historique permanent et émet `TurnCompleted`.
+    fn finish_turn<F>(
+        &mut self,
+        user_input: &str,
+        answer: String,
+        scratchpad: TurnScratchpad,
+        metrics: TurnMetrics,
+        on_event: &mut F,
+    ) -> (String, TurnMetrics)
+    where
+        F: FnMut(EngineEvent),
+    {
+        let entries_cleared = scratchpad.entries().len();
+        let archived = scratchpad.purge_into_archive();
+        if entries_cleared > 0 {
+            self.archived_turns.push(archived);
+            on_event(EngineEvent::ScratchpadPurged { entries_cleared });
+        }
+
+        // Règle d'Or #1 : seuls les messages propres entrent dans SessionHistory.
+        self.history.push_user(user_input);
+        self.history.push_assistant(&answer);
+
+        on_event(EngineEvent::TurnCompleted {
+            final_answer: answer.clone(),
+            metrics: metrics.clone(),
+        });
+        (answer, metrics)
     }
 
     fn active_tool_specs(&self) -> Vec<ToolSpec> {
