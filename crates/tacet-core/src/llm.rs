@@ -34,6 +34,33 @@ pub struct LlmResponse {
     pub usage: TokenUsage,
 }
 
+/// Markers left in the message `content` when a provider serialises its tool-call
+/// template as plain text instead of filling the structured `tool_calls` field.
+///
+/// Kept deliberately narrow: a legitimate answer may discuss the `tool_calls`
+/// field, an `invoke` helper or show code, so only the exact special-token
+/// delimiters and call-site tag forms are matched.
+const TOOL_CALL_MARKUP_MARKERS: &[&str] = &[
+    "\u{FF5C}DSML\u{FF5C}", // DeepSeek special-token delimiter (fullwidth bars)
+    "|DSML|",               // ASCII spelling of the same delimiter
+    "invoke name=\"",
+    "invoke name='",
+    "<function_call",
+    "<|tool_call",
+];
+
+/// Returns true when a `FinalAnswer` is in fact raw tool-call markup.
+///
+/// Some providers emit their tool-call template into the message content,
+/// typically when the tools were withdrawn for a forced synthesis. Accepting it
+/// would close the turn with a non-answer and write that string into
+/// `SessionHistory`, so the engine rejects it at the synthesis boundary.
+pub fn contains_tool_call_markup(text: &str) -> bool {
+    TOOL_CALL_MARKUP_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
 /// Async contract for any LLM provider (OpenCode Go, Ollama, test mock...).
 pub trait LlmProvider: Send + Sync {
     fn complete<'a>(

@@ -15,7 +15,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::engine::{EngineConfig, TacetEngine};
-    use crate::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
+    use crate::llm::{
+        contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
+    };
     use crate::memory::{ConversationRole, OutputVault, SessionHistory, TurnScratchpad};
     use crate::metrics::TurnMetrics;
     use crate::tool::{enforce_output_budget, Tool, ToolSpec};
@@ -601,5 +603,90 @@ mod tests {
         assert_eq!(folded, 4);
         // A second immediate call folds nothing
         assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
+    }
+
+    /// A provider that answers the forced synthesis with its tool-call template,
+    /// which it can only deliver through the text `content` field.
+    struct MarkupOnForcedSynthesisProvider {
+        calls: Mutex<usize>,
+    }
+
+    impl LlmProvider for MarkupOnForcedSynthesisProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let forced = tools.is_empty();
+            let call_id = {
+                let mut guard = self.calls.lock().unwrap();
+                *guard += 1;
+                format!("call_{}", *guard)
+            };
+            Box::pin(async move {
+                if forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer(
+                            "  |DSML|tool_calls> |DSML|invoke name=\"read_vault\">".to_string(),
+                        ),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: call_id,
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_synthesis_rejects_tool_call_markup_instead_of_returning_garbage() {
+        let mut engine = TacetEngine::new(
+            MarkupOnForcedSynthesisProvider {
+                calls: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 1,
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let err = engine
+            .run_turn("Analyse le log", |_| {})
+            .await
+            .expect_err("tool-call markup is not a final answer");
+
+        assert!(err.contains("markup"), "unexpected error: {err}");
+        // The turn is not closed on garbage: no user/assistant pair entered the history.
+        assert_eq!(engine.history().messages().len(), 1);
+        assert!(engine.archived_turns().is_empty());
+        // The tool output itself is still available out of context.
+        assert_eq!(engine.vault_entries_count(), 1);
+    }
+
+    #[test]
+    fn tool_call_markup_detection_does_not_flag_legitimate_answers() {
+        assert!(contains_tool_call_markup(
+            "  |DSML|tool_calls> |DSML|invoke name=\"read_vault\">"
+        ));
+        assert!(contains_tool_call_markup("invoke name='read_file'"));
+        assert!(contains_tool_call_markup("<|tool_call|>{}"));
+        assert!(!contains_tool_call_markup(
+            "Le champ `tool_calls` de la réponse contient les appels demandés."
+        ));
+        assert!(!contains_tool_call_markup(
+            "Appelle simplement read_file sur invoices_q3.csv, puis réponds."
+        ));
     }
 }
