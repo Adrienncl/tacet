@@ -32,12 +32,12 @@ flowchart LR
 
 ## Live Benchmark (`tacet eval` on `deepseek-v4.1-flash`)
 
-| Metric | Initial Baseline (4 tasks) | Current Engine (5 tasks incl. Web) |
-|---|---:|---:|
-| **Task Accuracy** | 4/4 (100%) | **5/5 (100%)** |
-| **Total Tokens** | 23,430 | **12,954** (*~2× fewer tokens for more tasks*) |
-| **Tool Calls** | 14 | **7** |
-| **Rust Execution Time** | 11 ms | **71 ms** *(incl. live HTTPS fetch + HTML strip)* |
+| Metric | Baseline (4 tasks) | Optimized (same 4 tasks) | Full Suite (5 tasks incl. Web) |
+|---|---:|---:|---:|
+| **Task Accuracy** | 4/4 (100%) | **4/4 (100%)** | **5/5 (100%)** |
+| **Total Tokens** | 23,430 | **11,531 (-51%)** | **12,954** |
+| **Tool Calls** | 14 | **8 (-43%)** | **7** |
+| **Rust Execution Time** | 11 ms | **6 ms** | **71 ms** *(incl. live HTTPS fetch + HTML strip)* |
 
 ---
 

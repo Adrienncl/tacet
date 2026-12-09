@@ -32,12 +32,12 @@ flowchart LR
 
 ## Résultats du banc d'essai (`tacet eval` sur `deepseek-v4.1-flash`)
 
-| Métrique | Baseline initiale (4 tâches) | Moteur actuel (5 tâches dont Web) |
-|---|---:|---:|
-| **Taux de réussite** | 4/4 (100 %) | **5/5 (100 %)** |
-| **Tokens totaux** | 23 430 | **12 954** *(~2× moins de tokens pour plus de tâches)* |
-| **Appels outils** | 14 | **7** |
-| **Temps d'exécution Rust** | 11 ms | **71 ms** *(requête HTTPS + filtre HTML inclus)* |
+| Métrique | Baseline (4 tâches) | Optimisé (mêmes 4 tâches) | Suite complète (5 tâches dont Web) |
+|---|---:|---:|---:|
+| **Taux de réussite** | 4/4 (100 %) | **4/4 (100 %)** | **5/5 (100 %)** |
+| **Tokens totaux** | 23 430 | **11 531 (-51 %)** | **12 954** |
+| **Appels outils** | 14 | **8 (-43 %)** | **7** |
+| **Temps d'exécution Rust** | 11 ms | **6 ms** | **71 ms** *(requête HTTPS + filtre HTML inclus)* |
 
 ---
 
