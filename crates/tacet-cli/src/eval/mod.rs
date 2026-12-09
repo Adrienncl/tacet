@@ -265,13 +265,17 @@ pub fn matches_selection(desc: &TaskDescriptor, suite: EvalSuite, filter: Option
     }
 }
 
-/// Tool-call budget for the Tacet arm, independent of the answer text.
-/// A route that exceeds the budget fails the task even when the answer is correct:
-/// that is what makes a route defect (read loops) visible in pass@1.
+/// Tool-call budget for a task, independent of the answer text.
+/// The bound is enforced on the Tacet arm (the engine caps the turn) and asserted on
+/// **both** arms: a route that exceeds the budget fails the task even when the answer
+/// is correct, so a route defect (read loops, confirmation calls) shows up in pass@1.
+/// The raw baseline is never capped — capping it would stop it being a baseline.
 fn route_budget(id: &str) -> Option<u32> {
     match id {
         // Observed minimum: 1 search + 2 targeted reads. +1 as recovery margin.
         "R13_ambiguous_symbol_disambig" => Some(4),
+        // One paginated read of the CSV is enough; the raw arm did it in 2 calls.
+        "R07_csv_disputed_analysis" => Some(2),
         _ => None,
     }
 }
@@ -734,7 +738,8 @@ async fn run_single_pass(
                 let ws = ws_root.as_deref().unwrap();
                 let prompt = format!(
                     "Analyze `{ws}/data/invoices_q3.csv`. Find ALL invoices where `region` is `APAC` and `status` is `DISPUTED`. \
-                     Give their exact `invoice_id`s and their exact total sum in `amount_cents`."
+                     Give their exact `invoice_id`s and their exact total sum in `amount_cents`. \
+                     Use at most 2 tool calls."
                 );
                 run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
                     let low = ans.to_lowercase();
@@ -987,20 +992,23 @@ where
     match session.run_turn(prompt, &mut tool_trace).await {
         Ok((answer, metrics)) => {
             let (mut passed, mut reason) = verify(&answer, &session);
-            if kind == RunnerKind::Tacet {
-                if let Some(budget) = route_budget(desc.id) {
-                    if metrics.tool_calls_count > budget {
-                        passed = false;
-                        reason = format!(
-                            "route: {} appels > budget {budget} | {reason}",
-                            metrics.tool_calls_count
-                        );
-                    }
-                }
-                if requires_vault(desc.id) && session.tacet_vault_entries().unwrap_or(0) == 0 {
+            // The route bound applies to both arms, so the two are compared on the same
+            // criterion. The vault assertion stays Tacet-only: the raw arm has no vault.
+            if let Some(budget) = route_budget(desc.id) {
+                if metrics.tool_calls_count > budget {
                     passed = false;
-                    reason = format!("route: OutputVault non exercé (0 entrée) | {reason}");
+                    reason = format!(
+                        "route: {} appels > budget {budget} | {reason}",
+                        metrics.tool_calls_count
+                    );
                 }
+            }
+            if kind == RunnerKind::Tacet
+                && requires_vault(desc.id)
+                && session.tacet_vault_entries().unwrap_or(0) == 0
+            {
+                passed = false;
+                reason = format!("route: OutputVault non exercé (0 entrée) | {reason}");
             }
             print_task_line(passed, &metrics, &tool_trace, &reason);
             TaskObservation {
@@ -1626,9 +1634,13 @@ mod tests {
     fn route_assertions_are_bound_to_measured_defects() {
         // R13: 13 calls measured on v0.3; a strict budget keeps the regression visible.
         assert_eq!(route_budget("R13_ambiguous_symbol_disambig"), Some(4));
+        // R07: Tacet paid 3 shell calls where the raw arm read the CSV once.
+        assert_eq!(route_budget("R07_csv_disputed_analysis"), Some(2));
         assert!(requires_vault("R08_vault_forced_read"));
         // No assertion may leak onto the other tasks.
         assert_eq!(route_budget("R01_bug_pricing_order"), None);
         assert!(!requires_vault("R05_log_root_cause_middle"));
+        // The vault assertion is meaningless on the raw arm (no vault), so it stays Tacet-only.
+        assert!(!requires_vault("R07_csv_disputed_analysis"));
     }
 }
