@@ -37,7 +37,8 @@ You can only optimize what you measure. Every turn emits exact metrics:
 A turn always ends with an answer, never with a budget error:
 - `max_steps` bounds the number of LLM round-trips; `max_tool_calls` (optional) bounds the number of tool calls, counting each call of a parallel batch.
 - When a budget is exhausted, the engine drops the tool list for one final completion call and forces the synthesis of what was gathered (`ToolBudgetExhausted` event). The turn is then closed like any other: scratchpad purged, archived, clean `(user, assistant)` pair in `SessionHistory`.
-- A provider that still asks for tools while none are offered is the only remaining error case.
+- If that forced synthesis returns raw tool-call markup instead of prose, the engine retries it exactly once with an explicit plain-text instruction, tools still withdrawn; the instruction is never written to `SessionHistory`.
+- A provider that still asks for tools while none are offered, or that keeps emitting tool-call markup after that single retry, is the only remaining error case.
 
 ---
 

@@ -69,5 +69,8 @@ pub trait LlmProvider: Send + Sync {
         current_user_input: &'a str,
         scratchpad: &'a TurnScratchpad,
         tools: &'a [ToolSpec],
+        // One-off plain-text instruction appended after the scratchpad for a
+        // forced-synthesis retry. Never written to `SessionHistory`.
+        nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>>;
 }
