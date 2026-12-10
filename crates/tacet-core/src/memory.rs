@@ -66,7 +66,7 @@ impl SessionHistory {
 }
 
 /// Short identifier of a raw output stored outside the LLM context (e.g. `vault#1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VaultId(pub u64);
 
 impl fmt::Display for VaultId {
@@ -82,31 +82,81 @@ pub struct VaultEntry {
     pub raw_output: String,
 }
 
+/// Default number of entries kept by an `OutputVault` before FIFO eviction.
+pub const DEFAULT_MAX_VAULT_ENTRIES: usize = 64;
+/// Default heap budget (bytes) kept by an `OutputVault` before FIFO eviction.
+pub const DEFAULT_MAX_VAULT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Out-of-context store: keeps the complete tool outputs on the Rust side
 /// without ever sending them whole into the LLM prompt.
-#[derive(Debug, Default)]
+///
+/// Retention is bounded so a long CLI session or a 24/7 daemon cannot grow
+/// forever: the oldest entries are evicted first (FIFO) once a cap is reached.
+#[derive(Debug)]
 pub struct OutputVault {
     next_id: u64,
     entries: HashMap<VaultId, VaultEntry>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl Default for OutputVault {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OutputVault {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(DEFAULT_MAX_VAULT_ENTRIES, DEFAULT_MAX_VAULT_BYTES)
+    }
+
+    /// Builds a vault with an explicit retention policy. The entry that is being
+    /// stored is always kept, even when it alone exceeds `max_bytes`, so `store`
+    /// never hands out an id that is already unreadable.
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            next_id: 0,
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_entries,
+            max_bytes,
+        }
     }
 
     pub fn store(&mut self, tool_name: impl Into<String>, raw_output: String) -> VaultId {
         self.next_id += 1;
         let id = VaultId(self.next_id);
-        self.entries.insert(
+        let entry = VaultEntry {
             id,
-            VaultEntry {
-                id,
-                tool_name: tool_name.into(),
-                raw_output,
-            },
-        );
+            tool_name: tool_name.into(),
+            raw_output,
+        };
+        self.total_bytes += vault_entry_bytes(&entry);
+        self.entries.insert(id, entry);
+        self.evict_to_fit(id);
         id
+    }
+
+    /// FIFO eviction: the lowest ids (stored first) leave first. The fresh entry
+    /// is never evicted by the `store` call that created it.
+    fn evict_to_fit(&mut self, fresh: VaultId) {
+        while self.entries.len() > self.max_entries
+            || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
+        {
+            let Some(oldest) = self.entries.keys().copied().filter(|id| *id != fresh).min() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(vault_entry_bytes(&removed));
+            }
+        }
+    }
+
+    /// `true` when this id was issued by `store` and its entry has since been evicted.
+    pub fn is_expired(&self, id: VaultId) -> bool {
+        id.0 >= 1 && id.0 <= self.next_id && !self.entries.contains_key(&id)
     }
 
     /// Lets you inspect an exact slice (in UTF-8 characters) of an archived output.
@@ -123,54 +173,119 @@ impl OutputVault {
 
     /// Lets you inspect a numbered line range (1-based) of an archived output.
     pub fn read_lines(&self, id: VaultId, start_line: usize, max_lines: usize) -> Option<String> {
+        self.read_lines_bounded(id, start_line, max_lines, usize::MAX)
+            .map(|(content, _)| content)
+    }
+
+    /// Renders a numbered line range like `read_lines`, but stops before the
+    /// rendered text (header included) exceeds `max_chars`. The `bool` is `true`
+    /// when the budget, not the requested range, ended the read; the header then
+    /// shows the range actually returned so every displayed number stays true.
+    pub fn read_lines_bounded(
+        &self,
+        id: VaultId,
+        start_line: usize,
+        max_lines: usize,
+        max_chars: usize,
+    ) -> Option<(String, bool)> {
         let entry = self.entries.get(&id)?;
         let skip = start_line.saturating_sub(1);
         let total_lines = entry.raw_output.lines().count();
-        let lines: Vec<String> = entry
+        let first = skip + 1;
+
+        let mut rendered: Vec<String> = Vec::new();
+        let mut body_chars = 0usize;
+        let mut complete = true;
+
+        for (idx, line) in entry
             .raw_output
             .lines()
             .enumerate()
             .skip(skip)
             .take(max_lines)
-            .map(|(idx, line)| format!("{}:{line}", idx + 1))
-            .collect();
-        if lines.is_empty() {
-            return Some(format!(
-                "[lines empty; total_lines={total_lines}, start_line={start_line}]"
-            ));
+        {
+            let numbered = format!("{}:{line}", idx + 1);
+            let sep = usize::from(!rendered.is_empty());
+            let header_chars = format!("[lines {first}..{} / {total_lines}]\n", idx + 1)
+                .chars()
+                .count();
+            let used = header_chars
+                .saturating_add(body_chars)
+                .saturating_add(sep)
+                .saturating_add(numbered.chars().count());
+            if used > max_chars {
+                complete = false;
+                break;
+            }
+            body_chars += sep + numbered.chars().count();
+            rendered.push(numbered);
         }
-        let first = skip + 1;
-        let last = skip + lines.len();
-        Some(format!(
-            "[lines {first}..{last} / {total_lines}]\n{}",
-            lines.join("\n")
+
+        if rendered.is_empty() {
+            let message = if max_lines == 0 || skip >= total_lines {
+                format!("[lines empty; total_lines={total_lines}, start_line={start_line}]")
+            } else {
+                format!(
+                    "[line {start_line} does not fit the {max_chars}-char budget; total_lines={total_lines}]"
+                )
+            };
+            return Some((truncate_to_chars(message, max_chars), false));
+        }
+
+        let last = skip + rendered.len();
+        Some((
+            format!(
+                "[lines {first}..{last} / {total_lines}]\n{}",
+                rendered.join("\n")
+            ),
+            !complete,
         ))
     }
 
     /// Lets you inspect the last `tail_lines` numbered lines of an archived output.
     pub fn read_tail_lines(&self, id: VaultId, tail_lines: usize) -> Option<String> {
+        self.read_tail_lines_bounded(id, tail_lines, usize::MAX)
+            .map(|(content, _)| content)
+    }
+
+    /// Budget-bounded variant of `read_tail_lines`; see `read_lines_bounded`.
+    pub fn read_tail_lines_bounded(
+        &self,
+        id: VaultId,
+        tail_lines: usize,
+        max_chars: usize,
+    ) -> Option<(String, bool)> {
         let entry = self.entries.get(&id)?;
-        let all_lines: Vec<&str> = entry.raw_output.lines().collect();
-        let total = all_lines.len();
-        if total == 0 || tail_lines == 0 {
-            return Some(format!("[lines empty; total_lines={total}]"));
+        let total_lines = entry.raw_output.lines().count();
+        if total_lines == 0 || tail_lines == 0 {
+            return Some((format!("[lines empty; total_lines={total_lines}]"), false));
         }
-        let start_idx = total.saturating_sub(tail_lines);
-        let rendered: Vec<String> = all_lines[start_idx..]
-            .iter()
-            .enumerate()
-            .map(|(offset, line)| format!("{}:{line}", start_idx + offset + 1))
-            .collect();
-        Some(format!(
-            "[lines {}..{total} / {total}]\n{}",
-            start_idx + 1,
-            rendered.join("\n")
-        ))
+        let start_line = total_lines.saturating_sub(tail_lines) + 1;
+        self.read_lines_bounded(id, start_line, tail_lines, max_chars)
     }
 
     pub fn total_entries(&self) -> usize {
         self.entries.len()
     }
+
+    /// Heap bytes currently held by the vault (tool names + raw outputs).
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+fn vault_entry_bytes(entry: &VaultEntry) -> usize {
+    entry.tool_name.len() + entry.raw_output.len()
+}
+
+/// Last-resort guard: no rendered read may exceed the preview budget in characters.
+fn truncate_to_chars(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
 }
 
 /// Intermediate step stored only in the draft of the active turn.

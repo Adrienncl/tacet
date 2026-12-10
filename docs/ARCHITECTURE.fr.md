@@ -21,6 +21,7 @@ Ce document fait office de contrat strict. Aucune fonctionnalité ni aucun agent
 - Aucun outil n'a le droit d'injecter une sortie brute non bornée dans le LLM.
 - Rust exécute, filtre (ex: HTML -> texte pur) et tronque à vitesse native (0 token).
 - Si la sortie dépasse le budget (`max_preview_chars`), la sortie complète est stockée dans l'`OutputVault` avec un identifiant court (ex: `vault#1`), et le LLM ne reçoit qu'un aperçu plafonné avec les paramètres exacts pour lire la suite via `read_vault` (outil toujours déclaré dans la liste d'outils afin de ne jamais invalider le préfixe KV-cache en cours de tour).
+- Les plages `read_vault` (caractères, lignes, fin de fichier) sont plafonnées au budget d'aperçu courant : la pagination ne peut donc jamais le dépasser ni créer de `vault#N` imbriqué. L'`OutputVault` et l'archive hors-contexte des tours terminés ont une rétention bornée (éviction FIFO par nombre d'entrées et par octets) ; un `vault#N` évincé répond par une pierre tombale (`vault#N expired; re-read the source`).
 
 ### 3. Télémétrie obligatoire (`TurnMetrics`)
 On n'optimise que ce qu'on mesure. Chaque tâche retourne un bilan chiffré :

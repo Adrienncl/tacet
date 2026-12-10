@@ -14,9 +14,21 @@ use serde_json::Value;
 
 use crate::events::EngineEvent;
 use crate::llm::{contains_tool_call_markup, LlmProvider, LlmTurnOutput};
-use crate::memory::{ArchivedTurn, OutputVault, SessionHistory, TurnScratchpad, VaultId};
+use crate::memory::{
+    ArchivedTurn, OutputVault, ScratchpadEntry, SessionHistory, TurnScratchpad, VaultId,
+};
 use crate::metrics::TurnMetrics;
 use crate::tool::{enforce_output_budget, Tool, ToolSpec};
+
+/// Default number of finished turns kept out of context for audit/UI.
+pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
+/// Default heap budget (bytes) of the out-of-context archive of finished turns.
+pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Prepended to a `read_vault` answer that had to be clamped to the preview budget.
+/// The text is constant so its length can be reserved before rendering the slice.
+const READ_VAULT_CLAMP_NOTICE: &str =
+    "[read_vault: request clamped to the preview budget; continue with start_line/offset_chars]\n";
 
 /// Instruction attached only to the single forced-synthesis retry performed when
 /// the provider answers the tool-less synthesis with raw tool-call markup. It is
@@ -57,6 +69,12 @@ pub struct EngineConfig {
     pub fold_trigger_chars: usize,
     pub fold_min_savings_chars: usize,
     pub fold_keep_recent: usize,
+    /// `OutputVault` retention: oldest entries are evicted first (FIFO).
+    pub max_vault_entries: usize,
+    pub max_vault_bytes: usize,
+    /// Archive retention: the oldest finished turns are evicted first (FIFO).
+    pub max_archived_turns: usize,
+    pub max_archived_bytes: usize,
 }
 
 impl Default for EngineConfig {
@@ -68,6 +86,10 @@ impl Default for EngineConfig {
             fold_trigger_chars: 8000,
             fold_min_savings_chars: 2500,
             fold_keep_recent: 2,
+            max_vault_entries: crate::memory::DEFAULT_MAX_VAULT_ENTRIES,
+            max_vault_bytes: crate::memory::DEFAULT_MAX_VAULT_BYTES,
+            max_archived_turns: DEFAULT_MAX_ARCHIVED_TURNS,
+            max_archived_bytes: DEFAULT_MAX_ARCHIVED_BYTES,
         }
     }
 }
@@ -79,6 +101,7 @@ pub struct TacetEngine<P: LlmProvider> {
     tools: Vec<Box<dyn Tool>>,
     config: EngineConfig,
     archived_turns: Vec<ArchivedTurn>,
+    archived_bytes: usize,
 }
 
 impl<P: LlmProvider> TacetEngine<P> {
@@ -91,10 +114,11 @@ impl<P: LlmProvider> TacetEngine<P> {
         Self {
             provider,
             history: SessionHistory::with_system_prompt(system_prompt),
-            vault: OutputVault::new(),
+            vault: OutputVault::with_limits(config.max_vault_entries, config.max_vault_bytes),
             tools,
             config,
             archived_turns: Vec::new(),
+            archived_bytes: 0,
         }
     }
 
@@ -106,8 +130,18 @@ impl<P: LlmProvider> TacetEngine<P> {
         &self.archived_turns
     }
 
+    /// Heap bytes currently held by the out-of-context archive.
+    pub fn archived_bytes(&self) -> usize {
+        self.archived_bytes
+    }
+
     pub fn vault_entries_count(&self) -> usize {
         self.vault.total_entries()
+    }
+
+    /// Heap bytes currently held by the `OutputVault`.
+    pub fn vault_bytes(&self) -> usize {
+        self.vault.total_bytes()
     }
 
     /// Runs a full task and returns the final answer plus its `TurnMetrics` ticket.
@@ -352,7 +386,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         let entries_cleared = scratchpad.entries().len();
         let archived = scratchpad.purge_into_archive();
         if entries_cleared > 0 {
-            self.archived_turns.push(archived);
+            self.archive_turn(archived);
             on_event(EngineEvent::ScratchpadPurged { entries_cleared });
         }
 
@@ -365,6 +399,24 @@ impl<P: LlmProvider> TacetEngine<P> {
             metrics: metrics.clone(),
         });
         (answer, metrics)
+    }
+
+    /// FIFO retention for the audit archive, so a long session cannot grow forever.
+    fn archive_turn(&mut self, archived: ArchivedTurn) {
+        self.archived_bytes += archived_turn_bytes(&archived);
+        self.archived_turns.push(archived);
+
+        while self.archived_turns.len() > self.config.max_archived_turns
+            || self.archived_bytes > self.config.max_archived_bytes
+        {
+            let removed = self.archived_turns.remove(0);
+            self.archived_bytes = self
+                .archived_bytes
+                .saturating_sub(archived_turn_bytes(&removed));
+            if self.archived_turns.is_empty() {
+                break;
+            }
+        }
     }
 
     fn active_tool_specs(&self) -> Vec<ToolSpec> {
@@ -398,9 +450,9 @@ impl<P: LlmProvider> TacetEngine<P> {
         };
         let id = VaultId(id_num);
         if let Some(tail_lines) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
-            return match self.vault.read_tail_lines(id, tail_lines as usize) {
+            return match self.read_vault_tail(id, tail_lines as usize) {
                 Some(slice) => slice,
-                None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
+                None => self.vault_missing_message(id),
             };
         }
 
@@ -413,9 +465,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                 .get("max_lines")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(80) as usize;
-            return match self.vault.read_lines(id, start_line, max_lines) {
+            return match self.read_vault_lines(id, start_line, max_lines) {
                 Some(slice) => slice,
-                None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
+                None => self.vault_missing_message(id),
             };
         }
 
@@ -428,11 +480,119 @@ impl<P: LlmProvider> TacetEngine<P> {
             .and_then(|v| v.as_u64())
             .unwrap_or(self.config.tool_max_chars as u64) as usize;
 
-        match self.vault.read_slice(id, offset, max_chars) {
+        match self.read_vault_slice(id, offset, max_chars) {
             Some(slice) => slice,
-            None => format!("ERREUR read_vault: vault#{id_num} introuvable."),
+            None => self.vault_missing_message(id),
         }
     }
+
+    /// Reads a character slice, clamped to the preview budget. A request under the
+    /// budget is returned byte-for-byte as before; an oversized one is shortened so
+    /// the answer never crosses the budget and creates a nested `vault#N`.
+    fn read_vault_slice(
+        &self,
+        id: VaultId,
+        offset: usize,
+        requested_chars: usize,
+    ) -> Option<String> {
+        let budget = self.config.tool_max_chars;
+        if requested_chars <= budget {
+            return self.vault.read_slice(id, offset, requested_chars);
+        }
+        let (content_budget, notice) = Self::clamp_budget(budget);
+        let slice = self.vault.read_slice(id, offset, content_budget)?;
+        Some(format!("{notice}{slice}"))
+    }
+
+    /// Reads a numbered line range, clamped to the preview budget (line count and
+    /// rendered size). The notice is only added when the budget actually shortened
+    /// the read.
+    fn read_vault_lines(
+        &self,
+        id: VaultId,
+        start_line: usize,
+        requested_lines: usize,
+    ) -> Option<String> {
+        let budget = self.config.tool_max_chars;
+        let (content, clamped) =
+            self.vault
+                .read_lines_bounded(id, start_line, requested_lines, budget)?;
+        if !clamped {
+            return Some(content);
+        }
+        let (content_budget, notice) = Self::clamp_budget(budget);
+        let (trimmed, _) =
+            self.vault
+                .read_lines_bounded(id, start_line, requested_lines, content_budget)?;
+        Some(format!("{notice}{trimmed}"))
+    }
+
+    /// Reads the last numbered lines, clamped to the preview budget.
+    fn read_vault_tail(&self, id: VaultId, requested_lines: usize) -> Option<String> {
+        let budget = self.config.tool_max_chars;
+        let (content, clamped) = self
+            .vault
+            .read_tail_lines_bounded(id, requested_lines, budget)?;
+        if !clamped {
+            return Some(content);
+        }
+        let (content_budget, notice) = Self::clamp_budget(budget);
+        let (trimmed, _) =
+            self.vault
+                .read_tail_lines_bounded(id, requested_lines, content_budget)?;
+        Some(format!("{notice}{trimmed}"))
+    }
+
+    /// Leaves room for the clamp notice so the final answer stays within the budget.
+    /// When the budget is smaller than the notice itself, the notice is dropped.
+    fn clamp_budget(budget: usize) -> (usize, &'static str) {
+        let notice_chars = READ_VAULT_CLAMP_NOTICE.chars().count();
+        if budget > notice_chars {
+            (budget - notice_chars, READ_VAULT_CLAMP_NOTICE)
+        } else {
+            (budget, "")
+        }
+    }
+
+    /// A missing id was either never issued or evicted by vault retention. Both
+    /// cases are distinct so the model knows it must re-read the source.
+    fn vault_missing_message(&self, id: VaultId) -> String {
+        if self.vault.is_expired(id) {
+            format!("{id} expired; re-read the source")
+        } else {
+            format!("ERREUR read_vault: {id} introuvable.")
+        }
+    }
+}
+
+/// Approximate heap footprint of one archived turn, used to bound the archive.
+fn archived_turn_bytes(turn: &ArchivedTurn) -> usize {
+    turn.entries
+        .iter()
+        .map(|entry| match entry {
+            ScratchpadEntry::ToolRequest {
+                call_id,
+                tool_name,
+                arguments_json,
+            } => {
+                std::mem::size_of::<ScratchpadEntry>()
+                    + call_id.len()
+                    + tool_name.len()
+                    + arguments_json.len()
+            }
+            ScratchpadEntry::BoundedToolResult {
+                call_id,
+                tool_name,
+                preview_for_llm,
+                ..
+            } => {
+                std::mem::size_of::<ScratchpadEntry>()
+                    + call_id.len()
+                    + tool_name.len()
+                    + preview_for_llm.len()
+            }
+        })
+        .sum()
 }
 
 /// Runs a set of futures in parallel while preserving the order of the results.
