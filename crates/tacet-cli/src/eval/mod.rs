@@ -274,8 +274,9 @@ fn route_budget(id: &str) -> Option<u32> {
     match id {
         // Observed minimum: 1 search + 2 targeted reads. +1 as recovery margin.
         "R13_ambiguous_symbol_disambig" => Some(4),
-        // One paginated read of the CSV is enough; the raw arm did it in 2 calls.
-        "R07_csv_disputed_analysis" => Some(2),
+        // Observed maximum over 9 raw passes: 3 calls. A 2-call bound failed a correct raw
+        // answer ("3 appels > budget 2") and forced a Tacet synthesis at the cap.
+        "R07_csv_disputed_analysis" => Some(3),
         _ => None,
     }
 }
@@ -1634,8 +1635,8 @@ mod tests {
     fn route_assertions_are_bound_to_measured_defects() {
         // R13: 13 calls measured on v0.3; a strict budget keeps the regression visible.
         assert_eq!(route_budget("R13_ambiguous_symbol_disambig"), Some(4));
-        // R07: Tacet paid 3 shell calls where the raw arm read the CSV once.
-        assert_eq!(route_budget("R07_csv_disputed_analysis"), Some(2));
+        // R07: the raw arm needed 3 calls in 1/9 passes at k=9; 2 failed a correct answer.
+        assert_eq!(route_budget("R07_csv_disputed_analysis"), Some(3));
         assert!(requires_vault("R08_vault_forced_read"));
         // No assertion may leak onto the other tasks.
         assert_eq!(route_budget("R01_bug_pricing_order"), None);
