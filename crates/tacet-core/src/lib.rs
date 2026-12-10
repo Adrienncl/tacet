@@ -18,7 +18,9 @@ mod tests {
     use crate::llm::{
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
     };
-    use crate::memory::{ConversationRole, OutputVault, SessionHistory, TurnScratchpad};
+    use crate::memory::{
+        ConversationRole, OutputVault, ScratchpadEntry, SessionHistory, TurnScratchpad,
+    };
     use crate::metrics::TurnMetrics;
     use crate::tool::{enforce_output_budget, Tool, ToolSpec};
 
@@ -583,6 +585,413 @@ mod tests {
         assert!(tail.contains("FATAL_END_ERROR: connection_pool_exhausted"));
         let mid = vault.read_lines(id, 10, 3).unwrap();
         assert!(mid.contains("[lines 10..12 / 202]"));
+    }
+
+    struct MultiLineLogTool;
+    impl Tool for MultiLineLogTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "multi_line_log",
+                short_description: "Retourne un log multi-lignes de test",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async {
+                Ok((1..=500)
+                    .map(|i| format!("LOG_LINE {i} {}", "x".repeat(40)))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            })
+        }
+    }
+
+    /// Stores `tool_calls` outputs, then issues one `read_vault` call with `read_args`.
+    struct VaultReadScenarioProvider {
+        step: Mutex<usize>,
+        tool_name: &'static str,
+        tool_calls: usize,
+        read_args: &'static str,
+    }
+
+    impl LlmProvider for VaultReadScenarioProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            let call_id = format!("call_{step}");
+            let tool_name = self.tool_name;
+            let tool_calls = self.tool_calls;
+            let read_args = self.read_args;
+            Box::pin(async move {
+                if step < tool_calls {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: call_id,
+                            name: tool_name.to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                } else if step == tool_calls {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: call_id,
+                            name: "read_vault".to_string(),
+                            arguments_json: read_args.to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    fn last_tool_result<P: LlmProvider>(engine: &TacetEngine<P>, tool_name: &str) -> String {
+        engine
+            .archived_turns()
+            .iter()
+            .flat_map(|turn| turn.entries.iter())
+            .filter_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult {
+                    tool_name: name,
+                    preview_for_llm,
+                    ..
+                } if name == tool_name => Some(preview_for_llm.clone()),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_else(|| panic!("aucun résultat pour {tool_name}"))
+    }
+
+    #[tokio::test]
+    async fn read_vault_never_returns_more_than_the_preview_budget() {
+        let mut engine = TacetEngine::new(
+            VaultReadScenarioProvider {
+                step: Mutex::new(0),
+                tool_name: "huge_log",
+                tool_calls: 1,
+                read_args: r#"{"vault_id":1,"max_chars":100000}"#,
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 4,
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Lis le log complet", |_| {}).await.unwrap();
+
+        let preview = last_tool_result(&engine, "read_vault");
+        let len = preview.chars().count();
+        assert!(
+            len <= 300,
+            "read_vault returned {len} chars for a 300-char budget"
+        );
+        assert!(
+            preview.contains("clamped"),
+            "missing clamp notice: {preview}"
+        );
+        assert_eq!(
+            engine.vault_entries_count(),
+            1,
+            "an oversized read_vault must not create a nested vault entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_vault_clamps_max_lines() {
+        let mut engine = TacetEngine::new(
+            VaultReadScenarioProvider {
+                step: Mutex::new(0),
+                tool_name: "multi_line_log",
+                tool_calls: 1,
+                read_args: r#"{"vault_id":1,"max_lines":10000}"#,
+            },
+            "Tu es Tacet.",
+            vec![Box::new(MultiLineLogTool)],
+            EngineConfig {
+                max_steps: 4,
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine
+            .run_turn("Lis toutes les lignes", |_| {})
+            .await
+            .unwrap();
+
+        let preview = last_tool_result(&engine, "read_vault");
+        let len = preview.chars().count();
+        assert!(
+            len <= 300,
+            "read_vault returned {len} chars for a 300-char budget"
+        );
+        assert!(
+            preview.contains("clamped"),
+            "missing clamp notice: {preview}"
+        );
+        assert!(
+            preview.contains("[lines 1.."),
+            "the header must report the returned range: {preview}"
+        );
+        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+    }
+
+    #[tokio::test]
+    async fn read_vault_clamps_tail_lines_to_the_end() {
+        let mut engine = TacetEngine::new(
+            VaultReadScenarioProvider {
+                step: Mutex::new(0),
+                tool_name: "multi_line_log",
+                tool_calls: 1,
+                read_args: r#"{"vault_id":1,"tail_lines":10000}"#,
+            },
+            "Tu es Tacet.",
+            vec![Box::new(MultiLineLogTool)],
+            EngineConfig {
+                max_steps: 4,
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Lis la fin du log", |_| {}).await.unwrap();
+
+        let preview = last_tool_result(&engine, "read_vault");
+        let len = preview.chars().count();
+        assert!(
+            len <= 300,
+            "read_vault returned {len} chars for a 300-char budget"
+        );
+        assert!(
+            preview.contains("clamped"),
+            "missing clamp notice: {preview}"
+        );
+        assert!(
+            preview.contains("500:LOG_LINE 500 "),
+            "the tail must keep the last line: {preview}"
+        );
+        assert!(
+            !preview.contains("1:LOG_LINE 1 "),
+            "the tail must not fall back to the start: {preview}"
+        );
+        assert!(
+            preview.contains("/ 500]"),
+            "the header must report the end of the output: {preview}"
+        );
+        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+    }
+
+    #[test]
+    fn vault_evicts_oldest_when_full() {
+        let mut vault = OutputVault::with_limits(2, usize::MAX);
+        let first = vault.store("tool", "A".repeat(100));
+        let second = vault.store("tool", "B".repeat(100));
+        let third = vault.store("tool", "C".repeat(100));
+
+        assert!(vault.is_expired(first));
+        assert!(vault.read_slice(first, 0, 1).is_none());
+        assert_eq!(vault.read_slice(second, 0, 1).unwrap(), "B");
+        assert_eq!(vault.read_slice(third, 0, 1).unwrap(), "C");
+        assert_eq!(vault.total_entries(), 2);
+
+        // Byte budget: the oldest entry leaves as soon as the payload exceeds it.
+        let mut vault = OutputVault::with_limits(10, 250);
+        let first = vault.store("tool", "A".repeat(100));
+        vault.store("tool", "B".repeat(100));
+        vault.store("tool", "C".repeat(100));
+
+        assert!(vault.is_expired(first));
+        assert!(vault.total_bytes() <= 250);
+        assert_eq!(vault.total_entries(), 2);
+    }
+
+    #[tokio::test]
+    async fn evicted_vault_id_returns_a_tombstone() {
+        let mut engine = TacetEngine::new(
+            VaultReadScenarioProvider {
+                step: Mutex::new(0),
+                tool_name: "huge_log",
+                tool_calls: 2,
+                read_args: r#"{"vault_id":1,"max_chars":100}"#,
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 5,
+                tool_max_chars: 300,
+                max_vault_entries: 1,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine
+            .run_turn("Relis le premier log", |_| {})
+            .await
+            .unwrap();
+
+        let preview = last_tool_result(&engine, "read_vault");
+        assert!(
+            preview.contains("vault#1 expired; re-read the source"),
+            "unexpected tombstone: {preview}"
+        );
+        assert_eq!(engine.vault_entries_count(), 1);
+    }
+
+    /// Even steps ask for a tool, odd steps answer: every turn archives one tool result.
+    struct AlternatingProvider {
+        step: Mutex<usize>,
+    }
+
+    impl LlmProvider for AlternatingProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            Box::pin(async move {
+                if step % 2 == 0 {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{step}"),
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("ok".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_is_bounded() {
+        let mut engine = TacetEngine::new(
+            AlternatingProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 2,
+                tool_max_chars: 300,
+                max_archived_turns: 2,
+                ..EngineConfig::default()
+            },
+        );
+
+        for turn in 0..3 {
+            engine
+                .run_turn(&format!("tour {turn}"), |_| {})
+                .await
+                .unwrap();
+        }
+
+        let ids: Vec<&str> = engine
+            .archived_turns()
+            .iter()
+            .map(|turn| {
+                turn.entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        ScratchpadEntry::ToolRequest { call_id, .. } => Some(call_id.as_str()),
+                        _ => None,
+                    })
+                    .expect("an archived turn with tool activity holds a request")
+            })
+            .collect();
+        assert_eq!(ids, vec!["call_2", "call_4"], "oldest turns are evicted");
+        assert_eq!(engine.archived_turns().len(), 2);
+
+        // Byte budget: a turn bigger than the budget is evicted as well.
+        let mut engine = TacetEngine::new(
+            AlternatingProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 2,
+                tool_max_chars: 300,
+                max_archived_bytes: 1,
+                ..EngineConfig::default()
+            },
+        );
+        engine.run_turn("tour", |_| {}).await.unwrap();
+        assert!(engine.archived_turns().is_empty());
+        assert_eq!(engine.archived_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn long_session_keeps_vault_and_archive_bounded() {
+        let config = EngineConfig {
+            max_steps: 2,
+            ..EngineConfig::default()
+        };
+        let (max_vault_entries, max_vault_bytes) =
+            (config.max_vault_entries, config.max_vault_bytes);
+        let (max_archived_turns, max_archived_bytes) =
+            (config.max_archived_turns, config.max_archived_bytes);
+
+        let mut engine = TacetEngine::new(
+            AlternatingProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            config,
+        );
+
+        for turn in 0..200 {
+            engine
+                .run_turn(&format!("tour {turn}"), |_| {})
+                .await
+                .unwrap();
+        }
+
+        // Every turn stores a 9 KB output and archives one result, yet both stores
+        // stay at their caps instead of growing with the session length.
+        assert_eq!(engine.vault_entries_count(), max_vault_entries);
+        assert!(engine.vault_bytes() <= max_vault_bytes);
+        assert_eq!(engine.archived_turns().len(), max_archived_turns);
+        assert!(engine.archived_bytes() <= max_archived_bytes);
     }
 
     #[test]

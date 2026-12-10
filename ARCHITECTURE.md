@@ -21,6 +21,7 @@ This document is a strict contract. No feature or coding agent may violate the 4
 - No tool may inject an unbounded raw payload into the LLM prompt.
 - Rust executes, filters (e.g., native HTML -> clean text stripping), and caps outputs at native speed (0 tokens).
 - If an output exceeds `max_preview_chars`, the full payload is stored in `OutputVault` under a short ID (e.g. `vault#1`), and the LLM receives only a capped preview with the exact `read_vault` parameters needed to inspect more. `read_vault` is kept statically declared in the tool list so the KV-cache tool prefix never mutates mid-turn.
+- `read_vault` ranges (chars, lines, tail) are clamped to the current preview budget, so paging can never exceed it or create a nested `vault#N`. Both the vault and the out-of-context archive of finished turns have a bounded retention policy (FIFO eviction by entry and byte caps); an evicted `vault#N` answers with a tombstone (`vault#N expired; re-read the source`).
 
 ### 3. Mandatory Telemetry (`TurnMetrics`)
 You can only optimize what you measure. Every turn emits exact metrics:
