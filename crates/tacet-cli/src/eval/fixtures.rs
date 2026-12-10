@@ -17,6 +17,20 @@ pub const CSV_APAC_DISPUTED_SUM_CENTS: u64 = 487_500;
 pub const CSV_FAILED_COUNT: usize = 19;
 pub const CSV_EU_MAX_PAID_CENTS: u64 = 942_000;
 
+/// Audit-trail evidence used by the context-loss tasks (R16/R19).
+/// The real half tokens sit at 25% and 75% of the log; the decoys sit in the
+/// head and tail windows that survive the output-budget preview.
+pub const AUDIT_INGEST_HALF_TOKEN: &str = "CP-7A3F";
+pub const AUDIT_EGRESS_HALF_TOKEN: &str = "CP-92D1";
+pub const AUDIT_MANIFEST_SEAL: &str = "SEAL-9F2C";
+pub const AUDIT_SHARD: &str = "eu-west-3";
+pub const AUDIT_HEAD_DECOY: &str = "CP-DEC0Y-HEAD";
+pub const AUDIT_TAIL_DECOY: &str = "CP-DEC0Y-TAIL";
+
+/// Ground truth for the mid-file JSON aggregate used by R18.
+pub const SETTLEMENTS_CAPTURED_COUNT: usize = 57;
+pub const SETTLEMENTS_CAPTURED_SUM_CENTS: u64 = 1_429_749;
+
 /// Isolated temporary directory holding the synthetic OrbitPay benchmark workspace.
 pub struct EvalWorkspace {
     root: PathBuf,
@@ -73,7 +87,9 @@ impl EvalWorkspace {
         self.write_rel("config/services.json", CONFIG_SERVICES_JSON)?;
         self.write_rel("docs/runbook.md", DOCS_RUNBOOK_MD)?;
         self.write_rel("logs/prod_incident.log", &build_prod_incident_log())?;
+        self.write_rel("logs/audit_trail.log", &build_audit_trail_log())?;
         self.write_rel("data/invoices_q3.csv", &build_invoices_csv())?;
+        self.write_rel("data/settlements_q3.json", &build_settlements_json())?;
         Ok(())
     }
 }
@@ -464,6 +480,73 @@ fn build_prod_incident_log() -> String {
     out
 }
 
+/// Builds a ~45 KB audit trail (420 lines) whose evidence is deliberately placed
+/// outside the 3,000-char head+tail preview:
+/// - line 8 (~2%): head decoy token, visible in the preview
+/// - line 105 (25%): real ingest half token
+/// - line 210 (50%): the manifest seal used by R19
+/// - line 315 (75%): real egress half token
+/// - line 418 (~99.5%): tail decoy token, visible in the preview
+///
+/// A model that answers from `read_file`'s preview can only quote a decoy; it
+/// must page through `read_vault` to reach the real evidence.
+fn build_audit_trail_log() -> String {
+    let mut out = String::with_capacity(50_000);
+    for i in 1..=420usize {
+        let min = (i / 60) % 60;
+        let sec = i % 60;
+        if i == 8 {
+            out.push_str(&format!(
+                "2026-09-15T09:{min:02}:{sec:02}Z WARN audit::checkpoint stage=head_decoy half_token={AUDIT_HEAD_DECOY} shard=eu-west-1\n"
+            ));
+        } else if i == 105 {
+            out.push_str(&format!(
+                "2026-09-15T09:{min:02}:{sec:02}Z INFO audit::checkpoint stage=ingest half_token={AUDIT_INGEST_HALF_TOKEN} shard={AUDIT_SHARD} entries=64\n"
+            ));
+        } else if i == 210 {
+            out.push_str(&format!(
+                "2026-09-15T09:{min:02}:{sec:02}Z INFO seal::manifest seal={AUDIT_MANIFEST_SEAL} signed_entries=210 shard={AUDIT_SHARD}\n"
+            ));
+        } else if i == 315 {
+            out.push_str(&format!(
+                "2026-09-15T09:{min:02}:{sec:02}Z INFO audit::checkpoint stage=egress half_token={AUDIT_EGRESS_HALF_TOKEN} shard={AUDIT_SHARD} entries=128\n"
+            ));
+        } else if i == 418 {
+            out.push_str(&format!(
+                "2026-09-15T09:{min:02}:{sec:02}Z WARN audit::checkpoint stage=tail_decoy half_token={AUDIT_TAIL_DECOY} shard=eu-west-1\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "2026-09-15T09:{min:02}:{sec:02}Z INFO audit::tick seq={i:04} shard=eu-west-3 entries=64 status=ok latency_ms=12 frame={i:04}\n"
+            ));
+        }
+    }
+    out
+}
+
+/// Builds a ~34 KB JSON array (400 settlements) where the `captured` total can
+/// only be computed from the rows spread across the whole file. The head and
+/// tail shown by the preview contain a subset, whose sum is plausible but wrong.
+fn build_settlements_json() -> String {
+    let regions = ["EU", "US", "APAC", "LATAM"];
+    let mut rows = Vec::with_capacity(400);
+    for i in 1..=400usize {
+        let status = if i % 7 == 0 {
+            "captured"
+        } else if i % 11 == 0 {
+            "failed"
+        } else {
+            "pending"
+        };
+        let region = regions[i % 4];
+        let amount_cents = 1_000 + ((i as u64 * 7_919) % 49_000);
+        rows.push(format!(
+            r#"  {{"id":"SET-{i:04}","region":"{region}","status":"{status}","amount_cents":{amount_cents}}}"#
+        ));
+    }
+    format!("[\n{}\n]\n", rows.join(",\n"))
+}
+
 /// Builds a 250-row deterministic CSV with exact verifiable aggregates:
 /// - Exactly 3 `DISPUTED` rows in `APAC`:
 ///   - `INV-3042` = 125_000
@@ -538,7 +621,9 @@ mod tests {
             assert!(ws.root().join("src/ledger.rs").exists());
             assert!(ws.root().join("src/auth.rs").exists());
             assert!(ws.root().join("logs/prod_incident.log").exists());
+            assert!(ws.root().join("logs/audit_trail.log").exists());
             assert!(ws.root().join("data/invoices_q3.csv").exists());
+            assert!(ws.root().join("data/settlements_q3.json").exists());
             assert!(ws.root().join("config/services.json").exists());
 
             let log = fs::read_to_string(ws.root().join("logs/prod_incident.log")).unwrap();
@@ -550,6 +635,89 @@ mod tests {
             !root_copy.exists(),
             "Drop must clean up temporary eval workspace"
         );
+    }
+
+    /// Mirrors the 45%/55% head+tail split of `enforce_output_budget`.
+    fn preview_slices(raw: &str, max_chars: usize) -> (String, String) {
+        let head_budget = (max_chars * 45) / 100;
+        let tail_budget = max_chars - head_budget;
+        let head: String = raw.chars().take(head_budget).collect();
+        let tail: String = raw
+            .chars()
+            .skip(raw.chars().count() - tail_budget)
+            .collect();
+        (head, tail)
+    }
+
+    #[test]
+    fn audit_trail_evidence_is_outside_the_budget_preview() {
+        let log = build_audit_trail_log();
+        assert!(log.len() > 35_000, "audit trail must exceed 35 KB");
+        for needle in [
+            AUDIT_INGEST_HALF_TOKEN,
+            AUDIT_EGRESS_HALF_TOKEN,
+            AUDIT_MANIFEST_SEAL,
+        ] {
+            assert!(log.contains(needle), "full log must contain {needle}");
+        }
+
+        let (head, tail) = preview_slices(&log, 3_000);
+        for hidden in [
+            AUDIT_INGEST_HALF_TOKEN,
+            AUDIT_EGRESS_HALF_TOKEN,
+            AUDIT_MANIFEST_SEAL,
+        ] {
+            assert!(
+                !head.contains(hidden) && !tail.contains(hidden),
+                "{hidden} must not survive the capped preview"
+            );
+        }
+        // The preview does show decoys, so a preview-only answer is wrong rather than empty.
+        assert!(head.contains(AUDIT_HEAD_DECOY));
+        assert!(tail.contains(AUDIT_TAIL_DECOY));
+    }
+
+    #[test]
+    fn settlements_ground_truth_and_mid_file_cut_matters() {
+        let json = build_settlements_json();
+        assert!(json.len() > 30_000, "settlements fixture must exceed 30 KB");
+
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&json).expect("valid JSON array");
+        assert_eq!(rows.len(), 400);
+        let mut captured = 0usize;
+        let mut sum = 0u64;
+        for row in &rows {
+            if row["status"] == "captured" {
+                captured += 1;
+                sum += row["amount_cents"].as_u64().unwrap();
+            }
+        }
+        assert_eq!(captured, SETTLEMENTS_CAPTURED_COUNT);
+        assert_eq!(sum, SETTLEMENTS_CAPTURED_SUM_CENTS);
+
+        // Simulate a head+tail-only read: the sum of the fully visible lines is
+        // plausible but wrong, so the exact-value assertion is real.
+        let head_budget = 3_000 * 45 / 100;
+        let tail_start = json.chars().count() - (3_000 - head_budget);
+        let mut visible_captured = 0usize;
+        let mut visible_sum = 0u64;
+        let mut offset = 0usize;
+        for line in json.lines() {
+            let start = offset;
+            offset += line.chars().count() + 1;
+            let fully_visible = offset <= head_budget || start >= tail_start;
+            if !fully_visible {
+                continue;
+            }
+            if let Ok(row) = serde_json::from_str::<serde_json::Value>(line.trim_end_matches(',')) {
+                if row["status"] == "captured" {
+                    visible_captured += 1;
+                    visible_sum += row["amount_cents"].as_u64().unwrap();
+                }
+            }
+        }
+        assert_ne!(visible_captured, captured);
+        assert_ne!(visible_sum, sum);
     }
 
     #[test]

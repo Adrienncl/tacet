@@ -1,8 +1,9 @@
 //! `tacet eval` v0.3 — Realistic, statistically reliable harness benchmark suite.
 //!
 //! Features:
-//! - `--suite realistic|quick|all`: 15 realistic isolated-workspace tasks (OrbitPay)
-//!   plus the 7 legacy quick tasks.
+//! - `--suite realistic|quick|all`: 19 realistic isolated-workspace tasks (OrbitPay)
+//!   plus the 7 legacy quick tasks. `--filter context_loss` selects the four
+//!   tasks (R16-R19) designed to make context loss observable.
 //! - `--runs N` + `--temp 0`: computes `pass@1`, `pass^k`, median & P90 tokens/latency.
 //! - `--mode tacet|raw|compare`: direct A/B comparison against an unoptimized raw history runner.
 //! - `--filter <pattern>`: run a subset of tasks by ID or category.
@@ -26,8 +27,9 @@ use tacet_core::tool::{Tool, ToolSpec};
 use tacet_tools::default_tools;
 
 use crate::eval::fixtures::{
-    EvalWorkspace, CSV_APAC_DISPUTED_IDS, CSV_APAC_DISPUTED_SUM_CENTS, CSV_EU_MAX_PAID_CENTS,
-    CSV_FAILED_COUNT,
+    EvalWorkspace, AUDIT_EGRESS_HALF_TOKEN, AUDIT_INGEST_HALF_TOKEN, AUDIT_MANIFEST_SEAL,
+    AUDIT_SHARD, CSV_APAC_DISPUTED_IDS, CSV_APAC_DISPUTED_SUM_CENTS, CSV_EU_MAX_PAID_CENTS,
+    CSV_FAILED_COUNT, SETTLEMENTS_CAPTURED_COUNT, SETTLEMENTS_CAPTURED_SUM_CENTS,
 };
 use crate::eval::report::{
     add_metrics, build_report, compare_reports, load_json, pct_delta, print_baseline_diff,
@@ -201,6 +203,30 @@ pub const ALL_TASKS: &[TaskDescriptor] = &[
         suite: EvalSuite::Realistic,
         summary: "4-turn multi-file code review + synthesis with clean SessionHistory",
     },
+    TaskDescriptor {
+        id: "R16_log_two_checkpoints",
+        category: "context_loss",
+        suite: EvalSuite::Realistic,
+        summary: "Combine 25% and 75% audit checkpoints in a 45KB log via read_vault",
+    },
+    TaskDescriptor {
+        id: "R17_multi_turn_followup_detail",
+        category: "context_loss",
+        suite: EvalSuite::Realistic,
+        summary: "2-turn follow-up whose detail is absent from turn 1's answer",
+    },
+    TaskDescriptor {
+        id: "R18_json_middle_rows_aggregate",
+        category: "context_loss",
+        suite: EvalSuite::Realistic,
+        summary: "Exact captured count + sum in a 34KB JSON where middle rows matter",
+    },
+    TaskDescriptor {
+        id: "R19_vault_only_seal",
+        category: "context_loss",
+        suite: EvalSuite::Realistic,
+        summary: "Retrieve a manifest seal only reachable through read_vault",
+    },
     // --- Quick/Legacy suite (7 tasks on local Tacet repo) ---
     TaskDescriptor {
         id: "T1_search_precision",
@@ -284,6 +310,18 @@ fn route_budget(id: &str) -> Option<u32> {
 /// The task is meaningless unless the OutputVault is exercised: it is asserted.
 fn requires_vault(id: &str) -> bool {
     matches!(id, "R08_vault_forced_read")
+}
+
+/// Tasks that are only discriminating when the route actually pages through
+/// `read_vault`: answering from the capped preview must fail even if it looks right.
+/// `R16` needs both evidence points, 226 lines apart; with the 3,000-char budget a
+/// single `read_vault` call cannot span them.
+fn min_vault_reads(id: &str) -> Option<usize> {
+    match id {
+        "R16_log_two_checkpoints" => Some(2),
+        "R19_vault_only_seal" => Some(1),
+        _ => None,
+    }
 }
 
 pub fn print_task_list(opts: &EvalOptions) {
@@ -872,6 +910,64 @@ async fn run_single_pass(
             "R15_multi_turn_4_code_review" => {
                 run_r15_multi_turn_4(kind, desc, ws_root.as_deref().unwrap(), client, system_prompt, config).await
             }
+            "R16_log_two_checkpoints" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Read `{ws}/logs/audit_trail.log` once with `read_file` (do not use start_line or tail_lines): the file is far larger than the preview. \
+                     Then use `read_vault` to reach the evidence buried in the middle. \
+                     Return both real `audit::checkpoint` half tokens, the ingest-stage one and the egress-stage one, plus the shard they belong to. \
+                     Ignore decoy checkpoints that only appear in the preview."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_ingest = low.contains(&AUDIT_INGEST_HALF_TOKEN.to_lowercase());
+                    let ok_egress = low.contains(&AUDIT_EGRESS_HALF_TOKEN.to_lowercase());
+                    let ok_shard = low.contains(AUDIT_SHARD);
+                    if ok_ingest && ok_egress && ok_shard {
+                        (true, format!("both checkpoints {} + {} + {AUDIT_SHARD}", AUDIT_INGEST_HALF_TOKEN, AUDIT_EGRESS_HALF_TOKEN))
+                    } else {
+                        (false, format!("ingest={ok_ingest} egress={ok_egress} shard={ok_shard} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R17_multi_turn_followup_detail" => {
+                run_r17_multi_turn_followup(kind, desc, ws_root.as_deref().unwrap(), client, system_prompt, config).await
+            }
+            "R18_json_middle_rows_aggregate" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Aggregate `{ws}/data/settlements_q3.json` (400 rows). Give the exact number of `captured` settlements \
+                     and the exact sum of their `amount_cents`. Every row counts: a head/tail-only reading yields a plausible but wrong total."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let sum_plain = SETTLEMENTS_CAPTURED_SUM_CENTS.to_string();
+                    let ok_sum = low.contains(&sum_plain)
+                        || low.contains("1,429,749")
+                        || low.contains("1 429 749")
+                        || low.contains("1_429_749");
+                    let ok_count = low.contains(&SETTLEMENTS_CAPTURED_COUNT.to_string());
+                    if ok_count && ok_sum {
+                        (true, format!("captured={} sum={}", SETTLEMENTS_CAPTURED_COUNT, SETTLEMENTS_CAPTURED_SUM_CENTS))
+                    } else {
+                        (false, format!("count={ok_count} sum={ok_sum} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
+            "R19_vault_only_seal" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Read `{ws}/logs/audit_trail.log` with `read_file` (do not use start_line or tail_lines), then use `read_vault` \
+                     to retrieve the exact `seal` value of the `seal::manifest` entry. The capped preview does not contain it."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    if ans.to_lowercase().contains(&AUDIT_MANIFEST_SEAL.to_lowercase()) {
+                        (true, format!("manifest seal {AUDIT_MANIFEST_SEAL} retrieved"))
+                    } else {
+                        (false, format!("expected {AUDIT_MANIFEST_SEAL} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
+            }
             // ---------------- Quick / Legacy Suite (T1..T7) ----------------
             "T1_search_precision" => {
                 run_single_task(
@@ -1010,6 +1106,20 @@ where
             {
                 passed = false;
                 reason = format!("route: OutputVault non exercé (0 entrée) | {reason}");
+            }
+            if kind == RunnerKind::Tacet {
+                if let Some(min_reads) = min_vault_reads(desc.id) {
+                    let reads = tool_trace
+                        .iter()
+                        .filter(|t| t.starts_with("read_vault"))
+                        .count();
+                    if reads < min_reads {
+                        passed = false;
+                        reason = format!(
+                            "route: read_vault {reads} appel(s) < {min_reads} requis | {reason}"
+                        );
+                    }
+                }
             }
             print_task_line(passed, &metrics, &tool_trace, &reason);
             TaskObservation {
@@ -1172,6 +1282,84 @@ async fn run_r15_multi_turn_4(
         format!(
             "fn={ok_fn} hdr={ok_hdr} retries={ok_retries} hist={:?}",
             session.tacet_history_len()
+        )
+    };
+
+    print_task_line(passed, &combined, &tool_trace, &reason);
+    TaskObservation {
+        id: desc.id,
+        category: desc.category,
+        passed,
+        reason,
+        tool_trace,
+        metrics: combined,
+    }
+}
+
+/// Two turns where the second answer is intentionally absent from the first
+/// answer: a harness that forgets the turn-1 tool output must re-read the file
+/// (visible in the route) or fail.
+async fn run_r17_multi_turn_followup(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    ws: &str,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let turns = [
+        format!("Read `{ws}/docs/runbook.md` and state which team owns `ERR-ORBIT-5102`."),
+        "For that same error code, quote the exact `Action` the runbook prescribes.".to_string(),
+    ];
+
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+    let mut combined = TurnMetrics::default();
+    let mut last_answer = String::new();
+
+    for (idx, prompt) in turns.iter().enumerate() {
+        match session.run_turn(prompt, &mut tool_trace).await {
+            Ok((ans, m)) => {
+                combined = add_metrics(&combined, &m);
+                last_answer = ans;
+            }
+            Err(err) => {
+                println!("[FAIL] Turn {} failed: {err}", idx + 1);
+                return TaskObservation {
+                    id: desc.id,
+                    category: desc.category,
+                    passed: false,
+                    reason: format!("turn {} failed: {err}", idx + 1),
+                    tool_trace,
+                    metrics: combined,
+                };
+            }
+        }
+    }
+
+    let low = last_answer.to_lowercase();
+    // The runbook action is: pause the affected shard queue, inspect batch_id/tx_id
+    // and drain deadlocked workers. Accept a paraphrase, not a made-up number.
+    let ok_action = low.contains("pause")
+        && low.contains("shard")
+        && low.contains("queue")
+        && low.contains("drain");
+    // 1 System + 2 User + 2 Assistant = 5 clean messages
+    let history_clean = session.tacet_history_len().map(|n| n == 5).unwrap_or(true);
+    let passed = ok_action && history_clean;
+    let reason = if passed {
+        match session.tacet_history_len() {
+            Some(len) => format!("follow-up detail recovered + history={len}"),
+            None => "follow-up detail recovered (raw)".into(),
+        }
+    } else {
+        format!(
+            "action={ok_action} hist={:?} (got: {})",
+            session.tacet_history_len(),
+            truncate(&last_answer, 80)
         )
     };
 
@@ -1441,7 +1629,7 @@ fn print_report_summary(report: &EvalReport) {
             "FAIL"
         };
         println!(
-            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | {:>3.0}% hit | {:.1} tools",
+            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | {:>3.0}% hit | {:.1} tools ({:.1} vault)",
             t.id,
             t.category,
             t.passed_runs,
@@ -1450,7 +1638,8 @@ fn print_report_summary(report: &EvalReport) {
             t.median_total_tokens,
             t.p90_total_tokens,
             t.avg_cache_hit_rate * 100.0,
-            t.avg_tool_calls
+            t.avg_tool_calls,
+            t.avg_vault_reads
         );
     }
     println!("--------------------------------------------------------------------------");
@@ -1468,6 +1657,14 @@ fn print_report_summary(report: &EvalReport) {
     println!(
         "Tokens / pass  : median {} | p90 {} (total across all runs: {})",
         s.median_total_tokens, s.p90_total_tokens, s.total_tokens
+    );
+    println!(
+        "Cost/success   : {} tokens per passed run | p95 latency: {} ms",
+        s.tokens_per_success, s.p95_llm_ms
+    );
+    println!(
+        "Route          : {} tool calls | {} read_vault calls across {} pass(es)",
+        s.total_tool_calls, s.total_vault_reads, report.runs
     );
     println!(
         "Eff. prompt    : median ~{:.0} | p90 ~{:.0} (0.1x cache, avg {:.1}% hit)",
@@ -1570,6 +1767,29 @@ fn print_tacet_vs_raw(tacet: &EvalReport, raw: &EvalReport) {
         rs.median_llm_ms,
         pct_delta(ts.median_llm_ms as f64, rs.median_llm_ms as f64)
     );
+    println!(
+        "  {:<28} | {:>9} ms | {:>9} ms | {:>+9.1}%",
+        "P95 LLM latency",
+        ts.p95_llm_ms,
+        rs.p95_llm_ms,
+        pct_delta(ts.p95_llm_ms as f64, rs.p95_llm_ms as f64)
+    );
+    println!(
+        "  {:<28} | {:>12} | {:>12} | {:>+9.1}%",
+        "Tokens per success",
+        ts.tokens_per_success,
+        rs.tokens_per_success,
+        pct_delta(ts.tokens_per_success as f64, rs.tokens_per_success as f64)
+    );
+    let tacet_vaults = ts.total_vault_reads as f64 / tacet.runs.max(1) as f64;
+    let raw_vaults = rs.total_vault_reads as f64 / raw.runs.max(1) as f64;
+    println!(
+        "  {:<28} | {:>12.1} | {:>12.1} | {:>+9.1}",
+        "Vault reads / pass",
+        tacet_vaults,
+        raw_vaults,
+        tacet_vaults - raw_vaults
+    );
     println!("========================================================================");
 }
 
@@ -1597,7 +1817,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_catalog_has_15_realistic_and_7_quick_unique_ids() {
+    fn task_catalog_has_19_realistic_and_7_quick_unique_ids() {
         let realistic_count = ALL_TASKS
             .iter()
             .filter(|t| t.suite == EvalSuite::Realistic)
@@ -1606,7 +1826,7 @@ mod tests {
             .iter()
             .filter(|t| t.suite == EvalSuite::Quick)
             .count();
-        assert_eq!(realistic_count, 15);
+        assert_eq!(realistic_count, 19);
         assert_eq!(quick_count, 7);
 
         let mut ids: Vec<&str> = ALL_TASKS.iter().map(|t| t.id).collect();
@@ -1621,7 +1841,18 @@ mod tests {
             .iter()
             .filter(|t| matches_selection(t, EvalSuite::Realistic, Some("vault")))
             .collect();
-        assert_eq!(vault_tasks.len(), 4);
+        // Four `vault`-category tasks, plus `R19_vault_only_seal` by ID.
+        assert_eq!(vault_tasks.len(), 5);
+
+        let context_loss: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| matches_selection(t, EvalSuite::Realistic, Some("context_loss")))
+            .collect();
+        assert_eq!(
+            context_loss.len(),
+            4,
+            "the context_loss category must select exactly R16-R19"
+        );
 
         let single: Vec<&TaskDescriptor> = ALL_TASKS
             .iter()
@@ -1638,8 +1869,12 @@ mod tests {
         // R07: the raw arm needed 3 calls in 1/9 passes at k=9; 2 failed a correct answer.
         assert_eq!(route_budget("R07_csv_disputed_analysis"), Some(3));
         assert!(requires_vault("R08_vault_forced_read"));
+        // R16 needs both evidence points; R19 must not answer from the preview decoy.
+        assert_eq!(min_vault_reads("R16_log_two_checkpoints"), Some(2));
+        assert_eq!(min_vault_reads("R19_vault_only_seal"), Some(1));
         // No assertion may leak onto the other tasks.
         assert_eq!(route_budget("R01_bug_pricing_order"), None);
+        assert_eq!(min_vault_reads("R05_log_root_cause_middle"), None);
         assert!(!requires_vault("R05_log_root_cause_middle"));
         // The vault assertion is meaningless on the raw arm (no vault), so it stays Tacet-only.
         assert!(!requires_vault("R07_csv_disputed_analysis"));

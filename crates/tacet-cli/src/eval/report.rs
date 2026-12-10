@@ -57,9 +57,18 @@ pub struct SuiteStats {
     pub p90_effective_prompt_tokens: f64,
     pub avg_cache_hit_rate: f64,
     pub median_llm_ms: u64,
+    /// 95th percentile of per-pass total LLM latency.
+    #[serde(default)]
+    pub p95_llm_ms: u64,
     pub median_tool_rust_ms: u64,
     pub total_tool_calls: usize,
+    /// `read_vault` calls across all passes (Tacet arm only; the raw arm has no vault).
+    #[serde(default)]
+    pub total_vault_reads: usize,
     pub total_tokens: u64,
+    /// Total tokens divided by the number of passed runs (0 when nothing passed).
+    #[serde(default)]
+    pub tokens_per_success: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub completion_tokens: u64,
@@ -80,7 +89,16 @@ pub struct TaskAggregate {
     pub median_effective_prompt_tokens: f64,
     pub avg_cache_hit_rate: f64,
     pub median_llm_ms: u64,
+    /// 95th percentile of this task's LLM latency across passes.
+    #[serde(default)]
+    pub p95_llm_ms: u64,
     pub avg_tool_calls: f64,
+    /// Average `read_vault` calls per pass.
+    #[serde(default)]
+    pub avg_vault_reads: f64,
+    /// Total tokens across passes divided by passed runs (0 when nothing passed).
+    #[serde(default)]
+    pub tokens_per_success: u64,
     pub last_tool_trace: Vec<String>,
     pub last_reason: String,
 }
@@ -192,6 +210,24 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
                 .sum::<u64>() as f64
                 / runs as f64
         };
+        let vault_reads: usize = obs_list
+            .iter()
+            .map(|o| count_vault_reads(&o.tool_trace))
+            .sum();
+        let avg_vault_reads = if runs == 0 {
+            0.0
+        } else {
+            vault_reads as f64 / runs as f64
+        };
+        let task_total_tokens: u64 = obs_list
+            .iter()
+            .map(|o| u64::from(o.metrics.total_tokens()))
+            .sum();
+        let tokens_per_success = if passed_runs == 0 {
+            0
+        } else {
+            task_total_tokens / passed_runs as u64
+        };
         let last_tool_trace = obs_list
             .last()
             .map(|o| o.tool_trace.clone())
@@ -213,7 +249,10 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
             median_effective_prompt_tokens: percentile_f64(&mut eff_vals, 0.50),
             avg_cache_hit_rate,
             median_llm_ms: percentile_u64(&mut llm_vals, 0.50),
+            p95_llm_ms: percentile_u64(&mut llm_vals, 0.95),
             avg_tool_calls,
+            avg_vault_reads,
+            tokens_per_success,
             last_tool_trace,
             last_reason,
         });
@@ -228,11 +267,13 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
     let mut agg_metrics = TurnMetrics::default();
     let mut total_passed_runs = 0usize;
     let mut total_runs = 0usize;
+    let mut total_vault_reads = 0usize;
 
     for pass in passes {
         let mut pm = TurnMetrics::default();
         for obs in pass {
             pm = add_metrics(&pm, &obs.metrics);
+            total_vault_reads += count_vault_reads(&obs.tool_trace);
             if obs.passed {
                 total_passed_runs += 1;
             }
@@ -257,6 +298,7 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         tasks.iter().filter(|t| t.pass_all).count() as f64 / total_tasks as f64
     };
 
+    let total_tokens = u64::from(agg_metrics.total_tokens());
     let summary = SuiteStats {
         total_tasks,
         total_passed_runs,
@@ -269,9 +311,16 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         p90_effective_prompt_tokens: percentile_f64(&mut pass_eff_prompt, 0.90),
         avg_cache_hit_rate: agg_metrics.cache_hit_rate(),
         median_llm_ms: percentile_u64(&mut pass_llm_ms, 0.50),
+        p95_llm_ms: percentile_u64(&mut pass_llm_ms, 0.95),
         median_tool_rust_ms: percentile_u64(&mut pass_rust_ms, 0.50),
         total_tool_calls: agg_metrics.tool_calls_count as usize,
-        total_tokens: u64::from(agg_metrics.total_tokens()),
+        total_vault_reads,
+        total_tokens,
+        tokens_per_success: if total_passed_runs == 0 {
+            0
+        } else {
+            total_tokens / total_passed_runs as u64
+        },
         prompt_tokens: u64::from(agg_metrics.prompt_tokens),
         cached_tokens: u64::from(agg_metrics.cached_tokens),
         completion_tokens: u64::from(agg_metrics.completion_tokens),
@@ -458,6 +507,12 @@ pub fn print_baseline_diff(baseline: &EvalReport, current: &EvalReport, diff: &B
     println!("========================================================================");
 }
 
+/// Counts `read_vault` calls in a recorded tool trace. The raw baseline has no
+/// vault and never records one, so this reads 0 on that arm.
+fn count_vault_reads(trace: &[String]) -> usize {
+    trace.iter().filter(|t| t.starts_with("read_vault")).count()
+}
+
 pub fn add_metrics(a: &TurnMetrics, b: &TurnMetrics) -> TurnMetrics {
     TurnMetrics {
         prompt_tokens: a.prompt_tokens + b.prompt_tokens,
@@ -585,6 +640,39 @@ mod tests {
         // Pass totals: pass1=3200, pass2=4400, pass3=3400 -> sorted: 3200, 3400, 4400 -> median=3400
         assert_eq!(report.summary.median_total_tokens, 3400);
         assert_eq!(report.summary.p90_total_tokens, 4400);
+    }
+
+    #[test]
+    fn computes_cost_per_success_p95_latency_and_vault_reads() {
+        let mut pass_obs = obs("T1", true, 1000, 500, 100);
+        pass_obs.tool_trace = vec![
+            "read_vault({\"vault_id\":1})".into(),
+            "read_vault({\"vault_id\":1,\"start_line\":100})".into(),
+        ];
+        let fail_obs = obs("T1", false, 3000, 0, 900);
+
+        let report = build_report(
+            ReportMetadata {
+                model: "test-model",
+                suite: "realistic",
+                mode: "tacet",
+                runs: 2,
+                temperature: Some(0.0),
+                tool_max_chars: 3000,
+                max_steps: 10,
+            },
+            &[vec![pass_obs], vec![fail_obs]],
+        );
+
+        // (1000 + 100) + (3000 + 100) = 4200 tokens for one passed run.
+        assert_eq!(report.summary.tokens_per_success, 4200);
+        assert_eq!(report.summary.p95_llm_ms, 900);
+        assert_eq!(report.summary.total_vault_reads, 2);
+
+        let task = &report.tasks[0];
+        assert_eq!(task.tokens_per_success, 4200);
+        assert!((task.avg_vault_reads - 1.0).abs() < 1e-9);
+        assert_eq!(task.p95_llm_ms, 900);
     }
 
     #[test]
