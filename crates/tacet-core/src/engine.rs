@@ -18,6 +18,29 @@ use crate::memory::{ArchivedTurn, OutputVault, SessionHistory, TurnScratchpad, V
 use crate::metrics::TurnMetrics;
 use crate::tool::{enforce_output_budget, Tool, ToolSpec};
 
+/// Instruction attached only to the single forced-synthesis retry performed when
+/// the provider answers the tool-less synthesis with raw tool-call markup. It is
+/// sent as a one-off message and never written to `SessionHistory`.
+pub(crate) const FORCED_SYNTHESIS_RETRY_INSTRUCTION: &str =
+    "Réponds maintenant à l'utilisateur en texte brut, en te fondant sur les résultats déjà obtenus. N'appelle aucun outil et ne recopie aucun markup d'appel d'outil.";
+
+/// Why the main loop stopped, so the failure path reports the real budget
+/// instead of always blaming `max_steps`.
+#[derive(Debug, Clone, Copy)]
+enum BudgetStop {
+    Steps { max_steps: usize },
+    ToolCalls { used: usize },
+}
+
+impl BudgetStop {
+    fn describe(self) -> String {
+        match self {
+            Self::Steps { max_steps } => format!("Budget de {max_steps} étapes épuisé"),
+            Self::ToolCalls { used } => format!("Budget de {used} appels d'outil épuisé"),
+        }
+    }
+}
+
 const READ_VAULT_SPEC: ToolSpec = ToolSpec {
     name: "read_vault",
     short_description: "Read slice or lines of vaulted output (vault#N).",
@@ -103,6 +126,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut scratchpad = TurnScratchpad::new();
         let mut metrics = TurnMetrics::default();
         let mut last_step_tool_count = 0usize;
+        let mut budget_stop: Option<BudgetStop> = None;
 
         for _step in 0..self.config.max_steps {
             // Threshold-based folding: preserves the KV-cache while the scratchpad stays under the threshold
@@ -119,7 +143,7 @@ impl<P: LlmProvider> TacetEngine<P> {
             let llm_start = Instant::now();
             let response = self
                 .provider
-                .complete(&self.history, user_input, &scratchpad, &specs)
+                .complete(&self.history, user_input, &scratchpad, &specs, None)
                 .await?;
             metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
             metrics.prompt_tokens += response.usage.prompt_tokens;
@@ -144,6 +168,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                         Some(cap) => {
                             let remaining = cap.saturating_sub(metrics.tool_calls_count as usize);
                             if remaining == 0 {
+                                budget_stop = Some(BudgetStop::ToolCalls {
+                                    used: metrics.tool_calls_count as usize,
+                                });
                                 break;
                             }
                             if calls.len() > remaining {
@@ -228,6 +255,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                     }
 
                     if budget_exhausted_after_step {
+                        budget_stop = Some(BudgetStop::ToolCalls {
+                            used: metrics.tool_calls_count as usize,
+                        });
                         break;
                     }
                 }
@@ -241,34 +271,68 @@ impl<P: LlmProvider> TacetEngine<P> {
             calls_used: metrics.tool_calls_count as usize,
         });
 
+        let budget_stop = budget_stop.unwrap_or(BudgetStop::Steps {
+            max_steps: self.config.max_steps,
+        });
+        let budget_label = budget_stop.describe();
+
         let llm_start = Instant::now();
         let forced = self
             .provider
-            .complete(&self.history, user_input, &scratchpad, &[])
+            .complete(&self.history, user_input, &scratchpad, &[], None)
             .await?;
         metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
         metrics.prompt_tokens += forced.usage.prompt_tokens;
         metrics.completion_tokens += forced.usage.completion_tokens;
         metrics.cached_tokens += forced.usage.cached_tokens;
 
-        match forced.output {
-            LlmTurnOutput::FinalAnswer(answer) if contains_tool_call_markup(&answer) => Err(format!(
-                "Budget de {} étapes épuisé : le fournisseur renvoie du markup d'appel d'outil à la place d'une réponse finale, alors qu'aucun outil ne lui est proposé.",
-                self.config.max_steps
-            )),
-            LlmTurnOutput::FinalAnswer(answer) => Ok(self.finish_turn(
-                user_input,
-                answer,
-                scratchpad,
-                metrics,
-                &mut on_event,
-            )),
-            LlmTurnOutput::ToolCalls(calls) => Err(format!(
-                "Budget de {} étapes épuisé : le fournisseur demande encore {} outil(s) alors qu'aucun ne lui est proposé.",
-                self.config.max_steps,
-                calls.len()
-            )),
-        }
+        let answer = match forced.output {
+            LlmTurnOutput::FinalAnswer(answer) if contains_tool_call_markup(&answer) => {
+                // Some providers emit their tool-call template instead of prose on the first
+                // tool-less synthesis. Retry exactly once with an explicit plain-text
+                // instruction, tools still withdrawn; a second offense is a real contract
+                // violation and must not be turned into a fake answer.
+                let retry_start = Instant::now();
+                let retried = self
+                    .provider
+                    .complete(
+                        &self.history,
+                        user_input,
+                        &scratchpad,
+                        &[],
+                        Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
+                    )
+                    .await?;
+                metrics.llm_ms += retry_start.elapsed().as_millis() as u64;
+                metrics.prompt_tokens += retried.usage.prompt_tokens;
+                metrics.completion_tokens += retried.usage.completion_tokens;
+                metrics.cached_tokens += retried.usage.cached_tokens;
+
+                match retried.output {
+                    LlmTurnOutput::FinalAnswer(answer) if contains_tool_call_markup(&answer) => {
+                        return Err(format!(
+                            "{budget_label} : le fournisseur renvoie encore du markup d'appel d'outil à la place d'une réponse finale, alors qu'aucun outil ne lui est proposé."
+                        ));
+                    }
+                    LlmTurnOutput::FinalAnswer(answer) => answer,
+                    LlmTurnOutput::ToolCalls(calls) => {
+                        return Err(format!(
+                            "{budget_label} : le fournisseur demande encore {} outil(s) alors qu'aucun ne lui est proposé.",
+                            calls.len()
+                        ));
+                    }
+                }
+            }
+            LlmTurnOutput::FinalAnswer(answer) => answer,
+            LlmTurnOutput::ToolCalls(calls) => {
+                return Err(format!(
+                    "{budget_label} : le fournisseur demande encore {} outil(s) alors qu'aucun ne lui est proposé.",
+                    calls.len()
+                ));
+            }
+        };
+
+        Ok(self.finish_turn(user_input, answer, scratchpad, metrics, &mut on_event))
     }
 
     /// Closes a turn: purges the scratchpad, archives the traces, writes the clean

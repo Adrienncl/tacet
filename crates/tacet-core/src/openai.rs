@@ -88,6 +88,7 @@ impl OpenAiCompatibleClient {
         history: &SessionHistory,
         current_user_input: &str,
         scratchpad: &TurnScratchpad,
+        nudge: Option<&str>,
     ) -> Vec<Value> {
         let mut messages = Vec::new();
 
@@ -154,6 +155,15 @@ impl OpenAiCompatibleClient {
                     i += 1;
                 }
             }
+        }
+
+        // The forced-synthesis retry instruction is appended last, after the tool
+        // results, and only for that single request. It is never persisted.
+        if let Some(nudge) = nudge {
+            messages.push(json!({
+                "role": "user",
+                "content": nudge,
+            }));
         }
 
         messages
@@ -285,9 +295,10 @@ impl LlmProvider for OpenAiCompatibleClient {
         current_user_input: &'a str,
         scratchpad: &'a TurnScratchpad,
         tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         Box::pin(async move {
-            let messages = Self::build_messages(history, current_user_input, scratchpad);
+            let messages = Self::build_messages(history, current_user_input, scratchpad, nudge);
             self.complete_raw_messages(&messages, tools).await
         })
     }
@@ -362,11 +373,13 @@ mod tests {
         let mut scratchpad = TurnScratchpad::new();
         scratchpad.record_request("c1", "search_text", r#"{"pattern":"MAX_BACKOFF_MS"}"#);
         scratchpad.record_result("c1", "search_text", "config.rs:12: MAX_BACKOFF_MS", None);
-        let step_one = OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad);
+        let step_one =
+            OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad, None);
 
         scratchpad.record_request("c2", "read_file", r#"{"path":"config.rs","start_line":8}"#);
         scratchpad.record_result("c2", "read_file", "const MAX_BACKOFF_MS: u64 = 300;", None);
-        let step_two = OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad);
+        let step_two =
+            OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad, None);
 
         assert!(
             step_two.len() > step_one.len(),

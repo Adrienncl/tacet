@@ -14,7 +14,7 @@ mod tests {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
-    use crate::engine::{EngineConfig, TacetEngine};
+    use crate::engine::{EngineConfig, TacetEngine, FORCED_SYNTHESIS_RETRY_INSTRUCTION};
     use crate::llm::{
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
     };
@@ -115,6 +115,7 @@ mod tests {
             _current_user_input: &'a str,
             scratchpad: &'a TurnScratchpad,
             _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
             let current_step = {
                 let mut guard = self.step.lock().unwrap();
@@ -250,6 +251,7 @@ mod tests {
             _current_user_input: &'a str,
             _scratchpad: &'a TurnScratchpad,
             tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
             let (call_ids, forced) = {
                 let mut guard = self.calls.lock().unwrap();
@@ -371,6 +373,7 @@ mod tests {
             _current_user_input: &'a str,
             _scratchpad: &'a TurnScratchpad,
             tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
             self.seen
                 .lock()
@@ -482,6 +485,7 @@ mod tests {
             _current_user_input: &'a str,
             scratchpad: &'a TurnScratchpad,
             _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
             let current_step = {
                 let mut guard = self.step.lock().unwrap();
@@ -618,6 +622,7 @@ mod tests {
             _current_user_input: &'a str,
             _scratchpad: &'a TurnScratchpad,
             tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
             let forced = tools.is_empty();
             let call_id = {
@@ -668,10 +673,178 @@ mod tests {
             .expect_err("tool-call markup is not a final answer");
 
         assert!(err.contains("markup"), "unexpected error: {err}");
+        // The step budget is the real cause here, not the tool-call budget.
+        assert!(err.contains("étapes"), "wrong cause: {err}");
         // The turn is not closed on garbage: no user/assistant pair entered the history.
         assert_eq!(engine.history().messages().len(), 1);
         assert!(engine.archived_turns().is_empty());
         // The tool output itself is still available out of context.
+        assert_eq!(engine.vault_entries_count(), 1);
+    }
+
+    /// Answers the forced synthesis with markup once, then with clean prose. Records
+    /// the optional retry instruction passed on each completion call.
+    struct MarkupThenCleanProvider {
+        forced_calls: Mutex<usize>,
+        nudges: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl LlmProvider for MarkupThenCleanProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let forced = tools.is_empty();
+            self.nudges.lock().unwrap().push(nudge.map(str::to_owned));
+            let forced_call = if forced {
+                let mut guard = self.forced_calls.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                Some(current)
+            } else {
+                None
+            };
+            Box::pin(async move {
+                if !forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_retry_1".to_string(),
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                } else if forced_call == Some(0) {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer(
+                            "  |DSML|tool_calls> |DSML|invoke name=\"read_vault\">".to_string(),
+                        ),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer(
+                            "Le log contient 1 000 lignes LOG_LINE.".to_string(),
+                        ),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_synthesis_retries_once_with_plain_text_instruction() {
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            MarkupThenCleanProvider {
+                forced_calls: Mutex::new(0),
+                nudges: Arc::clone(&nudges),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 2,
+                max_tool_calls: Some(1),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (answer, metrics) = engine.run_turn("Analyse le log", |_| {}).await.unwrap();
+
+        assert_eq!(answer, "Le log contient 1 000 lignes LOG_LINE.");
+        assert_eq!(metrics.tool_calls_count, 1);
+        // One main-loop call, one forced synthesis, one retry (instruction only on the retry).
+        assert_eq!(
+            *nudges.lock().unwrap(),
+            vec![
+                None,
+                None,
+                Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION.to_string())
+            ]
+        );
+        // Only the clean answer enters history; the retry instruction does not leak.
+        assert_eq!(engine.history().messages().len(), 3);
+        let last = &engine.history().messages()[2];
+        assert_eq!(last.content, answer);
+        assert!(!last.content.contains(FORCED_SYNTHESIS_RETRY_INSTRUCTION));
+        assert_eq!(engine.archived_turns().len(), 1);
+    }
+
+    /// Always answers the forced synthesis with markup, and counts the calls so
+    /// the test can assert that exactly one retry is attempted.
+    struct AlwaysMarkupProvider {
+        forced_calls: Arc<Mutex<usize>>,
+    }
+
+    impl LlmProvider for AlwaysMarkupProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let forced = tools.is_empty();
+            if forced {
+                *self.forced_calls.lock().unwrap() += 1;
+            }
+            Box::pin(async move {
+                if forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer(
+                            "<|tool_call|>{\"name\":\"read_vault\"}".to_string(),
+                        ),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_always_1".to_string(),
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn forced_synthesis_gives_up_after_one_retry_and_reports_the_call_budget() {
+        let forced_calls = Arc::new(Mutex::new(0));
+        let mut engine = TacetEngine::new(
+            AlwaysMarkupProvider {
+                forced_calls: Arc::clone(&forced_calls),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 5,
+                max_tool_calls: Some(1),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let err = engine
+            .run_turn("Analyse le log", |_| {})
+            .await
+            .expect_err("a second markup answer must fail the turn");
+
+        assert!(err.contains("appels d'outil"), "wrong cause: {err}");
+        assert!(err.contains("markup"), "missing markup: {err}");
+        assert_eq!(*forced_calls.lock().unwrap(), 2, "exactly one retry");
+        // The turn is not closed on garbage: no user/assistant pair entered the history.
+        assert_eq!(engine.history().messages().len(), 1);
+        assert!(engine.archived_turns().is_empty());
         assert_eq!(engine.vault_entries_count(), 1);
     }
 
