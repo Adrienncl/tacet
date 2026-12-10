@@ -15,7 +15,7 @@ This document is a strict contract. No feature or coding agent may violate the 4
 - **`SessionHistory` (Long-term memory)**: contains **ONLY** `System`, `User`, and final `Assistant` messages.
 - The Rust compiler **physically forbids** inserting tool calls or tool outputs into `SessionHistory` (`ConversationRole` has no `Tool` variant).
 - **`TurnScratchpad` (Ephemeral working memory)**: holds intermediate `ToolCall` and `BoundedToolResult` steps **only during the active turn**. Once the final answer is produced, `TurnScratchpad` is archived out-of-context (for audit/UI) and **consumed by value** (`purge_into_archive(self)`), guaranteeing zero leakage into subsequent prompts.
-- During multi-step turns, older already-read tool results are folded in batches only once the scratchpad exceeds a configured budget threshold (*KV-cache-friendly Scratchpad Folding*), keeping the prefix strictly append-only otherwise.
+- During multi-step turns, older already-read tool results are folded in batches only once the scratchpad exceeds a configured budget threshold (*KV-cache-friendly Scratchpad Folding*), keeping the prefix strictly append-only otherwise. A folded result is vaulted first, so `read_vault` can still return it byte-for-byte even when it stayed below the output cap.
 
 ### 2. Strict Output Budget & `OutputVault` in Rust
 - No tool may inject an unbounded raw payload into the LLM prompt.

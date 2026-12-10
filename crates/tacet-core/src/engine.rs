@@ -135,6 +135,7 @@ impl<P: LlmProvider> TacetEngine<P> {
                 self.config.fold_min_savings_chars,
                 self.config.fold_keep_recent.max(last_step_tool_count),
                 160,
+                &mut self.vault,
             );
 
             // Tool array stable from step 0 so the KV-cache prefix is never invalidated

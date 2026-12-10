@@ -241,10 +241,15 @@ impl TurnScratchpad {
     /// Opti #3 (intra-turn Scratchpad Folding):
     /// Compresses the tool results of *previous* steps (already read by the LLM)
     /// while keeping the last `keep_recent_results` results intact.
+    ///
+    /// Folding is always reversible: a result is vaulted before its preview is
+    /// replaced by a stub, so `read_vault` can still return the original text
+    /// byte-for-byte even when the result stayed below the `OutputVault` cap.
     pub fn fold_older_results(
         &mut self,
         keep_recent_results: usize,
         max_folded_chars: usize,
+        vault: &mut OutputVault,
     ) -> usize {
         let result_indices: Vec<usize> = self
             .entries
@@ -264,6 +269,7 @@ impl TurnScratchpad {
 
         for &idx in &result_indices[..cutoff] {
             if let ScratchpadEntry::BoundedToolResult {
+                tool_name,
                 preview_for_llm,
                 vault_id,
                 ..
@@ -271,14 +277,19 @@ impl TurnScratchpad {
             {
                 let orig_chars = preview_for_llm.chars().count();
                 if orig_chars > max_folded_chars {
+                    // Golden Rule #2: never destroy a result that the vault cannot
+                    // return. A result under `tool_max_chars` has no `vault_id` yet,
+                    // so store its full preview now, before folding shrinks it.
+                    let id = *vault_id.get_or_insert_with(|| {
+                        vault.store(tool_name.clone(), preview_for_llm.clone())
+                    });
                     let snippet: String = preview_for_llm
                         .replace('\n', " ")
                         .chars()
                         .take(max_folded_chars.saturating_sub(50))
                         .collect();
-                    let vault_note = vault_id.map(|id| format!(" -> {id}")).unwrap_or_default();
                     *preview_for_llm =
-                        format!("[déjà lu: {snippet}... ({orig_chars} chars{vault_note})]");
+                        format!("[déjà lu: {snippet}... ({orig_chars} chars -> {id})]");
                     folded_count += 1;
                 }
             }
@@ -297,6 +308,7 @@ impl TurnScratchpad {
         min_savings_chars: usize,
         keep_recent_results: usize,
         max_folded_chars: usize,
+        vault: &mut OutputVault,
     ) -> usize {
         let result_indices: Vec<usize> = self
             .entries
@@ -343,7 +355,7 @@ impl TurnScratchpad {
             return 0;
         }
 
-        self.fold_older_results(keep_recent_results, max_folded_chars)
+        self.fold_older_results(keep_recent_results, max_folded_chars, vault)
     }
 
     /// Consumes (`self` by value) the draft at the end of the turn:

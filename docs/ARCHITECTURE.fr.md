@@ -15,6 +15,7 @@ Ce document fait office de contrat strict. Aucune fonctionnalité ni aucun agent
 - **`SessionHistory` (Mémoire long terme)** : ne contient **QUE** les messages `System`, `User` et la réponse finale `Assistant`.
 - Il est **interdit par le compilateur Rust** d'insérer un appel d'outil ou une sortie d'outil dans `SessionHistory` (`ConversationRole` n'a pas de variante `Tool`).
 - **`TurnScratchpad` (Brouillon jetable)** : stocke les étapes intermédiaires (`ToolCall` -> `BoundedToolResult`) **uniquement pendant la tâche en cours**. Dès que la réponse finale est produite, le `TurnScratchpad` est archivé hors-contexte (pour audit/UI) et **purgé à 100 % du prompt LLM** (consommation par valeur `purge_into_archive(self)`).
+- Lors des tours multi-étapes, les résultats d'outils déjà lus sont repliés par lots uniquement au-delà d'un seuil de budget (*Scratchpad Folding* compatible KV-cache), ce qui garde le préfixe strictement append-only sinon. Un résultat replié est d'abord stocké dans l'`OutputVault`, donc `read_vault` peut toujours le restituer octet pour octet même s'il était sous le plafond de sortie.
 
 ### 2. Plafond strict & `OutputVault` en Rust
 - Aucun outil n'a le droit d'injecter une sortie brute non bornée dans le LLM.

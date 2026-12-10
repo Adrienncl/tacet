@@ -214,7 +214,7 @@ mod tests {
             Some(crate::memory::VaultId(2)),
         );
 
-        let folded = scratchpad.fold_older_results(1, 160);
+        let folded = scratchpad.fold_older_results(1, 160, &mut OutputVault::new());
         assert_eq!(folded, 1);
 
         // Result #1 is compressed to 1 line, result #2 stays intact
@@ -587,6 +587,7 @@ mod tests {
 
     #[test]
     fn fold_if_over_budget_stays_append_only_under_threshold() {
+        let mut vault = OutputVault::new();
         let mut scratchpad = TurnScratchpad::new();
         for i in 1..=3 {
             scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"a.txt"}"#);
@@ -594,7 +595,10 @@ mod tests {
         }
 
         // Total = 3,000 chars < 8,000 trigger -> no folding (KV-cache prefix intact)
-        assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
+        assert_eq!(
+            scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault),
+            0
+        );
 
         // Adds large results to cross the threshold
         for i in 4..=6 {
@@ -603,10 +607,83 @@ mod tests {
         }
 
         // Total = 9,000 >= 8,000, 4 eligible entries (before the last 2) -> folded in one batch
-        let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160);
+        let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault);
         assert_eq!(folded, 4);
         // A second immediate call folds nothing
-        assert_eq!(scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160), 0);
+        assert_eq!(
+            scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault),
+            0
+        );
+    }
+
+    fn folded_result<'a>(
+        scratchpad: &'a TurnScratchpad,
+        call_id: &str,
+    ) -> (&'a str, Option<crate::memory::VaultId>) {
+        for entry in scratchpad.entries() {
+            if let crate::memory::ScratchpadEntry::BoundedToolResult {
+                call_id: entry_call_id,
+                preview_for_llm,
+                vault_id,
+                ..
+            } = entry
+            {
+                if entry_call_id == call_id {
+                    return (preview_for_llm, *vault_id);
+                }
+            }
+        }
+        panic!("BoundedToolResult {call_id} introuvable");
+    }
+
+    #[test]
+    fn folding_never_destroys_unvaulted_results() {
+        let mut vault = OutputVault::new();
+        let mut scratchpad = TurnScratchpad::new();
+
+        // 2,000 chars: below `tool_max_chars`, so `enforce_output_budget` left it unvaulted.
+        let payload = format!("CONFIG_START\n{}\nCONFIG_END", "k".repeat(2_000));
+        scratchpad.record_result("c1", "read_file", payload.clone(), None);
+        for i in 2..=5 {
+            scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"b.txt"}"#);
+            scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(2_000), None);
+        }
+
+        let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 1, 160, &mut vault);
+        assert!(folded >= 1, "folding must still happen over budget");
+
+        let (preview, vault_id) = folded_result(&scratchpad, "c1");
+        assert!(preview.starts_with("[déjà lu:"));
+        let id = vault_id.expect("a folded result must carry a vault id");
+        let recovered = vault
+            .read_slice(id, 0, payload.chars().count())
+            .expect("folded result must be readable from the vault");
+        assert_eq!(recovered, payload);
+    }
+
+    #[test]
+    fn folding_keeps_vaulted_result_readable_byte_for_byte() {
+        let mut vault = OutputVault::new();
+        let raw = format!("IMPORTANT_HEAD\n{}", "z".repeat(3_990));
+        let bounded = enforce_output_budget("read_file", raw.clone(), 400, &mut vault);
+        let id = bounded.vault_id.expect("overflow must be vaulted");
+
+        let mut scratchpad = TurnScratchpad::new();
+        scratchpad.record_result("c1", "read_file", bounded.preview_for_llm, Some(id));
+        for i in 2..=3 {
+            scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"b.txt"}"#);
+            scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(1_000), None);
+        }
+
+        let folded = scratchpad.fold_older_results(2, 160, &mut vault);
+        assert_eq!(folded, 1);
+
+        let (_, folded_id) = folded_result(&scratchpad, "c1");
+        assert_eq!(folded_id, Some(id));
+        let recovered = vault
+            .read_slice(id, 0, raw.chars().count())
+            .expect("vaulted result must stay readable");
+        assert_eq!(recovered, raw);
     }
 
     /// A provider that answers the forced synthesis with its tool-call template,
