@@ -249,6 +249,10 @@ impl OutputVault {
     }
 
     /// Budget-bounded variant of `read_tail_lines`; see `read_lines_bounded`.
+    ///
+    /// When the budget cannot hold the whole tail window, the end of the window is
+    /// kept rather than its beginning: a tail read exists to surface the last lines
+    /// (final error, stack trace), so dropping them would defeat its purpose.
     pub fn read_tail_lines_bounded(
         &self,
         id: VaultId,
@@ -261,7 +265,59 @@ impl OutputVault {
             return Some((format!("[lines empty; total_lines={total_lines}]"), false));
         }
         let start_line = total_lines.saturating_sub(tail_lines) + 1;
-        self.read_lines_bounded(id, start_line, tail_lines, max_chars)
+        if let Some((content, false)) =
+            self.read_lines_bounded(id, start_line, tail_lines, max_chars)
+        {
+            return Some((content, false));
+        }
+
+        // The whole window does not fit: render it backwards from the last line so
+        // the retained slice is the true end of the output.
+        let window: Vec<&str> = entry.raw_output.lines().skip(start_line - 1).collect();
+        let mut rendered: Vec<String> = Vec::new();
+        let mut body_chars = 0usize;
+        let mut first_line = total_lines;
+
+        for (offset, line) in window.iter().enumerate().rev() {
+            let number = start_line + offset;
+            let numbered = format!("{number}:{line}");
+            let sep = usize::from(!rendered.is_empty());
+            let header_chars = format!("[lines {number}..{total_lines} / {total_lines}]\n")
+                .chars()
+                .count();
+            let used = header_chars
+                .saturating_add(body_chars)
+                .saturating_add(sep)
+                .saturating_add(numbered.chars().count());
+            if used > max_chars {
+                break;
+            }
+            body_chars += sep + numbered.chars().count();
+            rendered.push(numbered);
+            first_line = number;
+        }
+
+        if rendered.is_empty() {
+            return Some((
+                truncate_to_chars(
+                    format!(
+                        "[line {total_lines} does not fit the {max_chars}-char budget; total_lines={total_lines}]"
+                    ),
+                    max_chars,
+                ),
+                false,
+            ));
+        }
+
+        let clamped = rendered.len() < window.len();
+        rendered.reverse();
+        Some((
+            format!(
+                "[lines {first_line}..{total_lines} / {total_lines}]\n{}",
+                rendered.join("\n")
+            ),
+            clamped,
+        ))
     }
 
     pub fn total_entries(&self) -> usize {

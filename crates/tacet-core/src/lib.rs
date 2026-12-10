@@ -760,6 +760,51 @@ mod tests {
         assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
     }
 
+    #[tokio::test]
+    async fn read_vault_clamps_tail_lines_to_the_end() {
+        let mut engine = TacetEngine::new(
+            VaultReadScenarioProvider {
+                step: Mutex::new(0),
+                tool_name: "multi_line_log",
+                tool_calls: 1,
+                read_args: r#"{"vault_id":1,"tail_lines":10000}"#,
+            },
+            "Tu es Tacet.",
+            vec![Box::new(MultiLineLogTool)],
+            EngineConfig {
+                max_steps: 4,
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Lis la fin du log", |_| {}).await.unwrap();
+
+        let preview = last_tool_result(&engine, "read_vault");
+        let len = preview.chars().count();
+        assert!(
+            len <= 300,
+            "read_vault returned {len} chars for a 300-char budget"
+        );
+        assert!(
+            preview.contains("clamped"),
+            "missing clamp notice: {preview}"
+        );
+        assert!(
+            preview.contains("500:LOG_LINE 500 "),
+            "the tail must keep the last line: {preview}"
+        );
+        assert!(
+            !preview.contains("1:LOG_LINE 1 "),
+            "the tail must not fall back to the start: {preview}"
+        );
+        assert!(
+            preview.contains("/ 500]"),
+            "the header must report the end of the output: {preview}"
+        );
+        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+    }
+
     #[test]
     fn vault_evicts_oldest_when_full() {
         let mut vault = OutputVault::with_limits(2, usize::MAX);
