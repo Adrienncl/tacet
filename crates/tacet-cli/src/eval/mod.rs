@@ -461,7 +461,7 @@ impl RawBaselineRunner {
 }
 
 enum EvalSession {
-    Tacet(TacetEngine<OpenAiCompatibleClient>),
+    Tacet(Box<TacetEngine<OpenAiCompatibleClient>>),
     Raw(RawBaselineRunner),
 }
 
@@ -473,12 +473,12 @@ impl EvalSession {
         config: &EngineConfig,
     ) -> Self {
         match kind {
-            RunnerKind::Tacet => EvalSession::Tacet(TacetEngine::new(
+            RunnerKind::Tacet => EvalSession::Tacet(Box::new(TacetEngine::new(
                 client,
                 system_prompt,
                 default_tools(),
                 config.clone(),
-            )),
+            ))),
             RunnerKind::Raw => EvalSession::Raw(RawBaselineRunner::new(
                 client,
                 system_prompt,

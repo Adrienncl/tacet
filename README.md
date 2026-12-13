@@ -68,6 +68,7 @@ TACET_API_BASE_URL=https://opencode.ai/zen/go/v1
 TACET_API_KEY=your_api_key_here
 TACET_MODEL=deepseek-v4.1-flash
 TACET_TOOL_MAX_CHARS=3000
+TACET_HISTORY_MAX_CHARS=40000
 ```
 
 ### 2. Build & Run
