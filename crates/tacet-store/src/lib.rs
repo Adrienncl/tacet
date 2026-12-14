@@ -1,0 +1,651 @@
+//! `tacet-store` — synchronous SQLite persistence layer for Tacet.
+//!
+//! This crate is deliberately standalone: it does not depend on `tacet-core` and
+//! is not wired into the engine or CLI yet. It stores sessions, permanent
+//! messages (only the three conversation roles), out-of-context archived turns as
+//! JSON, and explicit non-secret settings. Archived turns have no eviction policy
+//! here; runtime wiring must apply bounded retention before long-running use.
+
+mod error;
+mod models;
+mod schema;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+
+pub use error::StoreError;
+pub use models::{ArchivedTurn, Message, MessageRole, Session};
+pub use schema::SCHEMA_VERSION;
+
+/// Relative default database path, already covered by `.gitignore` (`.tacet/`, `*.sqlite`).
+pub const DEFAULT_DATABASE_PATH: &str = ".tacet/tacet.sqlite";
+
+/// Returns the default local database path (`.tacet/tacet.sqlite`).
+pub fn default_path() -> PathBuf {
+    PathBuf::from(DEFAULT_DATABASE_PATH)
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Normalizes a setting key to snake_case so `x-api-key`, `apiKey`, `APIKey`
+/// and `TACET_API_KEY` all end in the same secret-like word boundary.
+fn normalize_setting_key(key: &str) -> String {
+    let mut normalized = String::with_capacity(key.len() + 4);
+    let mut chars = key.chars().peekable();
+    let mut prev_was_lower_or_digit = false;
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphanumeric() {
+            let next_is_lower = chars.peek().is_some_and(|next| next.is_ascii_lowercase());
+            if ch.is_ascii_uppercase()
+                && (prev_was_lower_or_digit || next_is_lower)
+                && !normalized.is_empty()
+                && !normalized.ends_with('_')
+            {
+                normalized.push('_');
+            }
+            normalized.push(ch.to_ascii_lowercase());
+            prev_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !normalized.is_empty() && !normalized.ends_with('_') {
+                normalized.push('_');
+            }
+            prev_was_lower_or_digit = false;
+        }
+    }
+    normalized.trim_matches('_').to_string()
+}
+
+fn ends_with_secret_word(normalized: &str, word: &str) -> bool {
+    match normalized.strip_suffix(word) {
+        Some(prefix) => prefix.is_empty() || prefix.ends_with('_'),
+        None => false,
+    }
+}
+
+fn is_secret_like_setting_key(key: &str) -> bool {
+    let normalized = normalize_setting_key(key);
+    const SECRET_WORDS: [&str; 5] = ["api_key", "key", "token", "secret", "password"];
+    SECRET_WORDS
+        .iter()
+        .any(|word| ends_with_secret_word(&normalized, word))
+}
+
+/// Synchronous SQLite store for sessions, messages, archived turns and settings.
+#[derive(Debug)]
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens (or creates) a SQLite database at `path`, creating missing parent directories.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut conn = Connection::open(path)?;
+        schema::configure_and_initialize(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Opens an in-memory SQLite database, useful for tests and ephemeral work.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        schema::configure_and_initialize(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Creates a new session with creation and update timestamps.
+    pub fn create_session(&mut self, id: &str) -> Result<Session, StoreError> {
+        let now = now_unix();
+        self.conn.execute(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES (?1, ?2, ?2)",
+            params![id, now],
+        )?;
+        Ok(Session {
+            id: id.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Appends one permanent message and touches the session `updated_at` atomically.
+    pub fn append_message(
+        &mut self,
+        session_id: &str,
+        role: MessageRole,
+        content: &str,
+    ) -> Result<Message, StoreError> {
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        let next_position: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        let position = u32::try_from(next_position).map_err(|_| {
+            StoreError::InvalidStoredValue(format!(
+                "message position out of range: {next_position}"
+            ))
+        })?;
+        tx.execute(
+            "INSERT INTO messages (session_id, position, role, content, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, i64::from(position), role.as_str(), content, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+        Ok(Message {
+            id,
+            session_id: session_id.to_string(),
+            position,
+            role,
+            content: content.to_string(),
+            created_at: now,
+        })
+    }
+
+    /// Loads a session's permanent messages in insertion order.
+    pub fn load_messages(&self, session_id: &str) -> Result<Vec<Message>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, position, role, content, created_at \
+             FROM messages WHERE session_id = ?1 ORDER BY position ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let (id, session_id, position, role, content, created_at) = row?;
+            let position = u32::try_from(position).map_err(|_| {
+                StoreError::InvalidStoredValue(format!("message position out of range: {position}"))
+            })?;
+            let role = MessageRole::from_db(&role)?;
+            messages.push(Message {
+                id,
+                session_id,
+                position,
+                role,
+                content,
+                created_at,
+            });
+        }
+        Ok(messages)
+    }
+
+    /// Appends one archived turn (JSON payload) and touches the session `updated_at` atomically.
+    ///
+    /// No retention cap is enforced here yet: a runtime integration must pair
+    /// archived turns with bounded retention (Golden Rule #2).
+    pub fn append_archived_turn(
+        &mut self,
+        session_id: &str,
+        turn_index: u32,
+        payload: &Value,
+    ) -> Result<ArchivedTurn, StoreError> {
+        let now = now_unix();
+        let payload_json = serde_json::to_string(payload)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, i64::from(turn_index), payload_json, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+        Ok(ArchivedTurn {
+            id,
+            session_id: session_id.to_string(),
+            turn_index,
+            payload: payload.clone(),
+            created_at: now,
+        })
+    }
+
+    /// Loads a session's archived turns by `turn_index`; never mixed with messages.
+    pub fn load_archived_turns(&self, session_id: &str) -> Result<Vec<ArchivedTurn>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, turn_index, payload, created_at \
+             FROM archived_turns WHERE session_id = ?1 ORDER BY turn_index ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut turns = Vec::new();
+        for row in rows {
+            let (id, session_id, turn_index, payload_json, created_at) = row?;
+            let turn_index = u32::try_from(turn_index).map_err(|_| {
+                StoreError::InvalidStoredValue(format!(
+                    "archived turn index out of range: {turn_index}"
+                ))
+            })?;
+            let payload: Value = serde_json::from_str(&payload_json)?;
+            turns.push(ArchivedTurn {
+                id,
+                session_id,
+                turn_index,
+                payload,
+                created_at,
+            });
+        }
+        Ok(turns)
+    }
+
+    /// Stores an explicit non-secret setting; secret-like keys are rejected.
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
+        if is_secret_like_setting_key(key) {
+            return Err(StoreError::SecretSettingKey(key.to_string()));
+        }
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Returns a stored setting value, or `None` when the key is absent.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Deletes a session and cascades its messages and archived turns.
+    pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        Ok(affected > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db_path(label: &str) -> PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "tacet_store_{label}_{}_{ts}_{seq}.sqlite",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn open_initializes_schema_v1_pragmas_and_default_path() {
+        let store = Store::open_in_memory().expect("in-memory store opens");
+        let foreign_keys: i64 = store
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(user_version, SCHEMA_VERSION);
+        assert_eq!(user_version, 1);
+
+        let mut tables: Vec<String> = store
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        tables.sort();
+        assert_eq!(
+            tables,
+            vec!["archived_turns", "messages", "sessions", "settings"]
+        );
+
+        assert_eq!(default_path(), PathBuf::from(".tacet/tacet.sqlite"));
+        assert!(!default_path().is_absolute());
+    }
+
+    #[test]
+    fn rejects_unsupported_schema_versions() {
+        let path = temp_db_path("version");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let result = Store::open(&path);
+        match result {
+            Err(StoreError::UnsupportedSchemaVersion(99)) => {}
+            other => panic!("expected UnsupportedSchemaVersion(99), got {other:?}"),
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn data_survives_closing_and_reopening_the_database() {
+        let path = temp_db_path("reopen");
+        let _ = fs::remove_file(&path);
+
+        let archived_payload = json!({
+            "tool": "read_file",
+            "arguments": {"path": "README.md"},
+            "output": "raw tool output stays out of messages"
+        });
+
+        {
+            let mut store = Store::open(&path).expect("store opens in temp dir");
+            store.create_session("sess-reopen").unwrap();
+            store
+                .append_message("sess-reopen", MessageRole::System, "system prompt")
+                .unwrap();
+            store
+                .append_message("sess-reopen", MessageRole::User, "hello")
+                .unwrap();
+            store
+                .append_message("sess-reopen", MessageRole::Assistant, "hi")
+                .unwrap();
+            store
+                .append_archived_turn("sess-reopen", 0, &archived_payload)
+                .unwrap();
+            store.set_setting("model", "test-model").unwrap();
+        }
+
+        let mut store = Store::open(&path).expect("store reopens");
+        let messages = store.load_messages("sess-reopen").unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].role, MessageRole::System);
+        assert_eq!(messages[0].content, "system prompt");
+        assert_eq!(messages[1].role, MessageRole::User);
+        assert_eq!(messages[2].role, MessageRole::Assistant);
+        assert_eq!(messages[2].content, "hi");
+
+        let turns = store.load_archived_turns("sess-reopen").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn_index, 0);
+        assert_eq!(turns[0].payload, archived_payload);
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("test-model")
+        );
+        assert!(store.delete_session("sess-reopen").unwrap());
+
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn messages_round_trip_in_order_with_expected_roles() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("sess-order").unwrap();
+        store
+            .append_message("sess-order", MessageRole::System, "rules")
+            .unwrap();
+        store
+            .append_message("sess-order", MessageRole::User, "first question")
+            .unwrap();
+        store
+            .append_message("sess-order", MessageRole::Assistant, "first answer")
+            .unwrap();
+        store
+            .append_message("sess-order", MessageRole::User, "second question")
+            .unwrap();
+        store
+            .append_message("sess-order", MessageRole::Assistant, "second answer")
+            .unwrap();
+
+        let messages = store.load_messages("sess-order").unwrap();
+        let roles: Vec<MessageRole> = messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                MessageRole::System,
+                MessageRole::User,
+                MessageRole::Assistant,
+                MessageRole::User,
+                MessageRole::Assistant,
+            ]
+        );
+        let contents: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "rules",
+                "first question",
+                "first answer",
+                "second question",
+                "second answer",
+            ]
+        );
+        let positions: Vec<u32> = messages.iter().map(|m| m.position).collect();
+        assert_eq!(positions, vec![0, 1, 2, 3, 4]);
+        assert!(messages.iter().all(|m| m.id > 0 && m.created_at > 0));
+    }
+
+    #[test]
+    fn archived_turns_stay_separate_from_loaded_messages() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("sess-archive").unwrap();
+        store
+            .append_message("sess-archive", MessageRole::User, "question")
+            .unwrap();
+        store
+            .append_message("sess-archive", MessageRole::Assistant, "answer")
+            .unwrap();
+
+        let later = json!({"tool": "run_shell", "output": "archive payload alpha"});
+        let earlier = json!({"tool": "read_file", "output": "archive payload beta"});
+        store
+            .append_archived_turn("sess-archive", 1, &later)
+            .unwrap();
+        store
+            .append_archived_turn("sess-archive", 0, &earlier)
+            .unwrap();
+
+        let messages = store.load_messages("sess-archive").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| matches!(
+            m.role,
+            MessageRole::System | MessageRole::User | MessageRole::Assistant
+        )));
+        assert!(messages
+            .iter()
+            .all(|m| !m.content.contains("archive payload")));
+
+        let turns = store.load_archived_turns("sess-archive").unwrap();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].turn_index, 0);
+        assert_eq!(turns[0].payload, earlier);
+        assert_eq!(turns[1].turn_index, 1);
+        assert_eq!(turns[1].payload, later);
+    }
+
+    #[test]
+    fn delete_session_cascades_messages_and_archived_turns() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("sess-delete").unwrap();
+        store.create_session("sess-keep").unwrap();
+        for id in ["sess-delete", "sess-keep"] {
+            store
+                .append_message(id, MessageRole::User, "question")
+                .unwrap();
+            store
+                .append_message(id, MessageRole::Assistant, "answer")
+                .unwrap();
+            store
+                .append_archived_turn(id, 0, &json!({"turn": 0}))
+                .unwrap();
+        }
+
+        assert!(store.delete_session("sess-delete").unwrap());
+        assert!(!store.delete_session("sess-delete").unwrap());
+        assert!(store.load_messages("sess-delete").unwrap().is_empty());
+        assert!(store.load_archived_turns("sess-delete").unwrap().is_empty());
+        assert_eq!(store.load_messages("sess-keep").unwrap().len(), 2);
+        assert_eq!(store.load_archived_turns("sess-keep").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn raw_insert_of_tool_role_is_rejected_by_check_constraint() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("sess-check").unwrap();
+        let result = store.conn.execute(
+            "INSERT INTO messages (session_id, position, role, content, created_at) \
+             VALUES (?1, 0, 'tool', 'raw tool output', 1)",
+            params!["sess-check"],
+        );
+        assert!(
+            result.is_err(),
+            "CHECK constraint must reject the tool role even in raw SQL"
+        );
+        assert!(store.load_messages("sess-check").unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_stored_role_fails_to_load_instead_of_being_coerced() {
+        let path = temp_db_path("bad-role");
+        let _ = fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    UNIQUE(session_id, position)
+                );
+                INSERT INTO sessions (id, created_at, updated_at) VALUES ('legacy', 1, 1);
+                INSERT INTO messages (session_id, position, role, content, created_at)
+                VALUES ('legacy', 0, 'tool', 'stored tool trace', 1);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).expect("schema v1 opens without migration");
+        match store.load_messages("legacy") {
+            Err(StoreError::InvalidRole(role)) => assert_eq!(role, "tool"),
+            other => panic!("expected InvalidRole(tool), got {other:?}"),
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn settings_round_trip_and_secret_like_keys_are_rejected() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_setting("model", "test-model").unwrap();
+        store.set_setting("history_max_chars", "40000").unwrap();
+        store.set_setting("keyboard_layout", "qwerty").unwrap();
+        store.set_setting("monkey", "allowed").unwrap();
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("test-model")
+        );
+        assert_eq!(store.get_setting("missing").unwrap(), None);
+
+        store.set_setting("model", "updated-model").unwrap();
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("updated-model")
+        );
+
+        for key in [
+            "TACET_API_KEY",
+            "tacet_api_key",
+            "OPENAI_API_KEY",
+            "TELEGRAM_BOT_TOKEN",
+            "SIGNING_KEY",
+            "CLIENT_SECRET",
+            "DB_PASSWORD",
+            "API_KEY",
+            "TOKEN",
+            "PASSWORD",
+            "x-api-key",
+            "xApiKey",
+            "apiKey",
+            "APIKey",
+            "accessToken",
+            "clientSecret",
+            "db-password",
+            "my.api.token",
+        ] {
+            match store.set_setting(key, "synthetic-placeholder") {
+                Err(StoreError::SecretSettingKey(rejected)) => assert_eq!(rejected, key),
+                other => panic!("expected rejection for {key}, got {other:?}"),
+            }
+            assert_eq!(
+                store.get_setting(key).unwrap(),
+                None,
+                "rejected key {key} must not be persisted"
+            );
+        }
+    }
+
+    #[test]
+    fn appending_to_a_missing_session_fails_without_partial_writes() {
+        let mut store = Store::open_in_memory().unwrap();
+        let message = store.append_message("missing", MessageRole::User, "hello");
+        assert!(message.is_err());
+        let archived = store.append_archived_turn("missing", 0, &json!({"turn": 0}));
+        assert!(archived.is_err());
+        assert!(store.load_messages("missing").unwrap().is_empty());
+        assert!(store.load_archived_turns("missing").unwrap().is_empty());
+    }
+}

@@ -116,6 +116,15 @@ cargo run -p tacet-cli -- eval --list --suite all
 
 ---
 
+## Arborescence du workspace
+
+- `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
+- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
+- `crates/tacet-cli` — Interface de chat terminal et lanceur de benchmark `tacet eval`.
+- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés et réglages non secrets (bibliothèque seule, pas encore branchée au moteur).
+
+---
+
 ## Documentation & Gouvernance
 
 - Constitution architecturale : [docs/ARCHITECTURE.fr.md](docs/ARCHITECTURE.fr.md) ([EN](ARCHITECTURE.md))

@@ -1,0 +1,66 @@
+//! Error type for the SQLite store.
+
+use std::fmt;
+
+/// Errors returned by the persistence layer.
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+    Json(serde_json::Error),
+    /// A stored role is not one of `system`, `user` or `assistant`.
+    InvalidRole(String),
+    /// A setting key looks like a credential and is refused.
+    SecretSettingKey(String),
+    /// The database was created by an unsupported schema version.
+    UnsupportedSchemaVersion(i64),
+    /// A stored integer or payload cannot be represented by the typed model.
+    InvalidStoredValue(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Sqlite(err) => write!(f, "SQLite error: {err}"),
+            StoreError::Io(err) => write!(f, "I/O error: {err}"),
+            StoreError::Json(err) => write!(f, "JSON error: {err}"),
+            StoreError::InvalidRole(role) => write!(f, "invalid stored message role: {role}"),
+            StoreError::SecretSettingKey(key) => {
+                write!(f, "secret-like setting keys are refused: {key}")
+            }
+            StoreError::UnsupportedSchemaVersion(version) => {
+                write!(f, "unsupported store schema version: {version}")
+            }
+            StoreError::InvalidStoredValue(value) => write!(f, "invalid stored value: {value}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StoreError::Sqlite(err) => Some(err),
+            StoreError::Io(err) => Some(err),
+            StoreError::Json(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<serde_json::Error> for StoreError {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Json(err)
+    }
+}

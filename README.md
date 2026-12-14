@@ -121,6 +121,7 @@ cargo run -p tacet-cli -- eval --list --suite all
 - `crates/tacet-core` — Engine loop, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, OpenAI-compatible client.
 - `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
 - `crates/tacet-cli` — Terminal chat interface and `tacet eval` benchmark runner.
+- `crates/tacet-store` — Synchronous SQLite persistence layer for sessions, messages, archived turns and non-secret settings (library only, not wired into the engine yet).
 
 ---
 
