@@ -46,8 +46,8 @@ pub struct CronSchedule {
     days_of_month: [bool; 32],
     months: [bool; 13],
     days_of_week: [bool; 7],
-    dom_restricted: bool,
-    dow_restricted: bool,
+    dom_star: bool,
+    dow_star: bool,
 }
 
 /// One validated schedule entry loaded from the schedules JSON file.
@@ -69,9 +69,9 @@ impl CronSchedule {
         }
         let (minutes, _) = parse_cron_field(fields[0], 0, 59, &[], "minute")?;
         let (hours, _) = parse_cron_field(fields[1], 0, 23, &[], "hour")?;
-        let (days, dom_wildcard) = parse_cron_field(fields[2], 1, 31, &[], "day-of-month")?;
+        let (days, dom_star) = parse_cron_field(fields[2], 1, 31, &[], "day-of-month")?;
         let (months, _) = parse_cron_field(fields[3], 1, 12, &MONTH_NAMES, "month")?;
-        let (weekdays, dow_wildcard) =
+        let (weekdays, dow_star) =
             parse_cron_field(fields[4], 0, 7, &WEEKDAY_NAMES, "day-of-week")?;
 
         let mut schedule = Self {
@@ -80,8 +80,8 @@ impl CronSchedule {
             days_of_month: [false; 32],
             months: [false; 13],
             days_of_week: [false; 7],
-            dom_restricted: !dom_wildcard,
-            dow_restricted: !dow_wildcard,
+            dom_star,
+            dow_star,
         };
         for minute in minutes {
             schedule.minutes[minute as usize] = true;
@@ -153,11 +153,10 @@ impl CronSchedule {
         }
         let dom_ok = self.days_of_month[day_of_month as usize];
         let dow_ok = self.days_of_week[weekday as usize];
-        match (self.dom_restricted, self.dow_restricted) {
-            (true, true) => dom_ok || dow_ok,
-            (true, false) => dom_ok,
-            (false, true) => dow_ok,
-            (false, false) => true,
+        if self.dom_star || self.dow_star {
+            dom_ok && dow_ok
+        } else {
+            dom_ok || dow_ok
         }
     }
 }
@@ -172,7 +171,7 @@ fn parse_cron_field(
     if field.is_empty() {
         return Err(format!("empty {label} field"));
     }
-    let wildcard = field == "*";
+    let is_star = field.starts_with('*');
     let mut values = Vec::new();
     for part in field.split(',') {
         if part.is_empty() {
@@ -239,7 +238,7 @@ fn parse_cron_field(
     if values.is_empty() {
         return Err(format!("{label} field selects no values"));
     }
-    Ok((values, wildcard))
+    Ok((values, is_star))
 }
 
 fn parse_atom(atom: &str, names: &[(&str, u32)], label: &str) -> Result<u32, String> {
@@ -489,6 +488,41 @@ mod tests {
         assert_eq!(
             sunday_seven.next_after(ts(2026, 1, 1, 0, 0)),
             Some(ts(2026, 1, 4, 12, 0))
+        );
+    }
+
+    #[test]
+    fn cron_star_prefix_keeps_day_fields_combined_with_and() {
+        // A field starting with `*` sets the star flag even with a step.
+        let step_one = CronSchedule::parse("0 9 */1 * MON").unwrap();
+        assert_eq!(
+            step_one.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 5, 9, 0)),
+            "*/1 on day-of-month must only match Mondays, not every day"
+        );
+
+        let odd_mondays = CronSchedule::parse("0 9 */2 * MON").unwrap();
+        assert_eq!(
+            odd_mondays.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 5, 9, 0)),
+            "*/2 on day-of-month and Monday must intersect"
+        );
+        assert_eq!(
+            odd_mondays.next_after(ts(2026, 1, 5, 9, 0)),
+            Some(ts(2026, 1, 19, 9, 0)),
+            "the next even-date Monday must be skipped"
+        );
+
+        let step_dow = CronSchedule::parse("0 9 1 * */2").unwrap();
+        assert_eq!(
+            step_dow.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 1, 9, 0)),
+            "1 January 2026 is a Thursday, selected by */2 weekdays"
+        );
+        assert_eq!(
+            step_dow.next_after(ts(2026, 1, 1, 9, 0)),
+            Some(ts(2026, 2, 1, 9, 0)),
+            "1st of month must also fall on a stepped weekday (1 February is a Sunday)"
         );
     }
 
