@@ -1,0 +1,23 @@
+[package]
+name = "tacet-dashboard"
+version.workspace = true
+edition.workspace = true
+description = "Read-only Tauri 2 desktop dashboard for the local Tacet daemon HTTP/SSE API."
+
+[lib]
+name = "tacet_dashboard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tacet-dashboard"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true

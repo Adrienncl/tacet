@@ -525,5 +525,6 @@ Symptoms include startup `daemon_failed` with `store_error` or `io_error`, turns
 ### Related documents
 
 - [README](../README.md) and [README.fr.md](../README.fr.md) for architecture and gateway behavior
+- [Tacet desktop dashboard](../README.md#tacet-desktop-dashboard) for the read-only loopback Tauri UI, its prerequisites and `TACET_DASHBOARD_API_URL`
 - [ARCHITECTURE.md](../ARCHITECTURE.md) for the four Golden Rules
 - [`.env.example`](../.env.example) for the commented variable template

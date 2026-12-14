@@ -200,6 +200,34 @@ curl -s 'http://127.0.0.1:7878/v1/sessions/demo/metrics?limit=10'
 curl -N -H 'Accept: text/event-stream' http://127.0.0.1:7878/v1/events
 ```
 
+### Tacet desktop dashboard
+
+`crates/tacet-dashboard` is a read-only Tauri 2 desktop window over the daemon's loopback HTTP/SSE API. It is a pure API client: all HTTP and SSE calls run in the Rust backend via workspace `reqwest`/`tokio`, and the thin Tauri shell exposes them through commands/events. The frontend is a committed static HTML/CSS/JS bundle rendered in French, so no Node/npm toolchain is needed. The dashboard never reads `.env`, SQLite, engine files, API keys or gateway tokens, never writes to the daemon, and never starts or stops it.
+
+Prerequisites (Linux, same packages installed by the CI check job): `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev`, `librsvg2-dev` (for example `sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev`). The GUI needs a graphical session; headless environments can build the shell and run the library/integration tests without a display server. In the headless verification environment, the compiled shell was only smoke-started under a virtual X display without visual inspection; behavior is covered by headless tests and a real-daemon probe.
+
+`TACET_DASHBOARD_API_URL` sets the daemon API base URL (default `http://127.0.0.1:7878`, matching `TACET_DAEMON_API_BIND`). Only loopback `http://` origins are accepted: `localhost`, `127.0.0.0/8` or `[::1]`. Non-loopback or malformed values are refused with a clear French error; credentials, paths, queries and fragments are rejected.
+
+```bash
+# 1. Start the daemon (loopback API on 127.0.0.1:7878 by default)
+cargo run -p tacet-daemon
+
+# 2. In a graphical terminal, open the dashboard (reads TACET_DASHBOARD_API_URL)
+cargo run -p tacet-dashboard
+
+# Headless library, client, SSE, security and demo tests (no display required)
+cargo test -p tacet-dashboard
+```
+
+Features:
+
+- **Health panel**: daemon state, completed/failed turns, last turn time and scheduler summary from `GET /v1/health`, with manual refresh and bounded periodic refresh every 15 seconds.
+- **Sessions browser**: paginated session list (`GET /v1/sessions`, default 50, server cap 200) showing ids, timestamps and safe counts only. Selecting a session renders permanent `system`/`user`/`assistant` messages in position order with role badges, timestamps and collapse/expand for long content; large lists and pages stay bounded.
+- **Archive and vaulted outputs**: separate paginated archived turns (`GET /v1/sessions/{id}/archive`, default 20, server cap 100) with tool requests (name/arguments), bounded result previews and `vault_id` references. A clear notice explains that archived turns are out-of-context audit data and that the full raw vaulted payload may have expired or be unavailable: only what the API archive returns is shown. Malformed payloads fall back to bounded plain-text rendering, and every daemon-provided string is rendered with `textContent`, never HTML.
+- **Metrics**: recent persisted `TurnMetrics` per session (`GET /v1/sessions/{id}/metrics`, default 50, server cap 200), newest first, with prompt/completion/cached/total tokens, tool calls, raw/sent/saved characters, Rust/LLM durations and history compaction fields.
+- **Live telemetry**: Rust backend subscribes to `GET /v1/events`, parses SSE frames and emits ordered events with session id, timestamp/cursor, event type and metric summaries. Pause/resume keeps receiving into a bounded FIFO buffer (500 events max) and replays in order on resume. Reconnects use bounded exponential backoff capped at 5 seconds and at most 5 consecutive attempts, and the stream closes cleanly on stop or window close. The frontend also bounds its DOM to the last 500 live rows.
+- **Security**: strict CSP allowing only bundled local assets and Tauri IPC; capabilities limited to `core:event:default` and `core:window:default`; no shell, filesystem, HTTP or process plugins, no CDN/fonts/analytics, no outbound calls other than the configured loopback daemon. The UI is French and shows readable error states for offline daemon, timeouts, `403 forbidden_host`, `404`, `405`, `5xx`, oversized or malformed responses. Known limits: read-only, no authentication, no TLS, loopback only, and raw vault payloads may be expired.
+
 ### Telegram gateway
 
 `tacet-telegram` forwards text messages from allowed Telegram users to the running daemon over its Unix socket. It contains no engine, database or Telegram SDK; the daemon keeps sole ownership of sessions, SQLite persistence, compaction and daily limits.
@@ -242,6 +270,7 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 - `crates/tacet-daemon` — Headless local daemon over a Unix socket and loopback read-only HTTP/SSE API, with durable sessions, atomic health snapshots and SIGTERM/SIGINT graceful shutdown.
 - `crates/tacet-telegram` — Telegram long-polling gateway for allowlisted chats over the daemon Unix socket, with atomic update offset and graceful shutdown.
 - `crates/tacet-discord` — Discord Gateway v10 WebSocket gateway for allowlisted users over the daemon Unix socket, with REST replies, atomic handled-message state and graceful shutdown.
+- `crates/tacet-dashboard` — Read-only Tauri 2 desktop dashboard with a pure Rust library (loopback HTTP/SSE client, view-model, bounded event buffer) and a committed French static frontend, no Node/npm required.
 - `crates/tacet-store` — Synchronous SQLite persistence layer for sessions, messages, archived turns, safe turn metrics and non-secret settings, with bounded FIFO retention by entry count and byte cap and ordered transactional migrations (v3 adds `turn_metrics`; used by the interactive CLI and the daemon, not by `tacet-core`).
 
 ---

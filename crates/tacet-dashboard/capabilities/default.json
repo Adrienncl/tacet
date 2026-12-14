@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimum permissions for the dashboard window: core event listening and window lifecycle only. No shell, filesystem, HTTP or process plugins.",
+  "windows": ["main"],
+  "permissions": [
+    "core:event:default",
+    "core:window:default"
+  ]
+}
