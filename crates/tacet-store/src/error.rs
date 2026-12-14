@@ -21,6 +21,15 @@ pub enum StoreError {
     },
     /// The database was created by an unsupported schema version.
     UnsupportedSchemaVersion(i64),
+    /// The database reports a negative or otherwise invalid schema version.
+    InvalidSchemaVersion(i64),
+    /// The migration plan is not a contiguous ordered list ending at the target.
+    InvalidMigrationPlan(String),
+    /// A schema migration failed and its transaction was rolled back.
+    MigrationFailed {
+        target_version: i64,
+        cause: Box<StoreError>,
+    },
     /// A stored integer or payload cannot be represented by the typed model.
     InvalidStoredValue(String),
 }
@@ -45,6 +54,16 @@ impl fmt::Display for StoreError {
             StoreError::UnsupportedSchemaVersion(version) => {
                 write!(f, "unsupported store schema version: {version}")
             }
+            StoreError::InvalidSchemaVersion(version) => {
+                write!(f, "invalid store schema version: {version}")
+            }
+            StoreError::InvalidMigrationPlan(reason) => {
+                write!(f, "invalid migration plan: {reason}")
+            }
+            StoreError::MigrationFailed {
+                target_version,
+                cause,
+            } => write!(f, "schema migration to version {target_version} failed: {cause}"),
             StoreError::InvalidStoredValue(value) => write!(f, "invalid stored value: {value}"),
         }
     }
@@ -56,6 +75,7 @@ impl std::error::Error for StoreError {
             StoreError::Sqlite(err) => Some(err),
             StoreError::Io(err) => Some(err),
             StoreError::Json(err) => Some(err),
+            StoreError::MigrationFailed { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
     }
