@@ -1,0 +1,24 @@
+[package]
+name = "tacet-telegram"
+version.workspace = true
+edition.workspace = true
+description = "Telegram long-polling gateway forwarding allowed chats to the local Tacet daemon."
+
+[lib]
+name = "tacet_telegram"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tacet-telegram"
+path = "src/main.rs"
+
+[dependencies]
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tacet-core = { path = "../tacet-core" }
+tacet-daemon = { path = "../tacet-daemon" }
+tacet-store = { path = "../tacet-store" }

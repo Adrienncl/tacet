@@ -6,6 +6,7 @@ members = [
     "crates/tacet-cli",
     "crates/tacet-store",
     "crates/tacet-daemon",
+    "crates/tacet-telegram",
 ]
 
 [workspace.package]

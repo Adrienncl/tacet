@@ -947,6 +947,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tacet-telegram"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tacet-core",
+ "tacet-daemon",
+ "tacet-store",
+ "tokio",
+]
+
+[[package]]
 name = "tacet-tools"
 version = "0.1.0"
 dependencies = [
