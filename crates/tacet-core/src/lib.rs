@@ -19,7 +19,8 @@ mod tests {
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
     };
     use crate::memory::{
-        ConversationRole, OutputVault, ScratchpadEntry, SessionHistory, TurnScratchpad,
+        ConversationMessage, ConversationRole, HistoryError, OutputVault, ScratchpadEntry,
+        SessionHistory, TurnScratchpad,
     };
     use crate::metrics::TurnMetrics;
     use crate::tool::{enforce_output_budget, Tool, ToolSpec};
@@ -1713,5 +1714,134 @@ mod tests {
         for pair in seen.chunks(2) {
             assert_eq!(pair[0], pair[1]);
         }
+    }
+
+    fn message(role: ConversationRole, content: &str) -> ConversationMessage {
+        ConversationMessage {
+            role,
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn restored_history_validation_accepts_only_one_leading_system() {
+        let valid = vec![
+            message(ConversationRole::System, "S"),
+            message(ConversationRole::User, "U"),
+            message(ConversationRole::Assistant, "A"),
+        ];
+        let history = SessionHistory::from_messages(valid.clone()).unwrap();
+        assert_eq!(history.messages(), valid.as_slice());
+
+        let system_only = vec![message(ConversationRole::System, "S")];
+        assert_eq!(
+            SessionHistory::from_messages(system_only.clone())
+                .unwrap()
+                .messages(),
+            system_only.as_slice()
+        );
+
+        assert_eq!(
+            SessionHistory::from_messages(Vec::new()).unwrap_err(),
+            HistoryError::Empty
+        );
+        assert_eq!(
+            SessionHistory::from_messages(vec![message(ConversationRole::User, "U")]).unwrap_err(),
+            HistoryError::MissingLeadingSystem
+        );
+        assert_eq!(
+            SessionHistory::from_messages(vec![
+                message(ConversationRole::System, "S1"),
+                message(ConversationRole::User, "U"),
+                message(ConversationRole::System, "S2"),
+            ])
+            .unwrap_err(),
+            HistoryError::UnexpectedSystem(2)
+        );
+
+        // Rejecting a copy of an existing history leaves the original untouched.
+        let original = SessionHistory::from_messages(valid).unwrap();
+        let before = original.messages().to_vec();
+        let rejected = SessionHistory::from_messages(vec![before[0].clone(), before[0].clone()]);
+        assert_eq!(rejected.unwrap_err(), HistoryError::UnexpectedSystem(1));
+        assert_eq!(original.messages(), before.as_slice());
+    }
+
+    struct RestoredHistoryProvider {
+        seen_history: Arc<Mutex<Vec<ConversationMessage>>>,
+        seen_input: Arc<Mutex<String>>,
+    }
+
+    impl LlmProvider for RestoredHistoryProvider {
+        fn complete<'a>(
+            &'a self,
+            history: &'a SessionHistory,
+            current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            *self.seen_history.lock().unwrap() = history.messages().to_vec();
+            *self.seen_input.lock().unwrap() = current_user_input.to_string();
+            Box::pin(async {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::FinalAnswer("nouvelle réponse".to_string()),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_with_history_sends_restored_history_on_next_turn() {
+        let restored = vec![
+            message(ConversationRole::System, "S"),
+            message(ConversationRole::User, "ancienne question"),
+            message(ConversationRole::Assistant, "ancienne réponse"),
+        ];
+        let history = SessionHistory::from_messages(restored.clone()).unwrap();
+        let seen_history = Arc::new(Mutex::new(Vec::new()));
+        let seen_input = Arc::new(Mutex::new(String::new()));
+        let mut engine = TacetEngine::with_history(
+            RestoredHistoryProvider {
+                seen_history: Arc::clone(&seen_history),
+                seen_input: Arc::clone(&seen_input),
+            },
+            history,
+            Vec::new(),
+            EngineConfig::default(),
+        )
+        .unwrap();
+
+        let (answer, _) = engine.run_turn("nouvelle question", |_| {}).await.unwrap();
+        assert_eq!(answer, "nouvelle réponse");
+        assert_eq!(*seen_history.lock().unwrap(), restored);
+        assert_eq!(*seen_input.lock().unwrap(), "nouvelle question");
+        assert_eq!(engine.history().messages().len(), 5);
+        assert_eq!(
+            engine.history().messages()[3],
+            message(ConversationRole::User, "nouvelle question")
+        );
+        assert_eq!(
+            engine.history().messages()[4],
+            message(ConversationRole::Assistant, "nouvelle réponse")
+        );
+
+        let invalid = SessionHistory::from_messages(vec![
+            message(ConversationRole::System, "S1"),
+            message(ConversationRole::System, "S2"),
+        ])
+        .unwrap_err();
+        assert_eq!(invalid, HistoryError::UnexpectedSystem(1));
+        let invalid_engine = TacetEngine::with_history(
+            RestoredHistoryProvider {
+                seen_history,
+                seen_input,
+            },
+            SessionHistory::new(),
+            Vec::new(),
+            EngineConfig::default(),
+        );
+        assert_eq!(invalid_engine.err(), Some(HistoryError::Empty));
     }
 }

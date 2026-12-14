@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Roles allowed in the permanent history.
 /// Note: there is NO `Tool` variant. The Rust compiler physically forbids
 /// inserting a tool result into `SessionHistory`.
@@ -21,6 +23,33 @@ pub struct ConversationMessage {
     pub role: ConversationRole,
     pub content: String,
 }
+
+/// Why restored messages cannot form a valid permanent `SessionHistory`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryError {
+    Empty,
+    MissingLeadingSystem,
+    UnexpectedSystem(usize),
+}
+
+impl fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HistoryError::Empty => write!(f, "restored history is empty"),
+            HistoryError::MissingLeadingSystem => {
+                write!(f, "restored history must start with a system message")
+            }
+            HistoryError::UnexpectedSystem(index) => {
+                write!(
+                    f,
+                    "restored history has an unexpected system message at index {index}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for HistoryError {}
 
 /// Default cap (in characters) on the permanent `SessionHistory`. At ~4 chars
 /// per token this is ~10k tokens, leaving room for tools inside a usual context
@@ -73,6 +102,39 @@ impl SessionHistory {
         let mut history = Self::new();
         history.push_system(prompt);
         history
+    }
+
+    /// Rebuilds a permanent history from restored messages.
+    ///
+    /// Only a leading `System` message followed by `User`/`Assistant` messages is
+    /// accepted; the list is rejected unchanged otherwise.
+    pub fn from_messages(messages: Vec<ConversationMessage>) -> Result<Self, HistoryError> {
+        Self::validate_messages(&messages)?;
+        let mut history = Self::new();
+        history.messages = messages;
+        Ok(history)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), HistoryError> {
+        Self::validate_messages(&self.messages)
+    }
+
+    fn validate_messages(messages: &[ConversationMessage]) -> Result<(), HistoryError> {
+        let Some(first) = messages.first() else {
+            return Err(HistoryError::Empty);
+        };
+        if first.role != ConversationRole::System {
+            return Err(HistoryError::MissingLeadingSystem);
+        }
+        if let Some((index, _)) = messages
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, message)| message.role == ConversationRole::System)
+        {
+            return Err(HistoryError::UnexpectedSystem(index));
+        }
+        Ok(())
     }
 
     pub fn push_system(&mut self, content: impl Into<String>) {
@@ -329,7 +391,7 @@ fn single_line_excerpt(content: &str, max_chars: usize) -> String {
 }
 
 /// Short identifier of a raw output stored outside the LLM context (e.g. `vault#1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct VaultId(pub u64);
 
 impl fmt::Display for VaultId {
@@ -608,7 +670,7 @@ fn truncate_to_chars(text: String, max_chars: usize) -> String {
 }
 
 /// Intermediate step stored only in the draft of the active turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ScratchpadEntry {
     ToolRequest {
         call_id: String,
@@ -624,7 +686,7 @@ pub enum ScratchpadEntry {
 }
 
 /// Out-of-context archive of a finished draft (used later for SQLite logs and Tauri).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedTurn {
     pub entries: Vec<ScratchpadEntry>,
 }

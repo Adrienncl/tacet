@@ -1,10 +1,10 @@
 //! `tacet-store` — synchronous SQLite persistence layer for Tacet.
 //!
-//! This crate is deliberately standalone: it does not depend on `tacet-core` and
-//! is not wired into the engine or CLI yet. It stores sessions, permanent
-//! messages (only the three conversation roles), out-of-context archived turns as
-//! JSON, and explicit non-secret settings. Sessions and archived turns have
-//! bounded FIFO retention enforced in the same transaction as their writes.
+//! This crate is deliberately standalone: it does not depend on `tacet-core`.
+//! It stores sessions, permanent messages (only the three conversation roles),
+//! out-of-context archived turns as JSON, and explicit non-secret settings.
+//! Sessions and archived turns have bounded FIFO retention enforced in the same
+//! transaction as their writes.
 
 mod error;
 mod models;
@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 
 pub use error::StoreError;
@@ -39,6 +39,40 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn next_message_position(tx: &Transaction<'_>, session_id: &str) -> Result<u32, StoreError> {
+    let next_position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM messages WHERE session_id = ?1",
+        params![session_id],
+        |row| row.get(0),
+    )?;
+    u32::try_from(next_position).map_err(|_| {
+        StoreError::InvalidStoredValue(format!("message position out of range: {next_position}"))
+    })
+}
+
+fn insert_message(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    position: u32,
+    role: MessageRole,
+    content: &str,
+    now: i64,
+) -> Result<Message, StoreError> {
+    tx.execute(
+        "INSERT INTO messages (session_id, position, role, content, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![session_id, i64::from(position), role.as_str(), content, now],
+    )?;
+    Ok(Message {
+        id: tx.last_insert_rowid(),
+        session_id: session_id.to_string(),
+        position,
+        role,
+        content: content.to_string(),
+        created_at: now,
+    })
 }
 
 /// Normalizes a setting key to snake_case so `x-api-key`, `apiKey`, `APIKey`
@@ -160,35 +194,90 @@ impl Store {
     ) -> Result<Message, StoreError> {
         let now = now_unix();
         let tx = self.conn.transaction()?;
-        let next_position: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(position), -1) + 1 FROM messages WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-        let position = u32::try_from(next_position).map_err(|_| {
-            StoreError::InvalidStoredValue(format!(
-                "message position out of range: {next_position}"
-            ))
-        })?;
-        tx.execute(
-            "INSERT INTO messages (session_id, position, role, content, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![session_id, i64::from(position), role.as_str(), content, now],
-        )?;
-        let id = tx.last_insert_rowid();
+        let position = next_message_position(&tx, session_id)?;
+        let message = insert_message(&tx, session_id, position, role, content, now)?;
         tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![now, session_id],
         )?;
         tx.commit()?;
-        Ok(Message {
-            id,
-            session_id: session_id.to_string(),
-            position,
-            role,
-            content: content.to_string(),
-            created_at: now,
-        })
+        Ok(message)
+    }
+
+    /// Appends a successful turn's `User` and `Assistant` messages, plus its
+    /// optional archived-turn payload, in one transaction. An oversized archive
+    /// is rejected before any write, and any SQL failure rolls back the whole
+    /// turn, leaving the session timestamp and message positions unchanged.
+    pub fn append_turn(
+        &mut self,
+        session_id: &str,
+        user_content: &str,
+        assistant_content: &str,
+        archived_turn: Option<(u32, &Value)>,
+    ) -> Result<(Message, Message), StoreError> {
+        let now = now_unix();
+        let max_archived_turns = self.retention.max_archived_turns_per_session;
+        let max_archived_bytes = self.retention.max_archived_bytes_per_session;
+        let archived_payload = match archived_turn {
+            Some((turn_index, payload)) => {
+                let payload_json = serde_json::to_string(payload)?;
+                let payload_bytes = payload_json.len();
+                if payload_bytes > max_archived_bytes {
+                    return Err(StoreError::ArchivedPayloadTooLarge {
+                        bytes: payload_bytes,
+                        max_bytes: max_archived_bytes,
+                    });
+                }
+                Some((turn_index, payload_json))
+            }
+            None => None,
+        };
+
+        let tx = self.conn.transaction()?;
+        let user_position = next_message_position(&tx, session_id)?;
+        let assistant_position = user_position.checked_add(1).ok_or_else(|| {
+            StoreError::InvalidStoredValue(format!(
+                "message position out of range: {}",
+                u64::from(user_position) + 1
+            ))
+        })?;
+        let user = insert_message(
+            &tx,
+            session_id,
+            user_position,
+            MessageRole::User,
+            user_content,
+            now,
+        )?;
+        let assistant = insert_message(
+            &tx,
+            session_id,
+            assistant_position,
+            MessageRole::Assistant,
+            assistant_content,
+            now,
+        )?;
+        if let Some((turn_index, payload_json)) = archived_payload {
+            tx.execute(
+                "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, i64::from(turn_index), payload_json, now],
+            )?;
+            let id = tx.last_insert_rowid();
+            retention::evict_excess_archived_turns(
+                &tx,
+                session_id,
+                id,
+                max_archived_turns,
+                max_archived_bytes,
+            )?;
+        }
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+        Ok((user, assistant))
     }
 
     /// Loads a session's permanent messages in insertion order.
@@ -1130,5 +1219,153 @@ mod tests {
         }
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn append_turn_writes_user_assistant_and_archive_atomically() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("s1").unwrap();
+        store
+            .append_message("s1", MessageRole::System, "SYS")
+            .unwrap();
+        let payload = json!({"entries": [{"tool": "mock_tool"}]});
+
+        let (user, assistant) = store
+            .append_turn("s1", "question", "answer", Some((0, &payload)))
+            .unwrap();
+
+        assert_eq!(user.role, MessageRole::User);
+        assert_eq!(user.position, 1);
+        assert_eq!(assistant.role, MessageRole::Assistant);
+        assert_eq!(assistant.position, 2);
+        let messages = store.load_messages("s1").unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| (message.position, message.role, message.content.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, MessageRole::System, "SYS"),
+                (1, MessageRole::User, "question"),
+                (2, MessageRole::Assistant, "answer"),
+            ]
+        );
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn_index, 0);
+        assert_eq!(turns[0].payload, payload);
+    }
+
+    #[test]
+    fn append_turn_rolls_back_when_assistant_write_fails() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("s1").unwrap();
+        store
+            .append_message("s1", MessageRole::System, "SYS")
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 1 WHERE id = 's1'", [])
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_assistant BEFORE INSERT ON messages
+                 WHEN NEW.role = 'assistant'
+                 BEGIN SELECT RAISE(ABORT, 'simulated assistant failure'); END;",
+            )
+            .unwrap();
+        let payload = json!({"turn": 0});
+
+        let result = store.append_turn("s1", "question", "answer", Some((0, &payload)));
+
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        let messages = store.load_messages("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, MessageRole::System);
+        assert_eq!(messages[0].content, "SYS");
+        assert!(store.load_archived_turns("s1").unwrap().is_empty());
+        let updated_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM sessions WHERE id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 1);
+    }
+
+    #[test]
+    fn append_turn_rolls_back_messages_when_archive_write_fails() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("s1").unwrap();
+        store
+            .append_message("s1", MessageRole::System, "SYS")
+            .unwrap();
+        let existing = json!({"existing": true});
+        store.append_archived_turn("s1", 0, &existing).unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 1 WHERE id = 's1'", [])
+            .unwrap();
+        let fresh = json!({"fresh": true});
+
+        let result = store.append_turn("s1", "question", "answer", Some((0, &fresh)));
+
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        let messages = store.load_messages("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "SYS");
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].payload, existing);
+        let updated_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM sessions WHERE id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 1);
+    }
+
+    #[test]
+    fn append_turn_rejects_oversized_archive_before_any_write() {
+        let policy = RetentionPolicy::new(32, 32, 64).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("s1").unwrap();
+        store
+            .append_message("s1", MessageRole::System, "SYS")
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 1 WHERE id = 's1'", [])
+            .unwrap();
+        let payload = json!({"data": "x".repeat(128)});
+        let payload_bytes = serde_json::to_string(&payload).unwrap().len();
+        assert!(payload_bytes > 64);
+
+        match store.append_turn("s1", "question", "answer", Some((0, &payload))) {
+            Err(StoreError::ArchivedPayloadTooLarge { bytes, max_bytes }) => {
+                assert_eq!(bytes, payload_bytes);
+                assert_eq!(max_bytes, 64);
+            }
+            other => panic!("expected ArchivedPayloadTooLarge, got {other:?}"),
+        }
+        let messages = store.load_messages("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "SYS");
+        assert!(store.load_archived_turns("s1").unwrap().is_empty());
+        let updated_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM sessions WHERE id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 1);
     }
 }
