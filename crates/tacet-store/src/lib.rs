@@ -3,11 +3,12 @@
 //! This crate is deliberately standalone: it does not depend on `tacet-core` and
 //! is not wired into the engine or CLI yet. It stores sessions, permanent
 //! messages (only the three conversation roles), out-of-context archived turns as
-//! JSON, and explicit non-secret settings. Archived turns have no eviction policy
-//! here; runtime wiring must apply bounded retention before long-running use.
+//! JSON, and explicit non-secret settings. Sessions and archived turns have
+//! bounded FIFO retention enforced in the same transaction as their writes.
 
 mod error;
 mod models;
+mod retention;
 mod schema;
 
 use std::fs;
@@ -19,6 +20,9 @@ use serde_json::Value;
 
 pub use error::StoreError;
 pub use models::{ArchivedTurn, Message, MessageRole, Session};
+pub use retention::{
+    RetentionPolicy, DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SESSIONS,
+};
 pub use schema::SCHEMA_VERSION;
 
 /// Relative default database path, already covered by `.gitignore` (`.tacet/`, `*.sqlite`).
@@ -83,11 +87,21 @@ fn is_secret_like_setting_key(key: &str) -> bool {
 #[derive(Debug)]
 pub struct Store {
     conn: Connection,
+    retention: RetentionPolicy,
 }
 
 impl Store {
-    /// Opens (or creates) a SQLite database at `path`, creating missing parent directories.
+    /// Opens (or creates) a SQLite database at `path` with the default retention policy.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_retention(path, RetentionPolicy::default())
+    }
+
+    /// Opens (or creates) a SQLite database at `path` with an explicit retention policy.
+    pub fn open_with_retention(
+        path: impl AsRef<Path>,
+        policy: RetentionPolicy,
+    ) -> Result<Self, StoreError> {
+        policy.validate()?;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -96,23 +110,39 @@ impl Store {
         }
         let mut conn = Connection::open(path)?;
         schema::configure_and_initialize(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            retention: policy,
+        })
     }
 
-    /// Opens an in-memory SQLite database, useful for tests and ephemeral work.
+    /// Opens an in-memory SQLite database with the default retention policy.
     pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::open_in_memory_with_retention(RetentionPolicy::default())
+    }
+
+    /// Opens an in-memory SQLite database with an explicit retention policy.
+    pub fn open_in_memory_with_retention(policy: RetentionPolicy) -> Result<Self, StoreError> {
+        policy.validate()?;
         let mut conn = Connection::open_in_memory()?;
         schema::configure_and_initialize(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            retention: policy,
+        })
     }
 
-    /// Creates a new session with creation and update timestamps.
+    /// Creates a new session and evicts the oldest sessions beyond `max_sessions` atomically.
     pub fn create_session(&mut self, id: &str) -> Result<Session, StoreError> {
         let now = now_unix();
-        self.conn.execute(
+        let max_sessions = self.retention.max_sessions;
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO sessions (id, created_at, updated_at) VALUES (?1, ?2, ?2)",
             params![id, now],
         )?;
+        retention::evict_excess_sessions(&tx, id, max_sessions)?;
+        tx.commit()?;
         Ok(Session {
             id: id.to_string(),
             created_at: now,
@@ -195,10 +225,9 @@ impl Store {
         Ok(messages)
     }
 
-    /// Appends one archived turn (JSON payload) and touches the session `updated_at` atomically.
-    ///
-    /// No retention cap is enforced here yet: a runtime integration must pair
-    /// archived turns with bounded retention (Golden Rule #2).
+    /// Appends one archived turn (JSON payload), touches the session `updated_at`,
+    /// and evicts the oldest turns of that session beyond
+    /// `max_archived_turns_per_session` atomically. The fresh turn is always kept.
     pub fn append_archived_turn(
         &mut self,
         session_id: &str,
@@ -206,6 +235,7 @@ impl Store {
         payload: &Value,
     ) -> Result<ArchivedTurn, StoreError> {
         let now = now_unix();
+        let max_archived_turns = self.retention.max_archived_turns_per_session;
         let payload_json = serde_json::to_string(payload)?;
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -214,6 +244,7 @@ impl Store {
             params![session_id, i64::from(turn_index), payload_json, now],
         )?;
         let id = tx.last_insert_rowid();
+        retention::evict_excess_archived_turns(&tx, session_id, id, max_archived_turns)?;
         tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![now, session_id],
@@ -318,6 +349,15 @@ mod tests {
             "tacet_store_{label}_{}_{ts}_{seq}.sqlite",
             std::process::id()
         ))
+    }
+
+    fn session_ids(store: &Store) -> Vec<String> {
+        let mut stmt = store
+            .conn
+            .prepare("SELECT id FROM sessions ORDER BY id ASC")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(Result::unwrap).collect()
     }
 
     #[test]
@@ -647,5 +687,261 @@ mod tests {
         assert!(archived.is_err());
         assert!(store.load_messages("missing").unwrap().is_empty());
         assert!(store.load_archived_turns("missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn retention_policy_defaults_and_zero_limits_are_rejected() {
+        assert_eq!(DEFAULT_MAX_SESSIONS, 32);
+        assert_eq!(DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, 32);
+        let default = RetentionPolicy::default();
+        assert_eq!(default.max_sessions, 32);
+        assert_eq!(default.max_archived_turns_per_session, 32);
+
+        let custom = RetentionPolicy::new(2, 3).unwrap();
+        assert_eq!(custom.max_sessions, 2);
+        assert_eq!(custom.max_archived_turns_per_session, 3);
+
+        match RetentionPolicy::new(0, 32) {
+            Err(StoreError::InvalidRetention(reason)) => {
+                assert!(reason.contains("max_sessions"))
+            }
+            other => panic!("expected InvalidRetention, got {other:?}"),
+        }
+        match RetentionPolicy::new(32, 0) {
+            Err(StoreError::InvalidRetention(reason)) => {
+                assert!(reason.contains("max_archived_turns_per_session"))
+            }
+            other => panic!("expected InvalidRetention, got {other:?}"),
+        }
+
+        let zero_sessions = RetentionPolicy {
+            max_sessions: 0,
+            max_archived_turns_per_session: 2,
+        };
+        match Store::open_in_memory_with_retention(zero_sessions) {
+            Err(StoreError::InvalidRetention(_)) => {}
+            other => panic!("expected InvalidRetention from in-memory constructor, got {other:?}"),
+        }
+
+        let zero_archived = RetentionPolicy {
+            max_sessions: 2,
+            max_archived_turns_per_session: 0,
+        };
+        let path = temp_db_path("zero-retention");
+        let result = Store::open_with_retention(&path, zero_archived);
+        match result {
+            Err(StoreError::InvalidRetention(_)) => {}
+            other => panic!("expected InvalidRetention from file constructor, got {other:?}"),
+        }
+        assert!(
+            !path.exists(),
+            "an invalid retention policy must not create a database file"
+        );
+    }
+
+    #[test]
+    fn session_eviction_is_fifo_cascades_and_keeps_newer_sessions_and_settings() {
+        let policy = RetentionPolicy::new(3, 32).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.set_setting("model", "keep-me").unwrap();
+        for id in ["s1", "s2", "s3"] {
+            store.create_session(id).unwrap();
+            store
+                .append_message(id, MessageRole::User, "question")
+                .unwrap();
+            store
+                .append_archived_turn(id, 0, &json!({"session": id}))
+                .unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 10 WHERE id = 's1'", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 20 WHERE id = 's2'", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 30 WHERE id = 's3'", [])
+            .unwrap();
+
+        store.create_session("s4").unwrap();
+        store
+            .append_message("s4", MessageRole::User, "new question")
+            .unwrap();
+        assert_eq!(session_ids(&store), vec!["s2", "s3", "s4"]);
+        assert!(store.load_messages("s1").unwrap().is_empty());
+        assert!(store.load_archived_turns("s1").unwrap().is_empty());
+        assert_eq!(store.load_messages("s2").unwrap().len(), 1);
+        assert_eq!(store.load_archived_turns("s2").unwrap().len(), 1);
+        assert_eq!(store.load_messages("s3").unwrap().len(), 1);
+        assert_eq!(store.load_messages("s4").unwrap().len(), 1);
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("keep-me")
+        );
+
+        store.create_session("s5").unwrap();
+        assert_eq!(session_ids(&store), vec!["s3", "s4", "s5"]);
+        assert!(store.load_messages("s2").unwrap().is_empty());
+        assert!(store.load_archived_turns("s2").unwrap().is_empty());
+        assert_eq!(store.load_messages("s3").unwrap().len(), 1);
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("keep-me")
+        );
+    }
+
+    #[test]
+    fn session_eviction_protects_fresh_session_and_breaks_timestamp_ties_by_id() {
+        let policy = RetentionPolicy::new(1, 32).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("zz-old").unwrap();
+        store
+            .append_message("zz-old", MessageRole::User, "old message")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET updated_at = 9999999999999 WHERE id = 'zz-old'",
+                [],
+            )
+            .unwrap();
+        store.create_session("aa-fresh").unwrap();
+        assert_eq!(
+            session_ids(&store),
+            vec!["aa-fresh"],
+            "the freshly created session must never be evicted"
+        );
+        assert!(store.load_messages("zz-old").unwrap().is_empty());
+
+        let policy = RetentionPolicy::new(3, 32).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        for id in ["b-session", "c-session", "d-session"] {
+            store.create_session(id).unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 500", [])
+            .unwrap();
+        store.create_session("e-session").unwrap();
+        assert_eq!(
+            session_ids(&store),
+            vec!["c-session", "d-session", "e-session"],
+            "ties on updated_at must deterministically evict the lowest id"
+        );
+    }
+
+    #[test]
+    fn archived_turn_eviction_is_per_session_fifo_and_preserves_messages_and_other_sessions() {
+        let policy = RetentionPolicy::new(32, 3).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("s1").unwrap();
+        store.create_session("s2").unwrap();
+        store
+            .append_message("s1", MessageRole::User, "s1 question")
+            .unwrap();
+        store
+            .append_message("s1", MessageRole::Assistant, "s1 answer")
+            .unwrap();
+        store
+            .append_message("s2", MessageRole::User, "s2 question")
+            .unwrap();
+        for turn in 0..2 {
+            store
+                .append_archived_turn("s2", turn, &json!({"session": "s2", "turn": turn}))
+                .unwrap();
+        }
+        for turn in 0..5 {
+            store
+                .append_archived_turn("s1", turn, &json!({"session": "s1", "turn": turn}))
+                .unwrap();
+        }
+
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(
+            turns.iter().map(|turn| turn.turn_index).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(turns[2].payload, json!({"session": "s1", "turn": 4}));
+        assert_eq!(store.load_messages("s1").unwrap().len(), 2);
+        assert_eq!(store.load_messages("s2").unwrap().len(), 1);
+        assert_eq!(store.load_archived_turns("s2").unwrap().len(), 2);
+
+        // The fresh turn is kept even when its turn_index is older than the others.
+        let fresh = store
+            .append_archived_turn("s1", 1, &json!({"session": "s1", "turn": 1, "fresh": true}))
+            .unwrap();
+        assert_eq!(fresh.turn_index, 1);
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(
+            turns.iter().map(|turn| turn.turn_index).collect::<Vec<_>>(),
+            vec![1, 3, 4]
+        );
+        assert_eq!(turns[0].payload["fresh"], true);
+        assert_eq!(store.load_messages("s1").unwrap().len(), 2);
+        assert_eq!(store.load_messages("s2").unwrap().len(), 1);
+        assert_eq!(store.load_archived_turns("s2").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reopening_file_database_keeps_retention_bounds_and_behavior() {
+        let path = temp_db_path("retention-reopen");
+        let _ = fs::remove_file(&path);
+        let policy = RetentionPolicy::new(2, 2).unwrap();
+
+        {
+            let mut store = Store::open_with_retention(&path, policy).unwrap();
+            store.create_session("s1").unwrap();
+            store.create_session("s2").unwrap();
+            store
+                .append_message("s1", MessageRole::User, "s1 msg")
+                .unwrap();
+            store
+                .append_message("s2", MessageRole::User, "s2 msg")
+                .unwrap();
+            store
+                .append_archived_turn("s1", 0, &json!({"turn": 0}))
+                .unwrap();
+            store
+                .append_archived_turn("s1", 1, &json!({"turn": 1}))
+                .unwrap();
+            store
+                .conn
+                .execute("UPDATE sessions SET updated_at = 10 WHERE id = 's1'", [])
+                .unwrap();
+            store
+                .conn
+                .execute("UPDATE sessions SET updated_at = 20 WHERE id = 's2'", [])
+                .unwrap();
+        }
+
+        {
+            let mut store = Store::open_with_retention(&path, policy).unwrap();
+            store.create_session("s3").unwrap();
+            assert_eq!(session_ids(&store), vec!["s2", "s3"]);
+            assert!(store.load_messages("s1").unwrap().is_empty());
+            assert!(store.load_archived_turns("s1").unwrap().is_empty());
+            assert_eq!(store.load_messages("s2").unwrap().len(), 1);
+
+            store
+                .append_archived_turn("s2", 0, &json!({"turn": 0}))
+                .unwrap();
+            store
+                .append_archived_turn("s2", 1, &json!({"turn": 1}))
+                .unwrap();
+            store
+                .append_archived_turn("s2", 2, &json!({"turn": 2}))
+                .unwrap();
+            let turns = store.load_archived_turns("s2").unwrap();
+            assert_eq!(
+                turns.iter().map(|turn| turn.turn_index).collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert_eq!(store.load_messages("s2").unwrap().len(), 1);
+        }
+
+        let _ = fs::remove_file(&path);
     }
 }

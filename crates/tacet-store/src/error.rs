@@ -12,6 +12,8 @@ pub enum StoreError {
     InvalidRole(String),
     /// A setting key looks like a credential and is refused.
     SecretSettingKey(String),
+    /// A retention limit was zero or otherwise invalid.
+    InvalidRetention(String),
     /// The database was created by an unsupported schema version.
     UnsupportedSchemaVersion(i64),
     /// A stored integer or payload cannot be represented by the typed model.
@@ -27,6 +29,9 @@ impl fmt::Display for StoreError {
             StoreError::InvalidRole(role) => write!(f, "invalid stored message role: {role}"),
             StoreError::SecretSettingKey(key) => {
                 write!(f, "secret-like setting keys are refused: {key}")
+            }
+            StoreError::InvalidRetention(reason) => {
+                write!(f, "invalid retention policy: {reason}")
             }
             StoreError::UnsupportedSchemaVersion(version) => {
                 write!(f, "unsupported store schema version: {version}")
