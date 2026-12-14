@@ -11,6 +11,10 @@ pub const DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION: usize = 32;
 /// Default maximum serialized archived-turn JSON bytes kept per session
 /// (aligned with core's 8 MiB archive budget).
 pub const DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION: usize = 8 * 1024 * 1024;
+/// Default maximum scheduler run history entries kept across all jobs.
+pub const DEFAULT_MAX_SCHEDULER_RUNS: usize = 256;
+/// Default maximum total serialized bytes kept in scheduler run history.
+pub const DEFAULT_MAX_SCHEDULER_RUN_BYTES: usize = 64 * 1024;
 
 /// Explicit retention bounds enforced synchronously by the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +145,57 @@ pub(crate) fn evict_excess_archived_turns(
     let mut delete_stmt = tx.prepare("DELETE FROM archived_turns WHERE id = ?1")?;
     for (id, size) in candidates {
         if excess == 0 && total_bytes <= max_archived_bytes_per_session {
+            break;
+        }
+        delete_stmt.execute(params![id])?;
+        excess = excess.saturating_sub(1);
+        total_bytes = total_bytes.saturating_sub(size);
+    }
+    Ok(())
+}
+
+/// Evicts the oldest scheduler runs (by insertion `id`) until both the entry
+/// and serialized-byte caps are met, always keeping the fresh run.
+pub(crate) fn evict_excess_scheduler_runs(
+    tx: &Transaction<'_>,
+    keep_run_id: i64,
+    max_runs: usize,
+    max_bytes: usize,
+) -> Result<(), StoreError> {
+    let (count, total_bytes): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(
+            LENGTH(CAST(job_id AS BLOB)) + LENGTH(CAST(session_id AS BLOB))
+            + LENGTH(CAST(outcome AS BLOB)) + LENGTH(CAST(COALESCE(error_code, '') AS BLOB))
+        ), 0) FROM scheduler_runs",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut excess = count_to_usize(count, "scheduler run count")?.saturating_sub(max_runs);
+    let mut total_bytes = count_to_usize(total_bytes, "scheduler run byte size")?;
+    if excess == 0 && total_bytes <= max_bytes {
+        return Ok(());
+    }
+
+    let candidates: Vec<(i64, usize)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, LENGTH(CAST(job_id AS BLOB)) + LENGTH(CAST(session_id AS BLOB))
+                + LENGTH(CAST(outcome AS BLOB)) + LENGTH(CAST(COALESCE(error_code, '') AS BLOB))
+             FROM scheduler_runs WHERE id <> ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![keep_run_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (id, size) = row?;
+            candidates.push((id, count_to_usize(size, "scheduler run size")?));
+        }
+        candidates
+    };
+
+    let mut delete_stmt = tx.prepare("DELETE FROM scheduler_runs WHERE id = ?1")?;
+    for (id, size) in candidates {
+        if excess == 0 && total_bytes <= max_bytes {
             break;
         }
         delete_stmt.execute(params![id])?;

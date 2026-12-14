@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -36,6 +36,39 @@ CREATE TABLE archived_turns (
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE scheduler_jobs (
+    job_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    next_run_at INTEGER NOT NULL,
+    last_due_at INTEGER,
+    last_run_at INTEGER,
+    last_outcome TEXT,
+    last_tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE scheduler_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    ran_at INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failed')),
+    tokens INTEGER NOT NULL DEFAULT 0,
+    error_code TEXT
+);
+
+CREATE TABLE daily_session_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    turns INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, day)
 );
 "#;
 
@@ -71,7 +104,7 @@ impl Migration {
     }
 }
 
-const MIGRATIONS: &[Migration] = &[Migration::sql(1, SCHEMA_V1)];
+const MIGRATIONS: &[Migration] = &[Migration::sql(1, SCHEMA_V1), Migration::sql(2, SCHEMA_V2)];
 
 /// Enables foreign keys on this connection and applies pending production
 /// migrations up to [`SCHEMA_VERSION`].
@@ -186,9 +219,15 @@ fn migration_failed(target_version: i64, cause: StoreError) -> StoreError {
 mod tests {
     use super::*;
 
-    fn fresh_v1_connection() -> Connection {
+    fn fresh_connection() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         configure_and_initialize(&mut conn).unwrap();
+        conn
+    }
+
+    fn fresh_v1_connection() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_with_migrations(&mut conn, &[Migration::sql(1, SCHEMA_V1)], 1).unwrap();
         conn
     }
 
@@ -210,20 +249,75 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 1);
-        assert_eq!(MIGRATIONS.len(), 1);
+        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(MIGRATIONS.len(), 2);
         assert_eq!(MIGRATIONS[0].target_version, 1);
+        assert_eq!(MIGRATIONS[1].target_version, 2);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
     }
 
     #[test]
     fn fresh_database_applies_migrations_to_current_version() {
-        let conn = fresh_v1_connection();
+        let conn = fresh_connection();
         assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
-        for table in ["sessions", "messages", "archived_turns", "settings"] {
+        for table in [
+            "sessions",
+            "messages",
+            "archived_turns",
+            "settings",
+            "scheduler_jobs",
+            "scheduler_runs",
+            "daily_session_usage",
+        ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
+    }
+
+    #[test]
+    fn migration_v2_upgrades_existing_v1_database_without_losing_data() {
+        let mut conn = fresh_v1_connection();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('s1', 1, 1);
+             INSERT INTO messages (session_id, position, role, content, created_at)
+             VALUES ('s1', 0, 'system', 'sys', 1), ('s1', 1, 'user', 'hello', 1);
+             INSERT INTO archived_turns (session_id, turn_index, payload, created_at)
+             VALUES ('s1', 0, '{\"ok\":true}', 1);
+             INSERT INTO settings (key, value) VALUES ('model', 'v1-model');",
+        )
+        .unwrap();
+        let schema_version_before = pragma_i64(&conn, "schema_version");
+
+        run_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION).unwrap();
+
+        assert_eq!(pragma_i64(&conn, "user_version"), 2);
+        assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+        assert!(pragma_i64(&conn, "schema_version") > schema_version_before);
+        for table in ["scheduler_jobs", "scheduler_runs", "daily_session_usage"] {
+            assert!(table_exists(&conn, table), "missing table {table}");
+        }
+        let messages: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(messages, 2);
+        let model: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, "v1-model");
+
+        // Re-running the production plan on a v2 database is a no-op.
+        let schema_version_v2 = pragma_i64(&conn, "schema_version");
+        run_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION).unwrap();
+        assert_eq!(pragma_i64(&conn, "user_version"), 2);
+        assert_eq!(pragma_i64(&conn, "schema_version"), schema_version_v2);
     }
 
     fn migrate_v3_step(tx: &Transaction<'_>) -> Result<(), StoreError> {

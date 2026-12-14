@@ -13,6 +13,7 @@ pub enum DaemonError {
     Json(serde_json::Error),
     SocketInUse(PathBuf),
     InvalidSocketPath(PathBuf),
+    ScheduleConfig(String),
     ShutdownForced,
     ShutdownTimedOut,
 }
@@ -26,6 +27,7 @@ impl DaemonError {
             Self::Json(_) => "json_error",
             Self::SocketInUse(_) => "socket_in_use",
             Self::InvalidSocketPath(_) => "invalid_socket_path",
+            Self::ScheduleConfig(_) => "invalid_schedule_config",
             Self::ShutdownForced => "shutdown_forced",
             Self::ShutdownTimedOut => "shutdown_grace_expired",
         }
@@ -44,6 +46,7 @@ impl fmt::Display for DaemonError {
             Self::InvalidSocketPath(path) => {
                 write!(f, "socket path is not a Unix socket: {}", path.display())
             }
+            Self::ScheduleConfig(reason) => write!(f, "invalid schedule config: {reason}"),
             Self::ShutdownForced => write!(f, "shutdown forced before the grace period ended"),
             Self::ShutdownTimedOut => write!(f, "shutdown grace period expired"),
         }

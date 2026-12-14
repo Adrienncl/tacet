@@ -19,3 +19,6 @@ tacet-core = { path = "../tacet-core" }
 tacet-store = { path = "../tacet-store" }
 tacet-tools = { path = "../tacet-tools" }
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
