@@ -143,6 +143,8 @@ printf '%s\n' '{"op":"health"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 printf '%s\n' '{"op":"turn","session_id":"demo","prompt":"Bonjour"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 ```
 
+Pour le déploiement en service (unité systemd, logs, contrôles de santé, sauvegarde/restauration SQLite en ligne et dépannage), voir le [guide d'exploitation](docs/OPERATIONS.md) (en anglais).
+
 ### Jobs planifiés et limites quotidiennes
 
 Le daemon charge `TACET_SCHEDULES_PATH` au démarrage (un fichier absent signifie aucun job planifié). Le document JSON est soit `{"schedules": [...]}` soit un tableau racine :
