@@ -21,7 +21,8 @@ use serde_json::Value;
 pub use error::StoreError;
 pub use models::{ArchivedTurn, Message, MessageRole, Session};
 pub use retention::{
-    RetentionPolicy, DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SESSIONS,
+    RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
+    DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SESSIONS,
 };
 pub use schema::SCHEMA_VERSION;
 
@@ -226,8 +227,9 @@ impl Store {
     }
 
     /// Appends one archived turn (JSON payload), touches the session `updated_at`,
-    /// and evicts the oldest turns of that session beyond
-    /// `max_archived_turns_per_session` atomically. The fresh turn is always kept.
+    /// and evicts the oldest turns of that session beyond the entry or byte caps
+    /// atomically. The fresh turn is always kept, and a payload larger than the
+    /// per-session byte cap is rejected before anything is written.
     pub fn append_archived_turn(
         &mut self,
         session_id: &str,
@@ -236,7 +238,15 @@ impl Store {
     ) -> Result<ArchivedTurn, StoreError> {
         let now = now_unix();
         let max_archived_turns = self.retention.max_archived_turns_per_session;
+        let max_archived_bytes = self.retention.max_archived_bytes_per_session;
         let payload_json = serde_json::to_string(payload)?;
+        let payload_bytes = payload_json.len();
+        if payload_bytes > max_archived_bytes {
+            return Err(StoreError::ArchivedPayloadTooLarge {
+                bytes: payload_bytes,
+                max_bytes: max_archived_bytes,
+            });
+        }
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
@@ -244,7 +254,13 @@ impl Store {
             params![session_id, i64::from(turn_index), payload_json, now],
         )?;
         let id = tx.last_insert_rowid();
-        retention::evict_excess_archived_turns(&tx, session_id, id, max_archived_turns)?;
+        retention::evict_excess_archived_turns(
+            &tx,
+            session_id,
+            id,
+            max_archived_turns,
+            max_archived_bytes,
+        )?;
         tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![now, session_id],
@@ -693,23 +709,35 @@ mod tests {
     fn retention_policy_defaults_and_zero_limits_are_rejected() {
         assert_eq!(DEFAULT_MAX_SESSIONS, 32);
         assert_eq!(DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, 32);
+        assert_eq!(DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION, 8 * 1024 * 1024);
         let default = RetentionPolicy::default();
         assert_eq!(default.max_sessions, 32);
         assert_eq!(default.max_archived_turns_per_session, 32);
+        assert_eq!(
+            default.max_archived_bytes_per_session,
+            DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION
+        );
 
-        let custom = RetentionPolicy::new(2, 3).unwrap();
+        let custom = RetentionPolicy::new(2, 3, 1024).unwrap();
         assert_eq!(custom.max_sessions, 2);
         assert_eq!(custom.max_archived_turns_per_session, 3);
+        assert_eq!(custom.max_archived_bytes_per_session, 1024);
 
-        match RetentionPolicy::new(0, 32) {
+        match RetentionPolicy::new(0, 32, 1024) {
             Err(StoreError::InvalidRetention(reason)) => {
                 assert!(reason.contains("max_sessions"))
             }
             other => panic!("expected InvalidRetention, got {other:?}"),
         }
-        match RetentionPolicy::new(32, 0) {
+        match RetentionPolicy::new(32, 0, 1024) {
             Err(StoreError::InvalidRetention(reason)) => {
                 assert!(reason.contains("max_archived_turns_per_session"))
+            }
+            other => panic!("expected InvalidRetention, got {other:?}"),
+        }
+        match RetentionPolicy::new(32, 32, 0) {
+            Err(StoreError::InvalidRetention(reason)) => {
+                assert!(reason.contains("max_archived_bytes_per_session"))
             }
             other => panic!("expected InvalidRetention, got {other:?}"),
         }
@@ -717,6 +745,7 @@ mod tests {
         let zero_sessions = RetentionPolicy {
             max_sessions: 0,
             max_archived_turns_per_session: 2,
+            max_archived_bytes_per_session: 1024,
         };
         match Store::open_in_memory_with_retention(zero_sessions) {
             Err(StoreError::InvalidRetention(_)) => {}
@@ -726,6 +755,7 @@ mod tests {
         let zero_archived = RetentionPolicy {
             max_sessions: 2,
             max_archived_turns_per_session: 0,
+            max_archived_bytes_per_session: 1024,
         };
         let path = temp_db_path("zero-retention");
         let result = Store::open_with_retention(&path, zero_archived);
@@ -737,11 +767,22 @@ mod tests {
             !path.exists(),
             "an invalid retention policy must not create a database file"
         );
+
+        let zero_bytes = RetentionPolicy {
+            max_sessions: 2,
+            max_archived_turns_per_session: 2,
+            max_archived_bytes_per_session: 0,
+        };
+        match Store::open_with_retention(&path, zero_bytes) {
+            Err(StoreError::InvalidRetention(_)) => {}
+            other => panic!("expected InvalidRetention for zero bytes, got {other:?}"),
+        }
+        assert!(!path.exists());
     }
 
     #[test]
     fn session_eviction_is_fifo_cascades_and_keeps_newer_sessions_and_settings() {
-        let policy = RetentionPolicy::new(3, 32).unwrap();
+        let policy = RetentionPolicy::new(3, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
         let mut store = Store::open_in_memory_with_retention(policy).unwrap();
         store.set_setting("model", "keep-me").unwrap();
         for id in ["s1", "s2", "s3"] {
@@ -795,7 +836,7 @@ mod tests {
 
     #[test]
     fn session_eviction_protects_fresh_session_and_breaks_timestamp_ties_by_id() {
-        let policy = RetentionPolicy::new(1, 32).unwrap();
+        let policy = RetentionPolicy::new(1, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
         let mut store = Store::open_in_memory_with_retention(policy).unwrap();
         store.create_session("zz-old").unwrap();
         store
@@ -816,7 +857,7 @@ mod tests {
         );
         assert!(store.load_messages("zz-old").unwrap().is_empty());
 
-        let policy = RetentionPolicy::new(3, 32).unwrap();
+        let policy = RetentionPolicy::new(3, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
         let mut store = Store::open_in_memory_with_retention(policy).unwrap();
         for id in ["b-session", "c-session", "d-session"] {
             store.create_session(id).unwrap();
@@ -835,7 +876,7 @@ mod tests {
 
     #[test]
     fn archived_turn_eviction_is_per_session_fifo_and_preserves_messages_and_other_sessions() {
-        let policy = RetentionPolicy::new(32, 3).unwrap();
+        let policy = RetentionPolicy::new(32, 3, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
         let mut store = Store::open_in_memory_with_retention(policy).unwrap();
         store.create_session("s1").unwrap();
         store.create_session("s2").unwrap();
@@ -886,10 +927,83 @@ mod tests {
     }
 
     #[test]
+    fn archived_turn_retention_enforces_byte_cap_and_rejects_oversized_fresh_payload() {
+        let data = "0123456789012345678901234567890123456789";
+        let sample = json!({"data": data, "turn": 0});
+        let unit = serde_json::to_string(&sample).unwrap().len();
+        let byte_cap = unit * 2 + unit / 2;
+        let policy = RetentionPolicy::new(32, 10, byte_cap).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("s1").unwrap();
+        store.create_session("s2").unwrap();
+        store
+            .append_message("s1", MessageRole::User, "keep s1 message")
+            .unwrap();
+        store
+            .append_message("s2", MessageRole::User, "keep s2 message")
+            .unwrap();
+        for turn in 0..2 {
+            store
+                .append_archived_turn("s2", turn, &json!({"data": data, "turn": turn}))
+                .unwrap();
+        }
+
+        for turn in 0..3 {
+            let payload = json!({"data": data, "turn": turn});
+            assert_eq!(serde_json::to_string(&payload).unwrap().len(), unit);
+            store.append_archived_turn("s1", turn, &payload).unwrap();
+        }
+
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(
+            turns.iter().map(|turn| turn.turn_index).collect::<Vec<_>>(),
+            vec![1, 2],
+            "the oldest turn is evicted once the per-session byte cap is exceeded"
+        );
+        assert_eq!(store.load_messages("s1").unwrap().len(), 1);
+        assert_eq!(store.load_archived_turns("s2").unwrap().len(), 2);
+        assert_eq!(store.load_messages("s2").unwrap().len(), 1);
+
+        let oversized = json!({"data": "x".repeat(byte_cap), "turn": 9});
+        let oversized_bytes = serde_json::to_string(&oversized).unwrap().len();
+        assert!(oversized_bytes > byte_cap);
+        match store.append_archived_turn("s1", 9, &oversized) {
+            Err(StoreError::ArchivedPayloadTooLarge { bytes, max_bytes }) => {
+                assert_eq!(bytes, oversized_bytes);
+                assert_eq!(max_bytes, byte_cap);
+            }
+            other => panic!("expected ArchivedPayloadTooLarge, got {other:?}"),
+        }
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(
+            turns.iter().map(|turn| turn.turn_index).collect::<Vec<_>>(),
+            vec![1, 2],
+            "a rejected payload must not alter stored turns"
+        );
+        assert_eq!(store.load_messages("s1").unwrap().len(), 1);
+
+        let overhead = serde_json::to_string(&json!({"data": "", "turn": 3}))
+            .unwrap()
+            .len();
+        let exact_payload = json!({"data": "a".repeat(byte_cap - overhead), "turn": 3});
+        assert_eq!(
+            serde_json::to_string(&exact_payload).unwrap().len(),
+            byte_cap
+        );
+        store.append_archived_turn("s1", 3, &exact_payload).unwrap();
+        let turns = store.load_archived_turns("s1").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn_index, 3);
+        assert_eq!(turns[0].payload, exact_payload);
+        assert_eq!(store.load_messages("s1").unwrap().len(), 1);
+        assert_eq!(store.load_archived_turns("s2").unwrap().len(), 2);
+    }
+
+    #[test]
     fn reopening_file_database_keeps_retention_bounds_and_behavior() {
         let path = temp_db_path("retention-reopen");
         let _ = fs::remove_file(&path);
-        let policy = RetentionPolicy::new(2, 2).unwrap();
+        let policy = RetentionPolicy::new(2, 2, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
 
         {
             let mut store = Store::open_with_retention(&path, policy).unwrap();

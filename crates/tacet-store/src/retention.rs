@@ -8,12 +8,16 @@ use crate::error::StoreError;
 pub const DEFAULT_MAX_SESSIONS: usize = 32;
 /// Default maximum archived turns kept per session (aligned with core's 32).
 pub const DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION: usize = 32;
+/// Default maximum serialized archived-turn JSON bytes kept per session
+/// (aligned with core's 8 MiB archive budget).
+pub const DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION: usize = 8 * 1024 * 1024;
 
 /// Explicit retention bounds enforced synchronously by the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionPolicy {
     pub max_sessions: usize,
     pub max_archived_turns_per_session: usize,
+    pub max_archived_bytes_per_session: usize,
 }
 
 impl RetentionPolicy {
@@ -21,10 +25,12 @@ impl RetentionPolicy {
     pub fn new(
         max_sessions: usize,
         max_archived_turns_per_session: usize,
+        max_archived_bytes_per_session: usize,
     ) -> Result<Self, StoreError> {
         let policy = Self {
             max_sessions,
             max_archived_turns_per_session,
+            max_archived_bytes_per_session,
         };
         policy.validate()?;
         Ok(policy)
@@ -41,6 +47,11 @@ impl RetentionPolicy {
                 "max_archived_turns_per_session must be greater than zero".to_string(),
             ));
         }
+        if self.max_archived_bytes_per_session == 0 {
+            return Err(StoreError::InvalidRetention(
+                "max_archived_bytes_per_session must be greater than zero".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -50,6 +61,7 @@ impl Default for RetentionPolicy {
         Self {
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_archived_turns_per_session: DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION,
+            max_archived_bytes_per_session: DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
         }
     }
 }
@@ -88,31 +100,52 @@ pub(crate) fn evict_excess_sessions(
 }
 
 /// Evicts the oldest archived turns of one session (by `turn_index`, then
-/// insertion `id`) while always keeping the freshly appended turn.
+/// insertion `id`) until both the entry and serialized-byte caps are met,
+/// while always keeping the freshly appended turn.
 pub(crate) fn evict_excess_archived_turns(
     tx: &Transaction<'_>,
     session_id: &str,
     keep_turn_id: i64,
     max_archived_turns_per_session: usize,
+    max_archived_bytes_per_session: usize,
 ) -> Result<(), StoreError> {
-    let count: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM archived_turns WHERE session_id = ?1",
+    let (count, total_bytes): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) \
+         FROM archived_turns WHERE session_id = ?1",
         params![session_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let excess = count_to_usize(count, "archived turn count")?
+    let mut excess = count_to_usize(count, "archived turn count")?
         .saturating_sub(max_archived_turns_per_session);
-    if excess == 0 {
+    let mut total_bytes = count_to_usize(total_bytes, "archived byte size")?;
+    if excess == 0 && total_bytes <= max_archived_bytes_per_session {
         return Ok(());
     }
-    tx.execute(
-        "DELETE FROM archived_turns WHERE id IN (
-            SELECT id FROM archived_turns
-            WHERE session_id = ?1 AND id <> ?2
-            ORDER BY turn_index ASC, id ASC
-            LIMIT ?3
-        )",
-        params![session_id, keep_turn_id, limit_to_i64(excess)],
-    )?;
+
+    let candidates: Vec<(i64, usize)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, LENGTH(CAST(payload AS BLOB)) FROM archived_turns \
+             WHERE session_id = ?1 AND id <> ?2 ORDER BY turn_index ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id, keep_turn_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (id, size) = row?;
+            candidates.push((id, count_to_usize(size, "archived payload size")?));
+        }
+        candidates
+    };
+
+    let mut delete_stmt = tx.prepare("DELETE FROM archived_turns WHERE id = ?1")?;
+    for (id, size) in candidates {
+        if excess == 0 && total_bytes <= max_archived_bytes_per_session {
+            break;
+        }
+        delete_stmt.execute(params![id])?;
+        excess = excess.saturating_sub(1);
+        total_bytes = total_bytes.saturating_sub(size);
+    }
     Ok(())
 }
