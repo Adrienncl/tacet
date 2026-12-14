@@ -1,0 +1,171 @@
+//! Loopback-only daemon API configuration for the dashboard.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use reqwest::Url;
+
+use crate::error::DashboardError;
+
+/// Environment variable selecting the daemon API base URL.
+pub const API_URL_ENV: &str = "TACET_DASHBOARD_API_URL";
+/// Default loopback daemon API URL, matching `TACET_DAEMON_API_BIND`.
+pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7878";
+
+/// Validated loopback API configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiConfig {
+    base_url: String,
+}
+
+impl ApiConfig {
+    /// Default configuration pointing at `http://127.0.0.1:7878`.
+    pub fn default_config() -> Self {
+        Self {
+            base_url: DEFAULT_API_URL.to_string(),
+        }
+    }
+
+    /// Reads `TACET_DASHBOARD_API_URL` from the process environment.
+    pub fn from_env() -> Result<Self, DashboardError> {
+        match std::env::var(API_URL_ENV) {
+            Ok(value) => Self::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default_config()),
+            Err(std::env::VarError::NotUnicode(_)) => Err(DashboardError::invalid_config(format!(
+                "{API_URL_ENV} invalide : la valeur n'est pas du texte UTF-8."
+            ))),
+        }
+    }
+
+    /// Parses a raw value; only `http://localhost`, `http://127.0.0.0/8` and
+    /// `http://[::1]` origins are accepted.
+    pub fn parse(raw: &str) -> Result<Self, DashboardError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_url(
+                "la valeur est vide. Exemple : http://127.0.0.1:7878",
+            ));
+        }
+        let url = Url::parse(trimmed)
+            .map_err(|_| invalid_url("URL illisible. Exemple : http://127.0.0.1:7878"))?;
+        if url.scheme() != "http" {
+            return Err(invalid_url(
+                "seul le schéma http est accepté, le daemon local n'utilise pas TLS",
+            ));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid_url("l'URL ne doit pas contenir d'identifiants"));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid_url(
+                "l'URL ne doit pas contenir de requête ni de fragment",
+            ));
+        }
+        if !matches!(url.path(), "" | "/") {
+            return Err(invalid_url("l'URL ne doit pas contenir de chemin"));
+        }
+        if url.port() == Some(0) {
+            return Err(invalid_url("le port 0 n'est pas valide"));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| invalid_url("l'hôte est manquant"))?;
+        if !is_loopback_host(host) {
+            return Err(DashboardError::invalid_config(format!(
+                "Adresse API refusée : seules les adresses locales (localhost, 127.0.0.0/8 ou [::1]) sont autorisées. Reçu : {host}"
+            )));
+        }
+        let base_url = url.origin().ascii_serialization();
+        Ok(Self { base_url })
+    }
+
+    /// Normalized base URL without trailing slash.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+fn invalid_url(reason: &str) -> DashboardError {
+    DashboardError::invalid_config(format!("{API_URL_ENV} invalide : {reason}."))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+        return ipv4.is_loopback();
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<Ipv6Addr>()
+        .is_ok_and(|ipv6| ipv6 == Ipv6Addr::LOCALHOST)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn default_is_loopback_daemon_address() {
+        let config = ApiConfig::default_config();
+        assert_eq!(config.base_url(), "http://127.0.0.1:7878");
+        assert_eq!(config, ApiConfig::parse("http://127.0.0.1:7878/").unwrap());
+    }
+
+    #[test]
+    fn accepts_only_loopback_http_origins() {
+        for (raw, expected) in [
+            ("http://localhost:7878", "http://localhost:7878"),
+            ("http://LOCALHOST:7878/", "http://localhost:7878"),
+            ("http://127.0.0.1:7878", "http://127.0.0.1:7878"),
+            ("http://127.42.0.9:1", "http://127.42.0.9:1"),
+            ("http://127.1.2.3", "http://127.1.2.3"),
+            ("http://[::1]:7878", "http://[::1]:7878"),
+            ("http://[::1]:7878/", "http://[::1]:7878"),
+            ("http://[::1]", "http://[::1]"),
+            (" http://127.0.0.1:7878 ", "http://127.0.0.1:7878"),
+        ] {
+            let config = ApiConfig::parse(raw).unwrap_or_else(|err| panic!("{raw}: {err}"));
+            assert_eq!(config.base_url(), expected, "raw: {raw}");
+        }
+    }
+
+    #[test]
+    fn refuses_non_loopback_and_malformed_values_with_french_errors() {
+        for raw in [
+            "",
+            "   ",
+            "not a url",
+            "ftp://127.0.0.1:7878",
+            "https://127.0.0.1:7878",
+            "http://192.0.2.10:7878",
+            "http://0.0.0.0:7878",
+            "http://example.com:7878",
+            "http://localhost.evil.example:7878",
+            "http://localhost@evil.example:7878",
+            "http://user:pass@127.0.0.1:7878",
+            "http://127.0.0.1:7878/v1",
+            "http://127.0.0.1:7878/?x=1",
+            "http://127.0.0.1:7878/#fragment",
+            "http://127.0.0.1:0",
+            "http://[::1]:0",
+            "http://[::1]evil",
+        ] {
+            let err = ApiConfig::parse(raw).expect_err(raw);
+            assert_eq!(err.kind, ErrorKind::InvalidConfig, "raw: {raw}");
+            assert!(
+                err.message.contains("TACET_DASHBOARD_API_URL invalide")
+                    || err.message.contains("Adresse API refusée"),
+                "raw: {raw}, message: {}",
+                err.message
+            );
+        }
+        let non_loopback = ApiConfig::parse("http://198.51.100.7:7878").unwrap_err();
+        assert!(non_loopback.message.contains("Adresse API refusée"));
+        assert!(non_loopback.message.contains("localhost"));
+        assert!(non_loopback.message.contains("[::1]"));
+    }
+}
