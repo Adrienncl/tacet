@@ -120,7 +120,7 @@ cargo run -p tacet-cli -- eval --mode compare --filter vault
 cargo run -p tacet-cli -- eval --list --suite all
 ```
 
-Les chats interactifs persistent uniquement les messages propres `system`/`user`/`assistant` dans `messages`, et stockent séparément les archives d'outils terminées dans `archived_turns` avec une rétention FIFO bornée. La reprise recharge uniquement les messages stockés dans `SessionHistory` et ne transmet jamais les traces d'outils archivées au LLM. L'`OutputVault` en mémoire n'est pas persisté : les sorties brutes archivées ne survivent pas à un redémarrage du processus.
+Les chats interactifs persistent uniquement les messages propres `system`/`user`/`assistant` dans `messages`, et stockent séparément les archives d'outils terminées dans `archived_turns` avec une rétention FIFO bornée. Les messages d'un tour et son archive éventuelle sont écrits dans une seule transaction ; une erreur de persistance arrête la session plutôt que de continuer avec un historique désynchronisé. La reprise recharge uniquement les messages stockés dans `SessionHistory`, réapplique le budget de compaction configuré avant le premier prompt et ne transmet jamais les traces d'outils archivées au LLM. L'`OutputVault` en mémoire n'est pas persisté : les sorties brutes archivées ne survivent pas à un redémarrage du processus.
 
 ---
 

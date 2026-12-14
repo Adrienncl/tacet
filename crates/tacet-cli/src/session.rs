@@ -11,7 +11,8 @@ use tacet_core::engine::TacetEngine;
 use tacet_core::events::EngineEvent;
 use tacet_core::llm::LlmProvider;
 use tacet_core::memory::{
-    ArchivedTurn, ConversationMessage, ConversationRole, HistoryError, SessionHistory,
+    ArchivedTurn, ConversationMessage, ConversationRole, HistoryCompaction, HistoryError,
+    SessionHistory,
 };
 use tacet_core::metrics::TurnMetrics;
 use tacet_store::{MessageRole, RetentionPolicy, Store, StoreError};
@@ -90,6 +91,7 @@ impl std::error::Error for TurnError {
 pub(crate) struct ResumedSession {
     pub(crate) history: SessionHistory,
     pub(crate) next_turn_index: u32,
+    pub(crate) compaction: Option<HistoryCompaction>,
 }
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -133,11 +135,15 @@ pub(crate) fn create_persisted_session(
     Ok(session_id)
 }
 
-/// Loads only permanent messages for an existing session and validates the
-/// restored history. A missing or empty session is rejected without creating it.
+/// Loads only permanent messages for an existing session, validates the
+/// restored history, and applies the configured history compaction budget
+/// before the first resumed turn. A missing or empty session is rejected
+/// without creating it.
 pub(crate) fn resume_session(
     store: &Store,
     session_id: &str,
+    history_max_chars: usize,
+    history_keep_recent_turns: usize,
 ) -> Result<ResumedSession, SessionError> {
     let stored_messages = store.load_messages(session_id)?;
     if stored_messages.is_empty() {
@@ -163,15 +169,19 @@ pub(crate) fn resume_session(
             content: message.content,
         })
         .collect();
-    let history = SessionHistory::from_messages(messages)?;
+    let mut history = SessionHistory::from_messages(messages)?;
+    // Stored messages keep the raw transcript; re-apply the same deterministic
+    // compaction as the engine so a long session does not start over budget.
+    let compaction = history.compact_to_budget(history_max_chars, history_keep_recent_turns);
     Ok(ResumedSession {
         history,
         next_turn_index,
+        compaction,
     })
 }
 
-/// Writes a successful turn to `messages` and, when tools ran, its archive
-/// payload to `archived_turns` only.
+/// Writes a successful turn's messages and optional archive payload in one
+/// transaction, for `messages` and `archived_turns` respectively.
 pub(crate) fn persist_turn(
     store: &mut Store,
     session_id: &str,
@@ -180,12 +190,18 @@ pub(crate) fn persist_turn(
     archived_turn: Option<&ArchivedTurn>,
     turn_index: u32,
 ) -> Result<(), StoreError> {
-    store.append_message(session_id, MessageRole::User, prompt)?;
-    store.append_message(session_id, MessageRole::Assistant, answer)?;
-    if let Some(turn) = archived_turn {
-        let payload = serde_json::to_value(turn)?;
-        store.append_archived_turn(session_id, turn_index, &payload)?;
-    }
+    let archived_payload = match archived_turn {
+        Some(turn) => Some((turn_index, serde_json::to_value(turn)?)),
+        None => None,
+    };
+    store.append_turn(
+        session_id,
+        prompt,
+        answer,
+        archived_payload
+            .as_ref()
+            .map(|(index, payload)| (*index, payload)),
+    )?;
     Ok(())
 }
 
@@ -324,6 +340,25 @@ mod tests {
         }
     }
 
+    struct LargeTool;
+
+    impl Tool for LargeTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "mock_tool",
+                short_description: "Returns a large deterministic test output",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move { Ok("LARGE_TOOL_OUTPUT ".repeat(400)) })
+        }
+    }
+
     struct ToolThenAnswerProvider {
         step: Mutex<usize>,
         answer: String,
@@ -433,7 +468,14 @@ mod tests {
 
         let resumed = {
             let store = open_session_store(&path).unwrap();
-            resume_session(&store, &session_id).unwrap()
+            let config = EngineConfig::default();
+            resume_session(
+                &store,
+                &session_id,
+                config.history_max_chars,
+                config.history_keep_recent_turns,
+            )
+            .unwrap()
         };
         assert_eq!(resumed.next_turn_index, 2);
         let restored_messages = resumed.history.messages().to_vec();
@@ -657,7 +699,13 @@ mod tests {
         assert_eq!(messages[0].content, "SYS");
         assert!(store.load_archived_turns(&session_id).unwrap().is_empty());
 
-        match resume_session(&store, "missing-session") {
+        let config = EngineConfig::default();
+        match resume_session(
+            &store,
+            "missing-session",
+            config.history_max_chars,
+            config.history_keep_recent_turns,
+        ) {
             Err(SessionError::UnknownSession(id)) => assert_eq!(id, "missing-session"),
             other => panic!("expected UnknownSession, got {other:?}"),
         }
@@ -666,5 +714,145 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn resume_compacts_over_budget_history_before_first_turn() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session_id = create_persisted_session(&mut store, "SYS").unwrap();
+
+        for index in 0..3 {
+            let user = format!("old-user-{index} {}", "u".repeat(500));
+            let answer = format!("old-answer-{index} {}", "a".repeat(500));
+            store
+                .append_message(&session_id, MessageRole::User, &user)
+                .unwrap();
+            store
+                .append_message(&session_id, MessageRole::Assistant, &answer)
+                .unwrap();
+        }
+        let recent = [
+            ("recent-user-1", "recent-answer-1"),
+            ("recent-user-2", "recent-answer-2"),
+        ];
+        for (user, answer) in recent {
+            store
+                .append_message(&session_id, MessageRole::User, user)
+                .unwrap();
+            store
+                .append_message(&session_id, MessageRole::Assistant, answer)
+                .unwrap();
+        }
+
+        let raw_messages = store.load_messages(&session_id).unwrap();
+        let raw_chars: usize = raw_messages
+            .iter()
+            .map(|message| message.content.chars().count())
+            .sum();
+        let max_chars = 1500;
+        assert!(raw_chars > max_chars);
+
+        let resumed = resume_session(&store, &session_id, max_chars, 2).unwrap();
+        assert_eq!(resumed.next_turn_index, 5);
+        assert!(
+            resumed.compaction.is_some(),
+            "an over-budget restored history must be compacted"
+        );
+        assert!(resumed.history.total_chars() <= max_chars);
+        let compacted_messages = resumed.history.messages();
+        assert_eq!(compacted_messages[0], system_message("SYS"));
+        assert_eq!(compacted_messages[1].role, ConversationRole::Assistant);
+        assert!(compacted_messages[1]
+            .content
+            .starts_with("[Mémoire compactée :"));
+        assert_eq!(compacted_messages.len(), 6);
+        assert_eq!(compacted_messages[2].content, recent[0].0);
+        assert_eq!(compacted_messages[3].content, recent[0].1);
+        assert_eq!(compacted_messages[4].content, recent[1].0);
+        assert_eq!(compacted_messages[5].content, recent[1].1);
+        assert_eq!(
+            store.load_messages(&session_id).unwrap().len(),
+            11,
+            "compaction on resume must not rewrite the raw stored transcript"
+        );
+
+        let restored_messages = compacted_messages.to_vec();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::with_history(
+            EchoProvider {
+                seen: Arc::clone(&seen),
+            },
+            resumed.history,
+            Vec::new(),
+            EngineConfig {
+                history_max_chars: max_chars,
+                history_keep_recent_turns: 2,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let mut next_turn_index = resumed.next_turn_index;
+        run_turn_and_persist(
+            &mut engine,
+            &mut store,
+            &session_id,
+            &mut next_turn_index,
+            "follow-up",
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, restored_messages);
+        let first_prompt_chars: usize = seen[0]
+            .0
+            .iter()
+            .map(|message| message.content.chars().count())
+            .sum();
+        assert!(first_prompt_chars <= max_chars);
+        drop(seen);
+        assert_eq!(next_turn_index, 6);
+        assert_eq!(store.load_messages(&session_id).unwrap().len(), 13);
+    }
+
+    #[tokio::test]
+    async fn archive_persistence_failure_rolls_back_turn_and_keeps_turn_index() {
+        let policy = RetentionPolicy::new(32, 32, 256).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        let session_id = create_persisted_session(&mut store, "SYS").unwrap();
+        let history = SessionHistory::from_messages(vec![system_message("SYS")]).unwrap();
+        let mut engine = engine_from_history(
+            ToolThenAnswerProvider::new("final answer", "synthetic-placeholder"),
+            history,
+            vec![Box::new(LargeTool)],
+        );
+        let mut next_turn_index = 0;
+
+        let err = run_turn_and_persist(
+            &mut engine,
+            &mut store,
+            &session_id,
+            &mut next_turn_index,
+            "use large tool",
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        match err {
+            TurnError::Persistence(StoreError::ArchivedPayloadTooLarge { bytes, max_bytes }) => {
+                assert!(bytes > max_bytes);
+                assert_eq!(max_bytes, 256);
+            }
+            other => panic!("expected ArchivedPayloadTooLarge, got {other:?}"),
+        }
+        assert_eq!(next_turn_index, 0);
+        let messages = store.load_messages(&session_id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, MessageRole::System);
+        assert_eq!(messages[0].content, "SYS");
+        assert!(store.load_archived_turns(&session_id).unwrap().is_empty());
     }
 }

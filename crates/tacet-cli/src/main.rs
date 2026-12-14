@@ -134,27 +134,38 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let resumed = match session::resume_session(&store, session_id) {
+            let resumed = match session::resume_session(
+                &store,
+                session_id,
+                engine_config.history_max_chars,
+                engine_config.history_keep_recent_turns,
+            ) {
                 Ok(resumed) => resumed,
                 Err(err) => {
                     eprintln!("Erreur : {err}");
                     std::process::exit(1);
                 }
             };
-            let mut next_turn_index = resumed.next_turn_index;
+            let session::ResumedSession {
+                history,
+                mut next_turn_index,
+                compaction,
+            } = resumed;
             print_chat_header(&model_name, &engine_config, session_id, true);
-            let mut engine = match TacetEngine::with_history(
-                client,
-                resumed.history,
-                default_tools(),
-                engine_config,
-            ) {
-                Ok(engine) => engine,
-                Err(err) => {
-                    eprintln!("Erreur : historique stocké invalide : {err}");
-                    std::process::exit(1);
-                }
-            };
+            if let Some(report) = compaction {
+                println!(
+                    "[mémoire] Historique compacté à la reprise ({} messages résumés, {} conservés)",
+                    report.removed, report.kept
+                );
+            }
+            let mut engine =
+                match TacetEngine::with_history(client, history, default_tools(), engine_config) {
+                    Ok(engine) => engine,
+                    Err(err) => {
+                        eprintln!("Erreur : historique stocké invalide : {err}");
+                        std::process::exit(1);
+                    }
+                };
             run_interactive_loop(&mut engine, &mut store, session_id, &mut next_turn_index).await;
         }
         _ => {
@@ -240,6 +251,10 @@ async fn run_interactive_loop<P: LlmProvider>(
             }
             Err(session::TurnError::Persistence(err)) => {
                 eprintln!("\n[erreur persistance] {err}");
+                eprintln!(
+                    "Session interrompue pour éviter un historique désynchronisé. Reprends avec `tacet resume {session_id}`."
+                );
+                break;
             }
         }
         println!();
