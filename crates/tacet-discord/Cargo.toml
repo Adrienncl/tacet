@@ -1,0 +1,28 @@
+[package]
+name = "tacet-discord"
+version.workspace = true
+edition.workspace = true
+description = "Discord gateway forwarding allowlisted users to the local Tacet daemon."
+
+[lib]
+name = "tacet_discord"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tacet-discord"
+path = "src/main.rs"
+
+[dependencies]
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+tacet-core = { path = "../tacet-core" }
+tacet-daemon = { path = "../tacet-daemon" }
+tacet-store = { path = "../tacet-store" }
