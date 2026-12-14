@@ -280,6 +280,7 @@ pub fn health_view(snapshot: &HealthSnapshot) -> HealthView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRowView {
     pub id: String,
+    pub id_label: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub created_at_label: String,
@@ -316,7 +317,8 @@ pub fn sessions_page_view(page: &SessionsPage) -> SessionsPageView {
             let archived_label =
                 french_count(session.archived_count, "tour archivé", "tours archivés");
             SessionRowView {
-                id: truncate_label(&session.id, 200),
+                id: session.id.clone(),
+                id_label: truncate_label(&session.id, 200),
                 created_at: session.created_at,
                 updated_at: session.updated_at,
                 created_at_label: format_timestamp(session.created_at),

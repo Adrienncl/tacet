@@ -211,6 +211,26 @@ fn sessions_page_formats_counts_and_caps_rendered_rows() {
 }
 
 #[test]
+fn session_row_keeps_raw_id_for_selection_and_truncates_display_label() {
+    let long_id = "s".repeat(2048);
+    let page = SessionsPage {
+        limit: 50,
+        next_before: None,
+        sessions: vec![SessionSummary {
+            id: long_id.clone(),
+            created_at: 0,
+            updated_at: 0,
+            message_count: 1,
+            archived_count: 0,
+        }],
+    };
+    let view = sessions_page_view(&page);
+    assert_eq!(view.sessions[0].id, long_id);
+    assert_eq!(view.sessions[0].id_label.chars().count(), 200);
+    assert!(view.sessions[0].id_label.ends_with('…'));
+}
+
+#[test]
 fn archive_view_renders_requests_results_vault_and_expiry_notice_as_text() {
     let page = ArchivePage {
         session_id: "demo".to_string(),

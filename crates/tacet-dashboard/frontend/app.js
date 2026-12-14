@@ -280,7 +280,7 @@ function renderSessionList() {
     if (state.selectedSession === session.id) {
       item.classList.add("selected");
     }
-    item.appendChild(make("div", "session-id", session.id));
+    item.appendChild(make("div", "session-id", session.id_label));
     item.appendChild(make("div", "session-meta", session.summary_label));
     item.appendChild(
       make("div", "session-meta", "Créée : " + session.created_at_label)
