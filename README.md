@@ -169,6 +169,21 @@ Scheduler job state, bounded run history (FIFO capped at 256 entries and 64 KiB)
 
 The health snapshot is written atomically (temporary file then rename) with `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed`, `last_turn_at` and a `scheduler` summary (`enabled_jobs`, `next_due_at`, `last_run_at`, `last_run_job_id`, `last_run_outcome`, `last_run_tokens`, `max_turns_per_day`, `max_tokens_per_day`), and is also returned by `{"op":"health"}`. It never contains prompts or API keys. `SIGTERM` and `SIGINT` stop accepting connections and scheduling new runs, wait for in-flight turns to finish and be persisted within the grace period, write `stopped`, remove the socket and exit with code `0`; a second signal or an expired grace period forces exit without pretending the turn was persisted. Malformed JSON and unknown operations return a structured error while the daemon keeps running. Request lines are capped at 1 MiB; an oversized line returns a structured `request_too_large` error and is discarded without affecting other requests. A new session's system prompt, first turn and archive are committed in one store transaction, so a failed turn never evicts an existing session.
 
+### Telegram gateway
+
+`tacet-telegram` forwards text messages from allowed Telegram users to the running daemon over its Unix socket. It contains no engine, database or Telegram SDK; the daemon keeps sole ownership of sessions, SQLite persistence, compaction and daily limits.
+
+Environment variables: `TACET_TELEGRAM_BOT_TOKEN` (required bot token from BotFather; empty, placeholder or malformed values fail startup), `TACET_TELEGRAM_ALLOWED_USER_IDS` (required comma-separated numeric sender ids, fail closed when empty or invalid), `TACET_DAEMON_SOCKET` (default `.tacet/daemon.sock`), `TACET_TELEGRAM_API_BASE_URL` (default `https://api.telegram.org`), `TACET_TELEGRAM_STATE_PATH` (default `.tacet/telegram-state.json`), `TACET_TELEGRAM_POLL_TIMEOUT_SECS` (default `30`), `TACET_TELEGRAM_RETRY_BACKOFF_MS` (default `500`, between 1 and 30000 ms, exponential capped at 30 s) and `TACET_TELEGRAM_SHUTDOWN_GRACE_SECS` (default `10`). The allowed ids are the numeric `from.id` values returned by Telegram for the users who may talk to the bot.
+
+```bash
+# 1. Fill the TACET_TELEGRAM_* variables in .env with a synthetic placeholder replaced by your bot token
+# 2. Run the daemon first, then the gateway (both log structured JSON to stderr)
+cargo run -p tacet-daemon
+cargo run -p tacet-telegram
+```
+
+Only plain text messages from allowlisted sender ids are processed; edits, commands, photos, voice, files and other non-text updates are ignored, and unknown senders never trigger a daemon turn or a reply. Each chat uses the deterministic session `telegram-<chat_id>`. Answers are sent as plain text (no Markdown parse mode), split into ordered chunks of at most 4096 UTF-16 code units (Telegram's limit) without breaking characters; empty answers skip the reply. Daemon errors such as `session_limit_exceeded` become short user-safe notices, and malformed or oversized daemon responses (over 1 MiB) or socket failures produce a generic notice while the poller keeps running. If Telegram permanently rejects a reply (non-429 4xx) or bounded delivery retries are exhausted, the failure is logged, the update is marked handled without replaying the turn, and later messages continue. The gateway persists only the last handled Telegram update id atomically (owner-only file, temp file then rename) and resumes polling after it on restart, so completed messages are not re-executed. A crash between a daemon turn and the offset write may retry that message (at-least-once); daemon sessions and archives stay in SQLite. `SIGTERM` and `SIGINT` stop polling, let the current turn/reply finish within the grace period, flush state and exit `0`; a second signal exits promptly. Logs never contain the bot token, API URLs, prompts or answers.
+
 ---
 
 ## Workspace Layout
@@ -177,6 +192,7 @@ The health snapshot is written atomically (temporary file then rename) with `pid
 - `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
 - `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions and `tacet eval` benchmark runner.
 - `crates/tacet-daemon` — Headless local daemon over a Unix socket with durable sessions, atomic health snapshots and SIGTERM/SIGINT graceful shutdown.
+- `crates/tacet-telegram` — Telegram long-polling gateway for allowlisted chats over the daemon Unix socket, with atomic update offset and graceful shutdown.
 - `crates/tacet-store` — Synchronous SQLite persistence layer for sessions, messages, archived turns and non-secret settings, with bounded FIFO retention by entry count and byte cap and ordered transactional migrations (used by the interactive CLI and the daemon, not by `tacet-core`).
 
 ---
