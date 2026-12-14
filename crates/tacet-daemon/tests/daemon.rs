@@ -13,7 +13,7 @@ use tacet_core::engine::EngineConfig;
 use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::tool::ToolSpec;
-use tacet_daemon::{Daemon, DaemonConfig, DaemonError};
+use tacet_daemon::{Daemon, DaemonConfig, DaemonError, MAX_REQUEST_BYTES};
 use tacet_store::{MessageRole, RetentionPolicy, Store};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -720,7 +720,7 @@ async fn oversized_archive_rolls_back_turn_and_new_session() {
         },
         Duration::from_secs(2),
     );
-    config.retention_policy = RetentionPolicy::new(32, 32, 64).unwrap();
+    config.retention_policy = RetentionPolicy::new(1, 32, 64).unwrap();
     {
         let mut store =
             Store::open_with_retention(&config.database_path, config.retention_policy).unwrap();
@@ -760,7 +760,11 @@ async fn oversized_archive_rolls_back_turn_and_new_session() {
 
     let store = Store::open_with_retention(&config.database_path, config.retention_policy).unwrap();
     let existing = store.load_messages("existing-big").unwrap();
-    assert_eq!(existing.len(), 1);
+    assert_eq!(
+        existing.len(),
+        1,
+        "existing session must survive a failed new session at full capacity"
+    );
     assert_eq!(existing[0].content, config.system_prompt);
     assert!(store.load_messages("new-big").unwrap().is_empty());
     assert!(store
@@ -795,6 +799,46 @@ async fn oversized_archive_rolls_back_turn_and_new_session() {
         .load_archived_turns("existing-big")
         .unwrap()
         .is_empty());
+    drop(store);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_request_line_returns_structured_error_and_keeps_connection_usable() {
+    let tmp = TempDir::new("oversized_line");
+    let config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen)));
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+
+    let stream = UnixStream::connect(&config.socket_path).await.unwrap();
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut writer = write_half;
+
+    let oversized = format!(
+        "{{\"op\":\"turn\",\"session_id\":\"too-big\",\"prompt\":\"{}\"}}",
+        "x".repeat(MAX_REQUEST_BYTES)
+    );
+    assert!(oversized.len() > MAX_REQUEST_BYTES);
+    let response = send_raw_on(&mut writer, &mut reader, &oversized).await;
+    assert_eq!(response["ok"], false, "response: {response}");
+    assert_eq!(response["error"]["code"], "request_too_large");
+    assert!(response.get("session_id").is_none());
+
+    let health = send_raw_on(&mut writer, &mut reader, r#"{"op":"health"}"#).await;
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["health"]["state"], "ready");
+    assert_eq!(health["health"]["turns_failed"], 0);
+    assert!(seen.lock().unwrap().is_empty());
+    drop(writer);
+    drop(reader);
+
+    let store = Store::open(&config.database_path).unwrap();
+    assert!(store.load_messages("too-big").unwrap().is_empty());
+    assert!(store.load_archived_turns("too-big").unwrap().is_empty());
     drop(store);
 
     shutdown_tx.send(()).unwrap();

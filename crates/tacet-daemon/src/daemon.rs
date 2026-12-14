@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinSet;
@@ -25,6 +25,9 @@ use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::health::{now_unix, HealthManager, HealthState};
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
+
+/// Maximum accepted request line size in bytes (excluding the trailing newline).
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownPhase {
@@ -464,50 +467,25 @@ impl<P: LlmProvider + 'static> State<P> {
         };
 
         // All store writes happen after the engine succeeded, synchronously and
-        // without an await point, so a forced task abort cannot leave a partial
-        // new session or partial turn behind.
-        let mut created_session = false;
+        // in a single store transaction, so a forced task abort cannot leave a
+        // partial new session or partial turn behind.
+        let archived = archived_payload
+            .as_ref()
+            .map(|(index, payload)| (*index, payload));
         if is_new_session {
-            store.create_session(&request.session_id).map_err(|err| {
-                TurnFailure::new(
-                    "persistence_error",
-                    format!("could not create session: {err}"),
+            store
+                .create_session_with_turn(
+                    &request.session_id,
+                    &self.config.system_prompt,
+                    &request.prompt,
+                    &answer,
+                    archived,
                 )
-            })?;
-            created_session = true;
-            if let Err(err) = store.append_message(
-                &request.session_id,
-                MessageRole::System,
-                &self.config.system_prompt,
-            ) {
-                let _ = store.delete_session(&request.session_id);
-                return Err(TurnFailure::new(
-                    "persistence_error",
-                    format!("could not store system prompt: {err}"),
-                ));
-            }
-        }
-
-        if let Err(err) = store.append_turn(
-            &request.session_id,
-            &request.prompt,
-            &answer,
-            archived_payload
-                .as_ref()
-                .map(|(index, payload)| (*index, payload)),
-        ) {
-            if created_session {
-                let _ = store.delete_session(&request.session_id);
-            }
-            let code = if matches!(err, StoreError::ArchivedPayloadTooLarge { .. }) {
-                "archive_too_large"
-            } else {
-                "persistence_error"
-            };
-            return Err(TurnFailure::new(
-                code,
-                format!("could not persist turn: {err}"),
-            ));
+                .map_err(|err| persistence_failure(err, "turn"))?;
+        } else {
+            store
+                .append_turn(&request.session_id, &request.prompt, &answer, archived)
+                .map_err(|err| persistence_failure(err, "turn"))?;
         }
 
         Ok((answer, metrics))
@@ -526,6 +504,15 @@ impl TurnFailure {
             message: message.into(),
         }
     }
+}
+
+fn persistence_failure(err: StoreError, action: &str) -> TurnFailure {
+    let code = if matches!(err, StoreError::ArchivedPayloadTooLarge { .. }) {
+        "archive_too_large"
+    } else {
+        "persistence_error"
+    };
+    TurnFailure::new(code, format!("could not persist {action}: {err}"))
 }
 
 struct SharedProvider<P>(Arc<P>);
@@ -551,14 +538,12 @@ async fn handle_connection<P: LlmProvider + 'static>(
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
     let mut watch_open = true;
 
     loop {
         if current_shutdown_phase(shutdown_rx).is_some() {
             break;
         }
-        line.clear();
         let read = tokio::select! {
             biased;
             changed = shutdown_rx.changed(), if watch_open => {
@@ -575,19 +560,27 @@ async fn handle_connection<P: LlmProvider + 'static>(
                     }
                 }
             }
-            read = reader.read_line(&mut line) => read,
+            read = read_bounded_line(&mut reader, MAX_REQUEST_BYTES) => read,
         };
-        match read {
-            Ok(0) => break,
-            Ok(_) => {}
+        let response = match read {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLarge) => DaemonResponse::error(
+                None,
+                "request_too_large",
+                format!("request line exceeds {MAX_REQUEST_BYTES} bytes"),
+            ),
+            Ok(BoundedLine::InvalidUtf8) => {
+                DaemonResponse::error(None, "invalid_json", "request is not valid UTF-8 JSON")
+            }
+            Ok(BoundedLine::Line(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                state.handle_line(trimmed).await
+            }
             Err(_) => break,
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let response = state.handle_line(trimmed).await;
+        };
         let encoded = serde_json::to_vec(&response).unwrap_or_else(|_| {
             br#"{"ok":false,"error":{"code":"internal_error","message":"response serialization failed"}}"#.to_vec()
         });
@@ -601,6 +594,67 @@ async fn handle_connection<P: LlmProvider + 'static>(
             break;
         }
     }
+}
+
+enum BoundedLine {
+    Eof,
+    Line(String),
+    InvalidUtf8,
+    TooLarge,
+}
+
+/// Reads one newline-delimited request without growing memory past `max_bytes`.
+/// An oversized line is drained until its newline so the connection stays usable.
+async fn read_bounded_line<R>(reader: &mut R, max_bytes: usize) -> std::io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut too_large = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if too_large {
+                return Ok(BoundedLine::TooLarge);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(match String::from_utf8(buf) {
+                Ok(line) => BoundedLine::Line(line),
+                Err(_) => BoundedLine::InvalidUtf8,
+            });
+        }
+        if let Some(newline_index) = available.iter().position(|byte| *byte == b'\n') {
+            if !too_large {
+                if buf.len().saturating_add(newline_index) > max_bytes {
+                    too_large = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..newline_index]);
+                }
+            }
+            reader.consume(newline_index + 1);
+            break;
+        }
+        let chunk_len = available.len();
+        if !too_large {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                too_large = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+    if too_large {
+        return Ok(BoundedLine::TooLarge);
+    }
+    Ok(match String::from_utf8(buf) {
+        Ok(line) => BoundedLine::Line(line),
+        Err(_) => BoundedLine::InvalidUtf8,
+    })
 }
 
 fn current_shutdown_phase(rx: &watch::Receiver<ShutdownPhase>) -> Option<ShutdownPhase> {
