@@ -132,7 +132,7 @@ Les chats interactifs persistent uniquement les messages propres `system`/`user`
 
 `tacet-daemon` expose le même moteur derrière une socket Unix locale avec des requêtes JSON délimitées par des sauts de ligne. La socket est réservée au propriétaire (`0600`), les sessions sont persistées dans SQLite avec la rétention bornée par défaut, et les traces d'outils archivées ne sont jamais rechargées dans l'historique LLM.
 
-Variables d'environnement : les existantes `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` et les budgets du moteur, plus `TACET_DAEMON_SOCKET` (défaut `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (défaut `.tacet/daemon-health.json`) et `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (défaut `10`).
+Variables d'environnement : les existantes `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` et les budgets du moteur, plus `TACET_DAEMON_SOCKET` (défaut `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (défaut `.tacet/daemon-health.json`), `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (défaut `10`), `TACET_SCHEDULES_PATH` (défaut `.tacet/schedules.json`), `TACET_SESSION_MAX_TURNS_PER_DAY` (défaut `100`) et `TACET_SESSION_MAX_TOKENS_PER_DAY` (défaut `1000000`).
 
 ```bash
 # Lancer le daemon (logs JSON structurés sur stderr)
@@ -143,7 +143,31 @@ printf '%s\n' '{"op":"health"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 printf '%s\n' '{"op":"turn","session_id":"demo","prompt":"Bonjour"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 ```
 
-L'instantané de santé est écrit atomiquement (fichier temporaire puis renommage) avec `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed` et `last_turn_at`, et renvoyé aussi par `{"op":"health"}`. Il ne contient jamais de prompt ni de clé API. `SIGTERM` et `SIGINT` arrêtent l'acceptation des connexions, attendent la fin et la persistance du tour en cours dans la limite du délai de grâce, écrivent `stopped`, suppriment la socket et sortent avec le code `0` ; un second signal ou un délai expiré force la sortie sans prétendre avoir persisté le tour. Un JSON invalide ou une opération inconnue renvoie une erreur structurée sans arrêter le daemon. Les lignes de requête sont limitées à 1 Mio ; une ligne trop grande renvoie une erreur structurée `request_too_large` et est ignorée sans affecter les autres requêtes. Le prompt système, le premier tour et l'archive d'une nouvelle session sont validés dans une seule transaction du store : un tour en échec n'évince donc jamais une session existante.
+### Jobs planifiés et limites quotidiennes
+
+Le daemon charge `TACET_SCHEDULES_PATH` au démarrage (un fichier absent signifie aucun job planifié). Le document JSON est soit `{"schedules": [...]}` soit un tableau racine :
+
+```json
+{
+  "schedules": [
+    {
+      "id": "weekday-summary",
+      "schedule": "0 8 * * 1-5",
+      "session_id": "summary",
+      "prompt": "Résume l'état du projet.",
+      "enabled": true
+    }
+  ]
+}
+```
+
+Chaque job a un `id` unique, une `schedule` cron UTC à 5 champs (`minute heure jour-du-mois mois jour-de-semaine`, avec listes, plages, pas et noms `JAN`-`DEC` / `SUN`-`SAT` ; quand aucun des deux champs de jour ne commence par `*`, l'un ou l'autre suffit ; sinon les deux doivent correspondre), un `session_id`, un `prompt` et un `enabled` optionnel (défaut `true`). Un JSON invalide, une expression cron invalide, un champ requis vide ou un id dupliqué font échouer le démarrage avec une erreur claire dans les logs et un code de sortie non nul. Les jobs désactivés sont ignorés. Un job dû passe par le même pipeline de tour que les requêtes socket (reprise et compaction de l'historique, moteur, persistance atomique des messages, de l'archive et de l'usage), sans exécution concurrente pour un même job ou une même session.
+
+Les plafonds quotidiens s'appliquent par session et par jour UTC aux tours socket comme aux tours planifiés avant leur démarrage. `TACET_SESSION_MAX_TURNS_PER_DAY` plafonne les tours terminés et `TACET_SESSION_MAX_TOKENS_PER_DAY` les tokens prompt + complétion terminés ; `0` désactive le plafond correspondant. Les compteurs sont persistés dans `daily_session_usage`, survivent aux redémarrages, ne comptent que les tours terminés, sont indépendants par session et repartent à minuit UTC. Un tour refusé renvoie une erreur structurée `session_limit_exceeded` (ou enregistre un run planifié en échec) en précisant le plafond de tours ou de tokens atteint.
+
+L'état des jobs, l'historique borné des runs (FIFO plafonné à 256 entrées et 64 Kio) et l'usage quotidien vivent dans le schéma SQLite v2 additif, les données v1 étant préservées. Chaque job stocke sa prochaine échéance et son résultat. Au redémarrage, un job actif en retard rattrape au plus une fois, puis avance à l'occurrence suivante après l'heure courante ; les périodes manquées sont sautées et une période déjà terminée n'est jamais rejouée. Un job en échec enregistre son échec et avance comme un succès sans bloquer les autres jobs ; aucun message, archive ou usage partiel n'est écrit en cas d'échec. Les runs planifiés réussis et échoués sont journalisés en JSON structuré sur stderr avec id du job, id de session, résultat, tokens et code d'erreur, jamais de prompt ni de secret.
+
+L'instantané de santé est écrit atomiquement (fichier temporaire puis renommage) avec `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed`, `last_turn_at` et un résumé `scheduler` (`enabled_jobs`, `next_due_at`, `last_run_at`, `last_run_job_id`, `last_run_outcome`, `last_run_tokens`, `max_turns_per_day`, `max_tokens_per_day`), et renvoyé aussi par `{"op":"health"}`. Il ne contient jamais de prompt ni de clé API. `SIGTERM` et `SIGINT` arrêtent l'acceptation des connexions et la planification de nouveaux runs, attendent la fin et la persistance des tours en cours dans la limite du délai de grâce, écrivent `stopped`, suppriment la socket et sortent avec le code `0` ; un second signal ou un délai expiré force la sortie sans prétendre avoir persisté le tour. Un JSON invalide ou une opération inconnue renvoie une erreur structurée sans arrêter le daemon. Les lignes de requête sont limitées à 1 Mio ; une ligne trop grande renvoie une erreur structurée `request_too_large` et est ignorée sans affecter les autres requêtes. Le prompt système, le premier tour et l'archive d'une nouvelle session sont validés dans une seule transaction du store : un tour en échec n'évince donc jamais une session existante.
 
 ---
 

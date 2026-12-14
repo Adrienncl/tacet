@@ -19,10 +19,14 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 
 pub use error::StoreError;
-pub use models::{ArchivedTurn, Message, MessageRole, Session};
+pub use models::{
+    ArchivedTurn, DailySessionUsage, Message, MessageRole, SchedulerJobState, SchedulerRun,
+    SchedulerRunUpdate, Session, TurnAccounting,
+};
 pub use retention::{
     RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
-    DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SCHEDULER_RUNS,
+    DEFAULT_MAX_SCHEDULER_RUN_BYTES, DEFAULT_MAX_SESSIONS,
 };
 pub use schema::SCHEMA_VERSION;
 
@@ -73,6 +77,146 @@ fn insert_message(
         content: content.to_string(),
         created_at: now,
     })
+}
+
+fn serialize_archived_payload(
+    archived_turn: Option<(u32, &Value)>,
+    max_archived_bytes: usize,
+) -> Result<Option<(u32, String)>, StoreError> {
+    match archived_turn {
+        Some((turn_index, payload)) => {
+            let payload_json = serde_json::to_string(payload)?;
+            let payload_bytes = payload_json.len();
+            if payload_bytes > max_archived_bytes {
+                return Err(StoreError::ArchivedPayloadTooLarge {
+                    bytes: payload_bytes,
+                    max_bytes: max_archived_bytes,
+                });
+            }
+            Ok(Some((turn_index, payload_json)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn insert_archived_turn(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    turn_index: u32,
+    payload_json: &str,
+    now: i64,
+    max_archived_turns: usize,
+    max_archived_bytes: usize,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![session_id, i64::from(turn_index), payload_json, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    retention::evict_excess_archived_turns(
+        tx,
+        session_id,
+        id,
+        max_archived_turns,
+        max_archived_bytes,
+    )?;
+    Ok(())
+}
+
+fn stored_u64(value: i64, label: &str) -> Result<u64, StoreError> {
+    u64::try_from(value)
+        .map_err(|_| StoreError::InvalidStoredValue(format!("{label} out of range: {value}")))
+}
+
+fn apply_scheduler_update(
+    tx: &Transaction<'_>,
+    update: &SchedulerRunUpdate<'_>,
+    now: i64,
+) -> Result<(), StoreError> {
+    let tokens = i64::try_from(update.tokens).map_err(|_| {
+        StoreError::InvalidStoredValue(format!(
+            "scheduler token count out of range: {}",
+            update.tokens
+        ))
+    })?;
+    let last_outcome = update.error_code.unwrap_or(update.outcome);
+    tx.execute(
+        "INSERT INTO scheduler_jobs (
+            job_id, session_id, next_run_at, last_due_at, last_run_at,
+            last_outcome, last_tokens, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?5)
+         ON CONFLICT(job_id) DO UPDATE SET
+            session_id = excluded.session_id,
+            next_run_at = excluded.next_run_at,
+            last_due_at = excluded.last_due_at,
+            last_run_at = excluded.last_run_at,
+            last_outcome = excluded.last_outcome,
+            last_tokens = excluded.last_tokens,
+            updated_at = excluded.updated_at",
+        params![
+            update.job_id,
+            update.session_id,
+            update.next_run_at,
+            update.due_at,
+            now,
+            last_outcome,
+            tokens,
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO scheduler_runs (
+            job_id, session_id, due_at, ran_at, outcome, tokens, error_code
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            update.job_id,
+            update.session_id,
+            update.due_at,
+            now,
+            update.outcome,
+            tokens,
+            update.error_code,
+        ],
+    )?;
+    let run_id = tx.last_insert_rowid();
+    retention::evict_excess_scheduler_runs(
+        tx,
+        run_id,
+        DEFAULT_MAX_SCHEDULER_RUNS,
+        DEFAULT_MAX_SCHEDULER_RUN_BYTES,
+    )?;
+    Ok(())
+}
+
+fn apply_turn_accounting(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    accounting: &TurnAccounting<'_>,
+    now: i64,
+) -> Result<(), StoreError> {
+    let tokens = i64::try_from(accounting.tokens).map_err(|_| {
+        StoreError::InvalidStoredValue(format!(
+            "daily token count out of range: {}",
+            accounting.tokens
+        ))
+    })?;
+    tx.execute(
+        "DELETE FROM daily_session_usage WHERE session_id = ?1 AND day <> ?2",
+        params![session_id, accounting.day],
+    )?;
+    tx.execute(
+        "INSERT INTO daily_session_usage (session_id, day, turns, tokens, updated_at) \
+         VALUES (?1, ?2, 1, ?3, ?4) \
+         ON CONFLICT(session_id, day) DO UPDATE SET \
+            turns = daily_session_usage.turns + 1, \
+            tokens = daily_session_usage.tokens + excluded.tokens, \
+            updated_at = excluded.updated_at",
+        params![session_id, accounting.day, tokens, now],
+    )?;
+    if let Some(update) = accounting.scheduler.as_ref() {
+        apply_scheduler_update(tx, update, now)?;
+    }
+    Ok(())
 }
 
 /// Normalizes a setting key to snake_case so `x-api-key`, `apiKey`, `APIKey`
@@ -217,24 +361,51 @@ impl Store {
         assistant_content: &str,
         archived_turn: Option<(u32, &Value)>,
     ) -> Result<(Message, Message, Message), StoreError> {
+        self.create_session_with_turn_internal(
+            session_id,
+            system_content,
+            user_content,
+            assistant_content,
+            archived_turn,
+            None,
+        )
+    }
+
+    /// Same as [`Store::create_session_with_turn`], and also records daily
+    /// usage and optional scheduler job/run state in the same transaction.
+    pub fn create_session_with_turn_accounted(
+        &mut self,
+        session_id: &str,
+        system_content: &str,
+        user_content: &str,
+        assistant_content: &str,
+        archived_turn: Option<(u32, &Value)>,
+        accounting: &TurnAccounting<'_>,
+    ) -> Result<(Message, Message, Message), StoreError> {
+        self.create_session_with_turn_internal(
+            session_id,
+            system_content,
+            user_content,
+            assistant_content,
+            archived_turn,
+            Some(accounting),
+        )
+    }
+
+    fn create_session_with_turn_internal(
+        &mut self,
+        session_id: &str,
+        system_content: &str,
+        user_content: &str,
+        assistant_content: &str,
+        archived_turn: Option<(u32, &Value)>,
+        accounting: Option<&TurnAccounting<'_>>,
+    ) -> Result<(Message, Message, Message), StoreError> {
         let now = now_unix();
         let max_sessions = self.retention.max_sessions;
         let max_archived_turns = self.retention.max_archived_turns_per_session;
         let max_archived_bytes = self.retention.max_archived_bytes_per_session;
-        let archived_payload = match archived_turn {
-            Some((turn_index, payload)) => {
-                let payload_json = serde_json::to_string(payload)?;
-                let payload_bytes = payload_json.len();
-                if payload_bytes > max_archived_bytes {
-                    return Err(StoreError::ArchivedPayloadTooLarge {
-                        bytes: payload_bytes,
-                        max_bytes: max_archived_bytes,
-                    });
-                }
-                Some((turn_index, payload_json))
-            }
-            None => None,
-        };
+        let archived_payload = serialize_archived_payload(archived_turn, max_archived_bytes)?;
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -252,19 +423,18 @@ impl Store {
             now,
         )?;
         if let Some((turn_index, payload_json)) = archived_payload {
-            tx.execute(
-                "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, i64::from(turn_index), payload_json, now],
-            )?;
-            let id = tx.last_insert_rowid();
-            retention::evict_excess_archived_turns(
+            insert_archived_turn(
                 &tx,
                 session_id,
-                id,
+                turn_index,
+                &payload_json,
+                now,
                 max_archived_turns,
                 max_archived_bytes,
             )?;
+        }
+        if let Some(accounting) = accounting {
+            apply_turn_accounting(&tx, session_id, accounting, now)?;
         }
         retention::evict_excess_sessions(&tx, session_id, max_sessions)?;
         tx.commit()?;
@@ -282,23 +452,46 @@ impl Store {
         assistant_content: &str,
         archived_turn: Option<(u32, &Value)>,
     ) -> Result<(Message, Message), StoreError> {
+        self.append_turn_internal(
+            session_id,
+            user_content,
+            assistant_content,
+            archived_turn,
+            None,
+        )
+    }
+
+    /// Same as [`Store::append_turn`], and also records daily usage and
+    /// optional scheduler job/run state in the same transaction.
+    pub fn append_turn_accounted(
+        &mut self,
+        session_id: &str,
+        user_content: &str,
+        assistant_content: &str,
+        archived_turn: Option<(u32, &Value)>,
+        accounting: &TurnAccounting<'_>,
+    ) -> Result<(Message, Message), StoreError> {
+        self.append_turn_internal(
+            session_id,
+            user_content,
+            assistant_content,
+            archived_turn,
+            Some(accounting),
+        )
+    }
+
+    fn append_turn_internal(
+        &mut self,
+        session_id: &str,
+        user_content: &str,
+        assistant_content: &str,
+        archived_turn: Option<(u32, &Value)>,
+        accounting: Option<&TurnAccounting<'_>>,
+    ) -> Result<(Message, Message), StoreError> {
         let now = now_unix();
         let max_archived_turns = self.retention.max_archived_turns_per_session;
         let max_archived_bytes = self.retention.max_archived_bytes_per_session;
-        let archived_payload = match archived_turn {
-            Some((turn_index, payload)) => {
-                let payload_json = serde_json::to_string(payload)?;
-                let payload_bytes = payload_json.len();
-                if payload_bytes > max_archived_bytes {
-                    return Err(StoreError::ArchivedPayloadTooLarge {
-                        bytes: payload_bytes,
-                        max_bytes: max_archived_bytes,
-                    });
-                }
-                Some((turn_index, payload_json))
-            }
-            None => None,
-        };
+        let archived_payload = serialize_archived_payload(archived_turn, max_archived_bytes)?;
 
         let tx = self.conn.transaction()?;
         let user_position = next_message_position(&tx, session_id)?;
@@ -325,16 +518,12 @@ impl Store {
             now,
         )?;
         if let Some((turn_index, payload_json)) = archived_payload {
-            tx.execute(
-                "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, i64::from(turn_index), payload_json, now],
-            )?;
-            let id = tx.last_insert_rowid();
-            retention::evict_excess_archived_turns(
+            insert_archived_turn(
                 &tx,
                 session_id,
-                id,
+                turn_index,
+                &payload_json,
+                now,
                 max_archived_turns,
                 max_archived_bytes,
             )?;
@@ -343,6 +532,9 @@ impl Store {
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![now, session_id],
         )?;
+        if let Some(accounting) = accounting {
+            apply_turn_accounting(&tx, session_id, accounting, now)?;
+        }
         tx.commit()?;
         Ok((user, assistant))
     }
@@ -466,6 +658,169 @@ impl Store {
         Ok(turns)
     }
 
+    /// Loads persisted UTC-day usage for a session, or `None` when untouched.
+    pub fn load_daily_usage(
+        &self,
+        session_id: &str,
+        day: &str,
+    ) -> Result<Option<DailySessionUsage>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT turns, tokens, updated_at FROM daily_session_usage \
+                 WHERE session_id = ?1 AND day = ?2",
+                params![session_id, day],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((turns, tokens, updated_at)) => Ok(Some(DailySessionUsage {
+                session_id: session_id.to_string(),
+                day: day.to_string(),
+                turns: stored_u64(turns, "daily turn count")?,
+                tokens: stored_u64(tokens, "daily token count")?,
+                updated_at,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Records a scheduler run and advances the job state in one transaction.
+    /// Run history is bounded by FIFO entry and byte caps.
+    pub fn record_scheduler_run(
+        &mut self,
+        update: &SchedulerRunUpdate<'_>,
+    ) -> Result<(), StoreError> {
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        apply_scheduler_update(&tx, update, now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads one scheduler job's persisted state, if it has ever been scheduled.
+    pub fn load_scheduler_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<SchedulerJobState>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT job_id, session_id, next_run_at, last_due_at, last_run_at, \
+                        last_outcome, last_tokens, updated_at \
+                 FROM scheduler_jobs WHERE job_id = ?1",
+                params![job_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((
+                job_id,
+                session_id,
+                next_run_at,
+                last_due_at,
+                last_run_at,
+                last_outcome,
+                last_tokens,
+                updated_at,
+            )) => Ok(Some(SchedulerJobState {
+                job_id,
+                session_id,
+                next_run_at,
+                last_due_at,
+                last_run_at,
+                last_outcome,
+                last_tokens: stored_u64(last_tokens, "scheduler token count")?,
+                updated_at,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Inserts initial state for a job, or refreshes its session binding while
+    /// preserving an existing `next_run_at` so restarts do not lose progress.
+    pub fn initialize_scheduler_job(
+        &mut self,
+        job_id: &str,
+        session_id: &str,
+        next_run_at: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO scheduler_jobs (
+                job_id, session_id, next_run_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(job_id) DO UPDATE SET session_id = excluded.session_id",
+            params![job_id, session_id, next_run_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Removes persisted state for jobs that are no longer present in config.
+    pub fn prune_scheduler_jobs(&mut self, active_job_ids: &[String]) -> Result<(), StoreError> {
+        if active_job_ids.is_empty() {
+            self.conn.execute("DELETE FROM scheduler_jobs", [])?;
+            return Ok(());
+        }
+        let placeholders = vec!["?"; active_job_ids.len()].join(", ");
+        let sql = format!("DELETE FROM scheduler_jobs WHERE job_id NOT IN ({placeholders})");
+        self.conn
+            .execute(&sql, rusqlite::params_from_iter(active_job_ids.iter()))?;
+        Ok(())
+    }
+
+    /// Loads bounded scheduler run history in insertion order (oldest first).
+    pub fn load_scheduler_runs(&self) -> Result<Vec<SchedulerRun>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, job_id, session_id, due_at, ran_at, outcome, tokens, error_code \
+             FROM scheduler_runs ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let (id, job_id, session_id, due_at, ran_at, outcome, tokens, error_code) = row?;
+            runs.push(SchedulerRun {
+                id,
+                job_id,
+                session_id,
+                due_at,
+                ran_at,
+                outcome,
+                tokens: stored_u64(tokens, "scheduler token count")?,
+                error_code,
+            });
+        }
+        Ok(runs)
+    }
+
     /// Stores an explicit non-secret setting; secret-like keys are rejected.
     pub fn set_setting(&mut self, key: &str, value: &str) -> Result<(), StoreError> {
         if is_secret_like_setting_key(key) {
@@ -533,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn open_initializes_schema_v1_pragmas_and_default_path() {
+    fn open_initializes_schema_v2_pragmas_and_default_path() {
         let store = Store::open_in_memory().expect("in-memory store opens");
         let foreign_keys: i64 = store
             .conn
@@ -545,7 +900,7 @@ mod tests {
             .unwrap();
         assert_eq!(foreign_keys, 1);
         assert_eq!(user_version, SCHEMA_VERSION);
-        assert_eq!(user_version, 1);
+        assert_eq!(user_version, 2);
 
         let mut tables: Vec<String> = store
             .conn
@@ -561,7 +916,15 @@ mod tests {
         tables.sort();
         assert_eq!(
             tables,
-            vec!["archived_turns", "messages", "sessions", "settings"]
+            vec![
+                "archived_turns",
+                "daily_session_usage",
+                "messages",
+                "scheduler_jobs",
+                "scheduler_runs",
+                "sessions",
+                "settings",
+            ]
         );
 
         assert_eq!(default_path(), PathBuf::from(".tacet/tacet.sqlite"));
@@ -1588,5 +1951,211 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated_at, 1);
+    }
+
+    #[test]
+    fn daily_usage_accumulates_per_session_day_and_rolls_over() {
+        let mut store = Store::open_in_memory().unwrap();
+        let day1 = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 16,
+            scheduler: None,
+        };
+        store
+            .create_session_with_turn_accounted("s1", "SYS", "q1", "a1", None, &day1)
+            .unwrap();
+        let usage = store.load_daily_usage("s1", "2026-01-01").unwrap().unwrap();
+        assert_eq!((usage.turns, usage.tokens), (1, 16));
+
+        let day1_second = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 4,
+            scheduler: None,
+        };
+        store
+            .append_turn_accounted("s1", "q2", "a2", None, &day1_second)
+            .unwrap();
+        let usage = store.load_daily_usage("s1", "2026-01-01").unwrap().unwrap();
+        assert_eq!((usage.turns, usage.tokens), (2, 20));
+        assert!(store
+            .load_daily_usage("s1", "2026-01-02")
+            .unwrap()
+            .is_none());
+
+        // Another session has independent counters.
+        let other = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 7,
+            scheduler: None,
+        };
+        store
+            .create_session_with_turn_accounted("s2", "SYS", "q", "a", None, &other)
+            .unwrap();
+        assert_eq!(
+            store
+                .load_daily_usage("s1", "2026-01-01")
+                .unwrap()
+                .unwrap()
+                .turns,
+            2
+        );
+
+        let day2 = TurnAccounting {
+            day: "2026-01-02",
+            tokens: 9,
+            scheduler: None,
+        };
+        store
+            .append_turn_accounted("s1", "q3", "a3", None, &day2)
+            .unwrap();
+        assert!(store
+            .load_daily_usage("s1", "2026-01-01")
+            .unwrap()
+            .is_none());
+        let usage = store.load_daily_usage("s1", "2026-01-02").unwrap().unwrap();
+        assert_eq!((usage.turns, usage.tokens), (1, 9));
+
+        store.delete_session("s1").unwrap();
+        assert!(store
+            .load_daily_usage("s1", "2026-01-02")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .load_daily_usage("s2", "2026-01-01")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn accounted_turn_rolls_back_messages_usage_and_scheduler_state_together() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("s1").unwrap();
+        store
+            .append_message("s1", MessageRole::System, "SYS")
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_archive BEFORE INSERT ON archived_turns
+                 BEGIN SELECT RAISE(ABORT, 'simulated archive failure'); END;",
+            )
+            .unwrap();
+        let payload = json!({"turn": 0});
+        let scheduler = SchedulerRunUpdate {
+            job_id: "job-1",
+            session_id: "s1",
+            due_at: 1000,
+            next_run_at: 1060,
+            outcome: "success",
+            tokens: 12,
+            error_code: None,
+        };
+        let accounting = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 12,
+            scheduler: Some(scheduler),
+        };
+
+        let result = store.append_turn_accounted(
+            "s1",
+            "question",
+            "answer",
+            Some((0, &payload)),
+            &accounting,
+        );
+
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        let messages = store.load_messages("s1").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "SYS");
+        assert!(store.load_archived_turns("s1").unwrap().is_empty());
+        assert!(store
+            .load_daily_usage("s1", "2026-01-01")
+            .unwrap()
+            .is_none());
+        assert!(store.load_scheduler_job("job-1").unwrap().is_none());
+        assert!(store.load_scheduler_runs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduler_state_and_run_history_are_persisted_and_bounded() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("sess-1").unwrap();
+        store
+            .initialize_scheduler_job("job-1", "sess-1", 1000, 900)
+            .unwrap();
+        // Re-initializing preserves the stored next run time.
+        store
+            .initialize_scheduler_job("job-1", "sess-1", 9999, 950)
+            .unwrap();
+        let state = store.load_scheduler_job("job-1").unwrap().unwrap();
+        assert_eq!(state.next_run_at, 1000);
+        assert_eq!(state.last_run_at, None);
+
+        for index in 0..300i64 {
+            let update = SchedulerRunUpdate {
+                job_id: "job-1",
+                session_id: "sess-1",
+                due_at: 1000 + index * 60,
+                next_run_at: 1060 + index * 60,
+                outcome: if index % 2 == 0 { "success" } else { "failed" },
+                tokens: index as u64,
+                error_code: if index % 2 == 0 {
+                    None
+                } else {
+                    Some("provider_error")
+                },
+            };
+            store.record_scheduler_run(&update).unwrap();
+        }
+        let state = store.load_scheduler_job("job-1").unwrap().unwrap();
+        assert_eq!(state.next_run_at, 1060 + 299 * 60);
+        assert_eq!(state.last_outcome.as_deref(), Some("provider_error"));
+        assert_eq!(state.last_tokens, 299);
+        let runs = store.load_scheduler_runs().unwrap();
+        assert_eq!(runs.len(), DEFAULT_MAX_SCHEDULER_RUNS);
+        assert_eq!(runs.last().unwrap().tokens, 299);
+        assert_eq!(runs.first().unwrap().tokens, 44);
+
+        // Entry cap and byte cap both apply; the fresh run is always kept.
+        let mut byte_store = Store::open_in_memory().unwrap();
+        let large_prefix = "x".repeat(4000);
+        for index in 0..20i64 {
+            let job_id = format!("{large_prefix}{index:02}");
+            let update = SchedulerRunUpdate {
+                job_id: &job_id,
+                session_id: &large_prefix,
+                due_at: index,
+                next_run_at: index + 1,
+                outcome: "failed",
+                tokens: 0,
+                error_code: Some("provider_error"),
+            };
+            byte_store.record_scheduler_run(&update).unwrap();
+        }
+        let runs = byte_store.load_scheduler_runs().unwrap();
+        let total_bytes: usize = runs
+            .iter()
+            .map(|run| {
+                run.job_id.len()
+                    + run.session_id.len()
+                    + run.outcome.len()
+                    + run.error_code.as_deref().unwrap_or("").len()
+            })
+            .sum();
+        assert!(runs.len() < 20);
+        assert!(
+            total_bytes <= DEFAULT_MAX_SCHEDULER_RUN_BYTES,
+            "history bytes {total_bytes} exceed cap"
+        );
+        assert!(runs.last().unwrap().job_id.ends_with("19"));
+        assert!(!runs.iter().any(|run| run.job_id.ends_with("00")));
+
+        store
+            .initialize_scheduler_job("job-2", "sess-2", 5000, 4900)
+            .unwrap();
+        store.prune_scheduler_jobs(&["job-1".to_string()]).unwrap();
+        assert!(store.load_scheduler_job("job-1").unwrap().is_some());
+        assert!(store.load_scheduler_job("job-2").unwrap().is_none());
     }
 }

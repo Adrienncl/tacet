@@ -7,8 +7,9 @@ use serde_json::json;
 use tacet_core::engine::EngineConfig;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_daemon::{
-    Daemon, DaemonConfig, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
-    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
+    Daemon, DaemonConfig, DaemonError, SessionLimits, DEFAULT_DAEMON_HEALTH_PATH,
+    DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
+    DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
 };
 
 #[tokio::main]
@@ -55,8 +56,19 @@ async fn main() {
         socket_path: env_path("TACET_DAEMON_SOCKET", DEFAULT_DAEMON_SOCKET_PATH),
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
         database_path: env_path("TACET_DB_PATH", tacet_store::default_path()),
+        schedules_path: env_path("TACET_SCHEDULES_PATH", DEFAULT_SCHEDULES_PATH),
         engine_config,
         retention_policy: tacet_store::RetentionPolicy::default(),
+        session_limits: SessionLimits {
+            max_turns_per_day: env_u64(
+                "TACET_SESSION_MAX_TURNS_PER_DAY",
+                DEFAULT_SESSION_MAX_TURNS_PER_DAY,
+            ),
+            max_tokens_per_day: env_u64(
+                "TACET_SESSION_MAX_TOKENS_PER_DAY",
+                DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
+            ),
+        },
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         shutdown_grace: Duration::from_secs(grace_secs),
     };
@@ -64,7 +76,10 @@ async fn main() {
     let client = OpenAiCompatibleClient::new(base_url, api_key, model);
     let daemon = Daemon::new(config, client);
     if let Err(err) = daemon.run().await {
-        log_failure(err.code());
+        match &err {
+            DaemonError::ScheduleConfig(reason) => log_failure_with_reason(err.code(), reason),
+            _ => log_failure(err.code()),
+        }
         std::process::exit(1);
     }
 }
@@ -74,6 +89,13 @@ fn env_usize(name: &str, default: usize) -> usize {
         .ok()
         .and_then(|value| value.parse().ok())
         .filter(|&value| value > 0)
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
         .unwrap_or(default)
 }
 
@@ -88,6 +110,13 @@ fn log_failure(code: &str) {
     eprintln!(
         "{}",
         json!({"level": "error", "event": "daemon_failed", "code": code})
+    );
+}
+
+fn log_failure_with_reason(code: &str, reason: &str) {
+    eprintln!(
+        "{}",
+        json!({"level": "error", "event": "daemon_failed", "code": code, "reason": reason})
     );
 }
 

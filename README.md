@@ -132,7 +132,7 @@ Interactive chats persist only the clean `system`/`user`/`assistant` messages in
 
 `tacet-daemon` exposes the same engine behind a local Unix socket with newline-delimited JSON requests. It uses owner-only socket permissions (`0600`), persists sessions in SQLite with the default bounded retention, and never loads archived tool traces into the LLM history.
 
-Environment variables: existing `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` and engine budget variables, plus `TACET_DAEMON_SOCKET` (default `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (default `.tacet/daemon-health.json`) and `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (default `10`).
+Environment variables: existing `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` and engine budget variables, plus `TACET_DAEMON_SOCKET` (default `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (default `.tacet/daemon-health.json`), `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (default `10`), `TACET_SCHEDULES_PATH` (default `.tacet/schedules.json`), `TACET_SESSION_MAX_TURNS_PER_DAY` (default `100`) and `TACET_SESSION_MAX_TOKENS_PER_DAY` (default `1000000`).
 
 ```bash
 # Run the daemon (logs are structured JSON on stderr)
@@ -143,7 +143,31 @@ printf '%s\n' '{"op":"health"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 printf '%s\n' '{"op":"turn","session_id":"demo","prompt":"Hello"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 ```
 
-The health snapshot is written atomically (temporary file then rename) with `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed` and `last_turn_at`, and is also returned by `{"op":"health"}`. It never contains prompts or API keys. `SIGTERM` and `SIGINT` stop accepting connections, wait for the in-flight turn to finish and be persisted within the grace period, write `stopped`, remove the socket and exit with code `0`; a second signal or an expired grace period forces exit without pretending the turn was persisted. Malformed JSON and unknown operations return a structured error while the daemon keeps running. Request lines are capped at 1 MiB; an oversized line returns a structured `request_too_large` error and is discarded without affecting other requests. A new session's system prompt, first turn and archive are committed in one store transaction, so a failed turn never evicts an existing session.
+### Scheduled jobs and daily limits
+
+The daemon loads `TACET_SCHEDULES_PATH` at startup (a missing file means no scheduled jobs). The JSON document is either `{"schedules": [...]}` or a top-level array:
+
+```json
+{
+  "schedules": [
+    {
+      "id": "weekday-summary",
+      "schedule": "0 8 * * 1-5",
+      "session_id": "summary",
+      "prompt": "Summarize the project state.",
+      "enabled": true
+    }
+  ]
+}
+```
+
+Each job has a unique `id`, a 5-field UTC cron `schedule` (`minute hour day-of-month month day-of-week`, supporting lists, ranges, steps and `JAN`-`DEC` / `SUN`-`SAT` names; when neither day field starts with `*`, either day field may match; otherwise both must match), a `session_id`, a `prompt` and an optional `enabled` flag (default `true`). Malformed JSON, invalid cron expressions, empty required fields or duplicate ids fail startup with a clear log error and a non-zero exit. Disabled jobs are skipped. Due jobs run through the same turn pipeline as socket requests (history restore and compaction, engine, atomic persistence of messages, archive and usage), never concurrently for the same job or session.
+
+Daily caps apply per session and UTC day to both socket and scheduled turns before they start. `TACET_SESSION_MAX_TURNS_PER_DAY` limits completed turns and `TACET_SESSION_MAX_TOKENS_PER_DAY` limits completed prompt + completion tokens; `0` disables that cap. Counters are persisted in `daily_session_usage`, survive restarts, count only completed turns, are independent per session and reset at UTC midnight. A refused turn returns a structured `session_limit_exceeded` error (or records a failed scheduled run) identifying the turn or token cap.
+
+Scheduler job state, bounded run history (FIFO capped at 256 entries and 64 KiB) and daily usage live in additive SQLite schema v2, with v1 data preserved. Each job stores its next due time and outcome. On restart, an overdue enabled job catches up at most once, then advances to the next occurrence after the current time; missed backlog periods are skipped, and an already completed period is never executed twice. A failed job records its failure and advances like a successful one without blocking other jobs; no partial messages, archive or usage are written on failure. Failed and successful scheduled runs are logged as structured JSON on stderr with job id, session id, outcome, tokens and error code, never prompts or secrets.
+
+The health snapshot is written atomically (temporary file then rename) with `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed`, `last_turn_at` and a `scheduler` summary (`enabled_jobs`, `next_due_at`, `last_run_at`, `last_run_job_id`, `last_run_outcome`, `last_run_tokens`, `max_turns_per_day`, `max_tokens_per_day`), and is also returned by `{"op":"health"}`. It never contains prompts or API keys. `SIGTERM` and `SIGINT` stop accepting connections and scheduling new runs, wait for in-flight turns to finish and be persisted within the grace period, write `stopped`, remove the socket and exit with code `0`; a second signal or an expired grace period forces exit without pretending the turn was persisted. Malformed JSON and unknown operations return a structured error while the daemon keeps running. Request lines are capped at 1 MiB; an oversized line returns a structured `request_too_large` error and is discarded without affecting other requests. A new session's system prompt, first turn and archive are committed in one store transaction, so a failed turn never evicts an existing session.
 
 ---
 

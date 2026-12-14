@@ -73,3 +73,59 @@ pub struct ArchivedTurn {
     pub payload: serde_json::Value,
     pub created_at: i64,
 }
+
+/// Persisted UTC-day usage counters for one session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailySessionUsage {
+    pub session_id: String,
+    pub day: String,
+    pub turns: u64,
+    pub tokens: u64,
+    pub updated_at: i64,
+}
+
+/// Persisted scheduler job state used for restart recovery and health.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerJobState {
+    pub job_id: String,
+    pub session_id: String,
+    pub next_run_at: i64,
+    pub last_due_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub last_outcome: Option<String>,
+    pub last_tokens: u64,
+    pub updated_at: i64,
+}
+
+/// One bounded scheduler run history entry; never contains prompts or secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchedulerRun {
+    pub id: i64,
+    pub job_id: String,
+    pub session_id: String,
+    pub due_at: i64,
+    pub ran_at: i64,
+    pub outcome: String,
+    pub tokens: u64,
+    pub error_code: Option<String>,
+}
+
+/// Update written when a scheduled job finishes or fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerRunUpdate<'a> {
+    pub job_id: &'a str,
+    pub session_id: &'a str,
+    pub due_at: i64,
+    pub next_run_at: i64,
+    pub outcome: &'a str,
+    pub tokens: u64,
+    pub error_code: Option<&'a str>,
+}
+
+/// Daily usage accounting written atomically with a completed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnAccounting<'a> {
+    pub day: &'a str,
+    pub tokens: u64,
+    pub scheduler: Option<SchedulerRunUpdate<'a>>,
+}

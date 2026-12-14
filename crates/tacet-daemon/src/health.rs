@@ -21,6 +21,19 @@ pub enum HealthState {
     Stopped,
 }
 
+/// Secret-free scheduler summary exposed in health snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SchedulerHealth {
+    pub enabled_jobs: usize,
+    pub next_due_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub last_run_job_id: Option<String>,
+    pub last_run_outcome: Option<String>,
+    pub last_run_tokens: u64,
+    pub max_turns_per_day: u64,
+    pub max_tokens_per_day: u64,
+}
+
 /// Secret-free health snapshot persisted to disk and returned by `{"op":"health"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthSnapshot {
@@ -30,6 +43,7 @@ pub struct HealthSnapshot {
     pub turns_completed: u64,
     pub turns_failed: u64,
     pub last_turn_at: Option<i64>,
+    pub scheduler: SchedulerHealth,
 }
 
 pub(crate) fn now_unix() -> i64 {
@@ -55,12 +69,18 @@ impl HealthManager {
                 turns_completed: 0,
                 turns_failed: 0,
                 last_turn_at: None,
+                scheduler: SchedulerHealth::default(),
             },
         }
     }
 
     pub(crate) fn snapshot(&self) -> HealthSnapshot {
         self.snapshot.clone()
+    }
+
+    pub(crate) fn set_scheduler(&mut self, scheduler: SchedulerHealth) -> Result<(), DaemonError> {
+        self.snapshot.scheduler = scheduler;
+        self.write()
     }
 
     pub(crate) fn set_state(&mut self, state: HealthState) -> Result<HealthSnapshot, DaemonError> {
