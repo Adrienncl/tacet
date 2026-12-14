@@ -103,6 +103,12 @@ async fn wait_until<F: FnMut() -> bool>(mut condition: F, label: &str) {
     }
 }
 
+fn persisted_update_id(path: &Path) -> Option<i64> {
+    TelegramState::load(path)
+        .ok()
+        .and_then(|state| state.last_update_id)
+}
+
 #[derive(Clone)]
 struct FakeFault {
     status: u16,
@@ -647,8 +653,13 @@ async fn forwards_allowed_messages_to_real_daemon_and_persists_sessions() {
         daemon_cfg.socket_path.clone(),
         "2001,2002",
     );
-    let gateway = RunningGateway::start(config);
-    wait_until(|| telegram.sent().len() == 3, "three Telegram replies").await;
+    let gateway = RunningGateway::start(config.clone());
+    let state_path = config.state_path.clone();
+    wait_until(
+        || telegram.sent().len() == 3 && persisted_update_id(&state_path) == Some(12),
+        "three Telegram replies",
+    )
+    .await;
 
     let sent = telegram.sent();
     assert_eq!(sent[0].chat_id, 555);
@@ -707,7 +718,6 @@ async fn forwards_allowed_messages_to_real_daemon_and_persists_sessions() {
         .is_empty());
     drop(store);
 
-    let state_path = dir.path().join("telegram-state.json");
     let state_text = fs::read_to_string(&state_path).unwrap();
     let state = TelegramState::load(&state_path).unwrap();
     assert_eq!(state.last_update_id, Some(12));
@@ -784,8 +794,12 @@ async fn filters_not_allowed_non_text_commands_and_malformed_updates() {
         daemon_cfg.socket_path.clone(),
         "2001,2002",
     );
-    let gateway = RunningGateway::start(config);
-    wait_until(|| telegram.sent().len() == 2, "two allowed replies").await;
+    let gateway = RunningGateway::start(config.clone());
+    wait_until(
+        || telegram.sent().len() == 2 && persisted_update_id(&config.state_path) == Some(26),
+        "two allowed replies",
+    )
+    .await;
 
     let sent = telegram.sent();
     assert_eq!(sent[0].chat_id, 555);
@@ -829,9 +843,13 @@ async fn daemon_errors_malformed_oversized_chunking_and_empty_answers() {
         telegram.push_update(update(id, 2001, 555, prompt));
     }
     let config = test_config(&dir, telegram.base_url.clone(), socket, "2001");
-    let gateway = RunningGateway::start(config);
+    let gateway = RunningGateway::start(config.clone());
     // 5 error notices + 3 chunks for the long answer + 0 for empty + 1 close + 1 normal.
-    wait_until(|| telegram.sent().len() == 10, "ten replies").await;
+    wait_until(
+        || telegram.sent().len() == 10 && persisted_update_id(&config.state_path) == Some(38),
+        "ten replies",
+    )
+    .await;
 
     let sent = telegram.sent();
     assert_eq!(sent[0].text, safe_error_message("session_limit_exceeded"));
@@ -883,8 +901,12 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
     let telegram = FakeTelegram::start(TEST_TOKEN).await;
     telegram.push_update(update(1, 2001, 555, "hello"));
     let config = test_config(&dir, telegram.base_url.clone(), socket.clone(), "2001");
-    let gateway = RunningGateway::start(config);
-    wait_until(|| telegram.sent().len() == 1, "generic notice").await;
+    let gateway = RunningGateway::start(config.clone());
+    wait_until(
+        || telegram.sent().len() == 1 && persisted_update_id(&config.state_path) == Some(1),
+        "generic notice",
+    )
+    .await;
     assert_eq!(telegram.sent()[0].text, GENERIC_FAILURE_NOTICE);
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
@@ -895,7 +917,11 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
 
     let daemon = ScriptedDaemon::start(socket, None, None);
     telegram.push_update(update(2, 2001, 555, "hello again"));
-    wait_until(|| telegram.sent().len() == 2, "recovered reply").await;
+    wait_until(
+        || telegram.sent().len() == 2 && persisted_update_id(&config.state_path) == Some(2),
+        "recovered reply",
+    )
+    .await;
     assert_eq!(telegram.sent()[1].text, "reply:hello again");
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
@@ -926,13 +952,18 @@ async fn restart_resumes_after_last_update_and_continues_daemon_session() {
     });
     wait_for_daemon_ready(&daemon_cfg.health_path).await;
     telegram.push_update(update(50, 3001, 777, "first message"));
-    let gateway1 = RunningGateway::start(test_config(
+    let config1 = test_config(
         &dir,
         telegram.base_url.clone(),
         daemon_cfg.socket_path.clone(),
         "3001",
-    ));
-    wait_until(|| telegram.sent().len() == 1, "first reply").await;
+    );
+    let gateway1 = RunningGateway::start(config1.clone());
+    wait_until(
+        || telegram.sent().len() == 1 && persisted_update_id(&config1.state_path) == Some(50),
+        "first reply",
+    )
+    .await;
     assert_eq!(telegram.sent()[0].text, "ack#1:first message");
     gateway1.stop().await;
     let _ = stop1.send(());
@@ -954,13 +985,18 @@ async fn restart_resumes_after_last_update_and_continues_daemon_session() {
     // The old update stays in the fake server; the persisted offset must skip it.
     telegram.push_update(update(51, 3001, 777, "second message"));
     let calls_before = telegram.get_update_calls();
-    let gateway2 = RunningGateway::start(test_config(
+    let config2 = test_config(
         &dir,
         telegram.base_url.clone(),
         daemon_cfg.socket_path.clone(),
         "3001",
-    ));
-    wait_until(|| telegram.sent().len() == 2, "second reply").await;
+    );
+    let gateway2 = RunningGateway::start(config2.clone());
+    wait_until(
+        || telegram.sent().len() == 2 && persisted_update_id(&config2.state_path) == Some(51),
+        "second reply",
+    )
+    .await;
     assert_eq!(telegram.sent()[1].text, "ack#2:second message");
     {
         let seen = seen2.lock().unwrap();
