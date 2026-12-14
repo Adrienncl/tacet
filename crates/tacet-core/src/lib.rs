@@ -73,6 +73,8 @@ mod tests {
             sent_tool_chars: 480,
             tool_rust_ms: 3,
             llm_ms: 620,
+            history_compactions: 1,
+            history_compacted_chars: 8_000,
         };
 
         assert_eq!(metrics.total_tokens(), 225);
@@ -81,11 +83,13 @@ mod tests {
         assert!((metrics.effective_prompt_tokens(0.1) - 126.0).abs() < 1e-6);
         assert_eq!(metrics.saved_tool_chars(), 9_520);
         assert_eq!(metrics.estimated_tokens_saved(), 2_380);
+        assert_eq!(metrics.estimated_history_tokens_saved(), 2_000);
 
         let empty = TurnMetrics::default();
         assert_eq!(empty.cache_hit_rate(), 0.0);
         assert_eq!(empty.uncached_prompt_tokens(), 0);
         assert_eq!(empty.effective_prompt_tokens(0.1), 0.0);
+        assert_eq!(empty.estimated_history_tokens_saved(), 0);
     }
 
     struct HugeLogTool;
@@ -1347,5 +1351,367 @@ mod tests {
         assert!(!contains_tool_call_markup(
             "Appelle simplement read_file sur invoices_q3.csv, puis réponds."
         ));
+    }
+
+    fn seeded_history(turns: usize, filler: usize) -> SessionHistory {
+        let mut history = SessionHistory::with_system_prompt("Tu es Tacet.");
+        for turn in 0..turns {
+            history.push_user(format!("question {turn} {}", "x".repeat(filler)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(filler)));
+        }
+        history
+    }
+
+    #[test]
+    fn history_compaction_folds_oldest_turns_and_protects_the_system_and_recent_turns() {
+        let mut history = seeded_history(10, 200);
+        let original = history.messages().to_vec();
+        let chars_before = history.total_chars();
+
+        let report = history
+            .compact_to_budget(1_200, 2)
+            .expect("an over-budget history must be compacted");
+
+        assert!(report.removed >= 12);
+        assert_eq!(report.kept, history.messages().len());
+        assert_eq!(report.chars_before, chars_before);
+        assert_eq!(report.saved_chars(), chars_before - report.chars_after);
+        assert!(report.saved_chars() > 0);
+        assert!(history.total_chars() < chars_before);
+
+        // The system prompt is never touched, and so are the last two turns.
+        assert_eq!(history.messages()[0], original[0]);
+        let tail = &history.messages()[history.messages().len() - 4..];
+        assert_eq!(tail, &original[original.len() - 4..]);
+
+        // The replacement is a single assistant summary: still no Tool role anywhere.
+        assert_eq!(history.messages()[1].role, ConversationRole::Assistant);
+        assert!(history.messages()[1]
+            .content
+            .starts_with("[Mémoire compactée"));
+        assert!(history
+            .messages()
+            .iter()
+            .all(|message| message.role != ConversationRole::System || message == &original[0]));
+    }
+
+    #[test]
+    fn history_compaction_is_a_noop_under_budget_and_deterministic() {
+        let mut small = seeded_history(3, 20);
+        let before = small.messages().to_vec();
+        assert!(small.compact_to_budget(100_000, 2).is_none());
+        assert_eq!(small.messages(), before.as_slice());
+
+        // Same input, same summary: no timestamp and no LLM call enters the prompt.
+        let mut first = seeded_history(6, 120);
+        let mut second = seeded_history(6, 120);
+        let first_report = first.compact_to_budget(800, 2).unwrap();
+        let second_report = second.compact_to_budget(800, 2).unwrap();
+
+        assert_eq!(first_report, second_report);
+        assert_eq!(first.messages(), second.messages());
+        assert!(first.messages()[1]
+            .content
+            .starts_with("[Mémoire compactée"));
+    }
+
+    fn summary_text(history: &SessionHistory) -> &str {
+        history
+            .messages()
+            .iter()
+            .find(|message| message.content.starts_with("[Mémoire compactée"))
+            .expect("a compaction summary is expected")
+            .content
+            .as_str()
+    }
+
+    #[test]
+    fn history_compaction_never_inserts_an_empty_summary() {
+        // Empty contents: no non-empty summary can be built, so nothing is inserted.
+        let mut history = SessionHistory::with_system_prompt("S");
+        history.push_user("");
+        history.push_assistant("");
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(0, 0).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+
+        // A one-character block leaves a zero-char summary budget: same outcome.
+        let mut history = SessionHistory::with_system_prompt("S");
+        history.push_user("a");
+        history.push_assistant("");
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(1, 0).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+    }
+
+    #[test]
+    fn history_compaction_counts_original_messages_only() {
+        let mut history = SessionHistory::with_system_prompt("S");
+        for turn in 0..3 {
+            history.push_user(format!("question {turn} {}", "x".repeat(150)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(150)));
+        }
+
+        let first = history.compact_to_budget(300, 0).unwrap();
+        assert_eq!(first.removed, 6);
+        assert_eq!(history.messages().len(), 2, "system + one summary");
+        assert!(summary_text(&history).starts_with("[Mémoire compactée : 6 "));
+
+        for turn in 3..5 {
+            history.push_user(format!("question {turn} {}", "x".repeat(150)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(150)));
+        }
+
+        let second = history.compact_to_budget(300, 0).unwrap();
+        assert_eq!(
+            second.removed, 4,
+            "the previous summary is carried over, not counted as an original"
+        );
+        assert_eq!(history.messages().len(), 2, "still a single summary");
+        // The header reports every original message the summary stands for.
+        assert!(summary_text(&history).starts_with("[Mémoire compactée : 10 "));
+        assert_eq!(
+            summary_text(&history).matches("Mémoire compactée").count(),
+            1,
+            "a previous summary must not nest a second header"
+        );
+    }
+
+    #[test]
+    fn history_compaction_is_a_noop_when_the_recent_turns_cover_the_history() {
+        // keep_recent_turns above the turn count: nothing may be folded.
+        let mut history = seeded_history(2, 200);
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(10, 5).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+
+        // System only: no compactable block at all.
+        let mut history = SessionHistory::with_system_prompt("S".repeat(50));
+        assert!(history.compact_to_budget(5, 2).is_none());
+        assert_eq!(history.messages().len(), 1);
+
+        // A single turn with keep_recent_turns = 2 is already fully protected.
+        let mut history = seeded_history(1, 200);
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(10, 2).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+    }
+
+    #[test]
+    fn history_compaction_with_zero_recent_turns_has_a_defined_behaviour() {
+        let mut history = seeded_history(2, 100);
+        let report = history
+            .compact_to_budget(50, 0)
+            .expect("every turn is compactable");
+
+        assert_eq!(report.removed, 4);
+        assert_eq!(history.messages().len(), 2, "system + summary");
+        assert_eq!(history.messages()[0].role, ConversationRole::System);
+        assert_eq!(history.messages()[1].role, ConversationRole::Assistant);
+        assert!(!history.messages()[1].content.is_empty());
+        assert!(summary_text(&history).starts_with("[Mémoire compactée : 4 "));
+    }
+
+    #[test]
+    fn history_compaction_stops_when_the_protected_tail_exceeds_the_budget() {
+        let mut history = seeded_history(3, 200);
+        let original_tail = seeded_history(3, 200);
+        let protected = original_tail.messages()[original_tail.messages().len() - 4..].to_vec();
+
+        let report = history
+            .compact_to_budget(20, 2)
+            .expect("the oldest turn is compactable");
+        assert_eq!(report.removed, 2);
+
+        // The two protected turns are bigger than the budget: by design the history
+        // stays above it, and a second pass must terminate without looping.
+        assert!(history.total_chars() > 20);
+        assert!(history.compact_to_budget(20, 2).is_none());
+        assert_eq!(
+            &history.messages()[history.messages().len() - 4..],
+            protected.as_slice()
+        );
+    }
+
+    #[test]
+    fn history_compaction_treats_a_marker_prefixed_reply_as_an_original_message() {
+        // An ordinary assistant reply that happens to start with the compaction
+        // marker must not act as a block boundary: a false boundary would stop
+        // every later pass and let the history grow without bound.
+        let mut history = SessionHistory::with_system_prompt("S");
+        history.push_user(format!("question 0 {}", "x".repeat(200)));
+        history.push_assistant(format!(
+            "[Mémoire compactée : pas un résumé] {}",
+            "y".repeat(200)
+        ));
+        for turn in 1..7 {
+            history.push_user(format!("question {turn} {}", "x".repeat(200)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(200)));
+        }
+
+        let report = history
+            .compact_to_budget(900, 2)
+            .expect("the oldest turn is compactable");
+
+        assert!(
+            report.removed > 2,
+            "the marker-prefixed reply must be folded too, not treated as a boundary"
+        );
+        assert_eq!(
+            history.messages()[0].role,
+            ConversationRole::System,
+            "the system prompt stays untouched"
+        );
+        assert!(
+            summary_text(&history)
+                .starts_with(&format!("[Mémoire compactée : {} ", report.removed)),
+            "the marker-prefixed reply counts as an original message"
+        );
+
+        // The protected tail keeps the history above the budget, but a second pass
+        // must not be blocked by the false marker: it simply finds nothing left.
+        let second = history.compact_to_budget(900, 2);
+        assert!(
+            second.is_none() || second.unwrap().removed > 0,
+            "no false boundary may stop compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_compacts_history_between_turns_and_reports_it() {
+        let mut engine = TacetEngine::new(
+            AlternatingProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 2,
+                tool_max_chars: 100,
+                history_max_chars: 400,
+                ..EngineConfig::default()
+            },
+        );
+
+        let mut compaction_events = Vec::new();
+        let mut last_turn_metrics = TurnMetrics::default();
+        for turn in 0..6 {
+            let input = format!("tour {turn} {}", "q".repeat(100));
+            let (_, metrics) = engine
+                .run_turn(&input, |event| {
+                    if let crate::events::EngineEvent::HistoryCompacted { removed, kept } = event {
+                        compaction_events.push((removed, kept));
+                    }
+                })
+                .await
+                .unwrap();
+            last_turn_metrics = metrics;
+        }
+
+        assert!(
+            !compaction_events.is_empty(),
+            "a long session must compact its permanent history"
+        );
+        assert!(last_turn_metrics.history_compactions > 0);
+        assert!(last_turn_metrics.history_compacted_chars > 0);
+        assert_eq!(
+            last_turn_metrics.estimated_history_tokens_saved(),
+            last_turn_metrics.history_compacted_chars / 4
+        );
+
+        let history = engine.history();
+        let messages = history.messages();
+        assert_eq!(messages[0].content, "Tu es Tacet.");
+        assert!(
+            history.total_chars() < 6 * 115,
+            "compaction must shrink the permanent history"
+        );
+        assert!(messages.len() < 13, "the oldest turns must be folded");
+        // The last finished turn is still in the history, verbatim.
+        assert!(messages[messages.len() - 2].content.starts_with("tour 5"));
+        assert_eq!(messages[messages.len() - 1].content, "ok");
+        // Compaction never leaks a tool trace into the permanent history.
+        assert!(messages.iter().all(|message| matches!(
+            message.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+    }
+
+    /// Records the permanent history length seen at each provider call.
+    struct HistoryLenRecorder {
+        seen: Arc<Mutex<Vec<usize>>>,
+        step: Mutex<usize>,
+    }
+
+    impl LlmProvider for HistoryLenRecorder {
+        fn complete<'a>(
+            &'a self,
+            history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            self.seen.lock().unwrap().push(history.messages().len());
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            Box::pin(async move {
+                if step % 2 == 0 {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{step}"),
+                            name: "huge_log".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("ok".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn history_is_only_compacted_between_turns_never_mid_turn() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            HistoryLenRecorder {
+                seen: Arc::clone(&seen),
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 2,
+                tool_max_chars: 100,
+                history_max_chars: 400,
+                ..EngineConfig::default()
+            },
+        );
+
+        for turn in 0..4 {
+            let input = format!("tour {turn} {}", "q".repeat(100));
+            engine.run_turn(&input, |_| {}).await.unwrap();
+        }
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            8,
+            "each turn makes a tool step then a final answer"
+        );
+        // Both calls of one turn see the same history: compaction only happens after
+        // the final answer, so the prompt prefix never mutates mid-turn.
+        for pair in seen.chunks(2) {
+            assert_eq!(pair[0], pair[1]);
+        }
     }
 }

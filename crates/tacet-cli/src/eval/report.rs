@@ -523,6 +523,8 @@ pub fn add_metrics(a: &TurnMetrics, b: &TurnMetrics) -> TurnMetrics {
         sent_tool_chars: a.sent_tool_chars + b.sent_tool_chars,
         tool_rust_ms: a.tool_rust_ms + b.tool_rust_ms,
         llm_ms: a.llm_ms + b.llm_ms,
+        history_compactions: a.history_compactions + b.history_compactions,
+        history_compacted_chars: a.history_compacted_chars + b.history_compacted_chars,
     }
 }
 
@@ -594,6 +596,8 @@ mod tests {
                 sent_tool_chars: 400,
                 tool_rust_ms: 5,
                 llm_ms,
+                history_compactions: 0,
+                history_compacted_chars: 0,
             },
         }
     }

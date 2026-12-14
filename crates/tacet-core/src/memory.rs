@@ -22,10 +22,46 @@ pub struct ConversationMessage {
     pub content: String,
 }
 
+/// Default cap (in characters) on the permanent `SessionHistory`. At ~4 chars
+/// per token this is ~10k tokens, leaving room for tools inside a usual context
+/// window while stopping a 24/7 session from growing forever.
+pub const DEFAULT_HISTORY_MAX_CHARS: usize = 40_000;
+/// Most recent turns (a user message and its assistant answer) that history
+/// compaction never touches.
+pub const DEFAULT_HISTORY_KEEP_RECENT_TURNS: usize = 2;
+/// Hard cap on the deterministic summary written in place of compacted messages.
+const HISTORY_SUMMARY_MAX_CHARS: usize = 1_200;
+/// Longest excerpt kept per compacted message inside the summary.
+const HISTORY_SUMMARY_EXCERPT_CHARS: usize = 160;
+/// Marker that identifies the assistant message produced by compaction, so a
+/// later pass never folds the summary into itself or counts it as an original.
+const HISTORY_SUMMARY_PREFIX: &str = "[Mémoire compactée :";
+
+/// Outcome of one history compaction pass, reported to telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryCompaction {
+    /// Original messages replaced by the summary (a previous summary is carried
+    /// over and never counted here).
+    pub removed: usize,
+    /// Messages left in the history after compaction (summary included).
+    pub kept: usize,
+    pub chars_before: usize,
+    pub chars_after: usize,
+}
+
+impl HistoryCompaction {
+    /// Characters removed from the prompt by this pass.
+    pub fn saved_chars(&self) -> usize {
+        self.chars_before.saturating_sub(self.chars_after)
+    }
+}
+
 /// Long-term memory of the conversation (ultra-light in tokens).
 #[derive(Debug, Default, Clone)]
 pub struct SessionHistory {
     messages: Vec<ConversationMessage>,
+    /// Original messages already folded into the leading summary message.
+    compacted_messages: usize,
 }
 
 impl SessionHistory {
@@ -63,6 +99,233 @@ impl SessionHistory {
     pub fn messages(&self) -> &[ConversationMessage] {
         &self.messages
     }
+
+    /// Total prompt characters held by the permanent history.
+    pub fn total_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|message| message.content.chars().count())
+            .sum()
+    }
+
+    /// Folds the oldest compactable messages into one summary until the history
+    /// fits `max_chars`. Meant to run **between two turns only**: the engine calls
+    /// it once the finished turn's (user, assistant) pair is written.
+    ///
+    /// The system prompt, the leading summary and the last `keep_recent_turns`
+    /// turns are never touched, and the replacement is a single deterministic
+    /// assistant message built in Rust: no extra LLM call is spent on compaction.
+    /// A pass leaves the history untouched (and returns `None`) when it cannot
+    /// produce a non-empty summary that is strictly smaller than what it replaces.
+    pub fn compact_to_budget(
+        &mut self,
+        max_chars: usize,
+        keep_recent_turns: usize,
+    ) -> Option<HistoryCompaction> {
+        let chars_before = self.total_chars();
+        if chars_before <= max_chars {
+            return None;
+        }
+
+        let mut removed = 0usize;
+        // Each pass removes at least one original message, so the message count
+        // bounds the work and no loop can run forever.
+        for _ in 0..self.messages.len() {
+            if self.total_chars() <= max_chars {
+                break;
+            }
+            let Some((start, end)) = self.oldest_compactable_block(keep_recent_turns) else {
+                break;
+            };
+            let block: Vec<ConversationMessage> = self.messages[start..end].to_vec();
+            let block_chars: usize = block
+                .iter()
+                .map(|message| message.content.chars().count())
+                .sum();
+
+            // The existing summary is carried over verbatim (never re-excerpted),
+            // and its message is counted once, not once per pass.
+            let (replace_start, previous, previous_chars) = match self.summary_index() {
+                Some(idx) => (
+                    idx,
+                    Some(self.messages[idx].content.clone()),
+                    self.messages[idx].content.chars().count(),
+                ),
+                None => (start, None, 0),
+            };
+            let replaced_chars = block_chars + previous_chars;
+            // Keep the summary well below what it replaces, so every pass actually
+            // shrinks the prompt; a tiny block then produces no room at all.
+            let summary_budget = (replaced_chars / 2).min(HISTORY_SUMMARY_MAX_CHARS);
+            let original_total = self.compacted_messages + block.len();
+            let summary = build_compaction_summary(
+                previous.as_deref(),
+                &block,
+                original_total,
+                summary_budget,
+            );
+
+            // An OpenAI-compatible provider rejects an empty message, and a summary
+            // that does not shrink the prompt would only burn tokens: stop instead.
+            if summary.trim().is_empty() || summary.chars().count() >= replaced_chars {
+                break;
+            }
+
+            self.messages.splice(
+                replace_start..end,
+                std::iter::once(ConversationMessage {
+                    role: ConversationRole::Assistant,
+                    content: summary,
+                }),
+            );
+            self.compacted_messages = original_total;
+            removed += block.len();
+        }
+
+        if removed == 0 {
+            return None;
+        }
+        let chars_after = self.total_chars();
+        Some(HistoryCompaction {
+            removed,
+            kept: self.messages.len(),
+            chars_before,
+            chars_after,
+        })
+    }
+
+    /// Index of the compaction summary, which always sits right after the leading
+    /// system prompts. `None` when no compaction happened yet.
+    fn summary_index(&self) -> Option<usize> {
+        let index = self
+            .messages
+            .iter()
+            .take_while(|message| message.role == ConversationRole::System)
+            .count();
+        self.messages
+            .get(index)
+            .filter(|message| is_compaction_summary(message))
+            .map(|_| index)
+    }
+
+    /// `(start, end)` of the oldest contiguous run of original User/Assistant
+    /// messages that may be compacted. It starts after the leading system prompts
+    /// and the summary, and stops before a system message, the summary or the
+    /// protected recent turns.
+    fn oldest_compactable_block(&self, keep_recent_turns: usize) -> Option<(usize, usize)> {
+        let start = self.summary_index().map(|idx| idx + 1).unwrap_or_else(|| {
+            self.messages
+                .iter()
+                .take_while(|message| message.role == ConversationRole::System)
+                .count()
+        });
+        if start >= self.messages.len() {
+            return None;
+        }
+
+        let boundary = if keep_recent_turns == 0 {
+            self.messages.len()
+        } else {
+            let user_indices: Vec<usize> = self
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| message.role == ConversationRole::User)
+                .map(|(idx, _)| idx)
+                .collect();
+            if user_indices.len() <= keep_recent_turns {
+                return None;
+            }
+            user_indices[user_indices.len() - keep_recent_turns]
+        };
+
+        // `start` always sits right after the real summary, so the summary itself
+        // can never be inside this window. Only a system message ends the block:
+        // testing the summary marker here would mistake an ordinary assistant
+        // reply that happens to start with the marker for a boundary, and that
+        // false boundary would then stop every later pass from compacting.
+        let end = self.messages[start..]
+            .iter()
+            .position(|message| message.role == ConversationRole::System)
+            .map(|offset| start + offset)
+            .unwrap_or(self.messages.len())
+            .min(boundary);
+
+        (end > start).then_some((start, end))
+    }
+}
+
+/// `true` for the single assistant message written by a previous compaction pass.
+fn is_compaction_summary(message: &ConversationMessage) -> bool {
+    message.role == ConversationRole::Assistant
+        && message.content.starts_with(HISTORY_SUMMARY_PREFIX)
+}
+
+/// Deterministic, bounded summary of the messages a compaction pass folds.
+///
+/// The previous summary is carried over line by line, never re-excerpted, so the
+/// details are not lost twice. `original_total` is the number of original messages
+/// the summary now stands for, which is what the header reports. No timestamp or
+/// random value ever enters the prompt.
+fn build_compaction_summary(
+    previous: Option<&str>,
+    block: &[ConversationMessage],
+    original_total: usize,
+    max_chars: usize,
+) -> String {
+    let mut summary =
+        format!("{HISTORY_SUMMARY_PREFIX} {original_total} message(s) antérieur(s) résumé(s)]\n");
+    let mut omitted = 0usize;
+
+    if let Some(previous) = previous {
+        for line in previous.lines().skip(1) {
+            if line.is_empty() || line.starts_with("[…") {
+                continue;
+            }
+            if summary.chars().count() + line.chars().count() + 1 > max_chars {
+                omitted += 1;
+                continue;
+            }
+            summary.push_str(line);
+            summary.push('\n');
+        }
+    }
+
+    for message in block {
+        let role = match message.role {
+            ConversationRole::System => "System",
+            ConversationRole::User => "User",
+            ConversationRole::Assistant => "Assistant",
+        };
+        let excerpt = single_line_excerpt(&message.content, HISTORY_SUMMARY_EXCERPT_CHARS);
+        if excerpt.is_empty() {
+            continue;
+        }
+        let line = format!("- {role}: {excerpt}\n");
+        if summary.chars().count() + line.chars().count() > max_chars {
+            omitted += 1;
+            continue;
+        }
+        summary.push_str(&line);
+    }
+
+    if omitted > 0 {
+        summary.push_str(&format!(
+            "[… {omitted} message(s) supplémentaire(s) omis pour tenir le budget]\n"
+        ));
+    }
+    summary.chars().take(max_chars).collect()
+}
+
+/// Collapses a message to one line and caps it at `max_chars` (ellipsis included).
+fn single_line_excerpt(content: &str, max_chars: usize) -> String {
+    let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let mut excerpt: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+    excerpt.push('…');
+    excerpt
 }
 
 /// Short identifier of a raw output stored outside the LLM context (e.g. `vault#1`).

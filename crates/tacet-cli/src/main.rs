@@ -36,10 +36,22 @@ async fn main() {
     let max_tool_calls: Option<usize> = env::var("TACET_MAX_TOOL_CALLS")
         .ok()
         .and_then(|v| v.parse().ok());
+    let history_max_chars: usize = env::var("TACET_HISTORY_MAX_CHARS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cfg.history_max_chars);
+    let history_keep_recent_turns: usize = env::var("TACET_HISTORY_KEEP_RECENT_TURNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cfg.history_keep_recent_turns);
     let engine_config = EngineConfig {
         max_steps,
         max_tool_calls,
         tool_max_chars,
+        history_max_chars,
+        history_keep_recent_turns,
         ..default_cfg
     };
 
@@ -168,6 +180,11 @@ async fn run_and_print(engine: &mut TacetEngine<OpenAiCompatibleClient>, prompt:
                     "  [budget] {calls_used} appels d'outils atteints : synthèse forcée sans outil"
                 );
             }
+            EngineEvent::HistoryCompacted { removed, kept } => {
+                println!(
+                    "  [mémoire] Historique compacté entre deux tours ({removed} messages résumés, {kept} conservés)"
+                );
+            }
             EngineEvent::TurnStarted { .. } | EngineEvent::TurnCompleted { .. } => {}
         })
         .await;
@@ -274,6 +291,14 @@ fn print_ticket(metrics: &TurnMetrics, history_len: usize) {
         "Historique    : {} messages propres (0 trace d'outil conservée)",
         history_len
     );
+    if metrics.history_compactions > 0 {
+        println!(
+            "Compaction    : {} passe(s) | {} chars repliés (~{} tokens économisés)",
+            metrics.history_compactions,
+            metrics.history_compacted_chars,
+            metrics.estimated_history_tokens_saved()
+        );
+    }
     println!("-------------------------------");
 }
 

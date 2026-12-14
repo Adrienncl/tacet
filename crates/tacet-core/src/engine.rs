@@ -75,6 +75,11 @@ pub struct EngineConfig {
     /// Archive retention: the oldest finished turns are evicted first (FIFO).
     pub max_archived_turns: usize,
     pub max_archived_bytes: usize,
+    /// Budget (chars) of the permanent `SessionHistory`. Between two turns, the
+    /// oldest messages are folded into one summary while the history exceeds it.
+    pub history_max_chars: usize,
+    /// Most recent turns (user + assistant) that history compaction never touches.
+    pub history_keep_recent_turns: usize,
 }
 
 impl Default for EngineConfig {
@@ -90,6 +95,8 @@ impl Default for EngineConfig {
             max_vault_bytes: crate::memory::DEFAULT_MAX_VAULT_BYTES,
             max_archived_turns: DEFAULT_MAX_ARCHIVED_TURNS,
             max_archived_bytes: DEFAULT_MAX_ARCHIVED_BYTES,
+            history_max_chars: crate::memory::DEFAULT_HISTORY_MAX_CHARS,
+            history_keep_recent_turns: crate::memory::DEFAULT_HISTORY_KEEP_RECENT_TURNS,
         }
     }
 }
@@ -377,7 +384,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         user_input: &str,
         answer: String,
         scratchpad: TurnScratchpad,
-        metrics: TurnMetrics,
+        mut metrics: TurnMetrics,
         on_event: &mut F,
     ) -> (String, TurnMetrics)
     where
@@ -394,11 +401,36 @@ impl<P: LlmProvider> TacetEngine<P> {
         self.history.push_user(user_input);
         self.history.push_assistant(&answer);
 
+        // Between two turns only: the finished pair is written first, then the
+        // oldest turns are folded if the permanent history is over budget.
+        self.compact_history(&mut metrics, on_event);
+
         on_event(EngineEvent::TurnCompleted {
             final_answer: answer.clone(),
             metrics: metrics.clone(),
         });
         (answer, metrics)
+    }
+
+    /// Folds the oldest turns of the permanent history when it exceeds
+    /// `history_max_chars`, and reports the pass in the metrics and as an event.
+    fn compact_history<F>(&mut self, metrics: &mut TurnMetrics, on_event: &mut F)
+    where
+        F: FnMut(EngineEvent),
+    {
+        let Some(report) = self.history.compact_to_budget(
+            self.config.history_max_chars,
+            self.config.history_keep_recent_turns,
+        ) else {
+            return;
+        };
+
+        metrics.history_compactions += 1;
+        metrics.history_compacted_chars += report.saved_chars();
+        on_event(EngineEvent::HistoryCompacted {
+            removed: report.removed,
+            kept: report.kept,
+        });
     }
 
     /// FIFO retention for the audit archive, so a long session cannot grow forever.

@@ -23,6 +23,13 @@ pub enum EngineEvent {
     ScratchpadPurged {
         entries_cleared: usize,
     },
+    /// Between two turns, `SessionHistory` exceeded its budget: the oldest
+    /// original messages were replaced by one deterministic assistant summary.
+    HistoryCompacted {
+        /// Original messages folded into the summary by this pass.
+        removed: usize,
+        kept: usize,
+    },
     /// Tool-call budget exhausted: the turn closes with a tool-less synthesis.
     ToolBudgetExhausted {
         calls_used: usize,

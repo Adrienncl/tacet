@@ -10,6 +10,10 @@ pub struct TurnMetrics {
     pub sent_tool_chars: usize,
     pub tool_rust_ms: u64,
     pub llm_ms: u64,
+    /// History compaction passes performed between turns.
+    pub history_compactions: u32,
+    /// Prompt characters removed from `SessionHistory` by those passes.
+    pub history_compacted_chars: usize,
 }
 
 impl TurnMetrics {
@@ -48,5 +52,11 @@ impl TurnMetrics {
     /// Conservative estimate of saved tokens (~4 characters per token).
     pub fn estimated_tokens_saved(&self) -> usize {
         self.saved_tool_chars() / 4
+    }
+
+    /// Conservative estimate of prompt tokens saved by history compaction
+    /// (~4 characters per token).
+    pub fn estimated_history_tokens_saved(&self) -> usize {
+        self.history_compacted_chars / 4
     }
 }
