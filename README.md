@@ -62,7 +62,7 @@ Since v0.4 the harness announces, enforces and asserts the *route*, not only the
 
 The bound applies to **both** arms: the raw baseline is asserted but never capped, so the two are compared on the same criterion. `R07` is capped at 3 calls, the raw arm's observed maximum over 9 passes. At 2, a correct raw answer was failed (`3 appels > budget 2`) and a Tacet turn was forced to synthesise at the cap: raw read 35/36. At 3, the raw arm reads 36/36 in two independent k=9 runs. The Tacet arm still loses one pass in nine to a forced-synthesis defect (the provider returns tool-call markup with no tools offered), tracked separately; the harness now reports it as an error instead of accepting it. A bound has to be calibrated on the route the model actually takes, not on the shortest one observed once.
 
-Four `context_loss` tasks (`R16`–`R19`) make quality loss observable rather than only cost: two audit checkpoints at 25 % and 75 % of a 45 KB log (both only reachable through `read_vault`), a two-turn follow-up whose detail is absent from turn 1's answer, a 34 KB JSON whose middle rows change the aggregate, and a manifest seal absent from the preview. They are run and reported with the route (`read_vault` calls) next to `pass@1`, `pass^k`, tokens per success and p95 latency: `--filter context_loss`.
+Five `context_loss` tasks (`R16`–`R20`) make quality loss observable rather than only cost: two audit checkpoints at 25 % and 75 % of a 45 KB log (both only reachable through `read_vault`), a two-turn follow-up whose detail is absent from turn 1's answer, a 34 KB JSON whose middle rows change the aggregate, a manifest seal absent from the preview, and a long-horizon session over the default 40,000-character `SessionHistory` budget that must recover an early claim reference from the compacted summary alongside a recent anomaly. They are run and reported with the route (`read_vault` calls, history compactions and compacted characters) next to `pass@1`, `pass^k`, tokens per success and p95 latency: `--filter context_loss`.
 
 One pass is a point estimate, not an error bar, and even k=9 is not a fixed number. Two independent k=9 runs of the four vault tasks (`--filter vault --runs 9 --temp 0`, same model and commit, bound at 3) put Tacet at **27,304** and **27,856** median tokens per pass against **61,889** and **73,532** for the raw baseline (**−55.9%** to **−62.1%**), effective prompt 10,395–11,142 vs 53,276–56,559 (**−80.3%/−80.5%**), KV-cache hit 61–62% vs 19–23%. No task reverses in either run: `R05` −42.8%/−68.0%, `R06` −69.1%/−70.1%, `R07` −13.5%/−14.4%, `R08` −72.2%/−72.4%. Tacet pays in tool calls (102–115 vs 80–88); median latency is a wash (23.3–26.8 s vs 20.5–27.0 s). The per-task reversals quoted earlier (`R05` +32.1%, `R07` +29.5%) were single-pass artefacts: the raw arm's total swings with cache luck, and one earlier k=3 pass on this same subset read −60%. A subset total from one pass is not a measurement.
 
@@ -101,7 +101,7 @@ cargo run -p tacet-cli
 # One-shot prompt
 cargo run -p tacet-cli -- ask "List the project crates and summarize ARCHITECTURE.md"
 
-# Run the realistic 19-task benchmark suite (isolated OrbitPay workspace)
+# Run the realistic 20-task benchmark suite (isolated OrbitPay workspace)
 cargo run -p tacet-cli -- eval --runs 3 --temp 0 --json-out .tacet/baseline.json
 
 # Compare a new harness change against a saved baseline (pass@1, pass^k, median/P90 tokens)

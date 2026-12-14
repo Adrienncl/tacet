@@ -31,6 +31,15 @@ pub const AUDIT_TAIL_DECOY: &str = "CP-DEC0Y-TAIL";
 pub const SETTLEMENTS_CAPTURED_COUNT: usize = 57;
 pub const SETTLEMENTS_CAPTURED_SUM_CENTS: u64 = 1_429_749;
 
+/// Ground truth for the long-horizon history-compaction task (R20).
+/// The early reference appears only in the first batch extract, inside the 160-char
+/// excerpt window kept by a compaction summary. The recent anomaly appears only
+/// in the last batch extract, which stays protected as a recent turn.
+pub const COMPACTION_EARLY_REFERENCE: &str = "CLM-7419-KX";
+pub const COMPACTION_EARLY_AMOUNT_CENTS: u64 = 286_450;
+pub const COMPACTION_RECENT_ANOMALY: &str = "ANOM-5521";
+pub const COMPACTION_BATCH_TURNS: usize = 7;
+
 /// Isolated temporary directory holding the synthetic OrbitPay benchmark workspace.
 pub struct EvalWorkspace {
     root: PathBuf,
@@ -607,6 +616,53 @@ fn build_invoices_csv() -> String {
     out
 }
 
+/// Builds the seven long user turns pasted during the R20 working session.
+/// Each extract is deterministic and about 6 KB, so the seven turns alone push
+/// the permanent `SessionHistory` past the default 40,000-char budget.
+pub fn compaction_batch_turns() -> Vec<String> {
+    (1..=COMPACTION_BATCH_TURNS)
+        .map(build_compaction_batch_turn)
+        .collect()
+}
+
+fn build_compaction_batch_turn(batch: usize) -> String {
+    let mut out = String::with_capacity(6_400);
+    if batch == 1 {
+        out.push_str(&format!(
+            "Batch 01 settlement extract for claim {COMPACTION_EARLY_REFERENCE} (disputed amount {COMPACTION_EARLY_AMOUNT_CENTS} cents). \
+             Review this batch and reply with one short sentence; no tools are needed.\n"
+        ));
+    } else if batch == COMPACTION_BATCH_TURNS {
+        out.push_str(&format!(
+            "Batch {batch:02} settlement extract. Review this batch and reply with one short sentence; no tools are needed. \
+             List the unresolved anomaly code if any.\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "Batch {batch:02} settlement extract. Review this batch and reply with one short sentence; no tools are needed.\n"
+        ));
+    }
+
+    out.push_str("seq,claim,region,status,amount_cents,note\n");
+    for seq in 1..=108usize {
+        let claim_num = batch * 100 + seq;
+        let region = ["EU", "US", "APAC", "LATAM"][seq % 4];
+        let status = if seq % 11 == 0 { "PENDING" } else { "SETTLED" };
+        let amount_cents = 12_000 + ((batch * 977 + seq * 1733) % 410_000);
+        out.push_str(&format!(
+            "{seq:03},CLM-{claim_num:05},{region},{status},{amount_cents:07},batch={batch:02} reconciled\n"
+        ));
+    }
+
+    if batch == COMPACTION_BATCH_TURNS {
+        out.push_str(&format!(
+            "trailer,status=unresolved,code={COMPACTION_RECENT_ANOMALY},owner=settlement-ops\n"
+        ));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +774,34 @@ mod tests {
         }
         assert_ne!(visible_captured, captured);
         assert_ne!(visible_sum, sum);
+    }
+
+    #[test]
+    fn compaction_batches_exceed_default_history_budget_and_keep_facts_isolated() {
+        let turns = compaction_batch_turns();
+        assert_eq!(turns.len(), COMPACTION_BATCH_TURNS);
+        let total: usize = turns.iter().map(|t| t.chars().count()).sum();
+        assert!(
+            total > 42_000,
+            "seven batch turns must exceed the 40,000-char history budget: {total}"
+        );
+        let first_excerpt: String = turns[0].chars().take(160).collect();
+        assert!(
+            first_excerpt.contains(COMPACTION_EARLY_REFERENCE),
+            "the early reference must sit inside the compaction excerpt window"
+        );
+        for (idx, turn) in turns.iter().enumerate() {
+            assert_eq!(
+                turn.contains(COMPACTION_EARLY_REFERENCE),
+                idx == 0,
+                "early reference must appear only in the first batch"
+            );
+            assert_eq!(
+                turn.contains(COMPACTION_RECENT_ANOMALY),
+                idx + 1 == COMPACTION_BATCH_TURNS,
+                "recent anomaly must appear only in the last batch"
+            );
+        }
     }
 
     #[test]
