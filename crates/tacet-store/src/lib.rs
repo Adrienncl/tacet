@@ -3,7 +3,8 @@
 //! This crate is deliberately standalone: it does not depend on `tacet-core` and
 //! is not wired into the engine or CLI yet. It stores sessions, permanent
 //! messages (only the three conversation roles), out-of-context archived turns as
-//! JSON, and explicit non-secret settings.
+//! JSON, and explicit non-secret settings. Archived turns have no eviction policy
+//! here; runtime wiring must apply bounded retention before long-running use.
 
 mod error;
 mod models;
@@ -35,14 +36,47 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Normalizes a setting key to snake_case so `x-api-key`, `apiKey`, `APIKey`
+/// and `TACET_API_KEY` all end in the same secret-like word boundary.
+fn normalize_setting_key(key: &str) -> String {
+    let mut normalized = String::with_capacity(key.len() + 4);
+    let mut chars = key.chars().peekable();
+    let mut prev_was_lower_or_digit = false;
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphanumeric() {
+            let next_is_lower = chars.peek().is_some_and(|next| next.is_ascii_lowercase());
+            if ch.is_ascii_uppercase()
+                && (prev_was_lower_or_digit || next_is_lower)
+                && !normalized.is_empty()
+                && !normalized.ends_with('_')
+            {
+                normalized.push('_');
+            }
+            normalized.push(ch.to_ascii_lowercase());
+            prev_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        } else {
+            if !normalized.is_empty() && !normalized.ends_with('_') {
+                normalized.push('_');
+            }
+            prev_was_lower_or_digit = false;
+        }
+    }
+    normalized.trim_matches('_').to_string()
+}
+
+fn ends_with_secret_word(normalized: &str, word: &str) -> bool {
+    match normalized.strip_suffix(word) {
+        Some(prefix) => prefix.is_empty() || prefix.ends_with('_'),
+        None => false,
+    }
+}
+
 fn is_secret_like_setting_key(key: &str) -> bool {
-    let normalized = key.trim().to_ascii_uppercase();
-    const SECRET_SUFFIXES: [&str; 5] = ["_API_KEY", "_KEY", "_TOKEN", "_SECRET", "_PASSWORD"];
-    const SECRET_EXACT: [&str; 5] = ["API_KEY", "KEY", "TOKEN", "SECRET", "PASSWORD"];
-    SECRET_EXACT.contains(&normalized.as_str())
-        || SECRET_SUFFIXES
-            .iter()
-            .any(|suffix| normalized.ends_with(suffix))
+    let normalized = normalize_setting_key(key);
+    const SECRET_WORDS: [&str; 5] = ["api_key", "key", "token", "secret", "password"];
+    SECRET_WORDS
+        .iter()
+        .any(|word| ends_with_secret_word(&normalized, word))
 }
 
 /// Synchronous SQLite store for sessions, messages, archived turns and settings.
@@ -162,6 +196,9 @@ impl Store {
     }
 
     /// Appends one archived turn (JSON payload) and touches the session `updated_at` atomically.
+    ///
+    /// No retention cap is enforced here yet: a runtime integration must pair
+    /// archived turns with bounded retention (Golden Rule #2).
     pub fn append_archived_turn(
         &mut self,
         session_id: &str,
@@ -556,6 +593,7 @@ mod tests {
         store.set_setting("model", "test-model").unwrap();
         store.set_setting("history_max_chars", "40000").unwrap();
         store.set_setting("keyboard_layout", "qwerty").unwrap();
+        store.set_setting("monkey", "allowed").unwrap();
         assert_eq!(
             store.get_setting("model").unwrap().as_deref(),
             Some("test-model")
@@ -579,6 +617,14 @@ mod tests {
             "API_KEY",
             "TOKEN",
             "PASSWORD",
+            "x-api-key",
+            "xApiKey",
+            "apiKey",
+            "APIKey",
+            "accessToken",
+            "clientSecret",
+            "db-password",
+            "my.api.token",
         ] {
             match store.set_setting(key, "synthetic-placeholder") {
                 Err(StoreError::SecretSettingKey(rejected)) => assert_eq!(rejected, key),
