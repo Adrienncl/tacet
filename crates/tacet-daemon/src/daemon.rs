@@ -26,7 +26,7 @@ use tacet_store::{
     TurnMetricsRecord,
 };
 
-use crate::api::{router as api_router, ApiState, EventHub};
+use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub};
 use crate::config::{validate_api_bind, DaemonConfig, SessionLimitKind};
 use crate::error::DaemonError;
 use crate::health::{now_unix, HealthManager, HealthState, SchedulerHealth};
@@ -262,25 +262,9 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         }
         {
             let app = api_router(api_state);
-            let mut api_shutdown = shutdown_rx.clone();
+            let api_shutdown = shutdown_rx.clone();
             tasks.spawn(async move {
-                let shutdown_future = async move {
-                    if current_shutdown_phase(&api_shutdown).is_some() {
-                        return;
-                    }
-                    while api_shutdown.changed().await.is_ok() {
-                        if current_shutdown_phase(&api_shutdown).is_some() {
-                            break;
-                        }
-                    }
-                };
-                if axum::serve(api_listener, app)
-                    .with_graceful_shutdown(shutdown_future)
-                    .await
-                    .is_err()
-                {
-                    log_event("error", "api_server_failed", json!({"kind": "io_error"}));
-                }
+                serve_api(api_listener, app, api_shutdown).await;
                 log_event("info", "api_server_stopped", json!({}));
             });
         }

@@ -7,20 +7,26 @@
 //! an explicit error instead of blocking turns or buffering without bound.
 
 use std::convert::Infallible;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::Router;
 use futures_util::stream::{self, Stream};
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tacet_store::Store;
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
 
 use crate::daemon::{current_shutdown_phase, log_event, Clock, ShutdownPhase};
 use crate::health::{HealthManager, HealthSnapshot};
@@ -42,6 +48,10 @@ pub const DEFAULT_METRICS_LIMIT: usize = 50;
 pub const MAX_METRICS_LIMIT: usize = 200;
 /// Maximum serialized byte length of one SSE `data:` JSON frame.
 pub const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
+/// Maximum HTTP/1 request head (start line plus headers) accepted per request.
+pub const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
+/// Maximum number of HTTP/1 request header fields accepted per request.
+pub const MAX_HTTP_HEADERS: usize = 64;
 /// Maximum path byte length accepted by the API router.
 pub const MAX_PATH_BYTES: usize = 2048;
 /// Maximum query-string byte length accepted by the API router.
@@ -79,6 +89,7 @@ pub struct StreamEvent {
 pub(crate) struct EventHub {
     sender: broadcast::Sender<StreamEvent>,
     next_cursor: AtomicU64,
+    publish_lock: StdMutex<()>,
     clock: Clock,
 }
 
@@ -88,11 +99,16 @@ impl EventHub {
         Self {
             sender,
             next_cursor: AtomicU64::new(0),
+            publish_lock: StdMutex::new(()),
             clock,
         }
     }
 
     pub(crate) fn publish(&self, session_id: &str, mut event: EventRecord) {
+        let _publish_guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         event.bound();
         let cursor = self
             .next_cursor
@@ -161,6 +177,102 @@ pub(crate) fn router(state: ApiState) -> Router {
     Router::new().fallback(handle_request).with_state(state)
 }
 
+/// Serves the API with hard HTTP/1 head limits and graceful connection shutdown.
+pub(crate) async fn serve(
+    listener: TcpListener,
+    app: Router,
+    mut shutdown: watch::Receiver<ShutdownPhase>,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        if current_shutdown_phase(&shutdown).is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                match changed {
+                    Ok(()) => {
+                        if current_shutdown_phase(&shutdown).is_some() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let connection_app = app.clone();
+                        let connection_shutdown = shutdown.clone();
+                        connections.spawn(async move {
+                            serve_connection(stream, connection_app, connection_shutdown).await;
+                        });
+                    }
+                    Err(_) => {
+                        log_event("warn", "api_accept_failed", json!({}));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            joined = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(_)) = joined {
+                    log_event("warn", "api_connection_task_failed", json!({}));
+                }
+            }
+        }
+    }
+    drop(listener);
+    while let Some(joined) = connections.join_next().await {
+        if joined.is_err() {
+            log_event("warn", "api_connection_task_failed", json!({}));
+        }
+    }
+}
+
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    app: Router,
+    mut shutdown: watch::Receiver<ShutdownPhase>,
+) {
+    let mut builder = http1::Builder::new();
+    builder
+        .max_header_size(MAX_HTTP_HEADER_BYTES)
+        .max_headers(MAX_HTTP_HEADERS)
+        .max_buf_size(MAX_HTTP_HEADER_BYTES);
+    let connection = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
+    tokio::pin!(connection);
+    let mut graceful = current_shutdown_phase(&shutdown).is_some();
+    if graceful {
+        connection.as_mut().graceful_shutdown();
+    }
+    loop {
+        tokio::select! {
+            result = connection.as_mut() => {
+                if let Err(_err) = result {
+                    // Malformed, oversized or abruptly closed connections are
+                    // isolated to this connection and never logged with payloads.
+                }
+                break;
+            }
+            changed = shutdown.changed(), if !graceful => {
+                match changed {
+                    Ok(()) => {
+                        if current_shutdown_phase(&shutdown).is_some() {
+                            graceful = true;
+                            connection.as_mut().graceful_shutdown();
+                        }
+                    }
+                    Err(_) => {
+                        graceful = true;
+                        connection.as_mut().graceful_shutdown();
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ApiFailure {
     status: StatusCode,
     code: &'static str,
@@ -182,6 +294,13 @@ impl ApiFailure {
 }
 
 async fn handle_request(State(state): State<ApiState>, request: Request) -> Response {
+    if !has_loopback_host(request.headers()) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_host",
+            "Host must name localhost, a 127.0.0.0/8 address or [::1]",
+        );
+    }
     if request.method() != Method::GET {
         let mut response = error_response(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -231,6 +350,54 @@ async fn handle_request(State(state): State<ApiState>, request: Request) -> Resp
         Ok(response) => response,
         Err(failure) => failure_response(failure),
     }
+}
+
+fn has_loopback_host(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    value.to_str().is_ok_and(is_loopback_host_authority)
+}
+
+fn is_loopback_host_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|byte| byte <= b' ' || matches!(byte, b'/' | b'@' | b'\\' | b'#' | b'?'))
+    {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let Ok(address) = address.parse::<Ipv6Addr>() else {
+            return false;
+        };
+        return address.is_loopback()
+            && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(is_valid_host_port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() || port.is_some_and(|port| !is_valid_host_port(port)) {
+        return false;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn is_valid_host_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 fn handle_health(state: &ApiState) -> Result<Response, ApiFailure> {
@@ -896,6 +1063,81 @@ mod tests {
     use super::*;
     use crate::protocol::{MetricsSummary, MAX_EVENT_TEXT_BYTES};
     use futures_util::StreamExt;
+
+    #[test]
+    fn host_validation_accepts_only_loopback_authorities() {
+        for valid in [
+            "localhost",
+            "LOCALHOST:7878",
+            "127.0.0.1",
+            "127.0.0.1:7878",
+            "127.42.0.9:1",
+            "[::1]",
+            "[::1]:7878",
+        ] {
+            assert!(
+                is_loopback_host_authority(valid),
+                "expected valid: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "evil.example",
+            "evil.example:7878",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "127.0.0.1:7878:evil",
+            "127.0.0.1:",
+            "127.0.0.1:notaport",
+            "127.0.0.1:70000",
+            "0.0.0.0:7878",
+            "192.0.2.10:7878",
+            "::1",
+            "[::ffff:127.0.0.1]:7878",
+            "[::1]:",
+            "[::1]evil",
+            "localhost@evil.example",
+            "localhost/path",
+            " localhost",
+        ] {
+            assert!(
+                !is_loopback_host_authority(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_publishers_keep_strictly_increasing_cursors_in_broadcast_order() {
+        let clock: Clock = Arc::new(|| 42);
+        let hub = Arc::new(EventHub::new(512, clock));
+        let mut receiver = hub.subscribe();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut workers = Vec::new();
+        for worker in 0..8usize {
+            let hub = Arc::clone(&hub);
+            let barrier = Arc::clone(&barrier);
+            workers.push(std::thread::spawn(move || {
+                barrier.wait();
+                for index in 0..50usize {
+                    hub.publish(
+                        "s1",
+                        EventRecord::ScratchpadPurged {
+                            entries_cleared: worker * 50 + index,
+                        },
+                    );
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let mut cursors = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            cursors.push(event.cursor);
+        }
+        assert_eq!(cursors, (1..=400).collect::<Vec<_>>());
+    }
 
     #[test]
     fn bounded_event_text_truncates_utf8_without_breaking_characters() {

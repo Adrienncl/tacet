@@ -1763,13 +1763,49 @@ async fn http_bounds_concurrent_gets_and_malformed_requests_stay_responsive() {
     assert_eq!(malformed_unknown.status, 404);
     assert_eq!(malformed_unknown.json()["error"]["code"], "not_found");
 
-    // Oversized request lines/headers are rejected or closed cleanly, never crash.
+    // DNS-rebinding style Host headers cannot reach any route.
+    for host in [
+        "evil.example:7878",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "0.0.0.0:7878",
+        "192.0.2.10:7878",
+        "localhost@evil.example",
+    ] {
+        let raw = format!("GET /v1/sessions HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let response = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+        assert_eq!(response.status, 403, "Host: {host}");
+        assert_eq!(response.json()["error"]["code"], "forbidden_host");
+    }
+    let missing_host = b"GET /v1/health HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let response = send_raw_http(addr, missing_host).await.unwrap();
+    assert_eq!(response.status, 403);
+    assert_eq!(response.json()["error"]["code"], "forbidden_host");
+    for host in [
+        "127.0.0.1",
+        "127.0.0.2:7878",
+        "[::1]:7878",
+        "LOCALHOST:7878",
+    ] {
+        let raw = format!("GET /v1/health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let response = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+        assert_eq!(response.status, 200, "Host: {host}");
+    }
+
+    // Oversized request lines/headers are rejected or closed cleanly, never crash
+    // or slip through as 200 across repeated runs.
     let oversized_line = format!(
         "GET /v1/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         "a".repeat(500 * 1024)
     );
-    if let Ok(response) = send_raw_http(addr, oversized_line.as_bytes()).await {
-        assert!(response.status >= 400);
+    for _ in 0..25 {
+        if let Ok(response) = send_raw_http(addr, oversized_line.as_bytes()).await {
+            assert!(
+                matches!(response.status, 400 | 431),
+                "oversized request line returned {}",
+                response.status
+            );
+        }
     }
     let health = http_get(addr, "/v1/health").await;
     assert_eq!(health.status, 200);
@@ -1779,16 +1815,27 @@ async fn http_bounds_concurrent_gets_and_malformed_requests_stay_responsive() {
         many_headers.push_str(&format!("X-Header-{index}: value\r\n"));
     }
     many_headers.push_str("\r\n");
-    if let Ok(response) = send_raw_http(addr, many_headers.as_bytes()).await {
-        assert!(response.status >= 400);
+    for _ in 0..25 {
+        if let Ok(response) = send_raw_http(addr, many_headers.as_bytes()).await {
+            assert!(
+                matches!(response.status, 400 | 431),
+                "too many headers returned {}",
+                response.status
+            );
+        }
     }
     let health = http_get(addr, "/v1/health").await;
     assert_eq!(health.status, 200);
     let mut huge_header =
         "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".to_string();
     huge_header.push_str(&format!("X-Huge: {}\r\n\r\n", "v".repeat(500 * 1024)));
-    if let Ok(response) = send_raw_http(addr, huge_header.as_bytes()).await {
-        assert!(response.status >= 400);
+    for _ in 0..25 {
+        if let Ok(response) = send_raw_http(addr, huge_header.as_bytes()).await {
+            assert_eq!(
+                response.status, 431,
+                "oversized header must be deterministically rejected"
+            );
+        }
     }
     let health = http_get(addr, "/v1/health").await;
     assert_eq!(health.status, 200);
