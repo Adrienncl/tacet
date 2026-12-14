@@ -204,6 +204,73 @@ impl Store {
         Ok(message)
     }
 
+    /// Creates a new session with its initial `System` prompt and first
+    /// successful turn (`User`, `Assistant` and optional archived-turn payload)
+    /// in one transaction, applying session and archive retention atomically.
+    /// An oversized archive is rejected before any write, and any SQL failure
+    /// rolls back the session creation as well as any evicted sessions.
+    pub fn create_session_with_turn(
+        &mut self,
+        session_id: &str,
+        system_content: &str,
+        user_content: &str,
+        assistant_content: &str,
+        archived_turn: Option<(u32, &Value)>,
+    ) -> Result<(Message, Message, Message), StoreError> {
+        let now = now_unix();
+        let max_sessions = self.retention.max_sessions;
+        let max_archived_turns = self.retention.max_archived_turns_per_session;
+        let max_archived_bytes = self.retention.max_archived_bytes_per_session;
+        let archived_payload = match archived_turn {
+            Some((turn_index, payload)) => {
+                let payload_json = serde_json::to_string(payload)?;
+                let payload_bytes = payload_json.len();
+                if payload_bytes > max_archived_bytes {
+                    return Err(StoreError::ArchivedPayloadTooLarge {
+                        bytes: payload_bytes,
+                        max_bytes: max_archived_bytes,
+                    });
+                }
+                Some((turn_index, payload_json))
+            }
+            None => None,
+        };
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES (?1, ?2, ?2)",
+            params![session_id, now],
+        )?;
+        let system = insert_message(&tx, session_id, 0, MessageRole::System, system_content, now)?;
+        let user = insert_message(&tx, session_id, 1, MessageRole::User, user_content, now)?;
+        let assistant = insert_message(
+            &tx,
+            session_id,
+            2,
+            MessageRole::Assistant,
+            assistant_content,
+            now,
+        )?;
+        if let Some((turn_index, payload_json)) = archived_payload {
+            tx.execute(
+                "INSERT INTO archived_turns (session_id, turn_index, payload, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, i64::from(turn_index), payload_json, now],
+            )?;
+            let id = tx.last_insert_rowid();
+            retention::evict_excess_archived_turns(
+                &tx,
+                session_id,
+                id,
+                max_archived_turns,
+                max_archived_bytes,
+            )?;
+        }
+        retention::evict_excess_sessions(&tx, session_id, max_sessions)?;
+        tx.commit()?;
+        Ok((system, user, assistant))
+    }
+
     /// Appends a successful turn's `User` and `Assistant` messages, plus its
     /// optional archived-turn payload, in one transaction. An oversized archive
     /// is rejected before any write, and any SQL failure rolls back the whole
@@ -1362,6 +1429,160 @@ mod tests {
             .conn
             .query_row(
                 "SELECT updated_at FROM sessions WHERE id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 1);
+    }
+
+    #[test]
+    fn create_session_with_turn_writes_system_user_assistant_and_archive_atomically() {
+        let policy = RetentionPolicy::new(1, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("old-session").unwrap();
+        store
+            .append_message("old-session", MessageRole::System, "OLD")
+            .unwrap();
+        let payload = json!({"entries": [{"tool": "mock_tool"}]});
+
+        let (system, user, assistant) = store
+            .create_session_with_turn("s-new", "SYS", "question", "answer", Some((0, &payload)))
+            .unwrap();
+
+        assert_eq!(
+            (system.position, system.role, system.content.as_str()),
+            (0, MessageRole::System, "SYS")
+        );
+        assert_eq!(
+            (user.position, user.role, user.content.as_str()),
+            (1, MessageRole::User, "question")
+        );
+        assert_eq!(
+            (
+                assistant.position,
+                assistant.role,
+                assistant.content.as_str()
+            ),
+            (2, MessageRole::Assistant, "answer")
+        );
+        assert_eq!(session_ids(&store), vec!["s-new"]);
+        assert!(store.load_messages("old-session").unwrap().is_empty());
+        let messages = store.load_messages("s-new").unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| (message.position, message.role, message.content.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, MessageRole::System, "SYS"),
+                (1, MessageRole::User, "question"),
+                (2, MessageRole::Assistant, "answer"),
+            ]
+        );
+        let turns = store.load_archived_turns("s-new").unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].turn_index, 0);
+        assert_eq!(turns[0].payload, payload);
+    }
+
+    #[test]
+    fn create_session_with_turn_preserves_existing_session_when_archive_is_too_large() {
+        let policy = RetentionPolicy::new(1, 32, 64).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("existing").unwrap();
+        store
+            .append_message("existing", MessageRole::System, "SYS")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET updated_at = 1 WHERE id = 'existing'",
+                [],
+            )
+            .unwrap();
+        let payload = json!({"data": "x".repeat(128)});
+        let payload_bytes = serde_json::to_string(&payload).unwrap().len();
+        assert!(payload_bytes > 64);
+
+        match store.create_session_with_turn(
+            "new-big",
+            "SYS",
+            "question",
+            "answer",
+            Some((0, &payload)),
+        ) {
+            Err(StoreError::ArchivedPayloadTooLarge { bytes, max_bytes }) => {
+                assert_eq!(bytes, payload_bytes);
+                assert_eq!(max_bytes, 64);
+            }
+            other => panic!("expected ArchivedPayloadTooLarge, got {other:?}"),
+        }
+
+        assert_eq!(
+            session_ids(&store),
+            vec!["existing"],
+            "a rejected new session must not evict an existing one"
+        );
+        let messages = store.load_messages("existing").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "SYS");
+        assert!(store.load_messages("new-big").unwrap().is_empty());
+        assert!(store.load_archived_turns("new-big").unwrap().is_empty());
+        let updated_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM sessions WHERE id = 'existing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, 1);
+    }
+
+    #[test]
+    fn create_session_with_turn_rolls_back_session_and_eviction_on_sql_failure() {
+        let policy = RetentionPolicy::new(1, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.create_session("existing").unwrap();
+        store
+            .append_message("existing", MessageRole::System, "SYS")
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET updated_at = 1 WHERE id = 'existing'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_archive BEFORE INSERT ON archived_turns
+                 BEGIN SELECT RAISE(ABORT, 'simulated archive failure'); END;",
+            )
+            .unwrap();
+        let payload = json!({"turn": 0});
+
+        let result = store.create_session_with_turn(
+            "fresh",
+            "SYS",
+            "question",
+            "answer",
+            Some((0, &payload)),
+        );
+
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        assert_eq!(session_ids(&store), vec!["existing"]);
+        let messages = store.load_messages("existing").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "SYS");
+        assert!(store.load_messages("fresh").unwrap().is_empty());
+        assert!(store.load_archived_turns("fresh").unwrap().is_empty());
+        let updated_at: i64 = store
+            .conn
+            .query_row(
+                "SELECT updated_at FROM sessions WHERE id = 'existing'",
                 [],
                 |row| row.get(0),
             )
