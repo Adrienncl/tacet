@@ -156,16 +156,8 @@ impl DiscordGateway {
         let (events_tx, events_rx) = mpsc::channel::<WorkerEvent>(MAX_QUEUED_EVENTS);
         let worker_config = self.config.clone();
         let worker_api = self.api.clone();
-        let mut worker_shutdown = shutdown_rx.clone();
         let mut worker = tokio::spawn(async move {
-            run_worker(
-                worker_config,
-                worker_api,
-                initial_state,
-                events_rx,
-                &mut worker_shutdown,
-            )
-            .await
+            run_worker(worker_config, worker_api, initial_state, events_rx).await
         });
 
         let connection_result = self.run_connection_loop(&events_tx, &mut shutdown_rx).await;
@@ -423,11 +415,6 @@ impl DiscordGateway {
                                 }
                             };
                             let op = payload.get("op").and_then(Value::as_u64);
-                            if op == Some(0) {
-                                if let Some(seq) = payload.get("s").and_then(Value::as_u64) {
-                                    resume.last_seq = Some(seq);
-                                }
-                            }
                             match op {
                                 Some(10) => {
                                     let ms = payload
@@ -504,6 +491,7 @@ impl DiscordGateway {
                                     next_heartbeat = Some(Instant::now() + interval);
                                 }
                                 Some(0) => {
+                                    let seq = payload.get("s").and_then(Value::as_u64);
                                     let event_type = payload.get("t").and_then(Value::as_str);
                                     match event_type {
                                         Some("READY") => {
@@ -528,25 +516,67 @@ impl DiscordGateway {
                                                 .filter(|value| !value.is_empty())
                                                 .map(str::to_string);
                                             *attempt = 0;
-                                            log_event("info", "gateway_ready", json!({}));
                                             if let Some(self_id) = extract_id(data.pointer("/user/id")) {
-                                                if send_worker_event(events_tx, WorkerEvent::SelfUserId(self_id)).is_err() {
-                                                    return ConnectionOutcome::WorkerClosed;
+                                                match send_worker_event(events_tx, WorkerEvent::SelfUserId(self_id)) {
+                                                    WorkerSend::Sent => {}
+                                                    WorkerSend::Full => {
+                                                        log_event(
+                                                            "warn",
+                                                            "gateway_event_queue_full",
+                                                            json!({"reason": "self_id_reidentify", "seq": seq}),
+                                                        );
+                                                        return ConnectionOutcome::Disconnected {
+                                                            reason: "event_queue_full",
+                                                            close_code: None,
+                                                            clear_resume: true,
+                                                        };
+                                                    }
+                                                    WorkerSend::Closed => return ConnectionOutcome::WorkerClosed,
                                                 }
                                             }
+                                            if let Some(seq) = seq {
+                                                resume.last_seq = Some(seq);
+                                            }
+                                            log_event("info", "gateway_ready", json!({}));
                                         }
                                         Some("RESUMED") => {
+                                            if let Some(seq) = seq {
+                                                resume.last_seq = Some(seq);
+                                            }
                                             *attempt = 0;
                                             log_event("info", "gateway_resumed", json!({}));
                                         }
                                         Some("MESSAGE_CREATE") => {
                                             if let Some(data) = payload.get("d").cloned() {
-                                                if send_worker_event(events_tx, WorkerEvent::Message(data)).is_err() {
-                                                    return ConnectionOutcome::WorkerClosed;
+                                                match send_worker_event(events_tx, WorkerEvent::Message(data)) {
+                                                    WorkerSend::Sent => {
+                                                        if let Some(seq) = seq {
+                                                            resume.last_seq = Some(seq);
+                                                        }
+                                                    }
+                                                    WorkerSend::Full => {
+                                                        log_event(
+                                                            "warn",
+                                                            "gateway_event_queue_full",
+                                                            json!({"reason": "backpressure_reconnect", "seq": seq}),
+                                                        );
+                                                        return ConnectionOutcome::Disconnected {
+                                                            reason: "event_queue_full",
+                                                            close_code: None,
+                                                            clear_resume: false,
+                                                        };
+                                                    }
+                                                    WorkerSend::Closed => return ConnectionOutcome::WorkerClosed,
                                                 }
+                                            } else if let Some(seq) = seq {
+                                                resume.last_seq = Some(seq);
                                             }
                                         }
-                                        _ => {}
+                                        _ => {
+                                            if let Some(seq) = seq {
+                                                resume.last_seq = Some(seq);
+                                            }
+                                        }
                                     }
                                 }
                                 Some(7) => {
@@ -633,14 +663,17 @@ where
     sink.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
-fn send_worker_event(events_tx: &mpsc::Sender<WorkerEvent>, event: WorkerEvent) -> Result<(), ()> {
+enum WorkerSend {
+    Sent,
+    Full,
+    Closed,
+}
+
+fn send_worker_event(events_tx: &mpsc::Sender<WorkerEvent>, event: WorkerEvent) -> WorkerSend {
     match events_tx.try_send(event) {
-        Ok(()) => Ok(()),
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            log_event("warn", "gateway_event_queue_full", json!({}));
-            Ok(())
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        Ok(()) => WorkerSend::Sent,
+        Err(mpsc::error::TrySendError::Full(_)) => WorkerSend::Full,
+        Err(mpsc::error::TrySendError::Closed(_)) => WorkerSend::Closed,
     }
 }
 
@@ -666,27 +699,9 @@ async fn run_worker(
     api: DiscordApi,
     mut state: DiscordState,
     mut events_rx: mpsc::Receiver<WorkerEvent>,
-    shutdown_rx: &mut watch::Receiver<ShutdownPhase>,
 ) -> Result<DiscordState, DiscordError> {
     let mut self_user_id: Option<String> = None;
-    loop {
-        if current_shutdown_phase(shutdown_rx).is_some() {
-            break;
-        }
-        let event = tokio::select! {
-            biased;
-            phase = wait_for_new_shutdown(shutdown_rx) => {
-                let _ = phase;
-                break;
-            }
-            event = events_rx.recv() => event,
-        };
-        let Some(event) = event else {
-            break;
-        };
-        if current_shutdown_phase(shutdown_rx).is_some() {
-            break;
-        }
+    while let Some(event) = events_rx.recv().await {
         match event {
             WorkerEvent::SelfUserId(id) => {
                 self_user_id = Some(id);
@@ -830,17 +845,17 @@ async fn process_message(
                 let chunks = split_message(&answer, MAX_DISCORD_MESSAGE_UTF16_UNITS);
                 let total = chunks.len();
                 let mut delivered = 0usize;
-                let mut failed = false;
+                let mut failed_code = "discord_unknown_error";
                 for chunk in &chunks {
                     match send_text_with_retry(api, config, &channel_id, &message_id, chunk).await {
                         Ok(()) => delivered += 1,
-                        Err(_) => {
-                            failed = true;
+                        Err(err) => {
+                            failed_code = err.code();
                             break;
                         }
                     }
                 }
-                if failed {
+                if delivered < total {
                     log_event(
                         "warn",
                         "reply_dead_lettered",
@@ -849,6 +864,7 @@ async fn process_message(
                             "channel_id": channel_id,
                             "chunks_delivered": delivered,
                             "chunks_total": total,
+                            "code": failed_code,
                         }),
                     );
                 } else {
@@ -887,7 +903,7 @@ async fn process_message(
                         }),
                     );
                 }
-                Err(_) => {
+                Err(err) => {
                     log_event(
                         "warn",
                         "reply_dead_lettered",
@@ -896,6 +912,7 @@ async fn process_message(
                             "channel_id": channel_id,
                             "chunks_delivered": 0,
                             "chunks_total": 1,
+                            "code": err.code(),
                         }),
                     );
                 }
@@ -923,7 +940,7 @@ async fn process_message(
                         }),
                     );
                 }
-                Err(_) => {
+                Err(err) => {
                     log_event(
                         "warn",
                         "reply_dead_lettered",
@@ -932,6 +949,7 @@ async fn process_message(
                             "channel_id": channel_id,
                             "chunks_delivered": 0,
                             "chunks_total": 1,
+                            "code": err.code(),
                         }),
                     );
                 }

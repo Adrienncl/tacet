@@ -128,3 +128,79 @@ impl DiscordState {
 fn is_numeric_id(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()) && value.parse::<u64>().is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_state_path(label: &str) -> std::path::PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!(
+                "tacet_discord_state_{label}_{}_{ts}",
+                std::process::id()
+            ))
+            .join("state.json")
+    }
+
+    #[test]
+    fn state_bounds_evict_oldest_channels_and_messages_on_record_and_load() {
+        let path = temp_state_path("record");
+        let mut state = DiscordState::default();
+        let first_channel = "1000";
+        let original_ids: Vec<String> = (0..MAX_STATE_MESSAGES_PER_CHANNEL)
+            .map(|index| format!("{}", 500_000 + index))
+            .collect();
+        state
+            .channels
+            .insert(first_channel.to_string(), original_ids);
+        for index in 0..(MAX_STATE_CHANNELS - 1) {
+            state
+                .channels
+                .insert(format!("{}", 2_000 + index), vec!["900000".to_string()]);
+        }
+        assert_eq!(state.channels.len(), MAX_STATE_CHANNELS);
+
+        state
+            .record_and_save(&path, first_channel, "999999")
+            .unwrap();
+        let entry = &state.channels[first_channel];
+        assert_eq!(entry.len(), MAX_STATE_MESSAGES_PER_CHANNEL);
+        assert_eq!(entry.first().unwrap(), "500001");
+        assert_eq!(entry.last().unwrap(), "999999");
+        assert_eq!(state.channels.len(), MAX_STATE_CHANNELS);
+
+        state.record_and_save(&path, "3000", "777777").unwrap();
+        assert_eq!(state.channels.len(), MAX_STATE_CHANNELS);
+        assert!(!state.channels.contains_key(first_channel));
+        assert!(state.channels.contains_key("3000"));
+        assert_eq!(DiscordState::load(&path).unwrap(), state);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let oversized_path = temp_state_path("load");
+        let mut oversized = DiscordState::default();
+        for channel_index in 0..(MAX_STATE_CHANNELS + 2) {
+            let ids: Vec<String> = (0..(MAX_STATE_MESSAGES_PER_CHANNEL + 2))
+                .map(|message_index| format!("{}", 800_000 + message_index))
+                .collect();
+            oversized
+                .channels
+                .insert(format!("{}", 10_000 + channel_index), ids);
+        }
+        oversized.save_atomic(&oversized_path).unwrap();
+        let loaded = DiscordState::load(&oversized_path).unwrap();
+        assert_eq!(loaded.channels.len(), MAX_STATE_CHANNELS);
+        assert!(!loaded.channels.contains_key("10000"));
+        assert!(!loaded.channels.contains_key("10001"));
+        assert!(loaded.channels.contains_key("10002"));
+        let entry = loaded.channels.values().next().unwrap();
+        assert_eq!(entry.len(), MAX_STATE_MESSAGES_PER_CHANNEL);
+        assert_eq!(entry.first().unwrap(), "800002");
+        assert_eq!(entry.last().unwrap(), "800129");
+        let _ = std::fs::remove_dir_all(oversized_path.parent().unwrap());
+    }
+}

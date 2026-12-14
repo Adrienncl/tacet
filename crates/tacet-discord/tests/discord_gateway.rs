@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io::Read;
@@ -346,6 +346,8 @@ struct FakeGatewayState {
     accepted_connections: usize,
     ready_sent: usize,
     resumed_sent: usize,
+    dispatches_sent: usize,
+    dispatched_messages: Vec<(u64, Value)>,
     client_closes: Vec<Option<u16>>,
     current_actions: Option<mpsc::UnboundedSender<ServerAction>>,
 }
@@ -370,6 +372,8 @@ impl FakeGateway {
             accepted_connections: 0,
             ready_sent: 0,
             resumed_sent: 0,
+            dispatches_sent: 0,
+            dispatched_messages: Vec::new(),
             client_closes: Vec::new(),
             current_actions: None,
         }));
@@ -414,6 +418,11 @@ impl FakeGateway {
     }
 
     fn push_message(&self, seq: u64, message: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .dispatched_messages
+            .push((seq, message.clone()));
         self.push_action(ServerAction::Dispatch {
             event: "MESSAGE_CREATE",
             seq,
@@ -447,6 +456,10 @@ impl FakeGateway {
 
     fn resumed_sent(&self) -> usize {
         self.state.lock().unwrap().resumed_sent
+    }
+
+    fn dispatches_sent(&self) -> usize {
+        self.state.lock().unwrap().dispatches_sent
     }
 
     fn client_closes(&self) -> Vec<Option<u16>> {
@@ -505,6 +518,7 @@ async fn handle_gateway_connection(
                         if send_ws_payload(&mut ws, &payload).await.is_err() {
                             break;
                         }
+                        state.lock().unwrap().dispatches_sent += 1;
                     }
                     ServerAction::Reconnect => {
                         if send_ws_payload(&mut ws, &json!({"op": 7})).await.is_err() {
@@ -571,6 +585,7 @@ async fn handle_gateway_connection(
                             }
                             Some(6) => {
                                 let resume = client.get("d").cloned().unwrap_or(Value::Null);
+                                let resume_seq = resume.get("seq").and_then(Value::as_u64);
                                 state.lock().unwrap().resumes.push(resume);
                                 if script.accept_resume {
                                     let resumed = json!({"op": 0, "t": "RESUMED", "d": {}});
@@ -578,6 +593,26 @@ async fn handle_gateway_connection(
                                         break;
                                     }
                                     state.lock().unwrap().resumed_sent += 1;
+                                    let replay: Vec<(u64, Value)> = state
+                                        .lock()
+                                        .unwrap()
+                                        .dispatched_messages
+                                        .iter()
+                                        .filter(|(seq, _)| Some(*seq) > resume_seq)
+                                        .cloned()
+                                        .collect();
+                                    let mut replay_failed = false;
+                                    for (seq, data) in replay {
+                                        let payload =
+                                            json!({"op": 0, "s": seq, "t": "MESSAGE_CREATE", "d": data});
+                                        if send_ws_payload(&mut ws, &payload).await.is_err() {
+                                            replay_failed = true;
+                                            break;
+                                        }
+                                    }
+                                    if replay_failed {
+                                        break;
+                                    }
                                 } else {
                                     if send_ws_payload(&mut ws, &json!({"op": 9, "d": false})).await.is_err() {
                                         break;
@@ -1665,6 +1700,92 @@ async fn reconnect_uses_resume_url_session_and_sequence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_event_queue_reconnects_without_advancing_sequence_and_replays_messages() {
+    let dir = TempDir::new("queue_backpressure");
+    let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
+    let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
+    let socket = dir.path().join("daemon.sock");
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon =
+        ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(Arc::clone(&release)));
+    let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
+    let state_path = config.state_path.clone();
+    let running = RunningGateway::start(config);
+    wait_until(|| gateway.ready_sent() == 1, "gateway READY").await;
+    let channel = "555000000000000070";
+    gateway.push_message(
+        2,
+        message_event(
+            "770000000000000000",
+            channel,
+            "100000000000000001",
+            "slow first",
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
+        .await
+        .expect("slow daemon request should start")
+        .unwrap();
+
+    // One in-flight message plus the 256-slot worker queue; the 258th
+    // message overflows and must trigger a resumable reconnect.
+    for index in 0..257usize {
+        gateway.push_message(
+            3 + index as u64,
+            message_event(
+                &format!("77000000000001{index:04}"),
+                channel,
+                "100000000000000001",
+                &format!("queued-{index}"),
+            ),
+        );
+    }
+    wait_until(
+        || !gateway.resumes().is_empty() && gateway.accepted_connections() >= 2,
+        "backpressure reconnect",
+    )
+    .await;
+    assert_eq!(gateway.identifies().len(), 1);
+    assert_eq!(gateway.resumes()[0]["seq"], json!(258));
+
+    release.notify_one();
+    wait_until(
+        || rest.sent().len() == 258 && daemon.requests().len() == 258,
+        "all queued replies after replay",
+    )
+    .await;
+    let replies: HashSet<String> = rest.sent().into_iter().map(|sent| sent.content).collect();
+    assert_eq!(replies.len(), 258);
+    assert!(replies.contains("slow final"));
+    for index in 0..257usize {
+        assert!(
+            replies.contains(&format!("reply:queued-{index}")),
+            "missing reply for queued message {index}"
+        );
+    }
+    let prompts: HashSet<String> = daemon
+        .requests()
+        .into_iter()
+        .filter_map(|request| request["prompt"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(prompts.len(), 258);
+    assert!(prompts.contains("slow first"));
+    for index in 0..257usize {
+        assert!(prompts.contains(&format!("queued-{index}")));
+    }
+    wait_until(
+        || {
+            DiscordState::load(&state_path)
+                .is_ok_and(|state| state.is_processed(channel, "770000000000010256"))
+        },
+        "last replayed message persisted",
+    )
+    .await;
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_session_and_close_codes_backoff_and_fall_back_to_identify() {
     let dir = TempDir::new("close_codes");
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
@@ -2248,6 +2369,105 @@ async fn sigterm_during_in_flight_turn_finishes_reply_and_persists_state() {
     assert!(!state_text.contains(TEST_TOKEN));
     assert!(!state_text.contains("slow final"));
     assert_eq!(daemon.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_drains_queued_events_within_grace() {
+    let dir = TempDir::new("sigterm_queued");
+    let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
+    let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
+    let socket = dir.path().join("daemon.sock");
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon =
+        ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(Arc::clone(&release)));
+    let state_path = dir.path().join("discord-state.json");
+    let mut child = spawn_gateway_binary(
+        &dir,
+        &rest.base_url,
+        Some(&gateway.ws_url),
+        &socket,
+        &state_path,
+    );
+    let pid = child.id();
+    wait_until(|| gateway.ready_sent() == 1, "binary gateway READY").await;
+    let channel = "555000000000000092";
+    gateway.push_message(
+        2,
+        message_event(
+            "790000000000000011",
+            channel,
+            "100000000000000001",
+            "slow first",
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
+        .await
+        .expect("slow daemon request should start")
+        .unwrap();
+    gateway.push_message(
+        3,
+        message_event(
+            "790000000000000012",
+            channel,
+            "100000000000000001",
+            "queued one",
+        ),
+    );
+    gateway.push_message(
+        4,
+        message_event(
+            "790000000000000013",
+            channel,
+            "100000000000000001",
+            "queued two",
+        ),
+    );
+    wait_until(
+        || gateway.dispatches_sent() == 3,
+        "queued dispatches delivered",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    send_signal(pid, "-TERM");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "gateway must wait for queued events within grace"
+    );
+    release.notify_one();
+    let status = wait_child_exit(
+        &mut child,
+        Duration::from_secs(5),
+        "gateway SIGTERM drain exit",
+    )
+    .await;
+    let (stdout, stderr) = collect_child_output(child);
+    assert_eq!(status.code(), Some(0), "stderr: {stderr}");
+    assert!(stdout.is_empty(), "stdout: {stdout}");
+    let logs = parse_json_logs(&stderr);
+    assert!(logs
+        .iter()
+        .any(|log| log["event"] == "discord_gateway_stopped"));
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log["event"] == "reply_sent" && log["channel_id"] == channel)
+            .count(),
+        3
+    );
+    let sent = rest.sent();
+    assert_eq!(
+        sent.iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["slow final", "reply:queued one", "reply:queued two"]
+    );
+    let state = DiscordState::load(&state_path).unwrap();
+    assert!(state.is_processed(channel, "790000000000000011"));
+    assert!(state.is_processed(channel, "790000000000000012"));
+    assert!(state.is_processed(channel, "790000000000000013"));
+    assert_eq!(daemon.requests().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
