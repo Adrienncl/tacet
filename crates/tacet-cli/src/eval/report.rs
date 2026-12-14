@@ -65,6 +65,12 @@ pub struct SuiteStats {
     /// `read_vault` calls across all passes (Tacet arm only; the raw arm has no vault).
     #[serde(default)]
     pub total_vault_reads: usize,
+    /// `SessionHistory` compaction passes across all passes (Tacet arm only; raw has none).
+    #[serde(default)]
+    pub total_history_compactions: u32,
+    /// Characters removed from `SessionHistory` across all passes.
+    #[serde(default)]
+    pub total_history_compacted_chars: usize,
     pub total_tokens: u64,
     /// Total tokens divided by the number of passed runs (0 when nothing passed).
     #[serde(default)]
@@ -96,6 +102,12 @@ pub struct TaskAggregate {
     /// Average `read_vault` calls per pass.
     #[serde(default)]
     pub avg_vault_reads: f64,
+    /// Average `SessionHistory` compaction passes per run.
+    #[serde(default)]
+    pub avg_history_compactions: f64,
+    /// Average characters removed from `SessionHistory` per run.
+    #[serde(default)]
+    pub avg_history_compacted_chars: f64,
     /// Total tokens across passes divided by passed runs (0 when nothing passed).
     #[serde(default)]
     pub tokens_per_success: u64,
@@ -219,6 +231,21 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         } else {
             vault_reads as f64 / runs as f64
         };
+        let history_compactions: u32 = obs_list.iter().map(|o| o.metrics.history_compactions).sum();
+        let history_compacted_chars: usize = obs_list
+            .iter()
+            .map(|o| o.metrics.history_compacted_chars)
+            .sum();
+        let avg_history_compactions = if runs == 0 {
+            0.0
+        } else {
+            history_compactions as f64 / runs as f64
+        };
+        let avg_history_compacted_chars = if runs == 0 {
+            0.0
+        } else {
+            history_compacted_chars as f64 / runs as f64
+        };
         let task_total_tokens: u64 = obs_list
             .iter()
             .map(|o| u64::from(o.metrics.total_tokens()))
@@ -252,6 +279,8 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
             p95_llm_ms: percentile_u64(&mut llm_vals, 0.95),
             avg_tool_calls,
             avg_vault_reads,
+            avg_history_compactions,
+            avg_history_compacted_chars,
             tokens_per_success,
             last_tool_trace,
             last_reason,
@@ -315,6 +344,8 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         median_tool_rust_ms: percentile_u64(&mut pass_rust_ms, 0.50),
         total_tool_calls: agg_metrics.tool_calls_count as usize,
         total_vault_reads,
+        total_history_compactions: agg_metrics.history_compactions,
+        total_history_compacted_chars: agg_metrics.history_compacted_chars,
         total_tokens,
         tokens_per_success: if total_passed_runs == 0 {
             0
@@ -715,6 +746,33 @@ mod tests {
         let diff_reg = compare_reports(&base, &regressed);
         assert_eq!(diff_reg.verdict, Verdict::Regressed);
         assert_eq!(diff_reg.regressed_tasks.len(), 1);
+    }
+
+    #[test]
+    fn computes_history_compaction_metrics_per_task_and_suite() {
+        let mut compacted = obs("T1", true, 1000, 500, 100);
+        compacted.metrics.history_compactions = 2;
+        compacted.metrics.history_compacted_chars = 8_000;
+        let noop = obs("T1", true, 1000, 500, 100);
+
+        let report = build_report(
+            ReportMetadata {
+                model: "test-model",
+                suite: "realistic",
+                mode: "tacet",
+                runs: 2,
+                temperature: Some(0.0),
+                tool_max_chars: 3000,
+                max_steps: 10,
+            },
+            &[vec![compacted], vec![noop]],
+        );
+
+        let task = &report.tasks[0];
+        assert!((task.avg_history_compactions - 1.0).abs() < 1e-9);
+        assert!((task.avg_history_compacted_chars - 4_000.0).abs() < 1e-9);
+        assert_eq!(report.summary.total_history_compactions, 2);
+        assert_eq!(report.summary.total_history_compacted_chars, 8_000);
     }
 
     #[test]

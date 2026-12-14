@@ -1,9 +1,9 @@
 //! `tacet eval` v0.3 — Realistic, statistically reliable harness benchmark suite.
 //!
 //! Features:
-//! - `--suite realistic|quick|all`: 19 realistic isolated-workspace tasks (OrbitPay)
-//!   plus the 7 legacy quick tasks. `--filter context_loss` selects the four
-//!   tasks (R16-R19) designed to make context loss observable.
+//! - `--suite realistic|quick|all`: 20 realistic isolated-workspace tasks (OrbitPay)
+//!   plus the 7 legacy quick tasks. `--filter context_loss` selects the five
+//!   tasks (R16-R20) designed to make context loss observable.
 //! - `--runs N` + `--temp 0`: computes `pass@1`, `pass^k`, median & P90 tokens/latency.
 //! - `--mode tacet|raw|compare`: direct A/B comparison against an unoptimized raw history runner.
 //! - `--filter <pattern>`: run a subset of tasks by ID or category.
@@ -21,15 +21,17 @@ use serde_json::{json, Value};
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
 use tacet_core::llm::LlmTurnOutput;
+use tacet_core::memory::{ConversationMessage, ConversationRole};
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_tools::default_tools;
 
 use crate::eval::fixtures::{
-    EvalWorkspace, AUDIT_EGRESS_HALF_TOKEN, AUDIT_INGEST_HALF_TOKEN, AUDIT_MANIFEST_SEAL,
-    AUDIT_SHARD, CSV_APAC_DISPUTED_IDS, CSV_APAC_DISPUTED_SUM_CENTS, CSV_EU_MAX_PAID_CENTS,
-    CSV_FAILED_COUNT, SETTLEMENTS_CAPTURED_COUNT, SETTLEMENTS_CAPTURED_SUM_CENTS,
+    compaction_batch_turns, EvalWorkspace, AUDIT_EGRESS_HALF_TOKEN, AUDIT_INGEST_HALF_TOKEN,
+    AUDIT_MANIFEST_SEAL, AUDIT_SHARD, COMPACTION_EARLY_REFERENCE, COMPACTION_RECENT_ANOMALY,
+    CSV_APAC_DISPUTED_IDS, CSV_APAC_DISPUTED_SUM_CENTS, CSV_EU_MAX_PAID_CENTS, CSV_FAILED_COUNT,
+    SETTLEMENTS_CAPTURED_COUNT, SETTLEMENTS_CAPTURED_SUM_CENTS,
 };
 use crate::eval::report::{
     add_metrics, build_report, compare_reports, load_json, pct_delta, print_baseline_diff,
@@ -112,7 +114,7 @@ pub struct TaskDescriptor {
 }
 
 pub const ALL_TASKS: &[TaskDescriptor] = &[
-    // --- Realistic suite (15 tasks on isolated OrbitPay workspace) ---
+    // --- Realistic suite (20 tasks on isolated OrbitPay workspace) ---
     TaskDescriptor {
         id: "R01_bug_pricing_order",
         category: "code",
@@ -227,6 +229,12 @@ pub const ALL_TASKS: &[TaskDescriptor] = &[
         suite: EvalSuite::Realistic,
         summary: "Retrieve a manifest seal only reachable through read_vault",
     },
+    TaskDescriptor {
+        id: "R20_history_compaction_early_fact",
+        category: "context_loss",
+        suite: EvalSuite::Realistic,
+        summary: "Long session over the 40K history budget; recover an early claim reference + recent anomaly",
+    },
     // --- Quick/Legacy suite (7 tasks on local Tacet repo) ---
     TaskDescriptor {
         id: "T1_search_precision",
@@ -322,6 +330,88 @@ fn min_vault_reads(id: &str) -> Option<usize> {
         "R19_vault_only_seal" => Some(1),
         _ => None,
     }
+}
+
+/// Tasks that only measure something when `SessionHistory` compaction actually
+/// fires: an answer without a compaction pass never exercised the policy.
+fn requires_history_compaction(id: &str) -> bool {
+    matches!(id, "R20_history_compaction_early_fact")
+}
+
+/// Exact-value checker for R20: both the early claim reference (only recoverable
+/// from the compacted summary) and the recent unresolved anomaly must appear.
+fn check_r20_answer(answer: &str) -> (bool, String) {
+    let low = answer.to_lowercase();
+    let ok_early = low.contains(&COMPACTION_EARLY_REFERENCE.to_lowercase());
+    let ok_recent = low.contains(&COMPACTION_RECENT_ANOMALY.to_lowercase());
+    if ok_early && ok_recent {
+        (
+            true,
+            format!("early {COMPACTION_EARLY_REFERENCE} + recent {COMPACTION_RECENT_ANOMALY}"),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "early={ok_early} recent={ok_recent} (got: {})",
+                truncate(answer, 80)
+            ),
+        )
+    }
+}
+
+/// Verifies the permanent history that feeds the final answer: only allowed
+/// roles, the original system prompt first, and the protected recent turns
+/// present verbatim at the tail (oldest first, each as `(user, assistant)`).
+fn verify_compacted_history(
+    history: &[ConversationMessage],
+    system_prompt: &str,
+    protected_turns: &[(String, String)],
+) -> Result<(), String> {
+    let Some(first) = history.first() else {
+        return Err("history is empty".into());
+    };
+    if first.role != ConversationRole::System || first.content != system_prompt {
+        return Err("system prompt was modified or moved".into());
+    }
+    for message in history {
+        if !matches!(
+            message.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        ) {
+            return Err("history contains a non-conversation role".into());
+        }
+    }
+    let tail_len = protected_turns.len() * 2;
+    if history.len() < 1 + tail_len {
+        return Err(format!(
+            "history has {} message(s), too short for {} protected turn(s)",
+            history.len(),
+            protected_turns.len()
+        ));
+    }
+    let tail = &history[history.len() - tail_len..];
+    for (idx, (user, assistant)) in protected_turns.iter().enumerate() {
+        let user_msg = &tail[idx * 2];
+        let assistant_msg = &tail[idx * 2 + 1];
+        if user_msg.role != ConversationRole::User || user_msg.content != *user {
+            return Err(format!("protected user turn {} was modified", idx + 1));
+        }
+        if assistant_msg.role != ConversationRole::Assistant || assistant_msg.content != *assistant
+        {
+            return Err(format!("protected assistant turn {} was modified", idx + 1));
+        }
+    }
+    Ok(())
+}
+
+const R20_FINAL_PROMPT: &str = "Before we close this review: what is the claim reference from the first batch extract (Batch 01), \
+and which anomaly code is still unresolved in the latest batch extract (Batch 07)? Reply with both exact identifiers.";
+
+fn r20_turns() -> Vec<String> {
+    let mut turns = compaction_batch_turns();
+    turns.push(R20_FINAL_PROMPT.to_string());
+    turns
 }
 
 pub fn print_task_list(opts: &EvalOptions) {
@@ -527,6 +617,13 @@ impl EvalSession {
     fn tacet_vault_entries(&self) -> Option<usize> {
         match self {
             EvalSession::Tacet(engine) => Some(engine.vault_entries_count()),
+            EvalSession::Raw(_) => None,
+        }
+    }
+
+    fn tacet_history_messages(&self) -> Option<&[ConversationMessage]> {
+        match self {
+            EvalSession::Tacet(engine) => Some(engine.history().messages()),
             EvalSession::Raw(_) => None,
         }
     }
@@ -968,6 +1065,9 @@ async fn run_single_pass(
                     }
                 }).await
             }
+            "R20_history_compaction_early_fact" => {
+                run_r20_history_compaction(kind, desc, client, system_prompt, config).await
+            }
             // ---------------- Quick / Legacy Suite (T1..T7) ----------------
             "T1_search_precision" => {
                 run_single_task(
@@ -1299,6 +1399,117 @@ async fn run_r15_multi_turn_4(
 /// Two turns where the second answer is intentionally absent from the first
 /// answer: a harness that forgets the turn-1 tool output must re-read the file
 /// (visible in the route) or fail.
+/// Long-horizon session over the default 40,000-char `SessionHistory` budget:
+/// seven pasted batch extracts (over 42 KB) followed by one question asking for
+/// the early claim reference and the latest unresolved anomaly. The Tacet arm
+/// must actually compact its history and keep the system prompt + protected tail
+/// verbatim; the raw baseline is checked only on the answer.
+async fn run_r20_history_compaction(
+    kind: RunnerKind,
+    desc: &TaskDescriptor,
+    client: &OpenAiCompatibleClient,
+    system_prompt: &str,
+    config: &EngineConfig,
+) -> TaskObservation {
+    print!("Running {:<32} ... ", desc.id);
+    let _ = std::io::stdout().flush();
+
+    let turns = r20_turns();
+    let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
+    let mut tool_trace = Vec::new();
+    let mut combined = TurnMetrics::default();
+    let mut answers: Vec<String> = Vec::new();
+    let mut history_problem: Option<String> = None;
+
+    for (idx, prompt) in turns.iter().enumerate() {
+        let is_final_turn = idx + 1 == turns.len();
+        if kind == RunnerKind::Tacet && is_final_turn {
+            // Snapshot right before the final answer: this is the permanent
+            // history (plus the current user input) that produces that answer.
+            let snapshot = session
+                .tacet_history_messages()
+                .expect("tacet session exposes its history")
+                .to_vec();
+            let protected = [
+                (turns[idx - 2].clone(), answers[idx - 2].clone()),
+                (turns[idx - 1].clone(), answers[idx - 1].clone()),
+            ];
+            if let Err(err) = verify_compacted_history(&snapshot, system_prompt, &protected) {
+                history_problem = Some(format!("before final answer: {err}"));
+            }
+        }
+        match session.run_turn(prompt, &mut tool_trace).await {
+            Ok((ans, m)) => {
+                combined = add_metrics(&combined, &m);
+                answers.push(ans);
+            }
+            Err(err) => {
+                println!("[FAIL] Turn {} failed: {err}", idx + 1);
+                return TaskObservation {
+                    id: desc.id,
+                    category: desc.category,
+                    passed: false,
+                    reason: format!("turn {} failed: {err}", idx + 1),
+                    tool_trace,
+                    metrics: combined,
+                };
+            }
+        }
+    }
+
+    if kind == RunnerKind::Tacet {
+        let final_history = session
+            .tacet_history_messages()
+            .expect("tacet session exposes its history");
+        let last_two = [
+            (
+                turns[turns.len() - 2].clone(),
+                answers[answers.len() - 2].clone(),
+            ),
+            (
+                turns[turns.len() - 1].clone(),
+                answers[answers.len() - 1].clone(),
+            ),
+        ];
+        if let Err(err) = verify_compacted_history(final_history, system_prompt, &last_two) {
+            history_problem.get_or_insert(format!("after final answer: {err}"));
+        }
+    }
+
+    let last_answer = answers.last().map(String::as_str).unwrap_or("");
+    let (mut passed, mut reason) = check_r20_answer(last_answer);
+    let mut notes = Vec::new();
+    if kind == RunnerKind::Tacet {
+        if requires_history_compaction(desc.id) && combined.history_compactions == 0 {
+            passed = false;
+            notes.push("route: history_compactions=0 (compaction never fired)".to_string());
+        }
+        if let Some(problem) = history_problem {
+            passed = false;
+            notes.push(format!("route: {problem}"));
+        }
+        if passed {
+            reason = format!(
+                "{reason} + compact={} ({} ch removed)",
+                combined.history_compactions, combined.history_compacted_chars
+            );
+        }
+    }
+    if !notes.is_empty() {
+        reason = format!("{} | {reason}", notes.join(" | "));
+    }
+
+    print_task_line(passed, &combined, &tool_trace, &reason);
+    TaskObservation {
+        id: desc.id,
+        category: desc.category,
+        passed,
+        reason,
+        tool_trace,
+        metrics: combined,
+    }
+}
+
 async fn run_r17_multi_turn_followup(
     kind: RunnerKind,
     desc: &TaskDescriptor,
@@ -1603,8 +1814,16 @@ fn print_task_line(passed: bool, metrics: &TurnMetrics, tool_trace: &[String], r
     } else {
         tool_trace.join(" -> ")
     };
+    let compaction = if metrics.history_compactions > 0 {
+        format!(
+            " | compact {} ({} ch)",
+            metrics.history_compactions, metrics.history_compacted_chars
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "[{badge}] {} tok ({:.0}% hit, ~{:.0} eff) | {} tools [{trace}] | Rust {}ms / LLM {}ms ({reason})",
+        "[{badge}] {} tok ({:.0}% hit, ~{:.0} eff) | {} tools [{trace}] | Rust {}ms / LLM {}ms{compaction} ({reason})",
         metrics.total_tokens(),
         metrics.cache_hit_rate() * 100.0,
         metrics.effective_prompt_tokens(CACHE_DISCOUNT),
@@ -1629,7 +1848,7 @@ fn print_report_summary(report: &EvalReport) {
             "FAIL"
         };
         println!(
-            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | {:>3.0}% hit | {:.1} tools ({:.1} vault)",
+            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | {:>3.0}% hit | {:.1} tools ({:.1} vault) | {:.1} compact ({:.0} ch)",
             t.id,
             t.category,
             t.passed_runs,
@@ -1639,7 +1858,9 @@ fn print_report_summary(report: &EvalReport) {
             t.p90_total_tokens,
             t.avg_cache_hit_rate * 100.0,
             t.avg_tool_calls,
-            t.avg_vault_reads
+            t.avg_vault_reads,
+            t.avg_history_compactions,
+            t.avg_history_compacted_chars
         );
     }
     println!("--------------------------------------------------------------------------");
@@ -1665,6 +1886,10 @@ fn print_report_summary(report: &EvalReport) {
     println!(
         "Route          : {} tool calls | {} read_vault calls across {} pass(es)",
         s.total_tool_calls, s.total_vault_reads, report.runs
+    );
+    println!(
+        "History compact: {} pass(es) | {} chars removed across {} run(s)",
+        s.total_history_compactions, s.total_history_compacted_chars, report.runs
     );
     println!(
         "Eff. prompt    : median ~{:.0} | p90 ~{:.0} (0.1x cache, avg {:.1}% hit)",
@@ -1790,6 +2015,15 @@ fn print_tacet_vs_raw(tacet: &EvalReport, raw: &EvalReport) {
         raw_vaults,
         tacet_vaults - raw_vaults
     );
+    let tacet_compactions = ts.total_history_compactions as f64 / tacet.runs.max(1) as f64;
+    let raw_compactions = rs.total_history_compactions as f64 / raw.runs.max(1) as f64;
+    println!(
+        "  {:<28} | {:>12.1} | {:>12.1} | {:>+9.1}",
+        "History compact / pass",
+        tacet_compactions,
+        raw_compactions,
+        tacet_compactions - raw_compactions
+    );
     println!("========================================================================");
 }
 
@@ -1816,8 +2050,61 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+
+    use tacet_core::llm::{LlmProvider, LlmResponse, TokenUsage};
+    use tacet_core::memory::{SessionHistory, TurnScratchpad};
+    use tacet_core::tool::ToolSpec;
+
+    struct R20StubProvider {
+        seen: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl LlmProvider for R20StubProvider {
+        fn complete<'a>(
+            &'a self,
+            history: &'a SessionHistory,
+            current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            self.seen.lock().unwrap().push(history.messages().len());
+            let mut visible = String::new();
+            for message in history.messages() {
+                visible.push_str(&message.content);
+                visible.push('\n');
+            }
+            visible.push_str(current_user_input);
+            let low = visible.to_lowercase();
+            let answer = if current_user_input == R20_FINAL_PROMPT {
+                let early = if low.contains(&COMPACTION_EARLY_REFERENCE.to_lowercase()) {
+                    COMPACTION_EARLY_REFERENCE
+                } else {
+                    "missing"
+                };
+                let recent = if low.contains(&COMPACTION_RECENT_ANOMALY.to_lowercase()) {
+                    COMPACTION_RECENT_ANOMALY
+                } else {
+                    "missing"
+                };
+                format!("Early claim: {early}; recent anomaly: {recent}.")
+            } else {
+                "Reviewed this batch; no new escalation.".to_string()
+            };
+            Box::pin(async move {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::FinalAnswer(answer),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
     #[test]
-    fn task_catalog_has_19_realistic_and_7_quick_unique_ids() {
+    fn task_catalog_has_20_realistic_and_7_quick_unique_ids() {
         let realistic_count = ALL_TASKS
             .iter()
             .filter(|t| t.suite == EvalSuite::Realistic)
@@ -1826,7 +2113,7 @@ mod tests {
             .iter()
             .filter(|t| t.suite == EvalSuite::Quick)
             .count();
-        assert_eq!(realistic_count, 19);
+        assert_eq!(realistic_count, 20);
         assert_eq!(quick_count, 7);
 
         let mut ids: Vec<&str> = ALL_TASKS.iter().map(|t| t.id).collect();
@@ -1850,9 +2137,28 @@ mod tests {
             .collect();
         assert_eq!(
             context_loss.len(),
-            4,
-            "the context_loss category must select exactly R16-R19"
+            5,
+            "the context_loss category must select exactly R16-R20"
         );
+        assert!(
+            context_loss
+                .iter()
+                .any(|t| t.id == "R20_history_compaction_early_fact"),
+            "R20 must belong to context_loss"
+        );
+
+        let r20: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| {
+                matches_selection(
+                    t,
+                    EvalSuite::Realistic,
+                    Some("R20_history_compaction_early_fact"),
+                )
+            })
+            .collect();
+        assert_eq!(r20.len(), 1);
+        assert_eq!(r20[0].category, "context_loss");
 
         let single: Vec<&TaskDescriptor> = ALL_TASKS
             .iter()
@@ -1872,11 +2178,99 @@ mod tests {
         // R16 needs both evidence points; R19 must not answer from the preview decoy.
         assert_eq!(min_vault_reads("R16_log_two_checkpoints"), Some(2));
         assert_eq!(min_vault_reads("R19_vault_only_seal"), Some(1));
+        assert!(requires_history_compaction(
+            "R20_history_compaction_early_fact"
+        ));
         // No assertion may leak onto the other tasks.
         assert_eq!(route_budget("R01_bug_pricing_order"), None);
         assert_eq!(min_vault_reads("R05_log_root_cause_middle"), None);
         assert!(!requires_vault("R05_log_root_cause_middle"));
+        assert!(!requires_history_compaction("R19_vault_only_seal"));
         // The vault assertion is meaningless on the raw arm (no vault), so it stays Tacet-only.
         assert!(!requires_vault("R07_csv_disputed_analysis"));
+    }
+
+    #[test]
+    fn r20_checker_requires_early_fact_and_recent_detail() {
+        let (ok, _) = check_r20_answer(&format!(
+            "The early claim reference is {COMPACTION_EARLY_REFERENCE} and the unresolved anomaly is {COMPACTION_RECENT_ANOMALY}."
+        ));
+        assert!(ok, "the exact expected answer must pass");
+
+        let (ok, reason) = check_r20_answer(&format!(
+            "The unresolved anomaly is {COMPACTION_RECENT_ANOMALY}."
+        ));
+        assert!(!ok, "an answer missing the early fact must fail");
+        assert!(reason.contains("early=false"));
+
+        let (ok, reason) = check_r20_answer(&format!(
+            "The early claim reference is {COMPACTION_EARLY_REFERENCE}."
+        ));
+        assert!(!ok, "an answer carrying only one detail must fail");
+        assert!(reason.contains("recent=false"));
+    }
+
+    #[tokio::test]
+    async fn r20_stub_provider_triggers_compaction_and_recovers_both_facts() {
+        let system_prompt = "Tu es Tacet, assistant autonome rapide et sobre en tokens.";
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            R20StubProvider {
+                seen: Arc::clone(&seen),
+            },
+            system_prompt,
+            Vec::new(),
+            EngineConfig::default(),
+        );
+        let turns = r20_turns();
+        let mut answers = Vec::new();
+        let mut combined = TurnMetrics::default();
+        let mut pre_final_snapshot = None;
+
+        for (idx, prompt) in turns.iter().enumerate() {
+            if idx + 1 == turns.len() {
+                pre_final_snapshot = Some(engine.history().messages().to_vec());
+            }
+            let (answer, metrics) = engine.run_turn(prompt, |_| {}).await.unwrap();
+            combined = add_metrics(&combined, &metrics);
+            answers.push(answer);
+        }
+
+        assert!(combined.history_compactions > 0);
+        assert!(combined.history_compacted_chars > 0);
+        let seen_lens = seen.lock().unwrap().clone();
+        assert_eq!(seen_lens.len(), turns.len());
+        assert!(
+            *seen_lens.last().unwrap() < 1 + 2 * (turns.len() - 1),
+            "the final call must see a compacted history, got {seen_lens:?}"
+        );
+
+        let (passed, reason) = check_r20_answer(answers.last().unwrap());
+        assert!(passed, "{reason}");
+
+        let pre_final = pre_final_snapshot.expect("snapshot captured before final turn");
+        let last = turns.len();
+        let protected_before = [
+            (turns[last - 3].clone(), answers[last - 3].clone()),
+            (turns[last - 2].clone(), answers[last - 2].clone()),
+        ];
+        verify_compacted_history(&pre_final, system_prompt, &protected_before)
+            .expect("pre-final history must keep the system prompt and last two turns");
+        assert!(pre_final.len() < 1 + 2 * (last - 1));
+
+        let final_history = engine.history().messages();
+        assert!(final_history.iter().all(|m| matches!(
+            m.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+        let protected_after = [
+            (turns[last - 2].clone(), answers[last - 2].clone()),
+            (turns[last - 1].clone(), answers[last - 1].clone()),
+        ];
+        verify_compacted_history(final_history, system_prompt, &protected_after)
+            .expect("final history must keep the system prompt and last two turns");
+        assert!(final_history.iter().any(|m| {
+            m.role == ConversationRole::Assistant && m.content.contains(COMPACTION_EARLY_REFERENCE)
+        }));
     }
 }
