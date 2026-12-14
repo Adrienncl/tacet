@@ -1,0 +1,2166 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tacet_core::engine::EngineConfig;
+use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
+use tacet_core::memory::{SessionHistory, TurnScratchpad};
+use tacet_core::tool::ToolSpec;
+use tacet_daemon::{
+    parse_api_bind, Daemon, DaemonConfig, DaemonError, API_SCHEMA_VERSION, MAX_ARCHIVE_LIMIT,
+    MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_EVENT_TEXT_BYTES,
+    MAX_METRICS_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
+    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+};
+use tacet_store::{MessageRole, RetentionPolicy, Store};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::{mpsc, oneshot, Notify};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "tacet_http_{label}_{}_{ts}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base_config(dir: &TempDir, engine_config: EngineConfig, grace: Duration) -> DaemonConfig {
+    let mut config = DaemonConfig::new(
+        dir.path().join("daemon.sock"),
+        dir.path().join("daemon-health.json"),
+        dir.path().join("sessions.sqlite"),
+    );
+    config.engine_config = engine_config;
+    config.shutdown_grace = grace;
+    config.schedules_path = dir.path().join("schedules.json");
+    config.api_bind = "127.0.0.1:0".parse().unwrap();
+    config
+}
+
+type Seen = Arc<Mutex<Vec<(String, Vec<tacet_core::memory::ConversationMessage>)>>>;
+
+struct StubProvider {
+    seen: Seen,
+    started: Option<mpsc::UnboundedSender<()>>,
+    release: Option<Arc<Notify>>,
+}
+
+impl StubProvider {
+    fn new(seen: Seen) -> Self {
+        Self {
+            seen,
+            started: None,
+            release: None,
+        }
+    }
+
+    fn slow(started: mpsc::UnboundedSender<()>, release: Arc<Notify>) -> Self {
+        Self {
+            seen: Arc::new(Mutex::new(Vec::new())),
+            started: Some(started),
+            release: Some(release),
+        }
+    }
+}
+
+impl LlmProvider for StubProvider {
+    fn complete<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        _nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((current_user_input.to_string(), history.messages().to_vec()));
+
+        if current_user_input.starts_with("fail") {
+            return Box::pin(async { Err("simulated provider failure".to_string()) });
+        }
+        if current_user_input.starts_with("slow") {
+            let started = self.started.clone();
+            let release = self.release.clone();
+            return Box::pin(async move {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+                Ok(final_response(
+                    "slow answer",
+                    TokenUsage {
+                        prompt_tokens: 7,
+                        completion_tokens: 3,
+                        cached_tokens: 0,
+                    },
+                ))
+            });
+        }
+        if current_user_input.starts_with("use-tool") && scratchpad.entries().is_empty() {
+            return Box::pin(async {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "list_files".to_string(),
+                        arguments_json: r#"{"path":"."}"#.to_string(),
+                    }]),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 2,
+                        cached_tokens: 3,
+                    },
+                })
+            });
+        }
+        if current_user_input.starts_with("exhaust") {
+            if tools.is_empty() {
+                return Box::pin(async {
+                    Ok(final_response("exhaust answer", TokenUsage::default()))
+                });
+            }
+            return Box::pin(async {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                        id: "call_x".to_string(),
+                        name: "list_files".to_string(),
+                        arguments_json: r#"{"path":"."}"#.to_string(),
+                    }]),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 2,
+                        cached_tokens: 0,
+                    },
+                })
+            });
+        }
+        if current_user_input.starts_with("big-answer") {
+            let answer = format!("{}TAIL", "y".repeat(MAX_EVENT_TEXT_BYTES * 2));
+            return Box::pin(async move { Ok(final_response(&answer, TokenUsage::default())) });
+        }
+
+        let answer = format!("answer for {} chars", current_user_input.chars().count());
+        Box::pin(async move {
+            Ok(final_response(
+                &answer,
+                TokenUsage {
+                    prompt_tokens: 12,
+                    completion_tokens: 4,
+                    cached_tokens: 2,
+                },
+            ))
+        })
+    }
+}
+
+fn final_response(answer: &str, usage: TokenUsage) -> LlmResponse {
+    LlmResponse {
+        output: LlmTurnOutput::FinalAnswer(answer.to_string()),
+        usage,
+    }
+}
+
+async fn wait_for_health(path: &Path, predicate: impl Fn(&Value) -> bool, label: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&content) {
+                if predicate(&value) {
+                    return;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn start_daemon<P: LlmProvider + 'static>(
+    daemon: Daemon<P>,
+    health_path: &Path,
+) -> (
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), DaemonError>>,
+) {
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let health_path = health_path.to_path_buf();
+    let handle = tokio::spawn(async move {
+        daemon
+            .run_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    wait_for_health(
+        &health_path,
+        |health| health["state"] == "ready",
+        "health ready",
+    )
+    .await;
+    (shutdown_tx, handle)
+}
+
+async fn start_api_daemon<P: LlmProvider + 'static>(
+    config: DaemonConfig,
+    daemon: Daemon<P>,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), DaemonError>>,
+) {
+    let slot = Arc::new(OnceLock::new());
+    let daemon = daemon.with_api_addr_slot(Arc::clone(&slot));
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+    let addr = *slot.get().expect("API bind address must be published");
+    assert!(addr.ip().is_loopback(), "API must bind loopback: {addr}");
+    assert_ne!(addr.port(), 0, "API port must be resolved: {addr}");
+    (addr, shutdown_tx, handle)
+}
+
+async fn socket_request(socket: &Path, request: &Value) -> Value {
+    let stream = UnixStream::connect(socket).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let raw = request.to_string();
+    write_half.write_all(raw.as_bytes()).await.unwrap();
+    write_half.write_all(b"\n").await.unwrap();
+    write_half.flush().await.unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(!line.is_empty(), "daemon closed socket without response");
+    serde_json::from_str(&line).unwrap()
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|err| {
+            panic!(
+                "invalid JSON body ({err}): {}",
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn read_http_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let read = reader.read_until(b'\n', &mut buf).await?;
+    if read == 0 && buf.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF while reading HTTP line",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_http_head(
+    reader: &mut BufReader<TcpStream>,
+) -> std::io::Result<(u16, Vec<(String, String)>)> {
+    let status_line = read_http_line(reader).await?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bad HTTP status line: {status_line:?}"),
+            )
+        })?;
+    let mut headers = Vec::new();
+    loop {
+        let line = read_http_line(reader).await?;
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.trim_end().split_once(':') {
+            headers.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    Ok((status, headers))
+}
+
+async fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(raw).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_http_head(&mut reader).await?;
+    let chunked = headers.iter().any(|(key, value)| {
+        key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+    });
+    let content_length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok());
+    let body = if chunked {
+        let mut body = Vec::new();
+        loop {
+            let size_line = read_http_line(&mut reader).await?;
+            let size_text = size_line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bad chunk size: {size_line:?}"),
+                )
+            })?;
+            if size == 0 {
+                loop {
+                    let trailer = read_http_line(&mut reader).await?;
+                    if trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut chunk = vec![0u8; size];
+            reader.read_exact(&mut chunk).await?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await?;
+            body.extend_from_slice(&chunk);
+        }
+        body
+    } else if let Some(length) = content_length {
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).await?;
+        body
+    } else {
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).await?;
+        body
+    };
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn http_method(addr: SocketAddr, method: &str, path: &str) -> HttpResponse {
+    let raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    send_raw_http(addr, raw.as_bytes()).await.unwrap()
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> HttpResponse {
+    http_method(addr, "GET", path).await
+}
+
+struct SseConnection {
+    reader: BufReader<TcpStream>,
+    chunked: bool,
+    buffer: Vec<u8>,
+    eof: bool,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl SseConnection {
+    async fn open(addr: SocketAddr, path: &str) -> Self {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, headers) = read_http_head(&mut reader).await.unwrap();
+        let chunked = headers.iter().any(|(key, value)| {
+            key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+        });
+        Self {
+            reader,
+            chunked,
+            buffer: Vec::new(),
+            eof: false,
+            status,
+            headers,
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    async fn read_more(&mut self) -> std::io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        if self.chunked {
+            let line = read_http_line(&mut self.reader).await?;
+            let size_text = line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bad chunk size: {line:?}"),
+                )
+            })?;
+            if size == 0 {
+                loop {
+                    let trailer = read_http_line(&mut self.reader).await?;
+                    if trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                self.eof = true;
+                return Ok(false);
+            }
+            let mut chunk = vec![0u8; size];
+            self.reader.read_exact(&mut chunk).await?;
+            let mut crlf = [0u8; 2];
+            self.reader.read_exact(&mut crlf).await?;
+            self.buffer.extend_from_slice(&chunk);
+            Ok(true)
+        } else {
+            let mut temp = [0u8; 1024];
+            let read = self.reader.read(&mut temp).await?;
+            if read == 0 {
+                self.eof = true;
+                return Ok(false);
+            }
+            self.buffer.extend_from_slice(&temp[..read]);
+            Ok(true)
+        }
+    }
+
+    async fn next_frame(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            if let Some(pos) = self.buffer.windows(2).position(|window| window == b"\n\n") {
+                let frame = String::from_utf8_lossy(&self.buffer[..pos]).into_owned();
+                self.buffer.drain(..pos + 2);
+                return Ok(Some(frame));
+            }
+            if let Some(pos) = self
+                .buffer
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let frame = String::from_utf8_lossy(&self.buffer[..pos]).replace("\r\n", "\n");
+                self.buffer.drain(..pos + 4);
+                return Ok(Some(frame));
+            }
+            if !self.read_more().await? {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = String::from_utf8_lossy(&self.buffer).into_owned();
+                self.buffer.clear();
+                return Ok(Some(frame));
+            }
+        }
+    }
+
+    async fn next_data(&mut self) -> std::io::Result<Option<Value>> {
+        loop {
+            let Some(frame) = self.next_frame().await? else {
+                return Ok(None);
+            };
+            let mut data_lines = Vec::new();
+            for line in frame.lines() {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.trim_start().to_string());
+                }
+            }
+            if data_lines.is_empty() {
+                continue;
+            }
+            let text = data_lines.join("\n");
+            let value = serde_json::from_str(&text).map_err(|err| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid SSE JSON: {err}: {text}"),
+                )
+            })?;
+            return Ok(Some(value));
+        }
+    }
+
+    async fn read_handshake(&mut self) -> String {
+        let frame = tokio::time::timeout(Duration::from_secs(2), self.next_frame())
+            .await
+            .expect("timed out reading SSE handshake")
+            .unwrap()
+            .expect("SSE stream closed before handshake");
+        assert_eq!(frame, ": connected", "unexpected SSE handshake: {frame:?}");
+        frame
+    }
+}
+
+async fn collect_sse_until(
+    sse: &mut SseConnection,
+    predicate: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let collect = async {
+        let mut events = Vec::new();
+        while let Some(event) = sse.next_data().await.unwrap() {
+            events.push(event);
+            if predicate(&events) {
+                break;
+            }
+        }
+        events
+    };
+    tokio::time::timeout(Duration::from_secs(3), collect)
+        .await
+        .expect("timed out collecting SSE events")
+}
+
+fn keys(value: &Value) -> BTreeSet<String> {
+    value
+        .as_object()
+        .unwrap_or_else(|| panic!("expected JSON object, got {value}"))
+        .keys()
+        .cloned()
+        .collect()
+}
+
+fn expected_keys(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|key| (*key).to_string()).collect()
+}
+
+fn metrics_summary_keys() -> BTreeSet<String> {
+    expected_keys(&[
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "total_tokens",
+        "tool_calls_count",
+        "raw_tool_chars",
+        "sent_tool_chars",
+        "tool_rust_ms",
+        "llm_ms",
+        "history_compactions",
+        "history_compacted_chars",
+    ])
+}
+
+fn event_types(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_api_serves_read_only_endpoints_and_pins_json_contract() {
+    let tmp = TempDir::new("endpoints");
+    let config = base_config(
+        &tmp,
+        EngineConfig {
+            max_tool_calls: Some(1),
+            ..EngineConfig::default()
+        },
+        Duration::from_secs(2),
+    );
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store.create_session("empty-session").unwrap();
+    }
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let socket_health = socket_request(&config.socket_path, &json!({"op": "health"})).await;
+    assert_eq!(socket_health["ok"], true);
+    assert_eq!(socket_health["health"]["state"], "ready");
+
+    let r1 = socket_request(
+        &config.socket_path,
+        &json!({
+            "op": "turn",
+            "session_id": "alpha",
+            "prompt": "use-tool prompt-sentinel-alpha"
+        }),
+    )
+    .await;
+    assert_eq!(r1["ok"], true, "turn1: {r1}");
+    let r2 = socket_request(
+        &config.socket_path,
+        &json!({
+            "op": "turn",
+            "session_id": "alpha",
+            "prompt": "use-tool second-alpha"
+        }),
+    )
+    .await;
+    assert_eq!(r2["ok"], true, "turn2: {r2}");
+    let r3 = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "beta", "prompt": "hello beta"}),
+    )
+    .await;
+    assert_eq!(r3["ok"], true, "turn3: {r3}");
+    let failed = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "gamma", "prompt": "fail please"}),
+    )
+    .await;
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["error"]["code"], "provider_error");
+
+    // Health contract.
+    let health = http_get(addr, "/v1/health").await;
+    assert_eq!(health.status, 200);
+    assert_eq!(health.header("content-type"), Some("application/json"));
+    let health_body = health.json();
+    assert_eq!(
+        keys(&health_body),
+        expected_keys(&[
+            "pid",
+            "started_at",
+            "state",
+            "turns_completed",
+            "turns_failed",
+            "last_turn_at",
+            "scheduler"
+        ])
+    );
+    assert_eq!(health_body["state"], "ready");
+    assert_eq!(health_body["turns_completed"], 3);
+    assert_eq!(health_body["turns_failed"], 1);
+    assert_eq!(
+        keys(&health_body["scheduler"]),
+        expected_keys(&[
+            "enabled_jobs",
+            "next_due_at",
+            "last_run_at",
+            "last_run_job_id",
+            "last_run_outcome",
+            "last_run_tokens",
+            "max_turns_per_day",
+            "max_tokens_per_day"
+        ])
+    );
+
+    // Sessions list contract, ordering, pagination and limit cap.
+    let sessions_response = http_get(addr, "/v1/sessions").await;
+    assert_eq!(sessions_response.status, 200);
+    let sessions_body = sessions_response.json();
+    assert_eq!(
+        keys(&sessions_body),
+        expected_keys(&["limit", "next_before", "sessions"])
+    );
+    assert_eq!(sessions_body["limit"], 50);
+    assert!(sessions_body["next_before"].is_null());
+    let sessions = sessions_body["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        3,
+        "seeded empty session is listed and failed gamma must not exist"
+    );
+    let ids: Vec<&str> = sessions
+        .iter()
+        .map(|session| session["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"alpha"));
+    assert!(ids.contains(&"beta"));
+    assert!(ids.contains(&"empty-session"));
+    assert!(!ids.contains(&"gamma"));
+    let mut previous: Option<(i64, String)> = None;
+    for session in sessions {
+        assert_eq!(
+            keys(session),
+            expected_keys(&[
+                "id",
+                "created_at",
+                "updated_at",
+                "message_count",
+                "archived_count"
+            ])
+        );
+        let updated_at = session["updated_at"].as_i64().unwrap();
+        let id = session["id"].as_str().unwrap().to_string();
+        if let Some((prev_updated, prev_id)) = previous {
+            assert!(
+                updated_at < prev_updated || (updated_at == prev_updated && id > prev_id),
+                "sessions must be newest updated_at first with id tie-break"
+            );
+        }
+        previous = Some((updated_at, id));
+    }
+    let alpha_summary = sessions
+        .iter()
+        .find(|session| session["id"] == "alpha")
+        .unwrap();
+    assert_eq!(alpha_summary["message_count"], 5);
+    assert_eq!(alpha_summary["archived_count"], 2);
+    let beta_summary = sessions
+        .iter()
+        .find(|session| session["id"] == "beta")
+        .unwrap();
+    assert_eq!(beta_summary["message_count"], 3);
+    assert_eq!(beta_summary["archived_count"], 0);
+    let empty_summary = sessions
+        .iter()
+        .find(|session| session["id"] == "empty-session")
+        .unwrap();
+    assert_eq!(empty_summary["message_count"], 0);
+    assert_eq!(empty_summary["archived_count"], 0);
+
+    let page1 = http_get(addr, "/v1/sessions?limit=2").await;
+    assert_eq!(page1.status, 200);
+    let page1_body = page1.json();
+    assert_eq!(page1_body["limit"], 2);
+    assert_eq!(page1_body["sessions"].as_array().unwrap().len(), 2);
+    let cursor = page1_body["next_before"]
+        .as_str()
+        .expect("next_before cursor expected")
+        .to_string();
+    let page2 = http_get(addr, &format!("/v1/sessions?limit=10&before={cursor}")).await;
+    assert_eq!(page2.status, 200);
+    let page2_body = page2.json();
+    assert_eq!(page2_body["sessions"].as_array().unwrap().len(), 1);
+    let page1_ids: Vec<&str> = page1_body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["id"].as_str().unwrap())
+        .collect();
+    assert!(!page1_ids.contains(&page2_body["sessions"][0]["id"].as_str().unwrap()));
+    assert!(page2_body["next_before"].is_null());
+    let capped = http_get(addr, "/v1/sessions?limit=999999").await.json();
+    assert_eq!(capped["limit"], MAX_SESSIONS_LIMIT);
+    assert_eq!(capped["sessions"].as_array().unwrap().len(), 3);
+    let bad_limit = http_get(addr, "/v1/sessions?limit=0").await;
+    assert_eq!(bad_limit.status, 400);
+    assert_eq!(bad_limit.json()["error"]["code"], "invalid_query");
+    let bad_limit_text = http_get(addr, "/v1/sessions?limit=abc").await;
+    assert_eq!(bad_limit_text.status, 400);
+    assert_eq!(bad_limit_text.json()["error"]["code"], "invalid_query");
+
+    // Session detail contract: permanent roles only, separate from archive.
+    let detail = http_get(addr, "/v1/sessions/alpha").await;
+    assert_eq!(detail.status, 200);
+    let detail_body = detail.json();
+    assert_eq!(keys(&detail_body), expected_keys(&["session", "messages"]));
+    assert_eq!(
+        keys(&detail_body["session"]),
+        expected_keys(&["id", "created_at", "updated_at"])
+    );
+    assert_eq!(detail_body["session"]["id"], "alpha");
+    let messages = detail_body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        vec!["system", "user", "assistant", "user", "assistant"]
+    );
+    for (index, message) in messages.iter().enumerate() {
+        assert_eq!(
+            keys(message),
+            expected_keys(&["position", "role", "content", "created_at"])
+        );
+        assert_eq!(message["position"], index as u64);
+        assert!(matches!(
+            message["role"].as_str().unwrap(),
+            "system" | "user" | "assistant"
+        ));
+    }
+    assert!(!detail_body.to_string().contains("ToolRequest"));
+    assert!(!detail_body.to_string().contains("BoundedToolResult"));
+    assert!(!detail_body.to_string().contains("list_files"));
+
+    let unknown_detail = http_get(addr, "/v1/sessions/unknown-session").await;
+    assert_eq!(unknown_detail.status, 404);
+    assert_eq!(unknown_detail.json()["error"]["code"], "session_not_found");
+
+    // Archive contract and separate pagination.
+    let archive = http_get(addr, "/v1/sessions/alpha/archive").await;
+    assert_eq!(archive.status, 200);
+    let archive_body = archive.json();
+    assert_eq!(
+        keys(&archive_body),
+        expected_keys(&["session_id", "limit", "next_before", "archived_turns"])
+    );
+    assert_eq!(archive_body["session_id"], "alpha");
+    assert_eq!(archive_body["limit"], 20);
+    assert!(archive_body["next_before"].is_null());
+    let archive_turns = archive_body["archived_turns"].as_array().unwrap();
+    assert_eq!(archive_turns.len(), 2);
+    assert_eq!(archive_turns[0]["turn_index"], 1);
+    assert_eq!(archive_turns[1]["turn_index"], 0);
+    for turn in archive_turns {
+        assert_eq!(
+            keys(turn),
+            expected_keys(&["turn_index", "payload", "created_at"])
+        );
+        assert!(turn["payload"].to_string().contains("list_files"));
+    }
+    let archive_page = http_get(addr, "/v1/sessions/alpha/archive?limit=1").await;
+    assert_eq!(archive_page.status, 200);
+    let archive_page_body = archive_page.json();
+    assert_eq!(archive_page_body["limit"], 1);
+    assert_eq!(
+        archive_page_body["archived_turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(archive_page_body["archived_turns"][0]["turn_index"], 1);
+    assert_eq!(archive_page_body["next_before"], 1);
+    let archive_page2 = http_get(addr, "/v1/sessions/alpha/archive?limit=1&before=1").await;
+    assert_eq!(archive_page2.status, 200);
+    let archive_page2_body = archive_page2.json();
+    assert_eq!(
+        archive_page2_body["archived_turns"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(archive_page2_body["archived_turns"][0]["turn_index"], 0);
+    assert!(archive_page2_body["next_before"].is_null());
+    let archive_capped = http_get(addr, "/v1/sessions/alpha/archive?limit=99999")
+        .await
+        .json();
+    assert_eq!(archive_capped["limit"], MAX_ARCHIVE_LIMIT);
+    let unknown_archive = http_get(addr, "/v1/sessions/missing/archive").await;
+    assert_eq!(unknown_archive.status, 404);
+    assert_eq!(unknown_archive.json()["error"]["code"], "session_not_found");
+
+    // Metrics contract, newest first, matching turn responses.
+    let metrics = http_get(addr, "/v1/sessions/alpha/metrics").await;
+    assert_eq!(metrics.status, 200);
+    let metrics_body = metrics.json();
+    assert_eq!(
+        keys(&metrics_body),
+        expected_keys(&["session_id", "limit", "metrics"])
+    );
+    assert_eq!(metrics_body["session_id"], "alpha");
+    assert_eq!(metrics_body["limit"], 50);
+    let metric_rows = metrics_body["metrics"].as_array().unwrap();
+    assert_eq!(metric_rows.len(), 2);
+    assert_eq!(metric_rows[0]["turn_index"], 1);
+    assert_eq!(metric_rows[1]["turn_index"], 0);
+    assert_eq!(metric_rows[0]["summary"], r2["metrics"]);
+    assert_eq!(metric_rows[1]["summary"], r1["metrics"]);
+    for row in metric_rows {
+        assert_eq!(
+            keys(row),
+            expected_keys(&["turn_index", "created_at", "summary"])
+        );
+        assert_eq!(keys(&row["summary"]), metrics_summary_keys());
+    }
+    assert!(!metrics_body.to_string().contains("prompt-sentinel-alpha"));
+    assert!(!metrics_body.to_string().contains("answer for"));
+    let beta_metrics = http_get(addr, "/v1/sessions/beta/metrics").await;
+    assert_eq!(beta_metrics.status, 200);
+    let beta_metrics_body = beta_metrics.json();
+    assert_eq!(beta_metrics_body["session_id"], "beta");
+    let beta_rows = beta_metrics_body["metrics"].as_array().unwrap();
+    assert_eq!(beta_rows.len(), 1);
+    assert_eq!(beta_rows[0]["summary"], r3["metrics"]);
+    let empty_metrics = http_get(addr, "/v1/sessions/empty-session/metrics").await;
+    assert_eq!(empty_metrics.status, 200);
+    let empty_metrics_body = empty_metrics.json();
+    assert_eq!(empty_metrics_body["session_id"], "empty-session");
+    assert_eq!(empty_metrics_body["metrics"], json!([]));
+    let unknown_metrics = http_get(addr, "/v1/sessions/missing/metrics").await;
+    assert_eq!(unknown_metrics.status, 404);
+    assert_eq!(unknown_metrics.json()["error"]["code"], "session_not_found");
+
+    // Structured 404 and 405 responses; every non-GET is refused.
+    let unknown_route = http_get(addr, "/v1/nope").await;
+    assert_eq!(unknown_route.status, 404);
+    let unknown_body = unknown_route.json();
+    assert_eq!(keys(&unknown_body), expected_keys(&["error"]));
+    assert_eq!(
+        keys(&unknown_body["error"]),
+        expected_keys(&["code", "message"])
+    );
+    assert_eq!(unknown_body["error"]["code"], "not_found");
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let response = http_method(addr, method, "/v1/sessions/alpha").await;
+        assert_eq!(response.status, 405, "method {method}");
+        assert_eq!(response.header("allow"), Some("GET"));
+        let body = response.json();
+        assert_eq!(body["error"]["code"], "method_not_allowed");
+    }
+
+    // All GETs and refused methods leave the SQLite file byte-identical.
+    let db_before = fs::read(&config.database_path).unwrap();
+    for path in [
+        "/v1/health",
+        "/v1/sessions",
+        "/v1/sessions/alpha",
+        "/v1/sessions/alpha/archive",
+        "/v1/sessions/alpha/metrics",
+        "/v1/sessions/missing",
+        "/v1/sessions/alpha/archive?limit=1&before=1",
+        "/v1/events",
+    ] {
+        let response = if path == "/v1/events" {
+            let mut sse = SseConnection::open(addr, path).await;
+            let handshake = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(handshake);
+            drop(sse);
+            continue;
+        } else {
+            http_get(addr, path).await
+        };
+        assert!(
+            response.status == 200 || response.status == 404,
+            "unexpected status {} for {path}",
+            response.status
+        );
+    }
+    let _ = http_method(addr, "POST", "/v1/sessions/alpha").await;
+    let _ = http_get(addr, "/v1/sessions/%ZZ").await;
+    let db_after = fs::read(&config.database_path).unwrap();
+    assert_eq!(
+        db_before, db_after,
+        "read-only HTTP requests must not mutate SQLite"
+    );
+
+    // Contract constants remain bounded and documented.
+    const {
+        assert!(API_SCHEMA_VERSION == 1);
+        assert!(MAX_EVENT_TEXT_BYTES >= 1024);
+        assert!(MAX_SSE_EVENT_BYTES <= 64 * 1024);
+        assert!(MAX_ARCHIVE_PAYLOAD_BYTES <= MAX_ARCHIVE_RESPONSE_BYTES);
+        assert!(MAX_METRICS_RESPONSE_BYTES <= 1024 * 1024);
+        assert!(MAX_SESSION_DETAIL_MESSAGES > 0);
+        assert!(MAX_SESSION_DETAIL_CONTENT_BYTES <= MAX_SESSION_DETAIL_RESPONSE_BYTES);
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_persist_for_socket_and_scheduled_turns_and_survive_restart() {
+    let tmp = TempDir::new("metrics_restart");
+    let config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    let schedules = json!({"schedules": [{
+        "id": "job-due",
+        "schedule": "* * * * *",
+        "session_id": "sched-sess",
+        "prompt": "scheduled prompt sentinel"
+    }]});
+    fs::write(
+        &config.schedules_path,
+        serde_json::to_string_pretty(&schedules).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .initialize_scheduler_job("job-due", "sched-sess", 1, 1)
+            .unwrap();
+    }
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    wait_for_health(
+        &config.health_path,
+        |health| {
+            health["scheduler"]["last_run_job_id"] == "job-due"
+                && health["scheduler"]["last_run_outcome"] == "success"
+        },
+        "scheduled job completion",
+    )
+    .await;
+    let health = http_get(addr, "/v1/health").await.json();
+    let scheduled_tokens = health["scheduler"]["last_run_tokens"].as_u64().unwrap();
+
+    let socket_turn = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "socket-sess", "prompt": "hello-socket"}),
+    )
+    .await;
+    assert_eq!(socket_turn["ok"], true, "turn: {socket_turn}");
+    let socket_metrics = socket_turn["metrics"].clone();
+
+    let scheduled = http_get(addr, "/v1/sessions/sched-sess/metrics")
+        .await
+        .json();
+    let scheduled_rows = scheduled["metrics"].as_array().unwrap();
+    assert_eq!(scheduled_rows.len(), 1);
+    assert_eq!(scheduled_rows[0]["turn_index"], 0);
+    assert_eq!(
+        scheduled_rows[0]["summary"]["total_tokens"],
+        scheduled_tokens
+    );
+    assert_eq!(keys(&scheduled_rows[0]["summary"]), metrics_summary_keys());
+
+    let socket_rows = http_get(addr, "/v1/sessions/socket-sess/metrics")
+        .await
+        .json();
+    let socket_rows = socket_rows["metrics"].as_array().unwrap();
+    assert_eq!(socket_rows.len(), 1);
+    assert_eq!(socket_rows[0]["summary"], socket_metrics);
+    let serialized_metrics = serde_json::to_string(&socket_rows).unwrap();
+    assert!(!serialized_metrics.contains("hello-socket"));
+    assert!(!serialized_metrics.contains("scheduled prompt sentinel"));
+    assert!(!serialized_metrics.contains("answer for"));
+    assert!(!serialized_metrics.contains("scheduled prompt sentinel"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+
+    // Restart on the same database without the schedule; metrics survive.
+    fs::write(&config.schedules_path, r#"{"schedules":[]}"#).unwrap();
+    let seen2: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon2 = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen2)));
+    let (addr2, shutdown_tx2, handle2) = start_api_daemon(config.clone(), daemon2).await;
+    let restarted_socket = http_get(addr2, "/v1/sessions/socket-sess/metrics")
+        .await
+        .json();
+    assert_eq!(
+        restarted_socket["metrics"].as_array().unwrap()[0]["summary"],
+        socket_metrics
+    );
+    let restarted_scheduled = http_get(addr2, "/v1/sessions/sched-sess/metrics")
+        .await
+        .json();
+    assert_eq!(
+        restarted_scheduled["metrics"].as_array().unwrap()[0]["summary"]["total_tokens"],
+        scheduled_tokens
+    );
+    shutdown_tx2.send(()).unwrap();
+    handle2.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_turn_and_failed_persistence_write_no_metrics() {
+    let tmp = TempDir::new("failed_metrics");
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    config.retention_policy =
+        RetentionPolicy::new_with_turn_metrics(32, 32, 8, 200, 1024 * 1024).unwrap();
+    let schedules = json!({"schedules": [{
+        "id": "job-fail",
+        "schedule": "* * * * *",
+        "session_id": "sched-fail",
+        "prompt": "fail scheduled"
+    }]});
+    fs::write(
+        &config.schedules_path,
+        serde_json::to_string_pretty(&schedules).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .initialize_scheduler_job("job-fail", "sched-fail", 1, 1)
+            .unwrap();
+    }
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let failed = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "failed-socket", "prompt": "fail socket"}),
+    )
+    .await;
+    assert_eq!(failed["ok"], false);
+
+    let oversized = socket_request(
+        &config.socket_path,
+        &json!({
+            "op": "turn",
+            "session_id": "oversized-archive",
+            "prompt": "use-tool archive too large"
+        }),
+    )
+    .await;
+    assert_eq!(oversized["ok"], false);
+    assert_eq!(oversized["error"]["code"], "archive_too_large");
+
+    wait_for_health(
+        &config.health_path,
+        |health| {
+            health["scheduler"]["last_run_job_id"] == "job-fail"
+                && health["scheduler"]["last_run_outcome"] != "success"
+                && health["scheduler"]["last_run_outcome"] != Value::Null
+        },
+        "failed scheduled job",
+    )
+    .await;
+
+    for session in ["failed-socket", "oversized-archive", "sched-fail"] {
+        let detail = http_get(addr, &format!("/v1/sessions/{session}")).await;
+        assert_eq!(detail.status, 404, "session {session} must not exist");
+        let metrics = http_get(addr, &format!("/v1/sessions/{session}/metrics")).await;
+        assert_eq!(metrics.status, 404, "metrics {session} must not exist");
+    }
+    let sessions = http_get(addr, "/v1/sessions").await.json();
+    assert_eq!(sessions["sessions"], json!([]));
+
+    {
+        let store =
+            Store::open_with_retention(&config.database_path, config.retention_policy).unwrap();
+        assert!(store.load_messages("failed-socket").unwrap().is_empty());
+        assert!(store
+            .load_turn_metrics("failed-socket", 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.load_messages("oversized-archive").unwrap().is_empty());
+        assert!(store
+            .load_turn_metrics("oversized-archive", 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.load_messages("sched-fail").unwrap().is_empty());
+        assert!(store
+            .load_turn_metrics("sched-fail", 10)
+            .unwrap()
+            .is_empty());
+        let runs = store.load_scheduler_runs().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, "failed");
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_streams_ordered_bounded_events_to_multiple_subscribers() {
+    let tmp = TempDir::new("sse_events");
+    let mut config = base_config(
+        &tmp,
+        EngineConfig {
+            max_tool_calls: Some(2),
+            history_max_chars: 1500,
+            history_keep_recent_turns: 2,
+            ..EngineConfig::default()
+        },
+        Duration::from_secs(2),
+    );
+    config.api_sse_keepalive = Duration::from_millis(50);
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store.create_session("long-session").unwrap();
+        store
+            .append_message("long-session", MessageRole::System, &config.system_prompt)
+            .unwrap();
+        for index in 0..3 {
+            let user = format!("old-user-{index} {}", "u".repeat(500));
+            let answer = format!("old-answer-{index} {}", "a".repeat(500));
+            store
+                .append_message("long-session", MessageRole::User, &user)
+                .unwrap();
+            store
+                .append_message("long-session", MessageRole::Assistant, &answer)
+                .unwrap();
+        }
+        for index in 0..2 {
+            store
+                .append_message(
+                    "long-session",
+                    MessageRole::User,
+                    &format!("recent-user-{index}"),
+                )
+                .unwrap();
+            store
+                .append_message(
+                    "long-session",
+                    MessageRole::Assistant,
+                    &format!("recent-answer-{index}"),
+                )
+                .unwrap();
+        }
+    }
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let mut sse_a = SseConnection::open(addr, "/v1/events").await;
+    let mut sse_b = SseConnection::open(addr, "/v1/events").await;
+    assert_eq!(sse_a.status, 200);
+    assert_eq!(sse_a.header("content-type"), Some("text/event-stream"));
+    assert_eq!(sse_a.header("cache-control"), Some("no-cache"));
+    sse_a.read_handshake().await;
+    sse_b.read_handshake().await;
+
+    // A third subscriber disconnects cleanly; the others keep working.
+    let mut sse_c = SseConnection::open(addr, "/v1/events").await;
+    sse_c.read_handshake().await;
+    drop(sse_c);
+
+    let prompt_sentinel = "prompt-sentinel-events-do-not-echo";
+    let turn1 = socket_request(
+        &config.socket_path,
+        &json!({
+            "op": "turn",
+            "session_id": "long-session",
+            "prompt": prompt_sentinel
+        }),
+    )
+    .await;
+    assert_eq!(turn1["ok"], true, "turn1: {turn1}");
+    let events_a = collect_sse_until(&mut sse_a, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "long-session")
+    })
+    .await;
+    let events_b = collect_sse_until(&mut sse_b, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "long-session")
+    })
+    .await;
+    assert_eq!(
+        events_a, events_b,
+        "all subscribers receive the same events"
+    );
+    let types = event_types(&events_a);
+    assert!(
+        types.contains(&"history_compacted".to_string()),
+        "types: {types:?}"
+    );
+    assert!(
+        types.contains(&"turn_started".to_string()),
+        "types: {types:?}"
+    );
+    assert!(
+        types.contains(&"turn_completed".to_string()),
+        "types: {types:?}"
+    );
+    assert_eq!(types.first().map(String::as_str), Some("history_compacted"));
+    assert_eq!(types.last().map(String::as_str), Some("turn_completed"));
+    let base_event_keys = expected_keys(&[
+        "schema_version",
+        "cursor",
+        "timestamp",
+        "session_id",
+        "type",
+    ]);
+    let mut previous_cursor = 0u64;
+    for event in &events_a {
+        let mut expected = base_event_keys.clone();
+        match event["type"].as_str().unwrap() {
+            "history_compacted" => {
+                expected.extend(expected_keys(&["removed", "kept"]));
+            }
+            "scratchpad_purged" => {
+                expected.extend(expected_keys(&["entries_cleared"]));
+            }
+            "turn_completed" => {
+                expected.extend(expected_keys(&["final_answer", "metrics"]));
+                assert_eq!(
+                    event["final_answer"],
+                    format!("answer for {} chars", prompt_sentinel.len())
+                );
+                assert_eq!(keys(&event["metrics"]), metrics_summary_keys());
+            }
+            "turn_started" => {}
+            other => panic!("unexpected event type {other} in {events_a:?}"),
+        }
+        assert_eq!(keys(event), expected);
+        assert_eq!(event["schema_version"], API_SCHEMA_VERSION);
+        assert_eq!(event["session_id"], "long-session");
+        assert!(event["timestamp"].is_i64());
+        let cursor = event["cursor"].as_u64().unwrap();
+        assert!(cursor > previous_cursor, "cursors must be ordered");
+        previous_cursor = cursor;
+    }
+
+    // Tool turn emits the full tool/event contract.
+    let tool_turn = socket_request(
+        &config.socket_path,
+        &json!({
+            "op": "turn",
+            "session_id": "sse-tools",
+            "prompt": "use-tool tool prompt sentinel"
+        }),
+    )
+    .await;
+    assert_eq!(tool_turn["ok"], true, "tool turn: {tool_turn}");
+    let tool_events_a = collect_sse_until(&mut sse_a, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "sse-tools")
+    })
+    .await;
+    let tool_events_b = collect_sse_until(&mut sse_b, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "sse-tools")
+    })
+    .await;
+    assert_eq!(tool_events_a, tool_events_b);
+    let tool_types = event_types(&tool_events_a);
+    for expected in [
+        "turn_started",
+        "tool_started",
+        "tool_completed",
+        "scratchpad_purged",
+        "turn_completed",
+    ] {
+        assert!(
+            tool_types.contains(&expected.to_string()),
+            "missing {expected} in {tool_types:?}"
+        );
+    }
+    for event in &tool_events_a {
+        assert!(event.get("user_input").is_none());
+        match event["type"].as_str().unwrap() {
+            "tool_started" => {
+                assert_eq!(
+                    keys(event),
+                    expected_keys(&[
+                        "schema_version",
+                        "cursor",
+                        "timestamp",
+                        "session_id",
+                        "type",
+                        "tool_name",
+                        "arguments_json"
+                    ])
+                );
+                assert_eq!(event["tool_name"], "list_files");
+            }
+            "tool_completed" => {
+                assert_eq!(
+                    keys(event),
+                    expected_keys(&[
+                        "schema_version",
+                        "cursor",
+                        "timestamp",
+                        "session_id",
+                        "type",
+                        "tool_name",
+                        "duration_ms",
+                        "raw_chars",
+                        "sent_chars",
+                        "vault_id"
+                    ])
+                );
+            }
+            "scratchpad_purged" => {
+                assert_eq!(
+                    keys(event),
+                    expected_keys(&[
+                        "schema_version",
+                        "cursor",
+                        "timestamp",
+                        "session_id",
+                        "type",
+                        "entries_cleared"
+                    ])
+                );
+            }
+            "turn_started" => {
+                assert_eq!(
+                    keys(event),
+                    expected_keys(&[
+                        "schema_version",
+                        "cursor",
+                        "timestamp",
+                        "session_id",
+                        "type"
+                    ])
+                );
+            }
+            "turn_completed" => {
+                assert_eq!(
+                    keys(event),
+                    expected_keys(&[
+                        "schema_version",
+                        "cursor",
+                        "timestamp",
+                        "session_id",
+                        "type",
+                        "final_answer",
+                        "metrics"
+                    ])
+                );
+                assert_eq!(keys(&event["metrics"]), metrics_summary_keys());
+            }
+            other => panic!("unexpected event type {other}"),
+        }
+    }
+
+    // Budget exhaustion event and final synthesis.
+    let exhaust_turn = socket_request(
+        &config.socket_path,
+        &json!({
+            "op": "turn",
+            "session_id": "sse-tools",
+            "prompt": "exhaust prompt sentinel"
+        }),
+    )
+    .await;
+    assert_eq!(exhaust_turn["ok"], true, "exhaust turn: {exhaust_turn}");
+    let exhaust_events_a = collect_sse_until(&mut sse_a, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "sse-tools")
+    })
+    .await;
+    let exhaust_events_b = collect_sse_until(&mut sse_b, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "sse-tools")
+    })
+    .await;
+    assert_eq!(exhaust_events_a, exhaust_events_b);
+    let exhaust_types = event_types(&exhaust_events_a);
+    assert!(
+        exhaust_types.contains(&"tool_budget_exhausted".to_string()),
+        "types: {exhaust_types:?}"
+    );
+    let exhausted = exhaust_events_a
+        .iter()
+        .find(|event| event["type"] == "tool_budget_exhausted")
+        .unwrap();
+    assert_eq!(
+        keys(exhausted),
+        expected_keys(&[
+            "schema_version",
+            "cursor",
+            "timestamp",
+            "session_id",
+            "type",
+            "calls_used"
+        ])
+    );
+    assert_eq!(
+        exhaust_types.first().map(String::as_str),
+        Some("turn_started")
+    );
+    assert_eq!(
+        exhaust_types.last().map(String::as_str),
+        Some("turn_completed")
+    );
+
+    // No raw prompt or system prompt leaked in any frame.
+    let mut all_serialized = String::new();
+    for event in events_a
+        .iter()
+        .chain(tool_events_a.iter())
+        .chain(exhaust_events_a.iter())
+    {
+        all_serialized.push_str(&serde_json::to_string(event).unwrap());
+    }
+    for forbidden in [
+        prompt_sentinel,
+        "tool prompt sentinel",
+        "exhaust prompt sentinel",
+        "assistant autonome",
+        "Réponds de façon concise",
+    ] {
+        assert!(
+            !all_serialized.contains(forbidden),
+            "SSE stream leaked forbidden text: {forbidden}"
+        );
+    }
+
+    // Idle keepalive comment arrives; disconnect one subscriber, the other survives.
+    let mut saw_keepalive = false;
+    for _ in 0..20 {
+        let frame = tokio::time::timeout(Duration::from_secs(1), sse_a.next_frame())
+            .await
+            .expect("timed out waiting for keepalive")
+            .unwrap();
+        match frame {
+            Some(frame) if frame == ": keepalive" => {
+                saw_keepalive = true;
+                break;
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    assert!(saw_keepalive, "expected an SSE keepalive comment when idle");
+    drop(sse_b);
+    let after_disconnect = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "after-drop", "prompt": "still works"}),
+    )
+    .await;
+    assert_eq!(after_disconnect["ok"], true);
+    let after_events = collect_sse_until(&mut sse_a, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "after-drop")
+    })
+    .await;
+    assert_eq!(after_events.last().unwrap()["type"], "turn_completed");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_stream_emits_scheduled_outcome_and_shutdown_closes_open_streams() {
+    let tmp = TempDir::new("sse_scheduled");
+    let config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    let schedules = json!({"schedules": [{
+        "id": "job-slow",
+        "schedule": "* * * * *",
+        "session_id": "sched-sse",
+        "prompt": "slow scheduled prompt sentinel"
+    }]});
+    fs::write(
+        &config.schedules_path,
+        serde_json::to_string_pretty(&schedules).unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .initialize_scheduler_job("job-slow", "sched-sse", 1, 1)
+            .unwrap();
+    }
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let slot = Arc::new(OnceLock::new());
+    let daemon = daemon.with_api_addr_slot(Arc::clone(&slot));
+    // Start without waiting for ready first: the scheduled slow turn begins immediately.
+    let (shutdown_tx, handle) = {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            daemon
+                .run_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        (shutdown_tx, handle)
+    };
+    tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("timed out waiting for scheduled slow turn")
+        .unwrap();
+    wait_for_health(
+        &config.health_path,
+        |health| health["state"] == "busy" || health["state"] == "ready",
+        "daemon ready/busy",
+    )
+    .await;
+    let addr = *slot.get().expect("API address published");
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+    release.notify_one();
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "scheduler_run_finished")
+    })
+    .await;
+    let types = event_types(&events);
+    assert!(
+        types.contains(&"turn_completed".to_string()),
+        "scheduled turn must emit turn_completed: {types:?}"
+    );
+    assert_eq!(
+        types.last().map(String::as_str),
+        Some("scheduler_run_finished")
+    );
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "turn_completed")
+        .unwrap();
+    assert_eq!(completed["session_id"], "sched-sse");
+    assert_eq!(keys(&completed["metrics"]), metrics_summary_keys());
+    let scheduled = events.last().unwrap();
+    assert_eq!(scheduled["session_id"], "sched-sse");
+    assert_eq!(
+        keys(scheduled),
+        expected_keys(&[
+            "schema_version",
+            "cursor",
+            "timestamp",
+            "session_id",
+            "type",
+            "job_id",
+            "outcome",
+            "tokens",
+            "error_code",
+            "next_run_at"
+        ])
+    );
+    assert_eq!(scheduled["job_id"], "job-slow");
+    assert_eq!(scheduled["outcome"], "success");
+    assert_eq!(scheduled["error_code"], Value::Null);
+    assert!(scheduled["tokens"].as_u64().unwrap() > 0);
+    assert!(scheduled["next_run_at"].is_i64());
+    let serialized = serde_json::to_string(&events).unwrap();
+    assert!(!serialized.contains("slow scheduled prompt sentinel"));
+    assert!(!serialized.contains("assistant autonome"));
+
+    // Shutdown grace closes the open SSE stream cleanly and returns Ok.
+    shutdown_tx.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), handle)
+        .await
+        .expect("daemon shutdown exceeded grace")
+        .unwrap();
+    assert!(result.is_ok(), "shutdown result: {result:?}");
+    let end = tokio::time::timeout(Duration::from_secs(2), sse.next_frame())
+        .await
+        .expect("SSE stream did not close on shutdown")
+        .unwrap();
+    assert!(end.is_none(), "expected EOF after shutdown, got {end:?}");
+    assert!(!config.socket_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_bounds_concurrent_gets_and_malformed_requests_stay_responsive() {
+    let tmp = TempDir::new("bounds");
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    config.retention_policy =
+        RetentionPolicy::new_with_turn_metrics(128, 32, 8 * 1024 * 1024, 200, 1024 * 1024).unwrap();
+    {
+        let mut store =
+            Store::open_with_retention(&config.database_path, config.retention_policy).unwrap();
+        for index in 0..60 {
+            store.create_session(&format!("seed-{index:02}")).unwrap();
+        }
+    }
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let socket = config.socket_path.clone();
+    let turn_task = tokio::spawn(async move {
+        socket_request(
+            &socket,
+            &json!({"op": "turn", "session_id": "in-flight", "prompt": "slow"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("timed out waiting for slow turn")
+        .unwrap();
+
+    // Concurrent GETs stay responsive while the socket turn waits on the provider.
+    let health = tokio::time::timeout(Duration::from_millis(500), http_get(addr, "/v1/health"))
+        .await
+        .expect("health GET blocked during in-flight turn");
+    assert_eq!(health.status, 200);
+    assert_eq!(health.json()["state"], "busy");
+    let mut get_tasks = Vec::new();
+    for _ in 0..5 {
+        get_tasks.push(tokio::spawn(async move {
+            http_get(addr, "/v1/sessions?limit=5").await
+        }));
+    }
+    for task in get_tasks {
+        let response = tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("sessions GET blocked during in-flight turn")
+            .unwrap();
+        assert_eq!(response.status, 200);
+    }
+    release.notify_one();
+    let response = turn_task.await.unwrap();
+    assert_eq!(response["ok"], true, "turn: {response}");
+
+    // Many seeded sessions are paged and capped.
+    let first_page = http_get(addr, "/v1/sessions").await.json();
+    assert_eq!(first_page["limit"], 50);
+    assert_eq!(first_page["sessions"].as_array().unwrap().len(), 50);
+    let cursor = first_page["next_before"].as_str().unwrap().to_string();
+    let second_page = http_get(addr, &format!("/v1/sessions?limit=200&before={cursor}"))
+        .await
+        .json();
+    assert_eq!(second_page["sessions"].as_array().unwrap().len(), 11);
+    assert!(second_page["next_before"].is_null());
+
+    for (path, expected_code) in [
+        ("/v1/sessions?limit=-1", "invalid_query"),
+        ("/v1/sessions?limit=0", "invalid_query"),
+        ("/v1/sessions?limit=abc", "invalid_query"),
+        ("/v1/sessions?before=not-a-cursor", "invalid_query"),
+        ("/v1/sessions/%ZZ", "invalid_path"),
+        ("/v1/sessions/%FF", "invalid_path"),
+    ] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 400, "path {path}");
+        let body = response.json();
+        assert_eq!(body["error"]["code"], expected_code, "path {path}");
+    }
+    let long_path = format!("/v1/sessions/{}", "a".repeat(3000));
+    let long_path_response = http_get(addr, &long_path).await;
+    assert_eq!(long_path_response.status, 400);
+    assert_eq!(
+        long_path_response.json()["error"]["code"],
+        "request_too_large"
+    );
+    let long_query = format!("/v1/sessions?before={}", "1".repeat(2000));
+    let long_query_response = http_get(addr, &long_query).await;
+    assert_eq!(long_query_response.status, 400);
+    assert_eq!(
+        long_query_response.json()["error"]["code"],
+        "request_too_large"
+    );
+    let malformed_unknown = http_get(addr, "/not/v1").await;
+    assert_eq!(malformed_unknown.status, 404);
+    assert_eq!(malformed_unknown.json()["error"]["code"], "not_found");
+
+    // DNS-rebinding style Host headers cannot reach any route.
+    for host in [
+        "evil.example:7878",
+        "localhost.evil.example",
+        "127.0.0.1.evil.example",
+        "0.0.0.0:7878",
+        "192.0.2.10:7878",
+        "localhost@evil.example",
+    ] {
+        let raw = format!("GET /v1/sessions HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let response = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+        assert_eq!(response.status, 403, "Host: {host}");
+        assert_eq!(response.json()["error"]["code"], "forbidden_host");
+    }
+    let missing_host = b"GET /v1/health HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let response = send_raw_http(addr, missing_host).await.unwrap();
+    assert_eq!(response.status, 403);
+    assert_eq!(response.json()["error"]["code"], "forbidden_host");
+    for host in [
+        "127.0.0.1",
+        "127.0.0.2:7878",
+        "[::1]:7878",
+        "LOCALHOST:7878",
+    ] {
+        let raw = format!("GET /v1/health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let response = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+        assert_eq!(response.status, 200, "Host: {host}");
+    }
+
+    // Oversized request lines/headers are rejected or closed cleanly, never crash
+    // or slip through as 200 across repeated runs.
+    let oversized_line = format!(
+        "GET /v1/{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "a".repeat(500 * 1024)
+    );
+    for _ in 0..25 {
+        if let Ok(response) = send_raw_http(addr, oversized_line.as_bytes()).await {
+            assert!(
+                matches!(response.status, 400 | 431),
+                "oversized request line returned {}",
+                response.status
+            );
+        }
+    }
+    let health = http_get(addr, "/v1/health").await;
+    assert_eq!(health.status, 200);
+    let mut many_headers =
+        "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".to_string();
+    for index in 0..120 {
+        many_headers.push_str(&format!("X-Header-{index}: value\r\n"));
+    }
+    many_headers.push_str("\r\n");
+    for _ in 0..25 {
+        if let Ok(response) = send_raw_http(addr, many_headers.as_bytes()).await {
+            assert!(
+                matches!(response.status, 400 | 431),
+                "too many headers returned {}",
+                response.status
+            );
+        }
+    }
+    let health = http_get(addr, "/v1/health").await;
+    assert_eq!(health.status, 200);
+    let mut huge_header =
+        "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n".to_string();
+    huge_header.push_str(&format!("X-Huge: {}\r\n\r\n", "v".repeat(500 * 1024)));
+    for _ in 0..25 {
+        if let Ok(response) = send_raw_http(addr, huge_header.as_bytes()).await {
+            assert_eq!(
+                response.status, 431,
+                "oversized header must be deterministically rejected"
+            );
+        }
+    }
+    let health = http_get(addr, "/v1/health").await;
+    assert_eq!(health.status, 200);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[test]
+fn parse_and_validate_api_bind_refuses_non_loopback_and_invalid_addresses() {
+    assert!(parse_api_bind("127.0.0.1:7878").is_ok());
+    assert!(parse_api_bind("127.0.0.2:0").is_ok());
+    assert!(parse_api_bind("[::1]:7878").is_ok());
+    assert!(parse_api_bind("0.0.0.0:7878").is_err());
+    assert!(parse_api_bind("[::]:7878").is_err());
+    assert!(parse_api_bind("192.0.2.10:7878").is_err());
+    assert!(parse_api_bind("localhost:7878").is_err());
+    assert!(parse_api_bind("not-an-address").is_err());
+    assert!(parse_api_bind("").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn library_refuses_non_loopback_before_binding_socket() {
+    let tmp = TempDir::new("nonloopback");
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(1));
+    config.api_bind = "0.0.0.0:0".parse().unwrap();
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(seen));
+    let result = daemon.run().await;
+    assert!(
+        matches!(result, Err(DaemonError::NonLoopbackApiBind(_))),
+        "result: {result:?}"
+    );
+    assert!(!config.socket_path.exists());
+    assert!(!config.health_path.exists());
+    assert!(!config.database_path.exists());
+
+    config.api_bind = "127.0.0.1:0".parse().unwrap();
+    config.api_event_queue_capacity = 0;
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let result = Daemon::new(config.clone(), StubProvider::new(seen))
+        .run()
+        .await;
+    assert!(
+        matches!(result, Err(DaemonError::InvalidApiConfig(_))),
+        "result: {result:?}"
+    );
+}
+
+#[test]
+fn binary_rejects_invalid_non_loopback_and_bind_failures_with_structured_errors() {
+    let tmp = TempDir::new("binary_bind");
+    let socket = tmp.path().join("daemon.sock");
+    let health = tmp.path().join("daemon-health.json");
+    let database = tmp.path().join("sessions.sqlite");
+
+    for (bind, expected_code) in [
+        ("0.0.0.0:0", "non_loopback_api_bind"),
+        ("localhost:7878", "invalid_api_bind"),
+        ("", "invalid_api_bind"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tacet-daemon"))
+            .env("TACET_DAEMON_SOCKET", &socket)
+            .env("TACET_DAEMON_HEALTH", &health)
+            .env("TACET_DB_PATH", &database)
+            .env("TACET_DAEMON_API_BIND", bind)
+            .env("TACET_API_KEY", "synthetic-token-http-bind-test")
+            .env("TACET_API_BASE_URL", "http://127.0.0.1:1/v1")
+            .env("TACET_MODEL", "stub-model")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "bind {bind:?} must fail startup");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_code),
+            "bind {bind:?} stderr: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+        assert!(output.stdout.is_empty());
+        let log_line = stderr.lines().find(|line| !line.trim().is_empty()).unwrap();
+        let entry: Value = serde_json::from_str(log_line).unwrap();
+        assert_eq!(entry["event"], "daemon_failed");
+        assert_eq!(entry["code"], expected_code);
+        assert!(!socket.exists());
+        assert!(!health.exists());
+        assert!(!database.exists());
+    }
+
+    // Occupy an ephemeral loopback port, then verify a clean startup failure.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = probe.local_addr().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tacet-daemon"))
+        .env("TACET_DAEMON_SOCKET", &socket)
+        .env("TACET_DAEMON_HEALTH", &health)
+        .env("TACET_DB_PATH", &database)
+        .env("TACET_DAEMON_API_BIND", occupied.to_string())
+        .env("TACET_API_KEY", "synthetic-token-http-bind-test")
+        .env("TACET_API_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("TACET_MODEL", "stub-model")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    drop(probe);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("api_bind_failed"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    let log_line = stderr.lines().find(|line| !line.trim().is_empty()).unwrap();
+    let entry: Value = serde_json::from_str(log_line).unwrap();
+    assert_eq!(entry["code"], "api_bind_failed");
+    assert!(
+        !socket.exists(),
+        "startup bind failure must clean up the Unix socket"
+    );
+    assert!(!health.exists());
+    assert!(!database.exists());
+}
+
+#[test]
+fn binary_sigterm_with_open_sse_stream_exits_zero_within_grace() {
+    use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
+
+    let tmp = TempDir::new("binary_sse_sigterm");
+    let socket = tmp.path().join("daemon.sock");
+    let health = tmp.path().join("daemon-health.json");
+    let database = tmp.path().join("sessions.sqlite");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tacet-daemon"))
+        .env("TACET_DAEMON_SOCKET", &socket)
+        .env("TACET_DAEMON_HEALTH", &health)
+        .env("TACET_DB_PATH", &database)
+        .env("TACET_DAEMON_API_BIND", api_addr.to_string())
+        .env("TACET_DAEMON_SHUTDOWN_GRACE_SECS", "2")
+        .env("TACET_API_KEY", "synthetic-token-http-sse-test")
+        .env("TACET_API_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("TACET_MODEL", "stub-model")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(tmp.path())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(content) = fs::read_to_string(&health) {
+            if let Ok(value) = serde_json::from_str::<Value>(&content) {
+                if value["state"] == "ready" {
+                    break;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "daemon did not become ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut sse = std::net::TcpStream::connect(api_addr).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sse.write_all(
+        b"GET /v1/events HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+    )
+    .unwrap();
+    sse.flush().unwrap();
+    let mut reader = StdBufReader::new(sse.try_clone().unwrap());
+    let mut line = String::new();
+    let mut saw_event_stream = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).unwrap();
+        if read == 0 {
+            break;
+        }
+        if line.to_ascii_lowercase().contains("text/event-stream") {
+            saw_event_stream = true;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    assert!(saw_event_stream, "expected SSE content-type headers");
+    // Consume the initial connected comment (possibly chunk-framed) so the stream is open.
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !String::from_utf8_lossy(&received).contains(": connected") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for SSE handshake"
+        );
+        let mut temp = [0u8; 256];
+        let read = reader.read(&mut temp).unwrap();
+        assert!(read > 0, "SSE stream closed before handshake");
+        received.extend_from_slice(&temp[..read]);
+    }
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                panic!("daemon did not exit after SIGTERM with open SSE stream");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    assert_eq!(status.code(), Some(0), "daemon stderr: {stderr}");
+    assert!(!stderr.contains("synthetic-token-http-sse-test"));
+    let mut remaining = Vec::new();
+    reader.read_to_end(&mut remaining).unwrap();
+    let tail = String::from_utf8_lossy(&remaining);
+    assert!(
+        !tail.contains("data:"),
+        "no event should be claimed after shutdown: {tail}"
+    );
+    assert!(!socket.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_events_are_truncated_and_archive_payloads_are_bounded() {
+    let tmp = TempDir::new("event_bounds");
+    let config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        let large_payload = json!({"blob": "x".repeat(MAX_ARCHIVE_PAYLOAD_BYTES + 1024)});
+        // Keep the archive payload below the default 8 MiB session budget so it is stored.
+        const { assert!(MAX_ARCHIVE_PAYLOAD_BYTES < 8 * 1024 * 1024) };
+        store
+            .create_session_with_turn("big-archive", "SYS", "q", "a", Some((0, &large_payload)))
+            .unwrap();
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let response = http_get(addr, "/v1/sessions/big-archive/archive").await;
+    assert_eq!(
+        response.status, 413,
+        "oversized archived payload must be refused"
+    );
+    assert_eq!(
+        response.json()["error"]["code"],
+        "archive_payload_too_large"
+    );
+
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+    let turn = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "big-answer", "prompt": "big-answer"}),
+    )
+    .await;
+    assert_eq!(turn["ok"], true, "turn: {turn}");
+    let events = collect_sse_until(&mut sse, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == "big-answer")
+    })
+    .await;
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "turn_completed")
+        .unwrap();
+    let final_answer = completed["final_answer"].as_str().unwrap();
+    assert!(final_answer.len() <= MAX_EVENT_TEXT_BYTES);
+    assert!(final_answer.ends_with("...[truncated]"));
+    assert!(!final_answer.contains("TAIL"));
+    let frame = serde_json::to_vec(completed).unwrap();
+    assert!(frame.len() <= MAX_SSE_EVENT_BYTES);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    let store = Store::open(&config.database_path).unwrap();
+    assert_eq!(store.load_archived_turns("big-archive").unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_persists_metrics_with_completed_turn_messages() {
+    // Store tests cover rollback; this verifies the daemon wires every
+    // successful turn through the atomic completed-turn API with metrics rows.
+    let tmp = TempDir::new("atomic_daemon");
+    let config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(seen));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let first = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "atomic", "prompt": "first"}),
+    )
+    .await;
+    assert_eq!(first["ok"], true);
+    let second = socket_request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "atomic", "prompt": "second"}),
+    )
+    .await;
+    assert_eq!(second["ok"], true);
+    let store = Store::open(&config.database_path).unwrap();
+    assert_eq!(store.load_messages("atomic").unwrap().len(), 5);
+    let metrics = store.load_turn_metrics("atomic", 10).unwrap();
+    assert_eq!(metrics.len(), 2);
+    assert_eq!(metrics[0].turn_index, 1);
+    assert_eq!(metrics[1].turn_index, 0);
+    drop(store);
+    let api_metrics = http_get(addr, "/v1/sessions/atomic/metrics").await.json();
+    assert_eq!(api_metrics["metrics"].as_array().unwrap().len(), 2);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

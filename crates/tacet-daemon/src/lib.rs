@@ -5,6 +5,7 @@
 //! snapshots, and shuts down gracefully on SIGTERM/SIGINT. `tacet-core` remains
 //! transport-agnostic; this crate wires the engine and its events to the socket.
 
+mod api;
 mod config;
 mod daemon;
 mod error;
@@ -12,13 +13,25 @@ mod health;
 mod protocol;
 mod scheduler;
 
+pub use api::{
+    StreamEvent, API_SCHEMA_VERSION, DEFAULT_ARCHIVE_LIMIT, DEFAULT_METRICS_LIMIT,
+    DEFAULT_SESSIONS_LIMIT, MAX_ARCHIVE_LIMIT, MAX_ARCHIVE_PAYLOAD_BYTES,
+    MAX_ARCHIVE_RESPONSE_BYTES, MAX_HTTP_HEADERS, MAX_HTTP_HEADER_BYTES, MAX_METRICS_LIMIT,
+    MAX_METRICS_RESPONSE_BYTES, MAX_PATH_BYTES, MAX_QUERY_BYTES, MAX_SESSIONS_LIMIT,
+    MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
+    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+};
 pub use config::{
-    DaemonConfig, SessionLimitKind, SessionLimits, DEFAULT_DAEMON_HEALTH_PATH,
-    DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
-    DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
+    parse_api_bind, validate_api_bind, DaemonConfig, SessionLimitKind, SessionLimits,
+    DEFAULT_API_EVENT_QUEUE_CAPACITY, DEFAULT_API_SSE_KEEPALIVE, DEFAULT_DAEMON_API_BIND,
+    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
+    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
+    DEFAULT_SYSTEM_PROMPT,
 };
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
 pub use error::DaemonError;
 pub use health::{HealthSnapshot, HealthState, SchedulerHealth};
-pub use protocol::{DaemonResponse, ErrorInfo, EventRecord, MetricsSummary, TurnRequest};
+pub use protocol::{
+    DaemonResponse, ErrorInfo, EventRecord, MetricsSummary, TurnRequest, MAX_EVENT_TEXT_BYTES,
+};
 pub use scheduler::{CronSchedule, ScheduleJob};

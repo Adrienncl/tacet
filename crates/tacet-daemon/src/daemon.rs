@@ -2,16 +2,17 @@
 
 use std::fs;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::JoinSet;
 
@@ -20,9 +21,13 @@ use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::tool::ToolSpec;
-use tacet_store::{MessageRole, SchedulerRunUpdate, Store, StoreError, TurnAccounting};
+use tacet_store::{
+    CompletedTurn, MessageRole, SchedulerRunUpdate, Store, StoreError, TurnAccounting,
+    TurnMetricsRecord,
+};
 
-use crate::config::{DaemonConfig, SessionLimitKind};
+use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub};
+use crate::config::{validate_api_bind, DaemonConfig, SessionLimitKind};
 use crate::error::DaemonError;
 use crate::health::{now_unix, HealthManager, HealthState, SchedulerHealth};
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
@@ -32,19 +37,20 @@ use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShutdownPhase {
+pub(crate) enum ShutdownPhase {
     Running,
     Graceful,
     Force,
 }
 
-type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// Headless daemon generic over its `LlmProvider`.
 pub struct Daemon<P: LlmProvider> {
     config: DaemonConfig,
     provider: Arc<P>,
     clock: Clock,
+    api_addr_slot: Option<Arc<OnceLock<SocketAddr>>>,
 }
 
 impl<P: LlmProvider + 'static> Daemon<P> {
@@ -54,6 +60,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config,
             provider: Arc::new(provider),
             clock: Arc::new(now_unix),
+            api_addr_slot: None,
         }
     }
 
@@ -61,6 +68,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
     /// Useful for deterministic tests with paused Tokio time.
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Supplies a shared slot filled with the actual bound HTTP API address
+    /// once the listener is bound (useful with ephemeral `127.0.0.1:0` ports).
+    pub fn with_api_addr_slot(mut self, slot: Arc<OnceLock<SocketAddr>>) -> Self {
+        self.api_addr_slot = Some(slot);
         self
     }
 
@@ -117,9 +131,38 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config,
             provider,
             clock,
+            api_addr_slot,
         } = self;
+        validate_api_bind(config.api_bind)?;
+        if config.api_event_queue_capacity == 0 {
+            return Err(DaemonError::InvalidApiConfig(
+                "api_event_queue_capacity must be greater than zero".to_string(),
+            ));
+        }
+        if config.api_sse_keepalive.is_zero() {
+            return Err(DaemonError::InvalidApiConfig(
+                "api_sse_keepalive must be greater than zero".to_string(),
+            ));
+        }
         let schedules = scheduler::load_schedules(&config.schedules_path)?;
         let listener = bind_listener(&config.socket_path)?;
+        let api_listener = match TcpListener::bind(config.api_bind).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(DaemonError::ApiBind(err));
+            }
+        };
+        let bound_api_addr = match api_listener.local_addr() {
+            Ok(addr) => addr,
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(DaemonError::ApiBind(err));
+            }
+        };
+        if let Some(slot) = api_addr_slot.as_ref() {
+            let _ = slot.set(bound_api_addr);
+        }
         let mut store =
             match Store::open_with_retention(&config.database_path, config.retention_policy) {
                 Ok(store) => store,
@@ -128,6 +171,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                     return Err(err.into());
                 }
             };
+        let api_store = match Store::open_read_only(&config.database_path) {
+            Ok(store) => store,
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(err.into());
+            }
+        };
         let clock_now = (clock)();
         let active_ids: Vec<String> = schedules.iter().map(|job| job.id.clone()).collect();
         if let Err(err) = store.prune_scheduler_jobs(&active_ids) {
@@ -170,6 +220,17 @@ impl<P: LlmProvider + 'static> Daemon<P> {
 
         let shutdown_grace = config.shutdown_grace;
         let socket_path = config.socket_path.clone();
+        let events = Arc::new(EventHub::new(
+            config.api_event_queue_capacity,
+            Arc::clone(&clock),
+        ));
+        let api_state = ApiState::new(
+            Arc::new(StdMutex::new(api_store)),
+            Arc::clone(&health),
+            Arc::clone(&events),
+            shutdown_rx.clone(),
+            config.api_sse_keepalive,
+        );
         let state = Arc::new(State {
             config: config.clone(),
             provider,
@@ -177,12 +238,17 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             health: Arc::clone(&health),
             shutting_down: AtomicBool::new(false),
             clock: Arc::clone(&clock),
+            events,
         });
         let enabled_jobs = schedules.iter().filter(|job| job.enabled).count();
         log_event(
             "info",
             "daemon_ready",
-            json!({"pid": std::process::id(), "scheduled_jobs": enabled_jobs}),
+            json!({
+                "pid": std::process::id(),
+                "scheduled_jobs": enabled_jobs,
+                "api_addr": bound_api_addr.to_string(),
+            }),
         );
 
         let mut tasks = JoinSet::new();
@@ -192,6 +258,14 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             let mut scheduler_shutdown = shutdown_rx.clone();
             tasks.spawn(async move {
                 run_scheduler(scheduler_state, scheduler_jobs, &mut scheduler_shutdown).await;
+            });
+        }
+        {
+            let app = api_router(api_state);
+            let api_shutdown = shutdown_rx.clone();
+            tasks.spawn(async move {
+                serve_api(api_listener, app, api_shutdown).await;
+                log_event("info", "api_server_stopped", json!({}));
             });
         }
         let mut watch_open = true;
@@ -318,6 +392,7 @@ struct State<P: LlmProvider> {
     health: Arc<StdMutex<HealthManager>>,
     shutting_down: AtomicBool,
     clock: Clock,
+    events: Arc<EventHub>,
 }
 
 impl<P: LlmProvider + 'static> State<P> {
@@ -548,10 +623,12 @@ impl<P: LlmProvider + 'static> State<P> {
                 self.config.engine_config.history_max_chars,
                 self.config.engine_config.history_keep_recent_turns,
             ) {
-                events.push(EventRecord::HistoryCompacted {
+                let record = EventRecord::HistoryCompacted {
                     removed: report.removed,
                     kept: report.kept,
-                });
+                };
+                self.events.publish(&request.session_id, record.clone());
+                events.push(record);
             }
             (history, next_turn_index)
         };
@@ -569,9 +646,20 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         })?;
 
+        let event_hub = Arc::clone(&self.events);
+        let event_session_id = request.session_id.clone();
+        let mut completed_event: Option<EventRecord> = None;
         let (answer, metrics) = engine
             .run_turn(&request.prompt, |event| {
-                events.push(EventRecord::from(event));
+                let record = EventRecord::from(event);
+                if matches!(record, EventRecord::TurnCompleted { .. }) {
+                    // Publish `turn_completed` only after the store transaction
+                    // succeeded, so a failed persistence never claims success.
+                    completed_event = Some(record.clone());
+                } else {
+                    event_hub.publish(&event_session_id, record.clone());
+                }
+                events.push(record);
             })
             .await
             .map_err(|err| TurnFailure::new("provider_error", err))?;
@@ -617,33 +705,40 @@ impl<P: LlmProvider + 'static> State<P> {
             scheduler: scheduler_update,
         };
 
+        let metrics_summary = serde_json::to_value(MetricsSummary::from(&metrics))
+            .map_err(|err| persistence_failure(err.into(), "turn metrics"))?;
+
         // All store writes happen after the engine succeeded, synchronously and
         // in a single store transaction, so a forced task abort cannot leave a
         // partial new session or partial turn behind.
         let archived = archived_payload
             .as_ref()
             .map(|(index, payload)| (*index, payload));
+        let completion = CompletedTurn {
+            archived_turn: archived,
+            accounting: &accounting,
+            metrics: TurnMetricsRecord {
+                turn_index: next_turn_index,
+                summary: &metrics_summary,
+            },
+        };
         if is_new_session {
             store
-                .create_session_with_turn_accounted(
+                .create_session_with_completed_turn(
                     &request.session_id,
                     &self.config.system_prompt,
                     &request.prompt,
                     &answer,
-                    archived,
-                    &accounting,
+                    completion,
                 )
                 .map_err(|err| persistence_failure(err, "turn"))?;
         } else {
             store
-                .append_turn_accounted(
-                    &request.session_id,
-                    &request.prompt,
-                    &answer,
-                    archived,
-                    &accounting,
-                )
+                .append_completed_turn(&request.session_id, &request.prompt, &answer, completion)
                 .map_err(|err| persistence_failure(err, "turn"))?;
+        }
+        if let Some(record) = completed_event {
+            self.events.publish(&request.session_id, record);
         }
 
         Ok(TurnSuccess {
@@ -816,6 +911,7 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                 match outcome {
                     Ok(success) => {
                         let tokens = u64::from(success.metrics.total_tokens());
+                        let next_run_at = success.next_run_at.unwrap_or(next_run_at);
                         log_event(
                             "info",
                             "scheduled_job_completed",
@@ -824,8 +920,18 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                                 "session_id": job.session_id.as_str(),
                                 "outcome": "success",
                                 "tokens": tokens,
-                                "next_run_at": success.next_run_at.unwrap_or(next_run_at),
+                                "next_run_at": next_run_at,
                             }),
+                        );
+                        state.events.publish(
+                            &job.session_id,
+                            EventRecord::SchedulerRunFinished {
+                                job_id: job.id.clone(),
+                                outcome: "success".to_string(),
+                                tokens,
+                                error_code: None,
+                                next_run_at,
+                            },
                         );
                     }
                     Err(failure) if failure.code == "shutting_down" => break,
@@ -865,6 +971,16 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                                 "error": failure.code,
                                 "next_run_at": next_run_at,
                             }),
+                        );
+                        state.events.publish(
+                            &job.session_id,
+                            EventRecord::SchedulerRunFinished {
+                                job_id: job.id.clone(),
+                                outcome: "failed".to_string(),
+                                tokens: 0,
+                                error_code: Some(failure.code.to_string()),
+                                next_run_at,
+                            },
                         );
                     }
                 }
@@ -1062,7 +1178,7 @@ where
     })
 }
 
-fn current_shutdown_phase(rx: &watch::Receiver<ShutdownPhase>) -> Option<ShutdownPhase> {
+pub(crate) fn current_shutdown_phase(rx: &watch::Receiver<ShutdownPhase>) -> Option<ShutdownPhase> {
     match *rx.borrow() {
         ShutdownPhase::Running => None,
         phase => Some(phase),
@@ -1123,7 +1239,7 @@ fn lock_health(health: &Arc<StdMutex<HealthManager>>) -> StdMutexGuard<'_, Healt
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn log_event(level: &str, event: &str, fields: Value) {
+pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
     let mut record = serde_json::Map::new();
     record.insert("ts".to_string(), json!(now_unix()));
     record.insert("level".to_string(), json!(level));

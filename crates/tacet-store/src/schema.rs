@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -72,6 +72,17 @@ CREATE TABLE daily_session_usage (
 );
 "#;
 
+const SCHEMA_V3: &str = r#"
+CREATE TABLE turn_metrics (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_index INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(session_id, turn_index)
+);
+"#;
+
 pub(crate) enum MigrationStep {
     Sql(&'static str),
     #[cfg_attr(not(test), allow(dead_code))]
@@ -104,7 +115,11 @@ impl Migration {
     }
 }
 
-const MIGRATIONS: &[Migration] = &[Migration::sql(1, SCHEMA_V1), Migration::sql(2, SCHEMA_V2)];
+const MIGRATIONS: &[Migration] = &[
+    Migration::sql(1, SCHEMA_V1),
+    Migration::sql(2, SCHEMA_V2),
+    Migration::sql(3, SCHEMA_V3),
+];
 
 /// Enables foreign keys on this connection and applies pending production
 /// migrations up to [`SCHEMA_VERSION`].
@@ -123,6 +138,20 @@ pub(crate) fn configure_with_migrations(
     // Foreign keys are connection-local in SQLite and must be enabled on every open.
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     run_migrations(conn, migrations, target_version)
+}
+
+/// Validates the schema version on an already read-only connection without
+/// writing pragmas or running migrations.
+pub(crate) fn configure_read_only(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 0 {
+        return Err(StoreError::InvalidSchemaVersion(version));
+    }
+    if version != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchemaVersion(version));
+    }
+    Ok(())
 }
 
 fn run_migrations(
@@ -249,10 +278,11 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 2);
-        assert_eq!(MIGRATIONS.len(), 2);
+        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(MIGRATIONS.len(), 3);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
+        assert_eq!(MIGRATIONS[2].target_version, 3);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
     }
 
@@ -269,6 +299,7 @@ mod tests {
             "scheduler_jobs",
             "scheduler_runs",
             "daily_session_usage",
+            "turn_metrics",
         ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
@@ -290,10 +321,15 @@ mod tests {
 
         run_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION).unwrap();
 
-        assert_eq!(pragma_i64(&conn, "user_version"), 2);
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
         assert!(pragma_i64(&conn, "schema_version") > schema_version_before);
-        for table in ["scheduler_jobs", "scheduler_runs", "daily_session_usage"] {
+        for table in [
+            "scheduler_jobs",
+            "scheduler_runs",
+            "daily_session_usage",
+            "turn_metrics",
+        ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
         let messages: i64 = conn
@@ -313,11 +349,54 @@ mod tests {
             .unwrap();
         assert_eq!(model, "v1-model");
 
-        // Re-running the production plan on a v2 database is a no-op.
-        let schema_version_v2 = pragma_i64(&conn, "schema_version");
+        // Re-running the production plan on a current database is a no-op.
+        let schema_version_current = pragma_i64(&conn, "schema_version");
         run_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 2);
-        assert_eq!(pragma_i64(&conn, "schema_version"), schema_version_v2);
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
+        assert_eq!(pragma_i64(&conn, "schema_version"), schema_version_current);
+    }
+
+    #[test]
+    fn migration_v3_upgrades_existing_v2_database_without_losing_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_with_migrations(
+            &mut conn,
+            &[Migration::sql(1, SCHEMA_V1), Migration::sql(2, SCHEMA_V2)],
+            2,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('s1', 1, 1);
+             INSERT INTO messages (session_id, position, role, content, created_at)
+             VALUES ('s1', 0, 'user', 'kept', 1);
+             INSERT INTO archived_turns (session_id, turn_index, payload, created_at)
+             VALUES ('s1', 0, '{\"ok\":true}', 1);
+             INSERT INTO daily_session_usage (session_id, day, turns, tokens, updated_at)
+             VALUES ('s1', '2026-01-01', 1, 12, 1);",
+        )
+        .unwrap();
+
+        run_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION).unwrap();
+
+        assert_eq!(pragma_i64(&conn, "user_version"), 3);
+        assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+        assert!(table_exists(&conn, "turn_metrics"));
+        let content: String = conn
+            .query_row(
+                "SELECT content FROM messages WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "kept");
+        let turns: i64 = conn
+            .query_row(
+                "SELECT turns FROM daily_session_usage WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(turns, 1);
     }
 
     fn migrate_v3_step(tx: &Transaction<'_>) -> Result<(), StoreError> {

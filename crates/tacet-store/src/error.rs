@@ -19,6 +19,11 @@ pub enum StoreError {
         bytes: usize,
         max_bytes: usize,
     },
+    /// A persisted turn metrics payload exceeds the configured per-session byte cap.
+    MetricsPayloadTooLarge {
+        bytes: usize,
+        max_bytes: usize,
+    },
     /// The database was created by an unsupported schema version.
     UnsupportedSchemaVersion(i64),
     /// The database reports a negative or otherwise invalid schema version.
@@ -50,6 +55,10 @@ impl fmt::Display for StoreError {
             StoreError::ArchivedPayloadTooLarge { bytes, max_bytes } => write!(
                 f,
                 "archived turn payload is {bytes} bytes, exceeding the per-session limit of {max_bytes} bytes"
+            ),
+            StoreError::MetricsPayloadTooLarge { bytes, max_bytes } => write!(
+                f,
+                "turn metrics payload is {bytes} bytes, exceeding the per-session limit of {max_bytes} bytes"
             ),
             StoreError::UnsupportedSchemaVersion(version) => {
                 write!(f, "unsupported store schema version: {version}")

@@ -7,9 +7,10 @@ use serde_json::json;
 use tacet_core::engine::EngineConfig;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_daemon::{
-    Daemon, DaemonConfig, DaemonError, SessionLimits, DEFAULT_DAEMON_HEALTH_PATH,
-    DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
-    DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
+    parse_api_bind, Daemon, DaemonConfig, SessionLimits, DEFAULT_DAEMON_API_BIND,
+    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
+    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
+    DEFAULT_SYSTEM_PROMPT,
 };
 
 #[tokio::main]
@@ -47,6 +48,19 @@ async fn main() {
         ..default_cfg
     };
 
+    let api_bind_value =
+        env::var("TACET_DAEMON_API_BIND").unwrap_or_else(|_| DEFAULT_DAEMON_API_BIND.to_string());
+    let api_bind = match parse_api_bind(&api_bind_value) {
+        Ok(addr) => addr,
+        Err(err) => {
+            log_failure_with_reason(
+                err.code(),
+                err.reason().as_deref().unwrap_or("invalid API bind"),
+            );
+            std::process::exit(1);
+        }
+    };
+
     let grace_secs = env::var("TACET_DAEMON_SHUTDOWN_GRACE_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -71,14 +85,16 @@ async fn main() {
         },
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         shutdown_grace: Duration::from_secs(grace_secs),
+        api_bind,
+        ..DaemonConfig::default()
     };
 
     let client = OpenAiCompatibleClient::new(base_url, api_key, model);
     let daemon = Daemon::new(config, client);
     if let Err(err) = daemon.run().await {
-        match &err {
-            DaemonError::ScheduleConfig(reason) => log_failure_with_reason(err.code(), reason),
-            _ => log_failure(err.code()),
+        match err.reason() {
+            Some(reason) => log_failure_with_reason(err.code(), &reason),
+            None => log_failure(err.code()),
         }
         std::process::exit(1);
     }

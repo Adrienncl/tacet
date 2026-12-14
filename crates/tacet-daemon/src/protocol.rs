@@ -7,6 +7,26 @@ use tacet_core::metrics::TurnMetrics;
 
 use crate::health::HealthSnapshot;
 
+/// Maximum UTF-8 byte length of free-text string fields in event records
+/// (tool arguments, final answers, scheduler job identifiers/error codes).
+/// Both socket event records and SSE frames share this bound.
+pub const MAX_EVENT_TEXT_BYTES: usize = 16 * 1024;
+const TRUNCATION_MARKER: &str = "...[truncated]";
+
+/// Truncates a UTF-8 string to at most `MAX_EVENT_TEXT_BYTES` bytes without
+/// splitting a character, appending an explicit marker when shortened.
+pub(crate) fn bound_event_text(value: &str) -> String {
+    if value.len() <= MAX_EVENT_TEXT_BYTES {
+        return value.to_string();
+    }
+    let budget = MAX_EVENT_TEXT_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+    let mut end = budget;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &value[..end], TRUNCATION_MARKER)
+}
+
 /// Serializable summary of a `TurnMetrics` ticket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsSummary {
@@ -73,11 +93,55 @@ pub enum EventRecord {
         final_answer: String,
         metrics: MetricsSummary,
     },
+    SchedulerRunFinished {
+        job_id: String,
+        outcome: String,
+        tokens: u64,
+        error_code: Option<String>,
+        next_run_at: i64,
+    },
+}
+
+impl EventRecord {
+    /// Applies the shared event text bounds to all free-text fields.
+    pub(crate) fn bound(&mut self) {
+        match self {
+            Self::ToolStarted {
+                tool_name,
+                arguments_json,
+            } => {
+                *tool_name = bound_event_text(tool_name);
+                *arguments_json = bound_event_text(arguments_json);
+            }
+            Self::ToolCompleted { tool_name, .. } => {
+                *tool_name = bound_event_text(tool_name);
+            }
+            Self::TurnCompleted { final_answer, .. } => {
+                *final_answer = bound_event_text(final_answer);
+            }
+            Self::SchedulerRunFinished {
+                job_id,
+                outcome,
+                error_code,
+                ..
+            } => {
+                *job_id = bound_event_text(job_id);
+                *outcome = bound_event_text(outcome);
+                if let Some(code) = error_code {
+                    *code = bound_event_text(code);
+                }
+            }
+            Self::TurnStarted
+            | Self::ScratchpadPurged { .. }
+            | Self::HistoryCompacted { .. }
+            | Self::ToolBudgetExhausted { .. } => {}
+        }
+    }
 }
 
 impl From<EngineEvent> for EventRecord {
     fn from(event: EngineEvent) -> Self {
-        match event {
+        let mut record = match event {
             EngineEvent::TurnStarted { .. } => Self::TurnStarted,
             EngineEvent::ToolStarted {
                 tool_name,
@@ -115,7 +179,9 @@ impl From<EngineEvent> for EventRecord {
                 final_answer,
                 metrics: MetricsSummary::from(&metrics),
             },
-        }
+        };
+        record.bound();
+        record
     }
 }
 

@@ -38,6 +38,7 @@ Replace the placeholder key in `.env` with your real OpenAI-compatible key. Neve
 | `TACET_DB_PATH` | `.tacet/tacet.sqlite` | SQLite database path for daemon sessions, archives, scheduler state, and daily usage. |
 | `TACET_DAEMON_SOCKET` | `.tacet/daemon.sock` | Local Unix socket path. Created with mode `0600`; an existing stale socket is replaced on startup. |
 | `TACET_DAEMON_HEALTH` | `.tacet/daemon-health.json` | Atomic health snapshot path. Written with mode `0600`. |
+| `TACET_DAEMON_API_BIND` | `127.0.0.1:7878` | Loopback TCP address for the read-only HTTP/SSE API. Non-loopback or invalid addresses fail startup. |
 | `TACET_DAEMON_SHUTDOWN_GRACE_SECS` | `10` | Seconds to wait for in-flight turns to finish and persist on `SIGTERM` or `SIGINT`. Zero or invalid values fall back to `10`. |
 | `TACET_SCHEDULES_PATH` | `.tacet/schedules.json` | Cron schedule file. A missing file means no scheduled jobs; malformed or invalid content fails startup. |
 | `TACET_SESSION_MAX_TURNS_PER_DAY` | `100` | Maximum completed turns per session and UTC day. `0` disables the turn cap. Invalid values fall back to the default. |
@@ -107,6 +108,7 @@ cd /var/lib/tacet
 TACET_DB_PATH=/var/lib/tacet/tacet.sqlite \
 TACET_DAEMON_SOCKET=/run/tacet/daemon.sock \
 TACET_DAEMON_HEALTH=/var/lib/tacet/daemon-health.json \
+TACET_DAEMON_API_BIND=127.0.0.1:7878 \
 TACET_SCHEDULES_PATH=/var/lib/tacet/schedules.json \
 /usr/local/bin/tacet-daemon
 ```
@@ -140,6 +142,7 @@ TACET_MODEL=deepseek-v4.1-flash
 TACET_DB_PATH=/var/lib/tacet/tacet.sqlite
 TACET_DAEMON_SOCKET=/run/tacet/daemon.sock
 TACET_DAEMON_HEALTH=/var/lib/tacet/daemon-health.json
+TACET_DAEMON_API_BIND=127.0.0.1:7878
 TACET_SCHEDULES_PATH=/var/lib/tacet/schedules.json
 TACET_SESSION_MAX_TURNS_PER_DAY=100
 TACET_SESSION_MAX_TOKENS_PER_DAY=1000000
@@ -206,7 +209,7 @@ The daemon writes one JSON object per line to stderr; stdout stays empty in norm
 Illustrative lines:
 
 ```json
-{"event":"daemon_ready","level":"info","pid":12345,"scheduled_jobs":0,"ts":1760000000}
+{"event":"daemon_ready","level":"info","pid":12345,"scheduled_jobs":0,"api_addr":"127.0.0.1:7878","ts":1760000000}
 {"event":"turn_started","level":"info","session_id":"demo","ts":1760000001}
 {"event":"turn_completed","level":"info","session_id":"demo","tokens":16,"ts":1760000002}
 {"event":"daemon_shutting_down","level":"info","ts":1760000100}
@@ -217,7 +220,7 @@ Common events:
 
 | Event | Level | Fields |
 | --- | --- | --- |
-| `daemon_ready` | info | `pid`, `scheduled_jobs` |
+| `daemon_ready` | info | `pid`, `scheduled_jobs`, `api_addr` |
 | `daemon_failed` | error | `code`, optional `reason` for schedule configuration errors; followed by exit code `1` |
 | `turn_started`, `turn_completed`, `turn_failed` | info, info, warn | `session_id`, optional `job_id`; completion adds `tokens`; failure adds `code` |
 | `scheduled_job_completed`, `scheduled_job_failed` | info, warn | `job_id`, `session_id`, `outcome`, `tokens`, `next_run_at`; failure adds `error` |
@@ -337,13 +340,14 @@ A `stopped` or missing health file, a refused socket connection, or a non-zero e
 
 ### What is stored and what survives
 
-The SQLite database at `TACET_DB_PATH` (default `.tacet/tacet.sqlite`) contains schema version 2: `sessions`, permanent `messages` (`system`, `user`, `assistant` only), `archived_turns` (out-of-context tool archives), `settings`, `scheduler_jobs`, `scheduler_runs`, and `daily_session_usage`. SQLite uses its default rollback journal mode, not WAL. The database contains conversation text and archived tool payloads, so treat it and all backups as sensitive: owner-only permissions, never public, and never committed. API keys are not stored in the database; the store rejects secret-like setting keys.
+The SQLite database at `TACET_DB_PATH` (default `.tacet/tacet.sqlite`) contains schema version 3: `sessions`, permanent `messages` (`system`, `user`, `assistant` only), `archived_turns` (out-of-context tool archives), `settings`, `scheduler_jobs`, `scheduler_runs`, `daily_session_usage`, and `turn_metrics` (safe completed-turn metric summaries, cascading with the session). SQLite uses its default rollback journal mode, not WAL. The database contains conversation text and archived tool payloads, so treat it and all backups as sensitive: owner-only permissions, never public, and never committed. API keys are not stored in the database; the store rejects secret-like setting keys.
 
 Bounded retention applies automatically inside the same transaction as each write:
 
-- **32 sessions** maximum. When a new session exceeds the cap, the oldest sessions by `updated_at` (then `id`) are evicted, protecting the freshly created session. Eviction cascades to their messages, archived turns, and daily usage.
+- **32 sessions** maximum. When a new session exceeds the cap, the oldest sessions by `updated_at` (then `id`) are evicted, protecting the freshly created session. Eviction cascades to their messages, archived turns, daily usage, and turn metrics.
 - **32 archived turns per session** maximum, evicting oldest by `turn_index`, while keeping the freshly appended archive.
 - **8 MiB of serialized archived-turn JSON per session** maximum, evicting oldest archives until both the count and byte caps fit. An individual archived turn whose serialized payload exceeds 8 MiB is rejected with `archive_too_large` before writing, and the whole turn rolls back so no partial session or message is persisted.
+- **200 turn metrics entries and 1 MiB of serialized metrics JSON per session** maximum, evicting oldest by `turn_index` (then insertion order) while keeping the freshly appended metrics row; zero limits are rejected.
 - **Scheduler run history** is capped at 256 entries and 64 KiB across all jobs. Daily usage is kept per session for the current UTC day.
 
 The in-memory `OutputVault` is bounded and is not persisted; raw vaulted tool outputs do not survive a restart. Old turns older than retention are gone from the database and cannot be recovered from a later backup. If you need longer history, schedule backups before it is evicted.
@@ -472,7 +476,7 @@ Never swap the database or restore files while the daemon is running. Restore wh
 
    Check the logs for `daemon_ready` and no `store_error`. Only delete the `$PRE` rollback copy after confirming the restored data and a successful test turn.
 
-Restoring a backup rolls the database back to the backup point: turns completed after it are lost, along with newer scheduler history and daily usage counters. Archived tool payloads beyond retention were already gone when the backup was taken. The daemon opens the restored database, applies any pending additive schema migrations (for example v1 to v2), fails startup with `store_error` if the backup schema is newer than the binary supports, and reinitializes health and scheduler state. Overdue scheduled jobs catch up at most once as described above.
+Restoring a backup rolls the database back to the backup point: turns completed after it are lost, along with newer persisted turn metrics, scheduler history, and daily usage counters. Archived tool payloads and turn metrics beyond retention were already gone when the backup was taken. The daemon opens the restored database, applies any pending additive schema migrations (for example v1 or v2 to v3), fails startup with `store_error` if the backup schema is newer than the binary supports, and reinitializes health and scheduler state. Overdue scheduled jobs catch up at most once as described above.
 
 ## 5. Troubleshooting
 
