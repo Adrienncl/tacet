@@ -1,4 +1,5 @@
 mod eval;
+mod session;
 
 use std::env;
 use std::fs;
@@ -7,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
+use tacet_core::llm::LlmProvider;
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_store::Store;
 use tacet_tools::default_tools;
 
 const SYSTEM_PROMPT: &str = "Tu es Tacet, assistant autonome rapide et sobre en tokens. \
@@ -79,6 +82,7 @@ async fn main() {
     };
 
     let client = OpenAiCompatibleClient::new(base_url, api_key, model);
+    let model_name = client.model().to_string();
 
     match args.first().map(|s| s.as_str()) {
         Some("models") => {
@@ -110,94 +114,195 @@ async fn main() {
                 TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
             run_and_print(&mut engine, &prompt).await;
         }
+        Some("resume") => {
+            let Some(session_id) = args.get(1).filter(|id| !id.trim().is_empty()) else {
+                eprintln!("Usage : tacet resume <session-id>");
+                std::process::exit(1);
+            };
+            let path = session::database_path();
+            if !path.exists() {
+                eprintln!("Erreur : session inconnue `{session_id}`.");
+                std::process::exit(1);
+            }
+            let mut store = match session::open_session_store(&path) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!(
+                        "Erreur ouverture base de sessions `{}` : {err}",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let resumed = match session::resume_session(&store, session_id) {
+                Ok(resumed) => resumed,
+                Err(err) => {
+                    eprintln!("Erreur : {err}");
+                    std::process::exit(1);
+                }
+            };
+            let mut next_turn_index = resumed.next_turn_index;
+            print_chat_header(&model_name, &engine_config, session_id, true);
+            let mut engine = match TacetEngine::with_history(
+                client,
+                resumed.history,
+                default_tools(),
+                engine_config,
+            ) {
+                Ok(engine) => engine,
+                Err(err) => {
+                    eprintln!("Erreur : historique stocké invalide : {err}");
+                    std::process::exit(1);
+                }
+            };
+            run_interactive_loop(&mut engine, &mut store, session_id, &mut next_turn_index).await;
+        }
         _ => {
-            println!("=== TACET v0.1.0 (Étape 1 — Banc d'essai CLI) ===");
-            println!(
-                "Modèle : {} | Plafond outil Rust : {} chars | Max étapes : {}",
-                client.model(),
-                engine_config.tool_max_chars,
-                engine_config.max_steps
-            );
-            println!("Commandes : tape ta demande, ou 'exit' pour quitter.\n");
-
+            let path = session::database_path();
+            let mut store = match session::open_session_store(&path) {
+                Ok(store) => store,
+                Err(err) => {
+                    eprintln!(
+                        "Erreur ouverture base de sessions `{}` : {err}",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let session_id = match session::create_persisted_session(&mut store, SYSTEM_PROMPT) {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("Erreur création session : {err}");
+                    std::process::exit(1);
+                }
+            };
+            let mut next_turn_index = 0u32;
+            print_chat_header(&model_name, &engine_config, &session_id, false);
             let mut engine =
                 TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
-
-            let stdin = io::stdin();
-            loop {
-                print!("vous > ");
-                let _ = io::stdout().flush();
-
-                let mut line = String::new();
-                if stdin.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed == "exit" || trimmed == "quit" {
-                    break;
-                }
-
-                run_and_print(&mut engine, trimmed).await;
-                println!();
-            }
+            run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
         }
     }
 }
 
-async fn run_and_print(engine: &mut TacetEngine<OpenAiCompatibleClient>, prompt: &str) {
-    let result = engine
-        .run_turn(prompt, |event| match event {
-            EngineEvent::ToolStarted {
-                tool_name,
-                arguments_json,
-            } => {
-                println!("  [outil] `{tool_name}`({arguments_json})...");
+fn print_chat_header(model: &str, config: &EngineConfig, session_id: &str, resumed: bool) {
+    println!("=== TACET v0.1.0 (Étape 1 — Banc d'essai CLI) ===");
+    if resumed {
+        println!("Session reprise : {session_id}");
+    } else {
+        println!("Session : {session_id} (reprendre : tacet resume {session_id})");
+    }
+    println!(
+        "Modèle : {} | Plafond outil Rust : {} chars | Max étapes : {}",
+        model, config.tool_max_chars, config.max_steps
+    );
+    println!("Commandes : tape ta demande, ou 'exit' pour quitter.\n");
+}
+
+async fn run_interactive_loop<P: LlmProvider>(
+    engine: &mut TacetEngine<P>,
+    store: &mut Store,
+    session_id: &str,
+    next_turn_index: &mut u32,
+) {
+    let stdin = io::stdin();
+    loop {
+        print!("vous > ");
+        let _ = io::stdout().flush();
+
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "exit" || trimmed == "quit" {
+            break;
+        }
+
+        match session::run_turn_and_persist(
+            engine,
+            store,
+            session_id,
+            next_turn_index,
+            trimmed,
+            print_engine_event,
+        )
+        .await
+        {
+            Ok((answer, metrics)) => {
+                print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
             }
-            EngineEvent::ToolCompleted {
-                tool_name,
-                duration_ms,
-                raw_chars,
-                sent_chars,
-                vault_id,
-            } => {
-                let vault_note = vault_id
-                    .map(|id| format!(" -> surplus archivé dans {id}"))
-                    .unwrap_or_default();
-                println!(
-                    "  [outil] `{tool_name}` fini en {duration_ms} ms ({raw_chars} chars bruts -> {sent_chars} chars envoyés{vault_note})"
-                );
+            Err(session::TurnError::Engine(err)) => {
+                eprintln!("\n[erreur moteur] {err}");
             }
-            EngineEvent::ScratchpadPurged { entries_cleared } => {
-                println!(
-                    "  [mémoire] Scratchpad purgé ({entries_cleared} étapes d'outils retirées du contexte LLM)"
-                );
+            Err(session::TurnError::Persistence(err)) => {
+                eprintln!("\n[erreur persistance] {err}");
             }
-            EngineEvent::ToolBudgetExhausted { calls_used } => {
-                println!(
-                    "  [budget] {calls_used} appels d'outils atteints : synthèse forcée sans outil"
-                );
-            }
-            EngineEvent::HistoryCompacted { removed, kept } => {
-                println!(
-                    "  [mémoire] Historique compacté entre deux tours ({removed} messages résumés, {kept} conservés)"
-                );
-            }
-            EngineEvent::TurnStarted { .. } | EngineEvent::TurnCompleted { .. } => {}
-        })
-        .await;
+        }
+        println!();
+    }
+}
+
+fn print_engine_event(event: EngineEvent) {
+    match event {
+        EngineEvent::ToolStarted {
+            tool_name,
+            arguments_json,
+        } => {
+            println!("  [outil] `{tool_name}`({arguments_json})...");
+        }
+        EngineEvent::ToolCompleted {
+            tool_name,
+            duration_ms,
+            raw_chars,
+            sent_chars,
+            vault_id,
+        } => {
+            let vault_note = vault_id
+                .map(|id| format!(" -> surplus archivé dans {id}"))
+                .unwrap_or_default();
+            println!(
+                "  [outil] `{tool_name}` fini en {duration_ms} ms ({raw_chars} chars bruts -> {sent_chars} chars envoyés{vault_note})"
+            );
+        }
+        EngineEvent::ScratchpadPurged { entries_cleared } => {
+            println!(
+                "  [mémoire] Scratchpad purgé ({entries_cleared} étapes d'outils retirées du contexte LLM)"
+            );
+        }
+        EngineEvent::ToolBudgetExhausted { calls_used } => {
+            println!(
+                "  [budget] {calls_used} appels d'outils atteints : synthèse forcée sans outil"
+            );
+        }
+        EngineEvent::HistoryCompacted { removed, kept } => {
+            println!(
+                "  [mémoire] Historique compacté entre deux tours ({removed} messages résumés, {kept} conservés)"
+            );
+        }
+        EngineEvent::TurnStarted { .. } | EngineEvent::TurnCompleted { .. } => {}
+    }
+}
+
+async fn run_and_print<P: LlmProvider>(engine: &mut TacetEngine<P>, prompt: &str) {
+    let result = engine.run_turn(prompt, print_engine_event).await;
 
     match result {
         Ok((answer, metrics)) => {
-            println!("\ntacet > {answer}\n");
-            print_ticket(&metrics, engine.history().messages().len());
+            print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
         }
         Err(err) => {
             eprintln!("\n[erreur moteur] {err}");
         }
     }
+}
+
+fn print_answer_and_ticket(answer: &str, metrics: &TurnMetrics, history_len: usize) {
+    println!("\ntacet > {answer}\n");
+    print_ticket(metrics, history_len);
 }
 
 fn print_eval_help() {

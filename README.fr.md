@@ -84,7 +84,10 @@ TACET_MODEL=deepseek-v4.1-flash
 TACET_TOOL_MAX_CHARS=3000
 TACET_HISTORY_MAX_CHARS=40000
 TACET_HISTORY_KEEP_RECENT_TURNS=2
+TACET_DB_PATH=.tacet/tacet.sqlite
 ```
+
+`TACET_DB_PATH` est optionnel et vaut par défaut `.tacet/tacet.sqlite`. Seuls le chat interactif et `tacet resume` ouvrent la base des sessions.
 
 ### 2. Compiler & Lancer
 
@@ -95,8 +98,11 @@ cargo test --workspace
 # Lister les modèles disponibles sur ton fournisseur
 cargo run -p tacet-cli -- models
 
-# Chat interactif avec Ticket Télémétrie en direct
+# Chat interactif avec Ticket Télémétrie en direct (la session est persistée et son id affiché)
 cargo run -p tacet-cli
+
+# Reprendre une session persistée
+cargo run -p tacet-cli -- resume <session-id>
 
 # Question rapide (one-shot)
 cargo run -p tacet-cli -- ask "Liste les crates du projet et résume ARCHITECTURE.md"
@@ -114,14 +120,16 @@ cargo run -p tacet-cli -- eval --mode compare --filter vault
 cargo run -p tacet-cli -- eval --list --suite all
 ```
 
+Les chats interactifs persistent uniquement les messages propres `system`/`user`/`assistant` dans `messages`, et stockent séparément les archives d'outils terminées dans `archived_turns` avec une rétention FIFO bornée. La reprise recharge uniquement les messages stockés dans `SessionHistory` et ne transmet jamais les traces d'outils archivées au LLM. L'`OutputVault` en mémoire n'est pas persisté : les sorties brutes archivées ne survivent pas à un redémarrage du processus.
+
 ---
 
 ## Arborescence du workspace
 
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
 - `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
-- `crates/tacet-cli` — Interface de chat terminal et lanceur de benchmark `tacet eval`.
-- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés et réglages non secrets, avec rétention FIFO bornée pour les sessions et les tours archivés en nombre d'entrées et en octets (bibliothèque seule, pas encore branchée au moteur).
+- `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises et lanceur de benchmark `tacet eval`.
+- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (utilisée par la CLI interactive, pas par `tacet-core`).
 
 ---
 

@@ -15,7 +15,8 @@ use serde_json::Value;
 use crate::events::EngineEvent;
 use crate::llm::{contains_tool_call_markup, LlmProvider, LlmTurnOutput};
 use crate::memory::{
-    ArchivedTurn, OutputVault, ScratchpadEntry, SessionHistory, TurnScratchpad, VaultId,
+    ArchivedTurn, HistoryError, OutputVault, ScratchpadEntry, SessionHistory, TurnScratchpad,
+    VaultId,
 };
 use crate::metrics::TurnMetrics;
 use crate::tool::{enforce_output_budget, Tool, ToolSpec};
@@ -118,9 +119,38 @@ impl<P: LlmProvider> TacetEngine<P> {
         tools: Vec<Box<dyn Tool>>,
         config: EngineConfig,
     ) -> Self {
+        Self::from_parts(
+            provider,
+            SessionHistory::with_system_prompt(system_prompt),
+            tools,
+            config,
+        )
+    }
+
+    /// Builds an engine from a restored permanent history.
+    ///
+    /// The history must start with exactly one `System` message followed by
+    /// `User`/`Assistant` messages; malformed histories are rejected instead of
+    /// prepending a second system prompt.
+    pub fn with_history(
+        provider: P,
+        history: SessionHistory,
+        tools: Vec<Box<dyn Tool>>,
+        config: EngineConfig,
+    ) -> Result<Self, HistoryError> {
+        history.validate()?;
+        Ok(Self::from_parts(provider, history, tools, config))
+    }
+
+    fn from_parts(
+        provider: P,
+        history: SessionHistory,
+        tools: Vec<Box<dyn Tool>>,
+        config: EngineConfig,
+    ) -> Self {
         Self {
             provider,
-            history: SessionHistory::with_system_prompt(system_prompt),
+            history,
             vault: OutputVault::with_limits(config.max_vault_entries, config.max_vault_bytes),
             tools,
             config,
