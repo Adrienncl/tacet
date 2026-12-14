@@ -1,0 +1,9 @@
+[package]
+name = "tacet-store"
+version.workspace = true
+edition.workspace = true
+description = "SQLite persistence layer for Tacet sessions, archived turns and non-secret settings."
+
+[dependencies]
+rusqlite.workspace = true
+serde_json.workspace = true
