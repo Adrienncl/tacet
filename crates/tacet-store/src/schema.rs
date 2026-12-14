@@ -1,10 +1,10 @@
-//! Schema v1 and pragma setup for the SQLite store.
+//! Ordered transactional schema migrations and pragma setup for the SQLite store.
 
 use rusqlite::{Connection, Transaction};
 
 use crate::error::StoreError;
 
-/// Current schema version stored in `PRAGMA user_version`.
+/// Current production schema version stored in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = 1;
 
 const SCHEMA_V1: &str = r#"
@@ -39,25 +39,345 @@ CREATE TABLE settings (
 );
 "#;
 
-/// Enables foreign keys on this connection and creates schema v1 on a new database.
-pub(crate) fn configure_and_initialize(conn: &mut Connection) -> Result<(), StoreError> {
-    // Foreign keys are connection-local in SQLite and must be enabled on every open.
-    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    match version {
-        0 => {
-            let tx = conn.transaction()?;
-            init_v1(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-            Ok(())
+pub(crate) enum MigrationStep {
+    Sql(&'static str),
+    #[cfg_attr(not(test), allow(dead_code))]
+    Rust(fn(&Transaction<'_>) -> Result<(), StoreError>),
+}
+
+/// One ordered schema migration, identified by the version it produces.
+pub(crate) struct Migration {
+    target_version: i64,
+    step: MigrationStep,
+}
+
+impl Migration {
+    pub(crate) const fn sql(target_version: i64, sql: &'static str) -> Self {
+        Self {
+            target_version,
+            step: MigrationStep::Sql(sql),
         }
-        SCHEMA_VERSION => Ok(()),
-        other => Err(StoreError::UnsupportedSchemaVersion(other)),
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn rust(
+        target_version: i64,
+        step: fn(&Transaction<'_>) -> Result<(), StoreError>,
+    ) -> Self {
+        Self {
+            target_version,
+            step: MigrationStep::Rust(step),
+        }
     }
 }
 
-fn init_v1(tx: &Transaction<'_>) -> Result<(), StoreError> {
-    tx.execute_batch(SCHEMA_V1)?;
+const MIGRATIONS: &[Migration] = &[Migration::sql(1, SCHEMA_V1)];
+
+/// Enables foreign keys on this connection and applies pending production
+/// migrations up to [`SCHEMA_VERSION`].
+pub(crate) fn configure_and_initialize(conn: &mut Connection) -> Result<(), StoreError> {
+    configure_with_migrations(conn, MIGRATIONS, SCHEMA_VERSION)
+}
+
+/// Enables foreign keys and applies an explicit migration plan up to
+/// `target_version`. Internal so tests can exercise multi-step plans without
+/// shipping fake production migrations.
+pub(crate) fn configure_with_migrations(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    target_version: i64,
+) -> Result<(), StoreError> {
+    // Foreign keys are connection-local in SQLite and must be enabled on every open.
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    run_migrations(conn, migrations, target_version)
+}
+
+fn run_migrations(
+    conn: &mut Connection,
+    migrations: &[Migration],
+    target_version: i64,
+) -> Result<(), StoreError> {
+    validate_migration_plan(migrations, target_version)?;
+    let mut current_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current_version < 0 {
+        return Err(StoreError::InvalidSchemaVersion(current_version));
+    }
+    if current_version > target_version {
+        return Err(StoreError::UnsupportedSchemaVersion(current_version));
+    }
+
+    for migration in migrations {
+        if migration.target_version <= current_version {
+            continue;
+        }
+        apply_migration(conn, migration)?;
+        current_version = migration.target_version;
+    }
+
+    if current_version != target_version {
+        return Err(StoreError::InvalidMigrationPlan(format!(
+            "migrations ended at version {current_version}, expected {target_version}"
+        )));
+    }
     Ok(())
+}
+
+fn validate_migration_plan(
+    migrations: &[Migration],
+    target_version: i64,
+) -> Result<(), StoreError> {
+    if target_version < 1 {
+        return Err(StoreError::InvalidMigrationPlan(format!(
+            "target schema version must be at least 1, got {target_version}"
+        )));
+    }
+    for (index, migration) in migrations.iter().enumerate() {
+        let expected = i64::try_from(index + 1)
+            .map_err(|_| StoreError::InvalidMigrationPlan("too many migrations".to_string()))?;
+        if migration.target_version != expected {
+            return Err(StoreError::InvalidMigrationPlan(format!(
+                "expected migration target version {expected}, found {}",
+                migration.target_version
+            )));
+        }
+    }
+    let last_version = migrations
+        .last()
+        .map_or(0, |migration| migration.target_version);
+    if last_version != target_version {
+        return Err(StoreError::InvalidMigrationPlan(format!(
+            "migration list ends at version {last_version}, expected {target_version}"
+        )));
+    }
+    Ok(())
+}
+
+fn apply_migration(conn: &mut Connection, migration: &Migration) -> Result<(), StoreError> {
+    let target_version = migration.target_version;
+    let tx = conn
+        .transaction()
+        .map_err(|err| migration_failed(target_version, StoreError::Sqlite(err)))?;
+
+    let step_result = (|| -> Result<(), StoreError> {
+        match migration.step {
+            MigrationStep::Sql(sql) => tx.execute_batch(sql)?,
+            MigrationStep::Rust(step) => step(&tx)?,
+        }
+        tx.pragma_update(None, "user_version", target_version)?;
+        Ok(())
+    })();
+
+    if let Err(cause) = step_result {
+        // Dropping `tx` without committing rolls back schema, data and version.
+        return Err(migration_failed(target_version, cause));
+    }
+    tx.commit()
+        .map_err(|err| migration_failed(target_version, StoreError::Sqlite(err)))
+}
+
+fn migration_failed(target_version: i64, cause: StoreError) -> StoreError {
+    StoreError::MigrationFailed {
+        target_version,
+        cause: Box::new(cause),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_v1_connection() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_and_initialize(&mut conn).unwrap();
+        conn
+    }
+
+    fn pragma_i64(conn: &Connection, pragma: &str) -> i64 {
+        conn.query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn table_exists(conn: &Connection, name: &str) -> bool {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        count == 1
+    }
+
+    #[test]
+    fn production_migrations_are_contiguous_and_match_schema_version() {
+        assert_eq!(SCHEMA_VERSION, 1);
+        assert_eq!(MIGRATIONS.len(), 1);
+        assert_eq!(MIGRATIONS[0].target_version, 1);
+        validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
+    }
+
+    #[test]
+    fn fresh_database_applies_migrations_to_current_version() {
+        let conn = fresh_v1_connection();
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
+        assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+        for table in ["sessions", "messages", "archived_turns", "settings"] {
+            assert!(table_exists(&conn, table), "missing table {table}");
+        }
+    }
+
+    fn migrate_v3_step(tx: &Transaction<'_>) -> Result<(), StoreError> {
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        assert_eq!(
+            version, 2,
+            "the previous migration must have committed its version"
+        );
+        let foreign_keys: i64 = tx.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        assert_eq!(foreign_keys, 1, "migrations must run with foreign keys on");
+        tx.execute_batch(
+            "ALTER TABLE migration_probe ADD COLUMN extra TEXT;
+             INSERT INTO migration_probe (id, note, extra) VALUES (1, 'v3', 'ok');",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_migration_list_upgrades_v1_through_v2_to_v3_in_order() {
+        let mut conn = fresh_v1_connection();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('s1', 1, 1);
+             INSERT INTO messages (session_id, position, role, content, created_at)
+             VALUES ('s1', 0, 'user', 'preserved', 1);
+             INSERT INTO settings (key, value) VALUES ('model', 'v1-model');",
+        )
+        .unwrap();
+        let migrations = [
+            Migration::sql(1, SCHEMA_V1),
+            Migration::sql(
+                2,
+                "CREATE TABLE migration_probe (
+                    id INTEGER PRIMARY KEY,
+                    note TEXT NOT NULL
+                );",
+            ),
+            Migration::rust(3, migrate_v3_step),
+        ];
+
+        configure_with_migrations(&mut conn, &migrations, 3).unwrap();
+
+        assert_eq!(pragma_i64(&conn, "user_version"), 3);
+        assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+        let probe: String = conn
+            .query_row(
+                "SELECT note || ':' || extra FROM migration_probe WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(probe, "v3:ok");
+        let content: String = conn
+            .query_row(
+                "SELECT content FROM messages WHERE session_id = 's1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(content, "preserved");
+    }
+
+    #[test]
+    fn failing_migration_rolls_back_schema_data_and_version() {
+        let mut conn = fresh_v1_connection();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('s1', 1, 1);
+             INSERT INTO settings (key, value) VALUES ('model', 'original');",
+        )
+        .unwrap();
+        let schema_version_before = pragma_i64(&conn, "schema_version");
+        let migrations = [
+            Migration::sql(1, SCHEMA_V1),
+            Migration::sql(
+                2,
+                "CREATE TABLE rollback_probe (id INTEGER PRIMARY KEY);
+                 INSERT INTO rollback_probe (id) VALUES (1);
+                 UPDATE settings SET value = 'mutated' WHERE key = 'model';
+                 SELECT * FROM missing_table;",
+            ),
+        ];
+
+        let err = run_migrations(&mut conn, &migrations, 2).unwrap_err();
+        match err {
+            StoreError::MigrationFailed {
+                target_version,
+                cause,
+            } => {
+                assert_eq!(target_version, 2);
+                assert!(matches!(*cause, StoreError::Sqlite(_)));
+            }
+            other => panic!("expected MigrationFailed, got {other:?}"),
+        }
+
+        assert_eq!(pragma_i64(&conn, "user_version"), 1);
+        assert_eq!(pragma_i64(&conn, "schema_version"), schema_version_before);
+        assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
+        assert!(!table_exists(&conn, "rollback_probe"));
+        let model: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, "original");
+        let sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sessions, 1);
+    }
+
+    #[test]
+    fn failing_later_migration_keeps_previously_committed_version_and_schema() {
+        let mut conn = fresh_v1_connection();
+        conn.execute_batch("INSERT INTO settings (key, value) VALUES ('model', 'original');")
+            .unwrap();
+        let migrations = [
+            Migration::sql(1, SCHEMA_V1),
+            Migration::sql(
+                2,
+                "CREATE TABLE v2_probe (id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO v2_probe (id, value) VALUES (1, 'kept');",
+            ),
+            Migration::sql(
+                3,
+                "CREATE TABLE v3_probe (id INTEGER PRIMARY KEY);
+                 INSERT INTO v3_probe (id) VALUES (1);
+                 UPDATE settings SET value = 'mutated' WHERE key = 'model';
+                 SELECT * FROM missing_table;",
+            ),
+        ];
+
+        let err = run_migrations(&mut conn, &migrations, 3).unwrap_err();
+        match err {
+            StoreError::MigrationFailed { target_version, .. } => assert_eq!(target_version, 3),
+            other => panic!("expected MigrationFailed, got {other:?}"),
+        }
+
+        assert_eq!(pragma_i64(&conn, "user_version"), 2);
+        assert!(table_exists(&conn, "v2_probe"));
+        assert!(!table_exists(&conn, "v3_probe"));
+        let value: String = conn
+            .query_row("SELECT value FROM v2_probe WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(value, "kept");
+        let model: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, "original");
+    }
 }

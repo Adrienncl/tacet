@@ -428,6 +428,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_negative_schema_versions_without_creating_tables() {
+        let path = temp_db_path("negative-version");
+        let _ = fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = -1;").unwrap();
+        }
+
+        match Store::open(&path) {
+            Err(StoreError::InvalidSchemaVersion(-1)) => {}
+            other => panic!("expected InvalidSchemaVersion(-1), got {other:?}"),
+        }
+
+        let conn = Connection::open(&path).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, -1);
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        drop(conn);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn data_survives_closing_and_reopening_the_database() {
         let path = temp_db_path("reopen");
         let _ = fs::remove_file(&path);
@@ -438,7 +469,7 @@ mod tests {
             "output": "raw tool output stays out of messages"
         });
 
-        {
+        let (schema_version_before, schema_objects_before) = {
             let mut store = Store::open(&path).expect("store opens in temp dir");
             store.create_session("sess-reopen").unwrap();
             store
@@ -454,9 +485,51 @@ mod tests {
                 .append_archived_turn("sess-reopen", 0, &archived_payload)
                 .unwrap();
             store.set_setting("model", "test-model").unwrap();
-        }
+            let schema_version: i64 = store
+                .conn
+                .query_row("PRAGMA schema_version", [], |row| row.get(0))
+                .unwrap();
+            let objects: Vec<(String, String)> = store
+                .conn
+                .prepare(
+                    "SELECT name, sql FROM sqlite_master \
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (schema_version, objects)
+        };
 
         let mut store = Store::open(&path).expect("store reopens");
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, SCHEMA_VERSION);
+        let schema_version_after: i64 = store
+            .conn
+            .query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            schema_version_after, schema_version_before,
+            "reopening a v1 database must not apply DDL or recreate tables"
+        );
+        let schema_objects_after: Vec<(String, String)> = store
+            .conn
+            .prepare(
+                "SELECT name, sql FROM sqlite_master \
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(schema_objects_after, schema_objects_before);
+
         let messages = store.load_messages("sess-reopen").unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[0].role, MessageRole::System);
