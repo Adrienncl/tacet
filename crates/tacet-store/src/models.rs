@@ -74,6 +74,50 @@ pub struct ArchivedTurn {
     pub created_at: i64,
 }
 
+/// One persisted-safe metrics summary attached to a completed turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredTurnMetrics {
+    pub id: i64,
+    pub session_id: String,
+    pub turn_index: u32,
+    pub summary: serde_json::Value,
+    pub created_at: i64,
+}
+
+/// Input for atomically recording a completed turn's metrics summary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnMetricsRecord<'a> {
+    pub turn_index: u32,
+    pub summary: &'a serde_json::Value,
+}
+
+/// All optional side records of one completed turn written atomically with
+/// its messages: archived tool payload, daily/scheduler accounting and safe
+/// turn metrics.
+#[derive(Debug, Clone, Copy)]
+pub struct CompletedTurn<'a, 'b> {
+    pub archived_turn: Option<(u32, &'a serde_json::Value)>,
+    pub accounting: &'b TurnAccounting<'b>,
+    pub metrics: TurnMetricsRecord<'a>,
+}
+
+/// Session metadata with cheap message and archived-turn counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub message_count: u64,
+    pub archived_count: u64,
+}
+
+/// Message count and serialized content byte size for one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageStats {
+    pub count: u64,
+    pub bytes: u64,
+}
+
 /// Persisted UTC-day usage counters for one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailySessionUsage {

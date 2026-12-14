@@ -13,6 +13,8 @@ name = "tacet-daemon"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tacet-core = { path = "../tacet-core" }

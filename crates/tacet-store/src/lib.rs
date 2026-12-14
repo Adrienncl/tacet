@@ -2,9 +2,9 @@
 //!
 //! This crate is deliberately standalone: it does not depend on `tacet-core`.
 //! It stores sessions, permanent messages (only the three conversation roles),
-//! out-of-context archived turns as JSON, and explicit non-secret settings.
-//! Sessions and archived turns have bounded FIFO retention enforced in the same
-//! transaction as their writes.
+//! out-of-context archived turns as JSON, safe persisted turn metrics and
+//! explicit non-secret settings. Sessions, archived turns and turn metrics
+//! have bounded FIFO retention enforced in the same transaction as their writes.
 
 mod error;
 mod models;
@@ -13,20 +13,22 @@ mod schema;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::Value;
 
 pub use error::StoreError;
 pub use models::{
-    ArchivedTurn, DailySessionUsage, Message, MessageRole, SchedulerJobState, SchedulerRun,
-    SchedulerRunUpdate, Session, TurnAccounting,
+    ArchivedTurn, CompletedTurn, DailySessionUsage, Message, MessageRole, MessageStats,
+    SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionSummary,
+    StoredTurnMetrics, TurnAccounting, TurnMetricsRecord,
 };
 pub use retention::{
     RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
     DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SCHEDULER_RUNS,
     DEFAULT_MAX_SCHEDULER_RUN_BYTES, DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION, DEFAULT_MAX_TURN_METRICS_PER_SESSION,
 };
 pub use schema::SCHEMA_VERSION;
 
@@ -124,9 +126,58 @@ fn insert_archived_turn(
     Ok(())
 }
 
+fn serialize_turn_metrics(
+    metrics: Option<TurnMetricsRecord<'_>>,
+    max_metrics_bytes: usize,
+) -> Result<Option<(u32, String)>, StoreError> {
+    match metrics {
+        Some(record) => {
+            let payload_json = serde_json::to_string(record.summary)?;
+            let payload_bytes = payload_json.len();
+            if payload_bytes > max_metrics_bytes {
+                return Err(StoreError::MetricsPayloadTooLarge {
+                    bytes: payload_bytes,
+                    max_bytes: max_metrics_bytes,
+                });
+            }
+            Ok(Some((record.turn_index, payload_json)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn insert_turn_metrics(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    turn_index: u32,
+    payload_json: &str,
+    now: i64,
+    max_metrics_per_session: usize,
+    max_metrics_bytes: usize,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO turn_metrics (session_id, turn_index, payload, created_at) \
+         VALUES (?1, ?2, ?3, ?4)",
+        params![session_id, i64::from(turn_index), payload_json, now],
+    )?;
+    let id = tx.last_insert_rowid();
+    retention::evict_excess_turn_metrics(
+        tx,
+        session_id,
+        id,
+        max_metrics_per_session,
+        max_metrics_bytes,
+    )?;
+    Ok(())
+}
+
 fn stored_u64(value: i64, label: &str) -> Result<u64, StoreError> {
     u64::try_from(value)
         .map_err(|_| StoreError::InvalidStoredValue(format!("{label} out of range: {value}")))
+}
+
+fn limit_to_i64_saturating(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
 fn apply_scheduler_update(
@@ -295,6 +346,22 @@ impl Store {
         })
     }
 
+    /// Opens an existing current-schema database through a read-only SQLite
+    /// connection (`PRAGMA query_only = ON`), used by the read-only HTTP API.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(2000))?;
+        schema::configure_read_only(&conn)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Self {
+            conn,
+            retention: RetentionPolicy::default(),
+        })
+    }
+
     /// Opens an in-memory SQLite database with the default retention policy.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         Self::open_in_memory_with_retention(RetentionPolicy::default())
@@ -368,6 +435,7 @@ impl Store {
             assistant_content,
             archived_turn,
             None,
+            None,
         )
     }
 
@@ -389,9 +457,34 @@ impl Store {
             assistant_content,
             archived_turn,
             Some(accounting),
+            None,
         )
     }
 
+    /// Creates a new session with its `System` prompt, first successful turn
+    /// (`User`, `Assistant`, optional archive), daily/scheduler accounting and
+    /// safe persisted turn metrics in one transaction. Any validation or SQL
+    /// failure rolls back every write, including session eviction.
+    pub fn create_session_with_completed_turn(
+        &mut self,
+        session_id: &str,
+        system_content: &str,
+        user_content: &str,
+        assistant_content: &str,
+        completion: CompletedTurn<'_, '_>,
+    ) -> Result<(Message, Message, Message), StoreError> {
+        self.create_session_with_turn_internal(
+            session_id,
+            system_content,
+            user_content,
+            assistant_content,
+            completion.archived_turn,
+            Some(completion.accounting),
+            Some(completion.metrics),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_session_with_turn_internal(
         &mut self,
         session_id: &str,
@@ -400,12 +493,16 @@ impl Store {
         assistant_content: &str,
         archived_turn: Option<(u32, &Value)>,
         accounting: Option<&TurnAccounting<'_>>,
+        metrics: Option<TurnMetricsRecord<'_>>,
     ) -> Result<(Message, Message, Message), StoreError> {
         let now = now_unix();
         let max_sessions = self.retention.max_sessions;
         let max_archived_turns = self.retention.max_archived_turns_per_session;
         let max_archived_bytes = self.retention.max_archived_bytes_per_session;
+        let max_metrics_per_session = self.retention.max_turn_metrics_per_session;
+        let max_metrics_bytes = self.retention.max_turn_metrics_bytes_per_session;
         let archived_payload = serialize_archived_payload(archived_turn, max_archived_bytes)?;
+        let metrics_payload = serialize_turn_metrics(metrics, max_metrics_bytes)?;
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -433,6 +530,17 @@ impl Store {
                 max_archived_bytes,
             )?;
         }
+        if let Some((turn_index, payload_json)) = metrics_payload {
+            insert_turn_metrics(
+                &tx,
+                session_id,
+                turn_index,
+                &payload_json,
+                now,
+                max_metrics_per_session,
+                max_metrics_bytes,
+            )?;
+        }
         if let Some(accounting) = accounting {
             apply_turn_accounting(&tx, session_id, accounting, now)?;
         }
@@ -458,6 +566,7 @@ impl Store {
             assistant_content,
             archived_turn,
             None,
+            None,
         )
     }
 
@@ -477,6 +586,27 @@ impl Store {
             assistant_content,
             archived_turn,
             Some(accounting),
+            None,
+        )
+    }
+
+    /// Appends a completed turn's `User`/`Assistant` messages, optional
+    /// archive, daily/scheduler accounting and safe turn metrics in one
+    /// transaction. A validation or SQL failure rolls back every write.
+    pub fn append_completed_turn(
+        &mut self,
+        session_id: &str,
+        user_content: &str,
+        assistant_content: &str,
+        completion: CompletedTurn<'_, '_>,
+    ) -> Result<(Message, Message), StoreError> {
+        self.append_turn_internal(
+            session_id,
+            user_content,
+            assistant_content,
+            completion.archived_turn,
+            Some(completion.accounting),
+            Some(completion.metrics),
         )
     }
 
@@ -487,11 +617,15 @@ impl Store {
         assistant_content: &str,
         archived_turn: Option<(u32, &Value)>,
         accounting: Option<&TurnAccounting<'_>>,
+        metrics: Option<TurnMetricsRecord<'_>>,
     ) -> Result<(Message, Message), StoreError> {
         let now = now_unix();
         let max_archived_turns = self.retention.max_archived_turns_per_session;
         let max_archived_bytes = self.retention.max_archived_bytes_per_session;
+        let max_metrics_per_session = self.retention.max_turn_metrics_per_session;
+        let max_metrics_bytes = self.retention.max_turn_metrics_bytes_per_session;
         let archived_payload = serialize_archived_payload(archived_turn, max_archived_bytes)?;
+        let metrics_payload = serialize_turn_metrics(metrics, max_metrics_bytes)?;
 
         let tx = self.conn.transaction()?;
         let user_position = next_message_position(&tx, session_id)?;
@@ -526,6 +660,17 @@ impl Store {
                 now,
                 max_archived_turns,
                 max_archived_bytes,
+            )?;
+        }
+        if let Some((turn_index, payload_json)) = metrics_payload {
+            insert_turn_metrics(
+                &tx,
+                session_id,
+                turn_index,
+                &payload_json,
+                now,
+                max_metrics_per_session,
+                max_metrics_bytes,
             )?;
         }
         tx.execute(
@@ -572,6 +717,171 @@ impl Store {
             });
         }
         Ok(messages)
+    }
+
+    /// Loads one session's metadata, if it exists.
+    pub fn load_session(&self, session_id: &str) -> Result<Option<Session>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, created_at, updated_at FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| {
+                    Ok(Session {
+                        id: row.get(0)?,
+                        created_at: row.get(1)?,
+                        updated_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Lists bounded session summaries ordered newest `updated_at` first
+    /// (ties broken by ascending `id`). `before_updated_at` is exclusive; when
+    /// both cursor fields are supplied, rows with the same timestamp and a
+    /// larger id continue after the previous page.
+    pub fn list_sessions(
+        &self,
+        limit: usize,
+        before_updated_at: Option<i64>,
+        before_id: Option<&str>,
+    ) -> Result<Vec<SessionSummary>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.created_at, s.updated_at, \
+                (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id), \
+                (SELECT COUNT(*) FROM archived_turns a WHERE a.session_id = s.id) \
+             FROM sessions s \
+             WHERE ?1 IS NULL \
+                OR s.updated_at < ?1 \
+                OR (s.updated_at = ?1 AND ?2 IS NOT NULL AND s.id > ?2) \
+             ORDER BY s.updated_at DESC, s.id ASC \
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![before_updated_at, before_id, limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut summaries = Vec::new();
+        for row in rows {
+            let (id, created_at, updated_at, message_count, archived_count) = row?;
+            summaries.push(SessionSummary {
+                id,
+                created_at,
+                updated_at,
+                message_count: stored_u64(message_count, "message count")?,
+                archived_count: stored_u64(archived_count, "archived count")?,
+            });
+        }
+        Ok(summaries)
+    }
+
+    /// Returns the message count and total content byte size for one session.
+    pub fn message_stats(&self, session_id: &str) -> Result<MessageStats, StoreError> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) \
+             FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(MessageStats {
+            count: stored_u64(count, "message count")?,
+            bytes: stored_u64(bytes, "message byte size")?,
+        })
+    }
+
+    /// Loads one bounded page of archived turns ordered newest `turn_index`
+    /// first. `before_turn_index` is exclusive.
+    pub fn load_archived_turns_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+        before_turn_index: Option<u32>,
+    ) -> Result<Vec<ArchivedTurn>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let before = before_turn_index.map(i64::from);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, turn_index, payload, created_at \
+             FROM archived_turns \
+             WHERE session_id = ?1 AND (?2 IS NULL OR turn_index < ?2) \
+             ORDER BY turn_index DESC, id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![session_id, before, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut turns = Vec::new();
+        for row in rows {
+            let (id, session_id, turn_index, payload_json, created_at) = row?;
+            let turn_index = u32::try_from(turn_index).map_err(|_| {
+                StoreError::InvalidStoredValue(format!(
+                    "archived turn index out of range: {turn_index}"
+                ))
+            })?;
+            let payload: Value = serde_json::from_str(&payload_json)?;
+            turns.push(ArchivedTurn {
+                id,
+                session_id,
+                turn_index,
+                payload,
+                created_at,
+            });
+        }
+        Ok(turns)
+    }
+
+    /// Loads one bounded page of persisted turn metrics ordered newest
+    /// `turn_index` first, with no prompts or tool output.
+    pub fn load_turn_metrics(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredTurnMetrics>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, turn_index, payload, created_at \
+             FROM turn_metrics WHERE session_id = ?1 \
+             ORDER BY turn_index DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut metrics = Vec::new();
+        for row in rows {
+            let (id, session_id, turn_index, payload_json, created_at) = row?;
+            let turn_index = u32::try_from(turn_index).map_err(|_| {
+                StoreError::InvalidStoredValue(format!(
+                    "turn metrics index out of range: {turn_index}"
+                ))
+            })?;
+            let summary: Value = serde_json::from_str(&payload_json)?;
+            metrics.push(StoredTurnMetrics {
+                id,
+                session_id,
+                turn_index,
+                summary,
+                created_at,
+            });
+        }
+        Ok(metrics)
     }
 
     /// Appends one archived turn (JSON payload), touches the session `updated_at`,
@@ -900,7 +1210,6 @@ mod tests {
             .unwrap();
         assert_eq!(foreign_keys, 1);
         assert_eq!(user_version, SCHEMA_VERSION);
-        assert_eq!(user_version, 2);
 
         let mut tables: Vec<String> = store
             .conn
@@ -924,6 +1233,7 @@ mod tests {
                 "scheduler_runs",
                 "sessions",
                 "settings",
+                "turn_metrics",
             ]
         );
 
@@ -1302,6 +1612,8 @@ mod tests {
         assert_eq!(DEFAULT_MAX_SESSIONS, 32);
         assert_eq!(DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, 32);
         assert_eq!(DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION, 8 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_TURN_METRICS_PER_SESSION, 200);
+        assert_eq!(DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION, 1024 * 1024);
         let default = RetentionPolicy::default();
         assert_eq!(default.max_sessions, 32);
         assert_eq!(default.max_archived_turns_per_session, 32);
@@ -1309,11 +1621,30 @@ mod tests {
             default.max_archived_bytes_per_session,
             DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION
         );
+        assert_eq!(
+            default.max_turn_metrics_per_session,
+            DEFAULT_MAX_TURN_METRICS_PER_SESSION
+        );
+        assert_eq!(
+            default.max_turn_metrics_bytes_per_session,
+            DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION
+        );
 
         let custom = RetentionPolicy::new(2, 3, 1024).unwrap();
         assert_eq!(custom.max_sessions, 2);
         assert_eq!(custom.max_archived_turns_per_session, 3);
         assert_eq!(custom.max_archived_bytes_per_session, 1024);
+        assert_eq!(custom.max_turn_metrics_per_session, 200);
+        assert_eq!(
+            custom.max_turn_metrics_bytes_per_session,
+            DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION
+        );
+
+        let custom_metrics = RetentionPolicy::new_with_turn_metrics(2, 3, 1024, 4, 512).unwrap();
+        assert_eq!(custom_metrics.max_turn_metrics_per_session, 4);
+        assert_eq!(custom_metrics.max_turn_metrics_bytes_per_session, 512);
+        assert!(RetentionPolicy::new_with_turn_metrics(2, 3, 1024, 0, 512).is_err());
+        assert!(RetentionPolicy::new_with_turn_metrics(2, 3, 1024, 4, 0).is_err());
 
         match RetentionPolicy::new(0, 32, 1024) {
             Err(StoreError::InvalidRetention(reason)) => {
@@ -1336,8 +1667,7 @@ mod tests {
 
         let zero_sessions = RetentionPolicy {
             max_sessions: 0,
-            max_archived_turns_per_session: 2,
-            max_archived_bytes_per_session: 1024,
+            ..RetentionPolicy::default()
         };
         match Store::open_in_memory_with_retention(zero_sessions) {
             Err(StoreError::InvalidRetention(_)) => {}
@@ -1348,6 +1678,7 @@ mod tests {
             max_sessions: 2,
             max_archived_turns_per_session: 0,
             max_archived_bytes_per_session: 1024,
+            ..RetentionPolicy::default()
         };
         let path = temp_db_path("zero-retention");
         let result = Store::open_with_retention(&path, zero_archived);
@@ -1364,6 +1695,7 @@ mod tests {
             max_sessions: 2,
             max_archived_turns_per_session: 2,
             max_archived_bytes_per_session: 0,
+            ..RetentionPolicy::default()
         };
         match Store::open_with_retention(&path, zero_bytes) {
             Err(StoreError::InvalidRetention(_)) => {}
@@ -2157,5 +2489,425 @@ mod tests {
         store.prune_scheduler_jobs(&["job-1".to_string()]).unwrap();
         assert!(store.load_scheduler_job("job-1").unwrap().is_some());
         assert!(store.load_scheduler_job("job-2").unwrap().is_none());
+    }
+
+    #[test]
+    fn completed_turns_persist_metrics_with_turn_atomically_and_roll_back_on_failure() {
+        let mut store = Store::open_in_memory().unwrap();
+        let archive = json!({"steps": [{"tool": "list_files"}]});
+        let summary0 = json!({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12});
+        let scheduler = SchedulerRunUpdate {
+            job_id: "job-1",
+            session_id: "s1",
+            due_at: 1000,
+            next_run_at: 1060,
+            outcome: "success",
+            tokens: 12,
+            error_code: None,
+        };
+        let accounting0 = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 12,
+            scheduler: Some(scheduler),
+        };
+        store
+            .create_session_with_completed_turn(
+                "s1",
+                "SYS",
+                "question",
+                "answer",
+                CompletedTurn {
+                    archived_turn: Some((0, &archive)),
+                    accounting: &accounting0,
+                    metrics: TurnMetricsRecord {
+                        turn_index: 0,
+                        summary: &summary0,
+                    },
+                },
+            )
+            .unwrap();
+
+        assert_eq!(store.load_messages("s1").unwrap().len(), 3);
+        assert_eq!(store.load_archived_turns("s1").unwrap().len(), 1);
+        assert_eq!(
+            store
+                .load_daily_usage("s1", "2026-01-01")
+                .unwrap()
+                .unwrap()
+                .tokens,
+            12
+        );
+        assert_eq!(
+            store
+                .load_scheduler_job("job-1")
+                .unwrap()
+                .unwrap()
+                .last_outcome,
+            Some("success".to_string())
+        );
+        let metrics = store.load_turn_metrics("s1", 10).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].turn_index, 0);
+        assert_eq!(metrics[0].summary, summary0);
+
+        let summary1 = json!({"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23});
+        let accounting1 = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 23,
+            scheduler: None,
+        };
+        store
+            .append_completed_turn(
+                "s1",
+                "second",
+                "answer2",
+                CompletedTurn {
+                    archived_turn: None,
+                    accounting: &accounting1,
+                    metrics: TurnMetricsRecord {
+                        turn_index: 1,
+                        summary: &summary1,
+                    },
+                },
+            )
+            .unwrap();
+        let metrics = store.load_turn_metrics("s1", 10).unwrap();
+        assert_eq!(
+            metrics
+                .iter()
+                .map(|metric| metric.turn_index)
+                .collect::<Vec<_>>(),
+            vec![1, 0],
+            "newest turn metrics must come first"
+        );
+
+        // A duplicate turn index fails the SQL insert after messages/archive
+        // were staged, and must roll back the whole turn.
+        let messages_before = store.load_messages("s1").unwrap().len();
+        let usage_before = store.load_daily_usage("s1", "2026-01-01").unwrap().unwrap();
+        let duplicate = json!({"prompt_tokens": 99});
+        let accounting_dup = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 99,
+            scheduler: None,
+        };
+        let result = store.append_completed_turn(
+            "s1",
+            "rollback",
+            "rollback answer",
+            CompletedTurn {
+                archived_turn: Some((1, &archive)),
+                accounting: &accounting_dup,
+                metrics: TurnMetricsRecord {
+                    turn_index: 0,
+                    summary: &duplicate,
+                },
+            },
+        );
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        assert_eq!(store.load_messages("s1").unwrap().len(), messages_before);
+        assert_eq!(store.load_archived_turns("s1").unwrap().len(), 1);
+        let usage_after = store.load_daily_usage("s1", "2026-01-01").unwrap().unwrap();
+        assert_eq!(usage_after.turns, usage_before.turns);
+        assert_eq!(usage_after.tokens, usage_before.tokens);
+        assert_eq!(store.load_turn_metrics("s1", 10).unwrap().len(), 2);
+
+        // A metrics payload over the byte cap is rejected before any write.
+        let mut tiny = Store::open_in_memory_with_retention(
+            RetentionPolicy::new_with_turn_metrics(32, 32, 1024, 10, 16).unwrap(),
+        )
+        .unwrap();
+        tiny.create_session("tiny").unwrap();
+        let too_big = json!({"prompt_tokens": 10, "completion_tokens": 2});
+        let accounting_tiny = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 12,
+            scheduler: None,
+        };
+        let result = tiny.append_completed_turn(
+            "tiny",
+            "question",
+            "answer",
+            CompletedTurn {
+                archived_turn: None,
+                accounting: &accounting_tiny,
+                metrics: TurnMetricsRecord {
+                    turn_index: 0,
+                    summary: &too_big,
+                },
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(StoreError::MetricsPayloadTooLarge { .. })
+        ));
+        assert_eq!(tiny.load_messages("tiny").unwrap().len(), 0);
+        assert!(tiny.load_turn_metrics("tiny", 10).unwrap().is_empty());
+        assert!(tiny
+            .load_daily_usage("tiny", "2026-01-01")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn turn_metrics_retention_is_fifo_by_entries_and_bytes_and_cascades() {
+        let policy = RetentionPolicy::new_with_turn_metrics(
+            2,
+            32,
+            DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
+            3,
+            1024 * 1024,
+        )
+        .unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        let accounting = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 1,
+            scheduler: None,
+        };
+        for turn in 0..5u32 {
+            let summary = json!({"prompt_tokens": turn + 1, "completion_tokens": 1});
+            if turn == 0 {
+                store
+                    .create_session_with_completed_turn(
+                        "s1",
+                        "SYS",
+                        &format!("q{turn}"),
+                        &format!("a{turn}"),
+                        CompletedTurn {
+                            archived_turn: None,
+                            accounting: &accounting,
+                            metrics: TurnMetricsRecord {
+                                turn_index: turn,
+                                summary: &summary,
+                            },
+                        },
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .append_completed_turn(
+                        "s1",
+                        &format!("q{turn}"),
+                        &format!("a{turn}"),
+                        CompletedTurn {
+                            archived_turn: None,
+                            accounting: &accounting,
+                            metrics: TurnMetricsRecord {
+                                turn_index: turn,
+                                summary: &summary,
+                            },
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let metrics = store.load_turn_metrics("s1", 10).unwrap();
+        assert_eq!(
+            metrics
+                .iter()
+                .map(|metric| metric.turn_index)
+                .collect::<Vec<_>>(),
+            vec![4, 3, 2],
+            "entry cap must evict oldest metrics FIFO"
+        );
+        assert_eq!(
+            store.load_messages("s1").unwrap().len(),
+            1 + 5 * 2,
+            "metrics retention never removes messages"
+        );
+
+        let mut byte_store = Store::open_in_memory_with_retention(
+            RetentionPolicy::new_with_turn_metrics(4, 32, 1024, 100, 80).unwrap(),
+        )
+        .unwrap();
+        byte_store.create_session("b1").unwrap();
+        for turn in 0..8u32 {
+            let summary = json!({"prompt_tokens": turn, "completion_tokens": 12345});
+            byte_store
+                .append_completed_turn(
+                    "b1",
+                    &format!("q{turn}"),
+                    &format!("a{turn}"),
+                    CompletedTurn {
+                        archived_turn: None,
+                        accounting: &accounting,
+                        metrics: TurnMetricsRecord {
+                            turn_index: turn,
+                            summary: &summary,
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        let rows = byte_store.load_turn_metrics("b1", 100).unwrap();
+        let total_bytes: usize = rows
+            .iter()
+            .map(|row| serde_json::to_string(&row.summary).unwrap().len())
+            .sum();
+        assert!(rows.len() < 8);
+        assert!(total_bytes <= 80, "metrics bytes {total_bytes} exceed cap");
+        assert_eq!(rows.first().unwrap().turn_index, 7, "fresh row is kept");
+        assert!(!rows.iter().any(|row| row.turn_index == 0));
+
+        // Session FIFO eviction cascades to turn_metrics.
+        let cascade_policy = RetentionPolicy::new_with_turn_metrics(
+            1,
+            32,
+            DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
+            10,
+            1024 * 1024,
+        )
+        .unwrap();
+        let mut cascade = Store::open_in_memory_with_retention(cascade_policy).unwrap();
+        let summary = json!({"prompt_tokens": 1});
+        cascade
+            .create_session_with_completed_turn(
+                "old",
+                "SYS",
+                "q",
+                "a",
+                CompletedTurn {
+                    archived_turn: None,
+                    accounting: &accounting,
+                    metrics: TurnMetricsRecord {
+                        turn_index: 0,
+                        summary: &summary,
+                    },
+                },
+            )
+            .unwrap();
+        cascade
+            .create_session_with_completed_turn(
+                "new",
+                "SYS",
+                "q",
+                "a",
+                CompletedTurn {
+                    archived_turn: None,
+                    accounting: &accounting,
+                    metrics: TurnMetricsRecord {
+                        turn_index: 0,
+                        summary: &summary,
+                    },
+                },
+            )
+            .unwrap();
+        let conn_metrics: i64 = cascade
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM turn_metrics WHERE session_id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(conn_metrics, 0, "evicted session must cascade turn_metrics");
+        assert_eq!(cascade.load_turn_metrics("new", 10).unwrap().len(), 1);
+        assert!(cascade.load_session("old").unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_store_exposes_paged_queries_without_writing() {
+        let path = temp_db_path("read-only-api");
+        let _ = fs::remove_file(&path);
+        let accounting = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 3,
+            scheduler: None,
+        };
+        {
+            let mut store = Store::open(&path).unwrap();
+            for (id, messages, archives) in [("s1", 1, 1), ("s2", 2, 0), ("s3", 1, 2)] {
+                let summary = json!({"prompt_tokens": 1});
+                store
+                    .create_session_with_completed_turn(
+                        id,
+                        "SYS",
+                        "q",
+                        "a",
+                        CompletedTurn {
+                            archived_turn: None,
+                            accounting: &accounting,
+                            metrics: TurnMetricsRecord {
+                                turn_index: 0,
+                                summary: &summary,
+                            },
+                        },
+                    )
+                    .unwrap();
+                for index in 1..messages {
+                    store
+                        .append_completed_turn(
+                            id,
+                            &format!("q{index}"),
+                            &format!("a{index}"),
+                            CompletedTurn {
+                                archived_turn: None,
+                                accounting: &accounting,
+                                metrics: TurnMetricsRecord {
+                                    turn_index: index as u32,
+                                    summary: &summary,
+                                },
+                            },
+                        )
+                        .unwrap();
+                }
+                for index in 0..archives {
+                    store
+                        .append_archived_turn(id, index as u32, &json!({"turn": index}))
+                        .unwrap();
+                }
+            }
+            store
+                .conn
+                .execute_batch(
+                    "UPDATE sessions SET updated_at = 100 WHERE id = 's1';
+                     UPDATE sessions SET updated_at = 200 WHERE id = 's2';
+                     UPDATE sessions SET updated_at = 200 WHERE id = 's3';",
+                )
+                .unwrap();
+        }
+
+        let mut ro = Store::open_read_only(&path).unwrap();
+        let first = ro.list_sessions(1, None, None).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "s2");
+        assert_eq!(first[0].message_count, 5);
+        assert_eq!(first[0].archived_count, 0);
+        let second = ro.list_sessions(1, Some(200), Some("s2")).unwrap();
+        assert_eq!(second[0].id, "s3");
+        assert_eq!(second[0].archived_count, 2);
+        assert_eq!(second[0].message_count, 3);
+        let timestamp_only = ro.list_sessions(10, Some(200), None).unwrap();
+        assert_eq!(timestamp_only.len(), 1);
+        assert_eq!(timestamp_only[0].id, "s1");
+        assert!(ro.list_sessions(10, Some(100), None).unwrap().is_empty());
+        assert_eq!(ro.list_sessions(10, None, None).unwrap().len(), 3);
+        assert_eq!(
+            ro.message_stats("s2").unwrap(),
+            MessageStats { count: 5, bytes: 9 }
+        );
+        assert_eq!(ro.load_session("s1").unwrap().unwrap().updated_at, 100);
+        assert!(ro.load_session("missing").unwrap().is_none());
+        let archive_page = ro.load_archived_turns_page("s3", 1, None).unwrap();
+        assert_eq!(archive_page.len(), 1);
+        assert_eq!(archive_page[0].turn_index, 1);
+        let archive_page = ro.load_archived_turns_page("s3", 10, Some(1)).unwrap();
+        assert_eq!(
+            archive_page
+                .iter()
+                .map(|turn| turn.turn_index)
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        let metrics = ro.load_turn_metrics("s2", 1).unwrap();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].turn_index, 1);
+        assert!(
+            ro.set_setting("model", "write-attempt").is_err(),
+            "the read-only connection must reject writes"
+        );
+        drop(ro);
+        let _ = fs::remove_file(&path);
     }
 }

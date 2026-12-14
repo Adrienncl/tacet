@@ -1,6 +1,7 @@
 //! Typed errors raised by the daemon runtime.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use tacet_store::StoreError;
@@ -14,6 +15,10 @@ pub enum DaemonError {
     SocketInUse(PathBuf),
     InvalidSocketPath(PathBuf),
     ScheduleConfig(String),
+    InvalidApiBind(String),
+    NonLoopbackApiBind(SocketAddr),
+    ApiBind(std::io::Error),
+    InvalidApiConfig(String),
     ShutdownForced,
     ShutdownTimedOut,
 }
@@ -28,8 +33,26 @@ impl DaemonError {
             Self::SocketInUse(_) => "socket_in_use",
             Self::InvalidSocketPath(_) => "invalid_socket_path",
             Self::ScheduleConfig(_) => "invalid_schedule_config",
+            Self::InvalidApiBind(_) => "invalid_api_bind",
+            Self::NonLoopbackApiBind(_) => "non_loopback_api_bind",
+            Self::ApiBind(_) => "api_bind_failed",
+            Self::InvalidApiConfig(_) => "invalid_api_config",
             Self::ShutdownForced => "shutdown_forced",
             Self::ShutdownTimedOut => "shutdown_grace_expired",
+        }
+    }
+
+    /// Human-readable, secret-free reason for structured startup logs.
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Self::ScheduleConfig(reason)
+            | Self::InvalidApiBind(reason)
+            | Self::InvalidApiConfig(reason) => Some(reason.clone()),
+            Self::NonLoopbackApiBind(addr) => {
+                Some(format!("API bind address must be loopback, got {addr}"))
+            }
+            Self::ApiBind(err) => Some(format!("could not bind API listener: {err}")),
+            _ => None,
         }
     }
 }
@@ -47,6 +70,12 @@ impl fmt::Display for DaemonError {
                 write!(f, "socket path is not a Unix socket: {}", path.display())
             }
             Self::ScheduleConfig(reason) => write!(f, "invalid schedule config: {reason}"),
+            Self::InvalidApiBind(reason) => write!(f, "invalid API bind address: {reason}"),
+            Self::NonLoopbackApiBind(addr) => {
+                write!(f, "API bind address must be loopback: {addr}")
+            }
+            Self::ApiBind(err) => write!(f, "could not bind API listener: {err}"),
+            Self::InvalidApiConfig(reason) => write!(f, "invalid API config: {reason}"),
             Self::ShutdownForced => write!(f, "shutdown forced before the grace period ended"),
             Self::ShutdownTimedOut => write!(f, "shutdown grace period expired"),
         }
@@ -59,6 +88,7 @@ impl std::error::Error for DaemonError {
             Self::Io(err) => Some(err),
             Self::Store(err) => Some(err),
             Self::Json(err) => Some(err),
+            Self::ApiBind(err) => Some(err),
             _ => None,
         }
     }

@@ -87,6 +87,7 @@ TACET_HISTORY_KEEP_RECENT_TURNS=2
 TACET_DB_PATH=.tacet/tacet.sqlite
 TACET_DAEMON_SOCKET=.tacet/daemon.sock
 TACET_DAEMON_HEALTH=.tacet/daemon-health.json
+TACET_DAEMON_API_BIND=127.0.0.1:7878
 TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 ```
 
@@ -132,7 +133,7 @@ Les chats interactifs persistent uniquement les messages propres `system`/`user`
 
 `tacet-daemon` expose le même moteur derrière une socket Unix locale avec des requêtes JSON délimitées par des sauts de ligne. La socket est réservée au propriétaire (`0600`), les sessions sont persistées dans SQLite avec la rétention bornée par défaut, et les traces d'outils archivées ne sont jamais rechargées dans l'historique LLM.
 
-Variables d'environnement : les existantes `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` et les budgets du moteur, plus `TACET_DAEMON_SOCKET` (défaut `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (défaut `.tacet/daemon-health.json`), `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (défaut `10`), `TACET_SCHEDULES_PATH` (défaut `.tacet/schedules.json`), `TACET_SESSION_MAX_TURNS_PER_DAY` (défaut `100`) et `TACET_SESSION_MAX_TOKENS_PER_DAY` (défaut `1000000`).
+Variables d'environnement : les existantes `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` et les budgets du moteur, plus `TACET_DAEMON_SOCKET` (défaut `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (défaut `.tacet/daemon-health.json`), `TACET_DAEMON_API_BIND` (défaut `127.0.0.1:7878`), `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (défaut `10`), `TACET_SCHEDULES_PATH` (défaut `.tacet/schedules.json`), `TACET_SESSION_MAX_TURNS_PER_DAY` (défaut `100`) et `TACET_SESSION_MAX_TOKENS_PER_DAY` (défaut `1000000`).
 
 ```bash
 # Lancer le daemon (logs JSON structurés sur stderr)
@@ -170,6 +171,34 @@ Les plafonds quotidiens s'appliquent par session et par jour UTC aux tours socke
 L'état des jobs, l'historique borné des runs (FIFO plafonné à 256 entrées et 64 Kio) et l'usage quotidien vivent dans le schéma SQLite v2 additif, les données v1 étant préservées. Chaque job stocke sa prochaine échéance et son résultat. Au redémarrage, un job actif en retard rattrape au plus une fois, puis avance à l'occurrence suivante après l'heure courante ; les périodes manquées sont sautées et une période déjà terminée n'est jamais rejouée. Un job en échec enregistre son échec et avance comme un succès sans bloquer les autres jobs ; aucun message, archive ou usage partiel n'est écrit en cas d'échec. Les runs planifiés réussis et échoués sont journalisés en JSON structuré sur stderr avec id du job, id de session, résultat, tokens et code d'erreur, jamais de prompt ni de secret.
 
 L'instantané de santé est écrit atomiquement (fichier temporaire puis renommage) avec `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed`, `last_turn_at` et un résumé `scheduler` (`enabled_jobs`, `next_due_at`, `last_run_at`, `last_run_job_id`, `last_run_outcome`, `last_run_tokens`, `max_turns_per_day`, `max_tokens_per_day`), et renvoyé aussi par `{"op":"health"}`. Il ne contient jamais de prompt ni de clé API. `SIGTERM` et `SIGINT` arrêtent l'acceptation des connexions et la planification de nouveaux runs, attendent la fin et la persistance des tours en cours dans la limite du délai de grâce, écrivent `stopped`, suppriment la socket et sortent avec le code `0` ; un second signal ou un délai expiré force la sortie sans prétendre avoir persisté le tour. Un JSON invalide ou une opération inconnue renvoie une erreur structurée sans arrêter le daemon. Les lignes de requête sont limitées à 1 Mio ; une ligne trop grande renvoie une erreur structurée `request_too_large` et est ignorée sans affecter les autres requêtes. Le prompt système, le premier tour et l'archive d'une nouvelle session sont validés dans une seule transaction du store : un tour en échec n'évince donc jamais une session existante.
+
+### API HTTP locale en lecture seule
+
+`tacet-daemon` expose aussi une API JSON/SSE en lecture seule sur un écouteur TCP loopback, en parallèle de la socket Unix. `TACET_DAEMON_API_BIND` vaut par défaut `127.0.0.1:7878` ; toute adresse non loopback (autre que `127.0.0.0/8` ou `::1`) est refusée au démarrage avec une erreur structurée `non_loopback_api_bind`, une adresse invalide échoue avec `invalid_api_bind`, et un échec de bind sort en erreur (`api_bind_failed`) sans laisser la socket Unix derrière lui. L'API n'a ni authentification, ni TLS, ni accès distant : gardez-la sur loopback. Seules les requêtes `GET` sont servies ; toute autre méthode renvoie une erreur structurée `405` sans toucher à l'état, et toutes les lectures passent par une connexion SQLite en lecture seule. Les routes inconnues renvoient un JSON `404` structuré.
+
+| Endpoint | Comportement | Bornes |
+|---|---|---|
+| `GET /v1/health` | `HealthSnapshot` existant, sans secret. | ≤ 16 Kio |
+| `GET /v1/sessions?limit=&before=` | Résumés de sessions triés par `updated_at` décroissant (égalité par `id` croissant), avec `message_count` et `archived_count` ; jamais de prompts ni de sorties d'outils. | défaut 50, max 200 ; `before` accepte le curseur `next_before` ou un timestamp Unix |
+| `GET /v1/sessions/{id}` | Métadonnées de session et `messages` permanents (`position`, `role`, `content`, `created_at`), uniquement `system`/`user`/`assistant` ; `404` structuré si inconnue. | 1 000 messages / 512 Kio de contenu / 4 Mio de réponse, sinon `413` structuré |
+| `GET /v1/sessions/{id}/archive?limit=&before=` | Tours d'outils archivés (`turn_index`, `payload`, `created_at`) triés par `turn_index` décroissant, séparés de `messages` ; `before` est un `turn_index` exclusif. | défaut 20, max 100 ; 256 Kio par payload, 1 Mio par page |
+| `GET /v1/sessions/{id}/metrics?limit=` | Résumés `TurnMetrics` sûrs persistés, `turn_index` décroissant (sous `summary`, mêmes champs que `metrics` d'un tour socket) ; liste vide structurée s'il n'y en a pas, `404` si session inconnue. | défaut 50, max 200 ; page 1 Mio |
+| `GET /v1/events` | Flux SSE `text/event-stream` des tours socket/planifiés en direct et des résultats du planificateur, plus des commentaires `: keepalive` au repos. | file bornée par abonné (256 événements) ; un abonné lent reçoit `event: error` (`subscriber_lagged`) puis est déconnecté ; textes libres tronqués à 16 Kio ; JSON d'événement ≤ 64 Kio |
+
+Un `limit` au-dessus du maximum est plafonné (`limit` dans la réponse est la valeur appliquée) ; zéro, une valeur non numérique ou un encodage pourcent mal formé renvoient une erreur structurée `400`. Les réponses portent `Cache-Control: no-store`, et les erreurs ont la forme `{"error":{"code":"...","message":"..."}}`. Les flux SSE ouverts se ferment proprement sur `SIGTERM`/`SIGINT` dans le délai de grâce.
+
+Chaque tour socket ou planifié réussi écrit ses messages `user`/`assistant`, son archive éventuelle, l'usage quotidien/l'état du planificateur et un résumé `TurnMetrics` sûr dans une seule transaction SQLite (migration v3 `turn_metrics`, avec cascade sur la session). Un tour en échec ou une persistance en échec n'écrit rien. La rétention des métriques est FIFO par session et bornée dans `RetentionPolicy` : 200 entrées et 1 Mio par défaut, toute limite nulle rejetée.
+
+Chaque ligne SSE `data:` est une enveloppe JSON aux champs stables `schema_version` (`1`), `cursor` (strictement croissant), `timestamp` (secondes Unix), `session_id` et `type`, plus les champs d'événement assainis : `turn_started` (sans prompt), `tool_started` (`tool_name`, `arguments_json`), `tool_completed` (`tool_name`, `duration_ms`, `raw_chars`, `sent_chars`, `vault_id`), `scratchpad_purged` (`entries_cleared`), `history_compacted` (`removed`, `kept`), `tool_budget_exhausted` (`calls_used`), `turn_completed` (`final_answer`, `metrics` = `MetricsSummary`) et `scheduler_run_finished` (`job_id`, `outcome`, `tokens`, `error_code`, `next_run_at`). Les événements ne contiennent jamais de prompt système ni de secret, et `turn_completed` n'est publié qu'après la persistance réussie.
+
+```bash
+curl -s http://127.0.0.1:7878/v1/health
+curl -s 'http://127.0.0.1:7878/v1/sessions?limit=10'
+curl -s http://127.0.0.1:7878/v1/sessions/demo
+curl -s 'http://127.0.0.1:7878/v1/sessions/demo/archive?limit=5'
+curl -s 'http://127.0.0.1:7878/v1/sessions/demo/metrics?limit=10'
+curl -N -H 'Accept: text/event-stream' http://127.0.0.1:7878/v1/events
+```
 
 ### Passerelle Telegram
 
@@ -210,10 +239,10 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
 - `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
 - `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises et lanceur de benchmark `tacet eval`.
-- `crates/tacet-daemon` — Daemon local headless sur socket Unix avec sessions durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
+- `crates/tacet-daemon` — Daemon local headless sur socket Unix et API HTTP/SSE locale en lecture seule, avec sessions durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
 - `crates/tacet-telegram` — Passerelle Telegram en long polling pour les chats autorisés via la socket Unix du daemon, avec offset atomique et arrêt propre.
 - `crates/tacet-discord` — Passerelle Discord Gateway v10 WebSocket pour les utilisateurs autorisés via la socket Unix du daemon, avec réponses REST, état atomique des messages traités et arrêt propre.
-- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (utilisée par la CLI interactive et le daemon, pas par `tacet-core`).
+- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés, métriques de tours sûres et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (la v3 ajoute `turn_metrics` ; utilisée par la CLI interactive et le daemon, pas par `tacet-core`).
 
 ---
 
