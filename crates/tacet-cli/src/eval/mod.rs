@@ -338,12 +338,26 @@ fn requires_history_compaction(id: &str) -> bool {
     matches!(id, "R20_history_compaction_early_fact")
 }
 
+/// Returns true when `needle_lower` appears in `haystack_lower` as a whole
+/// identifier, not as a prefix or suffix of a longer code (`CLM-7419-KXX`).
+fn contains_exact_identifier(haystack_lower: &str, needle_lower: &str) -> bool {
+    let is_identifier_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    haystack_lower
+        .match_indices(needle_lower)
+        .any(|(start, _)| {
+            let before = haystack_lower[..start].chars().next_back();
+            let after = haystack_lower[start + needle_lower.len()..].chars().next();
+            !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
+        })
+}
+
 /// Exact-value checker for R20: both the early claim reference (only recoverable
-/// from the compacted summary) and the recent unresolved anomaly must appear.
+/// from the compacted summary) and the recent unresolved anomaly must appear as
+/// whole identifiers.
 fn check_r20_answer(answer: &str) -> (bool, String) {
     let low = answer.to_lowercase();
-    let ok_early = low.contains(&COMPACTION_EARLY_REFERENCE.to_lowercase());
-    let ok_recent = low.contains(&COMPACTION_RECENT_ANOMALY.to_lowercase());
+    let ok_early = contains_exact_identifier(&low, &COMPACTION_EARLY_REFERENCE.to_lowercase());
+    let ok_recent = contains_exact_identifier(&low, &COMPACTION_RECENT_ANOMALY.to_lowercase());
     if ok_early && ok_recent {
         (
             true,
@@ -1434,8 +1448,23 @@ async fn run_r20_history_compaction(
                 (turns[idx - 2].clone(), answers[idx - 2].clone()),
                 (turns[idx - 1].clone(), answers[idx - 1].clone()),
             ];
-            if let Err(err) = verify_compacted_history(&snapshot, system_prompt, &protected) {
-                history_problem = Some(format!("before final answer: {err}"));
+            history_problem = verify_compacted_history(&snapshot, system_prompt, &protected)
+                .err()
+                .map(|err| format!("before final answer: {err}"));
+            if history_problem.is_none() && snapshot.len() > 2 * idx {
+                history_problem = Some(format!(
+                    "before final answer: history was not compacted ({} messages for {idx} completed turns)",
+                    snapshot.len()
+                ));
+            }
+            if history_problem.is_none() {
+                let chars: usize = snapshot.iter().map(|m| m.content.chars().count()).sum();
+                if chars > config.history_max_chars {
+                    history_problem = Some(format!(
+                        "before final answer: history holds {chars} chars > budget {}",
+                        config.history_max_chars
+                    ));
+                }
             }
         }
         match session.run_turn(prompt, &mut tool_trace).await {
@@ -2208,6 +2237,19 @@ mod tests {
         ));
         assert!(!ok, "an answer carrying only one detail must fail");
         assert!(reason.contains("recent=false"));
+
+        let (ok, _) = check_r20_answer(&format!(
+            "Claims {COMPACTION_EARLY_REFERENCE}X and anomaly {COMPACTION_RECENT_ANOMALY}0."
+        ));
+        assert!(
+            !ok,
+            "identifiers extended into longer codes must be rejected"
+        );
+
+        let (ok, _) = check_r20_answer(&format!(
+            "Early claim `{COMPACTION_EARLY_REFERENCE}`, unresolved anomaly `{COMPACTION_RECENT_ANOMALY}`."
+        ));
+        assert!(ok, "punctuation around exact identifiers must be accepted");
     }
 
     #[tokio::test]
