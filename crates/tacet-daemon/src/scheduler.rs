@@ -527,6 +527,87 @@ mod tests {
     }
 
     #[test]
+    fn cron_covers_star_steps_lists_ranges_and_case_insensitive_names() {
+        let every_minute = CronSchedule::parse("* * * * *").unwrap();
+        assert_eq!(
+            every_minute.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 1, 0, 1))
+        );
+
+        let stepped_dow = CronSchedule::parse("0 9 * * */2").unwrap();
+        assert_eq!(
+            stepped_dow.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 1, 9, 0)),
+            "Thursday 1 January 2026 is selected by */2 weekdays"
+        );
+        assert_eq!(
+            stepped_dow.next_after(ts(2026, 1, 1, 9, 0)),
+            Some(ts(2026, 1, 3, 9, 0)),
+            "Friday is skipped, Saturday is selected"
+        );
+
+        let stepped_list = CronSchedule::parse("0 9 1-9/2,15 * *").unwrap();
+        assert_eq!(
+            stepped_list.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 1, 9, 0))
+        );
+        assert_eq!(
+            stepped_list.next_after(ts(2026, 1, 1, 9, 0)),
+            Some(ts(2026, 1, 3, 9, 0))
+        );
+        assert_eq!(
+            stepped_list.next_after(ts(2026, 1, 9, 9, 0)),
+            Some(ts(2026, 1, 15, 9, 0))
+        );
+
+        let stepped_months = CronSchedule::parse("0 0 1 1-12/3 *").unwrap();
+        assert_eq!(
+            stepped_months.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 4, 1, 0, 0))
+        );
+
+        let dom_only = CronSchedule::parse("0 9 15 * *").unwrap();
+        assert_eq!(
+            dom_only.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 15, 9, 0))
+        );
+
+        let both_restricted = CronSchedule::parse("0 0 1 * MON").unwrap();
+        assert_eq!(
+            both_restricted.next_after(ts(2025, 12, 31, 23, 59)),
+            Some(ts(2026, 1, 1, 0, 0)),
+            "day-of-month alone matches even on a Thursday"
+        );
+        assert_eq!(
+            both_restricted.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 5, 0, 0)),
+            "day-of-week alone matches the following Monday"
+        );
+
+        let sunday_zero = CronSchedule::parse("0 12 * * 0").unwrap();
+        let sunday_seven = CronSchedule::parse("0 12 * * 7").unwrap();
+        assert_eq!(
+            sunday_zero.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 4, 12, 0))
+        );
+        assert_eq!(
+            sunday_seven.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 4, 12, 0))
+        );
+
+        let lowercase = CronSchedule::parse("5 4 * jan mon").unwrap();
+        assert_eq!(
+            lowercase.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 5, 4, 5))
+        );
+        let uppercase = CronSchedule::parse("5 4 * JAN MON").unwrap();
+        assert_eq!(
+            uppercase.next_after(ts(2026, 1, 1, 0, 0)),
+            Some(ts(2026, 1, 5, 4, 5))
+        );
+    }
+
+    #[test]
     fn invalid_cron_expressions_are_rejected() {
         for expression in [
             "",
