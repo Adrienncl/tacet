@@ -19,7 +19,7 @@ use tacet_daemon::{Daemon, DaemonConfig};
 use tacet_store::{MessageRole, Store};
 use tacet_telegram::{
     safe_error_message, TelegramConfig, TelegramGateway, TelegramState, GENERIC_FAILURE_NOTICE,
-    MAX_DAEMON_RESPONSE_BYTES, MAX_TELEGRAM_MESSAGE_CHARS,
+    MAX_DAEMON_RESPONSE_BYTES, MAX_TELEGRAM_MESSAGE_UTF16_UNITS,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -176,6 +176,15 @@ impl FakeTelegram {
     fn set_get_faults(&self, faults: Vec<FakeFault>) {
         let mut state = self.state.lock().unwrap();
         state.get_faults = faults.into_iter().collect();
+    }
+
+    fn set_send_faults(&self, faults: Vec<FakeFault>) {
+        let mut state = self.state.lock().unwrap();
+        state.send_faults = faults.into_iter().collect();
+    }
+
+    fn send_call_count(&self) -> usize {
+        self.state.lock().unwrap().send_calls
     }
 
     fn sent(&self) -> Vec<SentMessage> {
@@ -871,7 +880,7 @@ async fn daemon_errors_malformed_oversized_chunking_and_empty_answers() {
         long
     );
     for chunk in &long_chunks {
-        assert!(chunk.text.chars().count() <= MAX_TELEGRAM_MESSAGE_CHARS);
+        assert!(chunk.text.encode_utf16().count() <= MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
         assert!(!chunk.text.is_empty());
         assert!(chunk.body.get("parse_mode").is_none());
         assert_eq!(chunk.chat_id, 555);
@@ -930,6 +939,96 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
         Some(2)
     );
     assert_eq!(daemon.requests().len(), 1);
+    gateway.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_failures_are_bounded_and_terminal_without_replaying_turns() {
+    let dir = TempDir::new("send_failures");
+    let socket = dir.path().join("daemon.sock");
+    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let telegram = FakeTelegram::start(TEST_TOKEN).await;
+    let config = test_config(&dir, telegram.base_url.clone(), socket, "2001");
+    let gateway = RunningGateway::start(config.clone());
+
+    // A permanent non-429 4xx is never retried and still advances the update id.
+    telegram.set_send_faults(vec![FakeFault {
+        status: 400,
+        body: json!({"ok": false, "error_code": 400}),
+    }]);
+    telegram.push_update(update(100, 2001, 555, "normal"));
+    wait_until(
+        || persisted_update_id(&config.state_path) == Some(100),
+        "permanent send failure terminal",
+    )
+    .await;
+    assert!(telegram.sent().is_empty());
+    assert_eq!(telegram.send_call_count(), 1, "400 must not be retried");
+    assert_eq!(daemon.requests().len(), 1);
+
+    // The next message proceeds and the failed turn is not replayed.
+    telegram.push_update(update(101, 2001, 555, "normal"));
+    wait_until(
+        || telegram.sent().len() == 1 && persisted_update_id(&config.state_path) == Some(101),
+        "reply after permanent send failure",
+    )
+    .await;
+    assert_eq!(telegram.sent()[0].text, "safe reply");
+    assert_eq!(telegram.send_call_count(), 2);
+    assert_eq!(daemon.requests().len(), 2);
+
+    // Exhausted 5xx retries are bounded (4 attempts) and then terminal as well.
+    telegram.set_send_faults(vec![
+        FakeFault {
+            status: 500,
+            body: json!({"ok": false, "error_code": 500}),
+        };
+        4
+    ]);
+    telegram.push_update(update(102, 2001, 555, "normal"));
+    wait_until(
+        || persisted_update_id(&config.state_path) == Some(102),
+        "exhausted send retries terminal",
+    )
+    .await;
+    assert_eq!(telegram.sent().len(), 1);
+    assert_eq!(telegram.send_call_count(), 6);
+    assert_eq!(daemon.requests().len(), 3);
+
+    telegram.push_update(update(103, 2001, 555, "normal"));
+    wait_until(
+        || telegram.sent().len() == 2 && persisted_update_id(&config.state_path) == Some(103),
+        "reply after exhausted send retries",
+    )
+    .await;
+    assert_eq!(telegram.sent()[1].text, "safe reply");
+    assert_eq!(telegram.send_call_count(), 7);
+    assert_eq!(daemon.requests().len(), 4);
+    let prompts: Vec<String> = daemon
+        .requests()
+        .iter()
+        .map(|request| request["prompt"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(prompts, vec!["normal", "normal", "normal", "normal"]);
+
+    // A 429 with retry_after is still retried once and delivered.
+    telegram.set_send_faults(vec![FakeFault {
+        status: 429,
+        body: json!({
+            "ok": false,
+            "error_code": 429,
+            "parameters": {"retry_after": 1},
+        }),
+    }]);
+    telegram.push_update(update(104, 2001, 555, "normal"));
+    wait_until(
+        || telegram.sent().len() == 3 && persisted_update_id(&config.state_path) == Some(104),
+        "429 retry reply",
+    )
+    .await;
+    assert_eq!(telegram.sent()[2].text, "safe reply");
+    assert_eq!(telegram.send_call_count(), 9);
+    assert_eq!(daemon.requests().len(), 5);
     gateway.stop().await;
 }
 
@@ -1121,7 +1220,30 @@ fn startup_validation_fails_closed_with_structured_errors_without_leaking_token(
     let dir = TempDir::new("config_errors");
     let workdir = binary_workdir(&dir);
     type ConfigCase<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
-    let cases: Vec<ConfigCase<'_>> = vec![
+    let invalid_tokens = [
+        ("malformed token", "not-a-bot-token"),
+        ("short token secret", "123:a"),
+        ("url unsafe token query", "123456789:abc?def"),
+        ("url unsafe token fragment", "123456789:abc#def"),
+        ("url unsafe token slash", "123456789:abc/def"),
+        ("extra colon token", "123456789:abc:def"),
+        ("non numeric bot id", "abc:abcdefgh"),
+        ("invalid token char", "123456789:abc$def"),
+    ];
+    let mut cases: Vec<ConfigCase<'_>> = invalid_tokens
+        .iter()
+        .map(|(label, token)| {
+            (
+                *label,
+                vec![
+                    ("TACET_TELEGRAM_BOT_TOKEN", *token),
+                    ("TACET_TELEGRAM_ALLOWED_USER_IDS", "1001"),
+                ],
+                "invalid_bot_token",
+            )
+        })
+        .collect();
+    cases.extend([
         (
             "missing token",
             vec![("TACET_TELEGRAM_ALLOWED_USER_IDS", "1001")],
@@ -1142,14 +1264,6 @@ fn startup_validation_fails_closed_with_structured_errors_without_leaking_token(
                 ("TACET_TELEGRAM_ALLOWED_USER_IDS", "1001"),
             ],
             "placeholder_bot_token",
-        ),
-        (
-            "malformed token",
-            vec![
-                ("TACET_TELEGRAM_BOT_TOKEN", TEST_TOKEN),
-                ("TACET_TELEGRAM_ALLOWED_USER_IDS", "1001"),
-            ],
-            "invalid_bot_token",
         ),
         (
             "missing allowlist",
@@ -1188,17 +1302,26 @@ fn startup_validation_fails_closed_with_structured_errors_without_leaking_token(
             ],
             "invalid_allowed_user_ids",
         ),
-    ];
-    for (label, envs, expected_code) in cases {
-        // Use a malformed token only in its dedicated case.
-        let envs: Vec<(&str, &str)> = if label == "malformed token" {
+        (
+            "zero retry backoff",
             vec![
-                ("TACET_TELEGRAM_BOT_TOKEN", "not-a-bot-token"),
+                ("TACET_TELEGRAM_BOT_TOKEN", TEST_TOKEN),
                 ("TACET_TELEGRAM_ALLOWED_USER_IDS", "1001"),
-            ]
-        } else {
-            envs
-        };
+                ("TACET_TELEGRAM_RETRY_BACKOFF_MS", "0"),
+            ],
+            "invalid_retry_backoff",
+        ),
+        (
+            "retry backoff above cap",
+            vec![
+                ("TACET_TELEGRAM_BOT_TOKEN", TEST_TOKEN),
+                ("TACET_TELEGRAM_ALLOWED_USER_IDS", "1001"),
+                ("TACET_TELEGRAM_RETRY_BACKOFF_MS", "30001"),
+            ],
+            "invalid_retry_backoff",
+        ),
+    ]);
+    for (label, envs, expected_code) in cases {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tacet-telegram"));
         command
             .env_clear()
@@ -1206,8 +1329,12 @@ fn startup_validation_fails_closed_with_structured_errors_without_leaking_token(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (key, value) in envs {
+        let mut secrets = Vec::new();
+        for (key, value) in &envs {
             command.env(key, value);
+            if *key == "TACET_TELEGRAM_BOT_TOKEN" && !value.trim().is_empty() {
+                secrets.push(*value);
+            }
         }
         let output = command.output().unwrap();
         assert!(!output.status.success(), "case {label} must fail");
@@ -1220,7 +1347,9 @@ fn startup_validation_fails_closed_with_structured_errors_without_leaking_token(
         assert_eq!(logs[0]["code"], expected_code, "case {label}");
         assert!(!stderr.contains(TEST_TOKEN));
         assert!(!stderr.contains("your_telegram_bot_token_here"));
-        assert!(!stderr.contains("not-a-bot-token"));
+        for secret in secrets {
+            assert!(!stderr.contains(secret), "case {label} echoed token");
+        }
     }
 }
 

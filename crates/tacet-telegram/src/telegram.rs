@@ -19,6 +19,18 @@ pub enum ApiCallError {
 }
 
 impl ApiCallError {
+    /// Only network/timeouts, 5xx, 429 and malformed responses are worth retrying.
+    ///
+    /// Non-429 4xx responses are permanent Telegram rejections and must not loop.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::Network | Self::Timeout | Self::RateLimited { .. } | Self::MalformedResponse => {
+                true
+            }
+            Self::Http { status } => *status >= 500,
+        }
+    }
+
     /// Stable, secret-free log code.
     pub fn code(&self) -> &'static str {
         match self {

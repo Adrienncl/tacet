@@ -20,6 +20,9 @@ pub const DEFAULT_POLL_TIMEOUT_SECS: u64 = 30;
 pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 /// Default bounded wait for the current update during graceful shutdown.
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 10;
+/// Maximum accepted initial retry backoff.
+pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const MIN_BOT_TOKEN_SECRET_LEN: usize = 8;
 
 /// Validated gateway settings. The token is redacted from `Debug` output.
 #[derive(Clone)]
@@ -107,7 +110,7 @@ impl TelegramConfig {
         let token = validate_token(token)?;
         let allowed_user_ids = parse_allowed_user_ids(allowed_user_ids)?;
         let api_base_url = validate_api_base_url(&api_base_url)?;
-        if retry_backoff.is_zero() {
+        if retry_backoff.is_zero() || retry_backoff > MAX_RETRY_BACKOFF {
             return Err(TelegramError::InvalidRetryBackoff);
         }
         if shutdown_grace.is_zero() {
@@ -144,10 +147,11 @@ pub fn validate_token(raw: Option<&str>) -> Result<String, TelegramError> {
         return Err(TelegramError::InvalidBotToken);
     };
     if bot_id.is_empty()
-        || secret.is_empty()
         || !bot_id.chars().all(|ch| ch.is_ascii_digit())
-        || secret.contains(':')
-        || token.chars().any(|ch| ch.is_whitespace() || ch == '/')
+        || secret.len() < MIN_BOT_TOKEN_SECRET_LEN
+        || !secret
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
     {
         return Err(TelegramError::InvalidBotToken);
     }

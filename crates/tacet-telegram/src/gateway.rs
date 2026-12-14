@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use crate::config::TelegramConfig;
 use crate::daemon_client::{self, DaemonClientError, DaemonOutcome, DEFAULT_DAEMON_TURN_TIMEOUT};
 use crate::error::TelegramError;
-use crate::message::{split_message, MAX_TELEGRAM_MESSAGE_CHARS};
+use crate::message::{split_message, MAX_TELEGRAM_MESSAGE_UTF16_UNITS};
 use crate::state::TelegramState;
 use crate::telegram::{ApiCallError, TelegramApi};
 
@@ -126,18 +126,8 @@ impl TelegramGateway {
                 if shutdown_requested(&mut shutdown_rx)? {
                     break 'outer;
                 }
-                match self
-                    .process_update_with_shutdown(update, &mut state, &mut shutdown_rx)
-                    .await?
-                {
-                    UpdateOutcome::Done => {}
-                    UpdateOutcome::Retryable => {
-                        if !sleep_interruptible(&mut shutdown_rx, self.config.retry_backoff).await {
-                            break 'outer;
-                        }
-                        continue 'outer;
-                    }
-                }
+                self.process_update_with_shutdown(update, &mut state, &mut shutdown_rx)
+                    .await?;
             }
         }
         state.save_atomic(&self.config.state_path)?;
@@ -186,7 +176,7 @@ impl TelegramGateway {
         update: Value,
         state: &mut TelegramState,
         shutdown_rx: &mut watch::Receiver<ShutdownPhase>,
-    ) -> Result<UpdateOutcome, TelegramError> {
+    ) -> Result<(), TelegramError> {
         let handler = self.handle_update(update, state);
         tokio::pin!(handler);
         tokio::select! {
@@ -219,14 +209,14 @@ impl TelegramGateway {
         &self,
         update: Value,
         state: &mut TelegramState,
-    ) -> Result<UpdateOutcome, TelegramError> {
+    ) -> Result<(), TelegramError> {
         let Some(update_id) = update.get("update_id").and_then(Value::as_i64) else {
             log_event(
                 "warn",
                 "update_ignored",
                 json!({"reason": "missing_update_id"}),
             );
-            return Ok(UpdateOutcome::Done);
+            return Ok(());
         };
         if state.last_update_id.is_some_and(|last| update_id <= last) {
             log_event(
@@ -234,7 +224,7 @@ impl TelegramGateway {
                 "update_already_handled",
                 json!({"update_id": update_id}),
             );
-            return Ok(UpdateOutcome::Done);
+            return Ok(());
         }
         let Some(message) = update.get("message").and_then(Value::as_object) else {
             return self.ignore_and_advance(state, update_id, "non_message_update");
@@ -261,7 +251,7 @@ impl TelegramGateway {
                 }),
             );
             state.record_and_save(&self.config.state_path, update_id)?;
-            return Ok(UpdateOutcome::Done);
+            return Ok(());
         }
         let Some(text) = message.get("text").and_then(Value::as_str) else {
             return self.ignore_and_advance(state, update_id, "non_text");
@@ -299,23 +289,42 @@ impl TelegramGateway {
                         json!({"update_id": update_id, "chat_id": chat_id}),
                     );
                 } else {
-                    let chunks = split_message(&answer, MAX_TELEGRAM_MESSAGE_CHARS);
+                    let chunks = split_message(&answer, MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
                     let total = chunks.len();
+                    let mut delivered = 0usize;
+                    let mut failed = None;
                     for chunk in &chunks {
-                        if let Err(err) = self.send_text(chat_id, chunk).await {
-                            log_api_error("telegram_reply_failed", &err, 0);
-                            return Ok(UpdateOutcome::Retryable);
+                        match self.send_text(chat_id, chunk).await {
+                            Ok(()) => delivered += 1,
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
                         }
                     }
-                    log_event(
-                        "info",
-                        "reply_sent",
-                        json!({
-                            "update_id": update_id,
-                            "chat_id": chat_id,
-                            "chunks": total,
-                        }),
-                    );
+                    if let Some(err) = failed {
+                        log_reply_failure(update_id, chat_id, &err);
+                        log_event(
+                            "warn",
+                            "reply_dropped",
+                            json!({
+                                "update_id": update_id,
+                                "chat_id": chat_id,
+                                "chunks_delivered": delivered,
+                                "chunks_total": total,
+                            }),
+                        );
+                    } else {
+                        log_event(
+                            "info",
+                            "reply_sent",
+                            json!({
+                                "update_id": update_id,
+                                "chat_id": chat_id,
+                                "chunks": total,
+                            }),
+                        );
+                    }
                 }
             }
             Ok(DaemonOutcome::StructuredError { code }) => {
@@ -329,34 +338,54 @@ impl TelegramGateway {
                     }),
                 );
                 if let Err(err) = self.send_text(chat_id, safe_error_message(&code)).await {
-                    log_api_error("telegram_reply_failed", &err, 0);
-                    return Ok(UpdateOutcome::Retryable);
+                    log_reply_failure(update_id, chat_id, &err);
+                    log_event(
+                        "warn",
+                        "reply_dropped",
+                        json!({
+                            "update_id": update_id,
+                            "chat_id": chat_id,
+                            "chunks_delivered": 0,
+                            "chunks_total": 1,
+                        }),
+                    );
+                } else {
+                    log_event(
+                        "info",
+                        "error_reply_sent",
+                        json!({"update_id": update_id, "chat_id": chat_id, "code": code}),
+                    );
                 }
-                log_event(
-                    "info",
-                    "error_reply_sent",
-                    json!({"update_id": update_id, "chat_id": chat_id, "code": code}),
-                );
             }
             Err(err) => {
                 log_daemon_error("daemon_request_failed", &err, update_id, chat_id);
                 if let Err(api_err) = self.send_text(chat_id, GENERIC_FAILURE_NOTICE).await {
-                    log_api_error("telegram_reply_failed", &api_err, 0);
-                    return Ok(UpdateOutcome::Retryable);
+                    log_reply_failure(update_id, chat_id, &api_err);
+                    log_event(
+                        "warn",
+                        "reply_dropped",
+                        json!({
+                            "update_id": update_id,
+                            "chat_id": chat_id,
+                            "chunks_delivered": 0,
+                            "chunks_total": 1,
+                        }),
+                    );
+                } else {
+                    log_event(
+                        "info",
+                        "failure_reply_sent",
+                        json!({
+                            "update_id": update_id,
+                            "chat_id": chat_id,
+                            "code": err.code(),
+                        }),
+                    );
                 }
-                log_event(
-                    "info",
-                    "failure_reply_sent",
-                    json!({
-                        "update_id": update_id,
-                        "chat_id": chat_id,
-                        "code": err.code(),
-                    }),
-                );
             }
         }
         state.record_and_save(&self.config.state_path, update_id)?;
-        Ok(UpdateOutcome::Done)
+        Ok(())
     }
 
     fn ignore_and_advance(
@@ -364,14 +393,14 @@ impl TelegramGateway {
         state: &mut TelegramState,
         update_id: i64,
         reason: &'static str,
-    ) -> Result<UpdateOutcome, TelegramError> {
+    ) -> Result<(), TelegramError> {
         log_event(
             "info",
             "update_ignored",
             json!({"reason": reason, "update_id": update_id}),
         );
         state.record_and_save(&self.config.state_path, update_id)?;
-        Ok(UpdateOutcome::Done)
+        Ok(())
     }
 
     async fn send_text(&self, chat_id: i64, text: &str) -> Result<(), ApiCallError> {
@@ -381,7 +410,7 @@ impl TelegramGateway {
             match self.api.send_message(chat_id, text).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    if attempt.saturating_add(1) >= MAX_SEND_ATTEMPTS {
+                    if !err.is_retryable() || attempt.saturating_add(1) >= MAX_SEND_ATTEMPTS {
                         return Err(err);
                     }
                     log_api_error("telegram_send_retry", &err, attempt);
@@ -392,12 +421,6 @@ impl TelegramGateway {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UpdateOutcome {
-    Done,
-    Retryable,
 }
 
 fn is_command(message: &serde_json::Map<String, Value>, text: &str) -> bool {
@@ -459,9 +482,7 @@ async fn sleep_interruptible(rx: &mut watch::Receiver<ShutdownPhase>, duration: 
 }
 
 fn max_backoff_for(base: Duration) -> Duration {
-    base.saturating_mul(60)
-        .min(Duration::from_secs(30))
-        .max(base)
+    base.saturating_mul(60).min(Duration::from_secs(30))
 }
 
 fn retry_delay(
@@ -498,6 +519,26 @@ fn log_api_error(event: &str, err: &ApiCallError, attempt: u32) {
         _ => {}
     }
     log_event("warn", event, fields);
+}
+
+fn log_reply_failure(update_id: i64, chat_id: i64, err: &ApiCallError) {
+    let mut fields = json!({
+        "update_id": update_id,
+        "chat_id": chat_id,
+        "code": err.code(),
+    });
+    match err {
+        ApiCallError::Http { status } => {
+            fields["status"] = json!(status);
+        }
+        ApiCallError::RateLimited {
+            retry_after: Some(duration),
+        } => {
+            fields["retry_after_secs"] = json!(duration.as_secs());
+        }
+        _ => {}
+    }
+    log_event("error", "telegram_reply_failed", fields);
 }
 
 fn log_daemon_error(event: &str, err: &DaemonClientError, update_id: i64, chat_id: i64) {

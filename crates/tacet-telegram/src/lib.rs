@@ -23,5 +23,5 @@ pub use daemon_client::{
 };
 pub use error::TelegramError;
 pub use gateway::{safe_error_message, TelegramGateway, GENERIC_FAILURE_NOTICE};
-pub use message::{split_message, MAX_TELEGRAM_MESSAGE_CHARS};
+pub use message::{split_message, MAX_TELEGRAM_MESSAGE_UTF16_UNITS};
 pub use state::TelegramState;
