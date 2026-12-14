@@ -24,8 +24,9 @@ pub enum EngineEvent {
         entries_cleared: usize,
     },
     /// Between two turns, `SessionHistory` exceeded its budget: the oldest
-    /// messages were replaced by one deterministic assistant summary.
+    /// original messages were replaced by one deterministic assistant summary.
     HistoryCompacted {
+        /// Original messages folded into the summary by this pass.
         removed: usize,
         kept: usize,
     },

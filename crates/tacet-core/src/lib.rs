@@ -1415,6 +1415,124 @@ mod tests {
             .starts_with("[Mémoire compactée"));
     }
 
+    fn summary_text(history: &SessionHistory) -> &str {
+        history
+            .messages()
+            .iter()
+            .find(|message| message.content.starts_with("[Mémoire compactée"))
+            .expect("a compaction summary is expected")
+            .content
+            .as_str()
+    }
+
+    #[test]
+    fn history_compaction_never_inserts_an_empty_summary() {
+        // Empty contents: no non-empty summary can be built, so nothing is inserted.
+        let mut history = SessionHistory::with_system_prompt("S");
+        history.push_user("");
+        history.push_assistant("");
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(0, 0).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+
+        // A one-character block leaves a zero-char summary budget: same outcome.
+        let mut history = SessionHistory::with_system_prompt("S");
+        history.push_user("a");
+        history.push_assistant("");
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(1, 0).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+    }
+
+    #[test]
+    fn history_compaction_counts_original_messages_only() {
+        let mut history = SessionHistory::with_system_prompt("S");
+        for turn in 0..3 {
+            history.push_user(format!("question {turn} {}", "x".repeat(150)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(150)));
+        }
+
+        let first = history.compact_to_budget(300, 0).unwrap();
+        assert_eq!(first.removed, 6);
+        assert_eq!(history.messages().len(), 2, "system + one summary");
+        assert!(summary_text(&history).starts_with("[Mémoire compactée : 6 "));
+
+        for turn in 3..5 {
+            history.push_user(format!("question {turn} {}", "x".repeat(150)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(150)));
+        }
+
+        let second = history.compact_to_budget(300, 0).unwrap();
+        assert_eq!(
+            second.removed, 4,
+            "the previous summary is carried over, not counted as an original"
+        );
+        assert_eq!(history.messages().len(), 2, "still a single summary");
+        // The header reports every original message the summary stands for.
+        assert!(summary_text(&history).starts_with("[Mémoire compactée : 10 "));
+        assert_eq!(
+            summary_text(&history).matches("Mémoire compactée").count(),
+            1,
+            "a previous summary must not nest a second header"
+        );
+    }
+
+    #[test]
+    fn history_compaction_is_a_noop_when_the_recent_turns_cover_the_history() {
+        // keep_recent_turns above the turn count: nothing may be folded.
+        let mut history = seeded_history(2, 200);
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(10, 5).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+
+        // System only: no compactable block at all.
+        let mut history = SessionHistory::with_system_prompt("S".repeat(50));
+        assert!(history.compact_to_budget(5, 2).is_none());
+        assert_eq!(history.messages().len(), 1);
+
+        // A single turn with keep_recent_turns = 2 is already fully protected.
+        let mut history = seeded_history(1, 200);
+        let before = history.messages().to_vec();
+        assert!(history.compact_to_budget(10, 2).is_none());
+        assert_eq!(history.messages(), before.as_slice());
+    }
+
+    #[test]
+    fn history_compaction_with_zero_recent_turns_has_a_defined_behaviour() {
+        let mut history = seeded_history(2, 100);
+        let report = history
+            .compact_to_budget(50, 0)
+            .expect("every turn is compactable");
+
+        assert_eq!(report.removed, 4);
+        assert_eq!(history.messages().len(), 2, "system + summary");
+        assert_eq!(history.messages()[0].role, ConversationRole::System);
+        assert_eq!(history.messages()[1].role, ConversationRole::Assistant);
+        assert!(!history.messages()[1].content.is_empty());
+        assert!(summary_text(&history).starts_with("[Mémoire compactée : 4 "));
+    }
+
+    #[test]
+    fn history_compaction_stops_when_the_protected_tail_exceeds_the_budget() {
+        let mut history = seeded_history(3, 200);
+        let original_tail = seeded_history(3, 200);
+        let protected = original_tail.messages()[original_tail.messages().len() - 4..].to_vec();
+
+        let report = history
+            .compact_to_budget(20, 2)
+            .expect("the oldest turn is compactable");
+        assert_eq!(report.removed, 2);
+
+        // The two protected turns are bigger than the budget: by design the history
+        // stays above it, and a second pass must terminate without looping.
+        assert!(history.total_chars() > 20);
+        assert!(history.compact_to_budget(20, 2).is_none());
+        assert_eq!(
+            &history.messages()[history.messages().len() - 4..],
+            protected.as_slice()
+        );
+    }
+
     #[tokio::test]
     async fn engine_compacts_history_between_turns_and_reports_it() {
         let mut engine = TacetEngine::new(

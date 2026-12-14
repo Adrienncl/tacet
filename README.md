@@ -26,7 +26,21 @@ flowchart LR
 - **Zero Tool Pollution**: `ConversationRole` only allows `System | User | Assistant`. `TurnScratchpad` is consumed by value (`purge_into_archive(self)`) at the end of every turn.
 - **Native Rust Speed & Filtering**: `list_files`, `read_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), and `run_shell` (timeout + safety guard).
 - **KV-Cache Friendly Folding & Head+Tail Vault**: `read_vault` stays statically declared so the tool prefix never mutates mid-turn; older tool results fold in batches only above a budget threshold, and oversized outputs keep both head (45%) and tail (55%) with line/tail pagination.
+- **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its budget, so a 24/7 session never overflows the model context window.
 - **Headless Event Bus**: `tacet-core` emits `EngineEvent`s for CLI today, a 24/7 daemon next, and a Tauri dashboard later.
+
+---
+
+## Long Sessions (History Compaction)
+
+A 24/7 harness must not grow its prompt forever. `SessionHistory` therefore has a character budget, `TACET_HISTORY_MAX_CHARS` (40,000 by default, ~10k tokens):
+
+- **Between turns only**: compaction runs once a turn's final answer is written, never in the middle of a turn, so the prompt prefix stays stable.
+- **Deterministic summary**: the oldest contiguous block of `User`/`Assistant` messages is replaced by a single `Assistant` summary built in Rust from short excerpts of those messages. No extra LLM call is billed.
+- **Protected prefix and tail**: the system prompt and the last `TACET_HISTORY_KEEP_RECENT_TURNS` turns (2 by default) are never touched. An earlier summary is carried over as-is and its messages are counted once.
+- **Observable**: every pass emits `EngineEvent::HistoryCompacted { removed, kept }` and adds `history_compactions` / `history_compacted_chars` (plus a token estimate) to `TurnMetrics`.
+
+When the protected tail alone is larger than the budget, the history stays above it by design: the engine keeps correctness and stops compacting instead of looping.
 
 ---
 
@@ -69,6 +83,7 @@ TACET_API_KEY=your_api_key_here
 TACET_MODEL=deepseek-v4.1-flash
 TACET_TOOL_MAX_CHARS=3000
 TACET_HISTORY_MAX_CHARS=40000
+TACET_HISTORY_KEEP_RECENT_TURNS=2
 ```
 
 ### 2. Build & Run

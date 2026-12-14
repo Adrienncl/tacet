@@ -26,7 +26,21 @@ flowchart LR
 - **Zéro pollution par les outils** : `ConversationRole` n'autorise que `System | User | Assistant`. Le `TurnScratchpad` est consommé par valeur (`purge_into_archive(self)`) à la fin de chaque tâche.
 - **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust) et `run_shell` (timeout + garde-fou).
 - **Folding respectueux du KV-Cache & Vault Head+Tail** : `read_vault` reste déclaré statiquement pour ne jamais casser le préfixe cache ; le pliage ne se déclenche qu'au-delà d'un seuil de budget, et les grosses sorties conservent début (45 %) + fin (55 %) avec pagination par lignes/tail.
+- **Historique borné** : entre deux tours, les plus anciens messages `User`/`Assistant` se replient dans un résumé déterministe dès que l'historique dépasse son budget, pour qu'une session 24h/24 ne déborde jamais de la fenêtre de contexte du modèle.
 - **Moteur Headless par événements** : `tacet-core` émet des `EngineEvent` utilisables par le CLI aujourd'hui, un daemon 24/7 demain et un dashboard Tauri ensuite.
+
+---
+
+## Sessions longues (compaction de l'historique)
+
+Un harnais 24h/24 ne doit pas faire grossir son prompt sans fin. `SessionHistory` a donc un budget en caractères, `TACET_HISTORY_MAX_CHARS` (40 000 par défaut, ~10k tokens) :
+
+- **Entre deux tours uniquement** : la compaction tourne une fois la réponse finale du tour écrite, jamais au milieu d'un tour, pour que le préfixe du prompt reste stable.
+- **Résumé déterministe** : le plus ancien bloc contigu de messages `User`/`Assistant` est remplacé par un seul message `Assistant`, construit en Rust à partir de courts extraits de ces messages. Aucun appel LLM supplémentaire n'est facturé.
+- **Préfixe et queue protégés** : le prompt système et les `TACET_HISTORY_KEEP_RECENT_TURNS` derniers tours (2 par défaut) ne sont jamais modifiés. Un résumé antérieur est repris tel quel et ses messages ne sont comptés qu'une fois.
+- **Observable** : chaque passe émet `EngineEvent::HistoryCompacted { removed, kept }` et alimente `history_compactions` / `history_compacted_chars` (avec une estimation de tokens) dans `TurnMetrics`.
+
+Quand la queue protégée est à elle seule plus grosse que le budget, l'historique reste au-dessus par conception : le moteur préserve la justesse et arrête de compacter au lieu de boucler.
 
 ---
 
@@ -69,6 +83,7 @@ TACET_API_KEY=ta_cle_api_ici
 TACET_MODEL=deepseek-v4.1-flash
 TACET_TOOL_MAX_CHARS=3000
 TACET_HISTORY_MAX_CHARS=40000
+TACET_HISTORY_KEEP_RECENT_TURNS=2
 ```
 
 ### 2. Compiler & Lancer

@@ -41,11 +41,17 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default_cfg.history_max_chars);
+    let history_keep_recent_turns: usize = env::var("TACET_HISTORY_KEEP_RECENT_TURNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cfg.history_keep_recent_turns);
     let engine_config = EngineConfig {
         max_steps,
         max_tool_calls,
         tool_max_chars,
         history_max_chars,
+        history_keep_recent_turns,
         ..default_cfg
     };
 
