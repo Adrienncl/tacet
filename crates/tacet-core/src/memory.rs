@@ -239,11 +239,14 @@ impl SessionHistory {
             user_indices[user_indices.len() - keep_recent_turns]
         };
 
+        // `start` always sits right after the real summary, so the summary itself
+        // can never be inside this window. Only a system message ends the block:
+        // testing the summary marker here would mistake an ordinary assistant
+        // reply that happens to start with the marker for a boundary, and that
+        // false boundary would then stop every later pass from compacting.
         let end = self.messages[start..]
             .iter()
-            .position(|message| {
-                message.role == ConversationRole::System || is_compaction_summary(message)
-            })
+            .position(|message| message.role == ConversationRole::System)
             .map(|offset| start + offset)
             .unwrap_or(self.messages.len())
             .min(boundary);

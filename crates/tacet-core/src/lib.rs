@@ -1533,6 +1533,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn history_compaction_treats_a_marker_prefixed_reply_as_an_original_message() {
+        // An ordinary assistant reply that happens to start with the compaction
+        // marker must not act as a block boundary: a false boundary would stop
+        // every later pass and let the history grow without bound.
+        let mut history = SessionHistory::with_system_prompt("S");
+        history.push_user(format!("question 0 {}", "x".repeat(200)));
+        history.push_assistant(format!(
+            "[Mémoire compactée : pas un résumé] {}",
+            "y".repeat(200)
+        ));
+        for turn in 1..7 {
+            history.push_user(format!("question {turn} {}", "x".repeat(200)));
+            history.push_assistant(format!("réponse {turn} {}", "y".repeat(200)));
+        }
+
+        let report = history
+            .compact_to_budget(900, 2)
+            .expect("the oldest turn is compactable");
+
+        assert!(
+            report.removed > 2,
+            "the marker-prefixed reply must be folded too, not treated as a boundary"
+        );
+        assert_eq!(
+            history.messages()[0].role,
+            ConversationRole::System,
+            "the system prompt stays untouched"
+        );
+        assert!(
+            summary_text(&history)
+                .starts_with(&format!("[Mémoire compactée : {} ", report.removed)),
+            "the marker-prefixed reply counts as an original message"
+        );
+
+        // The protected tail keeps the history above the budget, but a second pass
+        // must not be blocked by the false marker: it simply finds nothing left.
+        let second = history.compact_to_budget(900, 2);
+        assert!(
+            second.is_none() || second.unwrap().removed > 0,
+            "no false boundary may stop compaction"
+        );
+    }
+
     #[tokio::test]
     async fn engine_compacts_history_between_turns_and_reports_it() {
         let mut engine = TacetEngine::new(
