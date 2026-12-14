@@ -12,6 +12,13 @@ pub enum StoreError {
     InvalidRole(String),
     /// A setting key looks like a credential and is refused.
     SecretSettingKey(String),
+    /// A retention limit was zero or otherwise invalid.
+    InvalidRetention(String),
+    /// An archived turn payload exceeds the configured per-session byte cap.
+    ArchivedPayloadTooLarge {
+        bytes: usize,
+        max_bytes: usize,
+    },
     /// The database was created by an unsupported schema version.
     UnsupportedSchemaVersion(i64),
     /// A stored integer or payload cannot be represented by the typed model.
@@ -28,6 +35,13 @@ impl fmt::Display for StoreError {
             StoreError::SecretSettingKey(key) => {
                 write!(f, "secret-like setting keys are refused: {key}")
             }
+            StoreError::InvalidRetention(reason) => {
+                write!(f, "invalid retention policy: {reason}")
+            }
+            StoreError::ArchivedPayloadTooLarge { bytes, max_bytes } => write!(
+                f,
+                "archived turn payload is {bytes} bytes, exceeding the per-session limit of {max_bytes} bytes"
+            ),
             StoreError::UnsupportedSchemaVersion(version) => {
                 write!(f, "unsupported store schema version: {version}")
             }
