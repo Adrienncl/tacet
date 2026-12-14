@@ -927,6 +927,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tacet-daemon"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tacet-core",
+ "tacet-store",
+ "tacet-tools",
+ "tokio",
+]
+
+[[package]]
 name = "tacet-store"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,114 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::json;
+use tacet_core::engine::EngineConfig;
+use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_daemon::{
+    Daemon, DaemonConfig, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
+    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
+};
+
+#[tokio::main]
+async fn main() {
+    load_dotenv();
+
+    let base_url =
+        env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
+    let model = env::var("TACET_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".into());
+    let api_key = match env::var("TACET_API_KEY") {
+        Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => key,
+        _ => {
+            log_failure("missing_api_key");
+            std::process::exit(1);
+        }
+    };
+
+    let default_cfg = EngineConfig::default();
+    let tool_max_chars = env_usize("TACET_TOOL_MAX_CHARS", default_cfg.tool_max_chars);
+    let max_steps = env_usize("TACET_MAX_STEPS", default_cfg.max_steps);
+    let max_tool_calls = env::var("TACET_MAX_TOOL_CALLS")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    let history_max_chars = env_usize("TACET_HISTORY_MAX_CHARS", default_cfg.history_max_chars);
+    let history_keep_recent_turns = env_usize(
+        "TACET_HISTORY_KEEP_RECENT_TURNS",
+        default_cfg.history_keep_recent_turns,
+    );
+    let engine_config = EngineConfig {
+        max_steps,
+        max_tool_calls,
+        tool_max_chars,
+        history_max_chars,
+        history_keep_recent_turns,
+        ..default_cfg
+    };
+
+    let grace_secs = env::var("TACET_DAEMON_SHUTDOWN_GRACE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(DEFAULT_SHUTDOWN_GRACE.as_secs());
+    let config = DaemonConfig {
+        socket_path: env_path("TACET_DAEMON_SOCKET", DEFAULT_DAEMON_SOCKET_PATH),
+        health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
+        database_path: env_path("TACET_DB_PATH", tacet_store::default_path()),
+        engine_config,
+        retention_policy: tacet_store::RetentionPolicy::default(),
+        system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+        shutdown_grace: Duration::from_secs(grace_secs),
+    };
+
+    let client = OpenAiCompatibleClient::new(base_url, api_key, model);
+    let daemon = Daemon::new(config, client);
+    if let Err(err) = daemon.run().await {
+        log_failure(err.code());
+        std::process::exit(1);
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(default)
+}
+
+fn env_path(name: &str, default: impl Into<PathBuf>) -> PathBuf {
+    match env::var_os(name) {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => default.into(),
+    }
+}
+
+fn log_failure(code: &str) {
+    eprintln!(
+        "{}",
+        json!({"level": "error", "event": "daemon_failed", "code": code})
+    );
+}
+
+fn load_dotenv() {
+    let candidates = [Path::new(".env"), Path::new("../../.env")];
+    for path in candidates {
+        if let Ok(content) = fs::read_to_string(path) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((key, value)) = line.split_once('=') {
+                    let key = key.trim();
+                    let value = value.trim().trim_matches('"').trim_matches('\'');
+                    if env::var(key).is_err() {
+                        env::set_var(key, value);
+                    }
+                }
+            }
+            break;
+        }
+    }
+}

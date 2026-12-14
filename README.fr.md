@@ -85,9 +85,12 @@ TACET_TOOL_MAX_CHARS=3000
 TACET_HISTORY_MAX_CHARS=40000
 TACET_HISTORY_KEEP_RECENT_TURNS=2
 TACET_DB_PATH=.tacet/tacet.sqlite
+TACET_DAEMON_SOCKET=.tacet/daemon.sock
+TACET_DAEMON_HEALTH=.tacet/daemon-health.json
+TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 ```
 
-`TACET_DB_PATH` est optionnel et vaut par défaut `.tacet/tacet.sqlite`. Seuls le chat interactif et `tacet resume` ouvrent la base des sessions.
+`TACET_DB_PATH` est optionnel et vaut par défaut `.tacet/tacet.sqlite`. Le chat interactif, `tacet resume` et le daemon ouvrent la base des sessions.
 
 ### 2. Compiler & Lancer
 
@@ -97,6 +100,9 @@ cargo test --workspace
 
 # Lister les modèles disponibles sur ton fournisseur
 cargo run -p tacet-cli -- models
+
+# Daemon headless sur une socket Unix locale (SIGTERM/SIGINT pour un arrêt propre)
+cargo run -p tacet-daemon
 
 # Chat interactif avec Ticket Télémétrie en direct (la session est persistée et son id affiché)
 cargo run -p tacet-cli
@@ -122,6 +128,23 @@ cargo run -p tacet-cli -- eval --list --suite all
 
 Les chats interactifs persistent uniquement les messages propres `system`/`user`/`assistant` dans `messages`, et stockent séparément les archives d'outils terminées dans `archived_turns` avec une rétention FIFO bornée. Les messages d'un tour et son archive éventuelle sont écrits dans une seule transaction ; une erreur de persistance arrête la session plutôt que de continuer avec un historique désynchronisé. La reprise recharge uniquement les messages stockés dans `SessionHistory`, réapplique le budget de compaction configuré avant le premier prompt et ne transmet jamais les traces d'outils archivées au LLM. L'`OutputVault` en mémoire n'est pas persisté : les sorties brutes archivées ne survivent pas à un redémarrage du processus.
 
+### Daemon headless (socket Unix)
+
+`tacet-daemon` expose le même moteur derrière une socket Unix locale avec des requêtes JSON délimitées par des sauts de ligne. La socket est réservée au propriétaire (`0600`), les sessions sont persistées dans SQLite avec la rétention bornée par défaut, et les traces d'outils archivées ne sont jamais rechargées dans l'historique LLM.
+
+Variables d'environnement : les existantes `TACET_API_KEY`, `TACET_API_BASE_URL`, `TACET_MODEL`, `TACET_DB_PATH` et les budgets du moteur, plus `TACET_DAEMON_SOCKET` (défaut `.tacet/daemon.sock`), `TACET_DAEMON_HEALTH` (défaut `.tacet/daemon-health.json`) et `TACET_DAEMON_SHUTDOWN_GRACE_SECS` (défaut `10`).
+
+```bash
+# Lancer le daemon (logs JSON structurés sur stderr)
+cargo run -p tacet-daemon
+
+# Exemples de requêtes, un objet JSON par ligne, avec un client socket Unix comme socat
+printf '%s\n' '{"op":"health"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
+printf '%s\n' '{"op":"turn","session_id":"demo","prompt":"Bonjour"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
+```
+
+L'instantané de santé est écrit atomiquement (fichier temporaire puis renommage) avec `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed` et `last_turn_at`, et renvoyé aussi par `{"op":"health"}`. Il ne contient jamais de prompt ni de clé API. `SIGTERM` et `SIGINT` arrêtent l'acceptation des connexions, attendent la fin et la persistance du tour en cours dans la limite du délai de grâce, écrivent `stopped`, suppriment la socket et sortent avec le code `0` ; un second signal ou un délai expiré force la sortie sans prétendre avoir persisté le tour. Un JSON invalide ou une opération inconnue renvoie une erreur structurée sans arrêter le daemon.
+
 ---
 
 ## Arborescence du workspace
@@ -129,7 +152,8 @@ Les chats interactifs persistent uniquement les messages propres `system`/`user`
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
 - `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
 - `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises et lanceur de benchmark `tacet eval`.
-- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (utilisée par la CLI interactive, pas par `tacet-core`).
+- `crates/tacet-daemon` — Daemon local headless sur socket Unix avec sessions durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
+- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (utilisée par la CLI interactive et le daemon, pas par `tacet-core`).
 
 ---
 

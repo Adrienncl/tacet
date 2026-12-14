@@ -1,0 +1,21 @@
+[package]
+name = "tacet-daemon"
+version.workspace = true
+edition.workspace = true
+description = "Headless local Tacet daemon with durable sessions, health snapshots and graceful shutdown."
+
+[lib]
+name = "tacet_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tacet-daemon"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tacet-core = { path = "../tacet-core" }
+tacet-store = { path = "../tacet-store" }
+tacet-tools = { path = "../tacet-tools" }
+tokio.workspace = true
