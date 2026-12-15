@@ -38,7 +38,13 @@ Replace the placeholder key in `.env` with your real OpenAI-compatible key. Neve
 | `TACET_DB_PATH` | `.tacet/tacet.sqlite` | SQLite database path for daemon sessions, archives, scheduler state, and daily usage. |
 | `TACET_DAEMON_SOCKET` | `.tacet/daemon.sock` | Local Unix socket path. Created with mode `0600`; an existing stale socket is replaced on startup. |
 | `TACET_DAEMON_HEALTH` | `.tacet/daemon-health.json` | Atomic health snapshot path. Written with mode `0600`. |
-| `TACET_DAEMON_API_BIND` | `127.0.0.1:7878` | Loopback TCP address for the read-only HTTP/SSE API. Non-loopback or invalid addresses fail startup. |
+| `TACET_DAEMON_API_BIND` | `127.0.0.1:7878` | Loopback TCP address for the local HTTP/SSE API. Non-loopback or invalid addresses fail startup. |
+| `TACET_DAEMON_API_TOKEN` | unset | Local bearer token required by write routes. When unset or empty, `tacet-daemon` reads or generates `TACET_DAEMON_API_TOKEN_PATH`. Never logged, never accepted in URLs or query strings. |
+| `TACET_DAEMON_API_TOKEN_PATH` | `.tacet/api-token` | Owner-only (`0600`) token file used when `TACET_DAEMON_API_TOKEN` is unset. Missing files are generated with a random 32-byte token; files readable by group or others fail startup. |
+| `TACET_DAEMON_API_MAX_ACTIVE_TURNS` | `4` | Maximum concurrent active turns across the daemon; excess turn requests are refused with `429 too_many_active_turns`. Zero or invalid values fail/revert per parsing rules. |
+| `TACET_DAEMON_API_MAX_TASK_PROCESSES` | `2` | Maximum concurrent API-launched `tacet task` child processes; excess requests are refused with `429 too_many_task_runs`. |
+| `TACET_DAEMON_TASK_TIMEOUT_SECS` | `900` | Wall-clock timeout for one API-launched task process before it is killed and marked failed (`timeout`). Zero or invalid values fall back to `900`. |
+| `TACET_CLI_BIN` | unset | Optional path to the `tacet` binary used for API-launched task runs. Defaults to the sibling `tacet` next to `tacet-daemon`, then `tacet` on `PATH`. |
 | `TACET_DAEMON_SHUTDOWN_GRACE_SECS` | `10` | Seconds to wait for in-flight turns to finish and persist on `SIGTERM` or `SIGINT`. Zero or invalid values fall back to `10`. |
 | `TACET_SCHEDULES_PATH` | `.tacet/schedules.json` | Cron schedule file. A missing file means no scheduled jobs; malformed or invalid content fails startup. |
 | `TACET_SESSION_MAX_TURNS_PER_DAY` | `100` | Maximum completed turns per session and UTC day. `0` disables the turn cap. Invalid values fall back to the default. |
@@ -72,6 +78,14 @@ The daemon does not currently expose environment variables for retention limits;
 Each job needs a unique `id`, a 5-field UTC cron `schedule` (`minute hour day-of-month month day-of-week`), a `session_id`, and a `prompt`; `enabled` defaults to `true`. Disabled jobs are skipped. Missing files mean zero jobs. Invalid JSON, invalid cron expressions, empty required fields, or duplicate ids log `daemon_failed` with code `invalid_schedule_config` and a `reason`, then exit `1`.
 
 Due jobs run through the same turn pipeline as socket requests. Daily caps apply per session and UTC day to both socket and scheduled turns, are checked before a turn starts, count only completed turns, persist in SQLite across restarts, and reset at UTC midnight. A refused turn returns `session_limit_exceeded`; a refused scheduled run is recorded as failed. On restart an overdue enabled job catches up at most once, then advances to the next occurrence after the current time; missed periods are skipped, and an already completed period is not executed twice.
+
+#### Local write API authentication and task runs
+
+Read routes stay read-only and unauthenticated on loopback. Every write route (`POST /v1/sessions`, `POST /v1/sessions/{id}/turns`, `POST /v1/sessions/{id}/interrupt`, `POST /v1/tasks`) requires `Authorization: Bearer <token>` from `TACET_DAEMON_API_TOKEN` or the token file. If neither exists, startup creates `.tacet/api-token` with mode `0600` and a random 32-byte hex token; keep that file owner-only and never commit, log, paste, or put it in a URL. Existing token files with group/other permissions fail startup with `invalid_api_config`. Tokens are compared in constant time and never appear in structured logs or error messages. Requests with a token in the query string are rejected (`400 query_not_allowed`).
+
+Write requests also require a loopback `Host` and, when present, a loopback `Origin` (`403 forbidden_origin` otherwise), `Content-Type: application/json` (`415`), and a single `Content-Length` (`411` if absent) within the 64 KiB body cap (`413`). Missing or wrong tokens return `401 unauthorized` before route/session lookup, so callers cannot probe session existence without the token. Limits: prompt/task input 32 KiB, session title 256 bytes, body 64 KiB, active turns default 4 (`429`), concurrent task processes default 2 (`429`). Daily per-session caps and `EngineConfig` step/tool budgets are unchanged, and turns still persist atomically or not at all.
+
+API task runs spawn `tacet task --json` without a shell (`--push`/`--pr` only from explicit request booleans), inherit the repository git safety rules, and are bounded by `TACET_DAEMON_TASK_TIMEOUT_SECS` and a 512 KiB stdout cap. Task metadata is stored in `task_runs` (schema v4); `GET /v1/tasks` and `GET /v1/tasks/{id}` expose the persisted status and report. On startup, any `task_runs` row still marked `running` from a previous process is marked failed with `error_step: "startup"` and log `orphaned_task_runs_failed`, so status survives restarts cleanly. API-launched tasks inherit the daemon's working directory and environment (including `TACET_DB_PATH`, `TACET_API_KEY`/provider settings, and `TACET_TASK_ID` set internally for correlation); ensure the daemon runs from the intended repository/worktree.
 
 #### Optional gateway variables
 
@@ -229,7 +243,9 @@ Common events:
 | `daemon_shutdown_forced` | warn | `reason`: `second_signal` or `grace_expired`; process exits non-zero |
 | `health_write_failed` | warn or error | `kind` (for example `io_error`) |
 | `scheduler_state_error`, `scheduler_health_failed`, `scheduler_run_record_failed` | error | job or session identifiers and `kind` |
-| `accept_failed`, `connection_task_failed` | warn | none beyond standard fields |
+| `orphaned_task_runs_failed` | warn | `count` of running task rows marked failed on startup |
+| `task_persist_failed` | error | `task_id`, `kind` (`store_error`) when a finished task result cannot be saved |
+| `accept_failed`, `connection_task_failed`, `api_accept_failed`, `api_connection_task_failed` | warn | none beyond standard fields (API logs never include headers, tokens, or bodies) |
 
 #### journald with systemd
 
@@ -340,7 +356,7 @@ A `stopped` or missing health file, a refused socket connection, or a non-zero e
 
 ### What is stored and what survives
 
-The SQLite database at `TACET_DB_PATH` (default `.tacet/tacet.sqlite`) contains schema version 3: `sessions`, permanent `messages` (`system`, `user`, `assistant` only), `archived_turns` (out-of-context tool archives), `settings`, `scheduler_jobs`, `scheduler_runs`, `daily_session_usage`, and `turn_metrics` (safe completed-turn metric summaries, cascading with the session). SQLite uses its default rollback journal mode, not WAL. The database contains conversation text and archived tool payloads, so treat it and all backups as sensitive: owner-only permissions, never public, and never committed. API keys are not stored in the database; the store rejects secret-like setting keys.
+The SQLite database at `TACET_DB_PATH` (default `.tacet/tacet.sqlite`) contains schema version 4: `sessions`, permanent `messages` (`system`, `user`, `assistant` only), `archived_turns` (out-of-context tool archives), `settings`, `scheduler_jobs`, `scheduler_runs`, `daily_session_usage`, `turn_metrics` (safe completed-turn metric summaries, cascading with the session), and `task_runs` (persisted `tacet task` and API task-run states). SQLite uses its default rollback journal mode, not WAL. The database contains conversation text, archived tool payloads and task reports, so treat it and all backups as sensitive: owner-only permissions, never public, and never committed. API keys and the write API bearer token are not stored in the database; the store rejects secret-like setting keys, and the token lives only in its owner-only file or process environment.
 
 Bounded retention applies automatically inside the same transaction as each write:
 
@@ -524,7 +540,7 @@ Symptoms include startup `daemon_failed` with `store_error` or `io_error`, turns
 
 ### Related documents
 
-- [README](../README.md) and [README.fr.md](../README.fr.md) for architecture and gateway behavior
+- [README](../README.md) and [README.fr.md](../README.fr.md) for architecture, local HTTP API routes, token setup and gateway behavior
 - [Tacet desktop dashboard](../README.md#tacet-desktop-dashboard) for the read-only loopback Tauri UI, its prerequisites and `TACET_DASHBOARD_API_URL`
 - [ARCHITECTURE.md](../ARCHITECTURE.md) for the four Golden Rules
 - [`.env.example`](../.env.example) for the commented variable template

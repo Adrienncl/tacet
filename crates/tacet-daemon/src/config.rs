@@ -1,7 +1,11 @@
 //! Configuration for the headless daemon.
 
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tacet_core::engine::EngineConfig;
@@ -15,14 +19,32 @@ pub const DEFAULT_DAEMON_SOCKET_PATH: &str = ".tacet/daemon.sock";
 pub const DEFAULT_DAEMON_HEALTH_PATH: &str = ".tacet/daemon-health.json";
 /// Default schedule config path, covered by the git-ignored `.tacet/` directory.
 pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
-/// Default loopback bind address for the read-only local HTTP API.
+/// Default local write API bearer token file (owner-only, generated on first start).
+pub const DEFAULT_DAEMON_API_TOKEN_PATH: &str = ".tacet/api-token";
+/// Default loopback bind address for the local HTTP API.
 pub const DEFAULT_DAEMON_API_BIND: &str = "127.0.0.1:7878";
 /// Default bounded per-subscriber event queue capacity for the SSE stream.
 pub const DEFAULT_API_EVENT_QUEUE_CAPACITY: usize = 256;
 /// Default idle SSE keepalive comment interval.
 pub const DEFAULT_API_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+/// Default maximum concurrent active turns across the daemon.
+pub const DEFAULT_API_MAX_ACTIVE_TURNS: usize = 4;
+/// Default maximum concurrent API-launched task processes.
+pub const DEFAULT_API_MAX_TASK_PROCESSES: usize = 2;
+/// Default wall-clock timeout for one API-launched `tacet task` child process.
+pub const DEFAULT_API_TASK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Default bounded wait for an in-flight turn during shutdown.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// Maximum accepted HTTP request body size on authenticated write routes.
+pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length of a prompt sent through HTTP turns or task runs.
+pub const MAX_API_PROMPT_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length of an optional session title.
+pub const MAX_API_SESSION_TITLE_BYTES: usize = 256;
+/// Maximum stdout bytes retained from one API-launched task process.
+pub const MAX_API_TASK_STDOUT_BYTES: usize = 512 * 1024;
+/// Maximum stderr bytes drained and discarded from one API-launched task process.
+pub const MAX_API_TASK_STDERR_BYTES: usize = 64 * 1024;
 /// Default maximum completed turns per session and UTC day (`0` disables the cap).
 pub const DEFAULT_SESSION_MAX_TURNS_PER_DAY: u64 = 100;
 /// Default maximum completed tokens per session and UTC day (`0` disables the cap).
@@ -96,6 +118,131 @@ pub fn validate_api_bind(addr: SocketAddr) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Local bearer token for authenticated write routes. Never rendered by `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiToken(String);
+
+impl ApiToken {
+    /// Validates and wraps a bearer token value.
+    pub fn new(value: impl Into<String>) -> Result<Self, DaemonError> {
+        let value = value.into();
+        if value.is_empty() || value.len() > 512 {
+            return Err(DaemonError::InvalidApiConfig(
+                "API token must be between 1 and 512 bytes".to_string(),
+            ));
+        }
+        if !value.bytes().all(|byte| byte > b' ' && byte < 0x7f) {
+            return Err(DaemonError::InvalidApiConfig(
+                "API token must contain only printable non-whitespace ASCII characters".to_string(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ApiToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Resolves the local write API token from config, `TACET_DAEMON_API_TOKEN`,
+/// or a generated owner-only token file. Returns an error if an existing file
+/// is too permissive or malformed; never includes the token in errors.
+pub fn resolve_api_token(config: &DaemonConfig) -> Result<ApiToken, DaemonError> {
+    if let Some(token) = &config.api_token {
+        return Ok(token.clone());
+    }
+    if let Ok(value) = std::env::var("TACET_DAEMON_API_TOKEN") {
+        if !value.trim().is_empty() {
+            return ApiToken::new(value);
+        }
+    }
+    load_or_generate_token_file(&config.api_token_path)
+}
+
+fn load_or_generate_token_file(path: &Path) -> Result<ApiToken, DaemonError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(DaemonError::InvalidApiConfig(
+                    "API token path must be a regular file".to_string(),
+                ));
+            }
+            if metadata.mode() & 0o077 != 0 {
+                return Err(DaemonError::InvalidApiConfig(
+                    "API token file must be owner-only (0600)".to_string(),
+                ));
+            }
+            let content = fs::read_to_string(path).map_err(|err| {
+                DaemonError::InvalidApiConfig(format!("could not read API token file: {err}"))
+            })?;
+            let trimmed = content.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                return Err(DaemonError::InvalidApiConfig(
+                    "API token file is empty".to_string(),
+                ));
+            }
+            return ApiToken::new(trimmed.to_string());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(DaemonError::InvalidApiConfig(format!(
+                "could not inspect API token file: {err}"
+            )));
+        }
+    }
+
+    let token = generate_token()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    match options.open(path) {
+        Ok(mut file) => {
+            let write_result = (|| -> std::io::Result<()> {
+                file.write_all(token.expose().as_bytes())?;
+                file.write_all(b"\n")?;
+                file.sync_all()?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            })();
+            if let Err(err) = write_result {
+                let _ = fs::remove_file(path);
+                return Err(DaemonError::Io(err));
+            }
+            Ok(token)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            load_or_generate_token_file(path)
+        }
+        Err(err) => Err(DaemonError::Io(err)),
+    }
+}
+
+fn generate_token() -> Result<ApiToken, DaemonError> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|err| {
+            DaemonError::InvalidApiConfig(format!("could not generate API token: {err}"))
+        })?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    ApiToken::new(token)
+}
+
 /// Paths, engine settings, retention and shutdown bounds for a [`crate::Daemon`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -111,6 +258,12 @@ pub struct DaemonConfig {
     pub api_bind: SocketAddr,
     pub api_event_queue_capacity: usize,
     pub api_sse_keepalive: Duration,
+    pub api_token: Option<ApiToken>,
+    pub api_token_path: PathBuf,
+    pub api_max_active_turns: usize,
+    pub api_max_task_processes: usize,
+    pub api_task_timeout: Duration,
+    pub task_cli_path: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -120,10 +273,16 @@ impl DaemonConfig {
         health_path: impl Into<PathBuf>,
         database_path: impl Into<PathBuf>,
     ) -> Self {
+        let database_path = database_path.into();
+        let api_token_path = database_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("api-token");
         Self {
             socket_path: socket_path.into(),
             health_path: health_path.into(),
-            database_path: database_path.into(),
+            database_path,
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
@@ -136,6 +295,12 @@ impl DaemonConfig {
             api_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             api_event_queue_capacity: DEFAULT_API_EVENT_QUEUE_CAPACITY,
             api_sse_keepalive: DEFAULT_API_SSE_KEEPALIVE,
+            api_token: None,
+            api_token_path,
+            api_max_active_turns: DEFAULT_API_MAX_ACTIVE_TURNS,
+            api_max_task_processes: DEFAULT_API_MAX_TASK_PROCESSES,
+            api_task_timeout: DEFAULT_API_TASK_TIMEOUT,
+            task_cli_path: None,
         }
     }
 }

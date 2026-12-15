@@ -1,10 +1,12 @@
-//! Read-only local HTTP API for sessions, persisted metrics and live events.
+//! Local HTTP API for sessions, persisted metrics and live events.
 //!
-//! The server binds a loopback TCP listener only, serves `GET` under `/v1`,
-//! rejects every other method with a structured `405` before touching state,
-//! and reads SQLite through a connection opened read-only. SSE events fan out
-//! through a bounded broadcast queue; lagging subscribers are disconnected with
-//! an explicit error instead of blocking turns or buffering without bound.
+//! The server binds a loopback TCP listener only. `GET` routes stay read-only
+//! and unauthenticated, while write routes under `/v1` require a loopback
+//! `Host`/`Origin`, a local bearer token compared in constant time, a JSON
+//! `Content-Type` and a bounded `Content-Length`; reads use a connection opened
+//! read-only. SSE events fan out through a bounded broadcast queue; lagging
+//! subscribers are disconnected with an explicit error instead of blocking
+//! turns or buffering without bound.
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -23,14 +25,21 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tacet_store::Store;
+use tacet_core::llm::LlmProvider;
+use tacet_store::{Session, Store, TaskRunState};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
-use crate::daemon::{current_shutdown_phase, log_event, Clock, ShutdownPhase};
+use crate::config::{
+    ApiToken, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
+};
+use crate::daemon::{
+    current_shutdown_phase, log_event, session_title_setting_key, Clock, ShutdownPhase,
+    State as DaemonState, TaskLaunchError, TurnFailure,
+};
 use crate::health::{HealthManager, HealthSnapshot};
-use crate::protocol::EventRecord;
+use crate::protocol::{EventRecord, MetricsSummary};
 
 /// Stable schema version carried by every SSE event envelope.
 pub const API_SCHEMA_VERSION: u32 = 1;
@@ -46,6 +55,10 @@ pub const MAX_ARCHIVE_LIMIT: usize = 100;
 pub const DEFAULT_METRICS_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/sessions/{id}/metrics`; larger values are capped.
 pub const MAX_METRICS_LIMIT: usize = 200;
+/// Default page size for `GET /v1/tasks`.
+pub const DEFAULT_TASKS_LIMIT: usize = 50;
+/// Maximum page size for `GET /v1/tasks`; larger values are capped.
+pub const MAX_TASKS_LIMIT: usize = 200;
 /// Maximum serialized byte length of one SSE `data:` JSON frame.
 pub const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
 /// Maximum HTTP/1 request head (start line plus headers) accepted per request.
@@ -73,6 +86,9 @@ pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/health`.
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_METRIC_SUMMARY_BYTES: usize = 64 * 1024;
+const MAX_WRITE_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_TASKS_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_SESSION_ID_BYTES: usize = 128;
 
 /// One SSE event envelope with a stable versioned contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,35 +161,54 @@ impl EventHub {
     }
 }
 
-/// Shared state for the read-only HTTP handlers.
-#[derive(Clone)]
-pub(crate) struct ApiState {
+/// Shared state for the HTTP handlers.
+pub(crate) struct ApiState<P: LlmProvider> {
     store: Arc<StdMutex<Store>>,
     health: Arc<StdMutex<HealthManager>>,
     events: Arc<EventHub>,
     shutdown: watch::Receiver<ShutdownPhase>,
     keepalive: Duration,
+    daemon: Arc<DaemonState<P>>,
+    api_token: ApiToken,
 }
 
-impl ApiState {
+impl<P: LlmProvider> Clone for ApiState<P> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            health: Arc::clone(&self.health),
+            events: Arc::clone(&self.events),
+            shutdown: self.shutdown.clone(),
+            keepalive: self.keepalive,
+            daemon: Arc::clone(&self.daemon),
+            api_token: self.api_token.clone(),
+        }
+    }
+}
+
+impl<P: LlmProvider> ApiState<P> {
     pub(crate) fn new(
         store: Arc<StdMutex<Store>>,
-        health: Arc<StdMutex<HealthManager>>,
-        events: Arc<EventHub>,
+        daemon: Arc<DaemonState<P>>,
+        api_token: ApiToken,
         shutdown: watch::Receiver<ShutdownPhase>,
         keepalive: Duration,
     ) -> Self {
+        let health = Arc::clone(&daemon.health);
+        let events = Arc::clone(&daemon.events);
         Self {
             store,
             health,
             events,
             shutdown,
             keepalive,
+            daemon,
+            api_token,
         }
     }
 }
 
-pub(crate) fn router(state: ApiState) -> Router {
+pub(crate) fn router<P: LlmProvider + 'static>(state: ApiState<P>) -> Router {
     Router::new().fallback(handle_request).with_state(state)
 }
 
@@ -293,7 +328,10 @@ impl ApiFailure {
     }
 }
 
-async fn handle_request(State(state): State<ApiState>, request: Request) -> Response {
+async fn handle_request<P: LlmProvider + 'static>(
+    State(state): State<ApiState<P>>,
+    request: Request,
+) -> Response {
     if !has_loopback_host(request.headers()) {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -301,11 +339,45 @@ async fn handle_request(State(state): State<ApiState>, request: Request) -> Resp
             "Host must name localhost, a 127.0.0.0/8 address or [::1]",
         );
     }
+    let path = request.uri().path().to_string();
+    if path.len() > MAX_PATH_BYTES {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "request_too_large",
+            format!("request path exceeds {MAX_PATH_BYTES} bytes"),
+        );
+    }
+
+    if request.method() == Method::POST {
+        let segments: Vec<&str> = path.split('/').collect();
+        match segments.as_slice() {
+            ["", "v1", "sessions"] => return handle_post_session(state, request).await,
+            ["", "v1", "sessions", raw_id, "turns"] => {
+                return handle_post_turn(state, request, raw_id).await;
+            }
+            ["", "v1", "sessions", raw_id, "interrupt"] => {
+                return handle_post_interrupt(state, request, raw_id).await;
+            }
+            ["", "v1", "tasks"] => return handle_post_task(state, request).await,
+            _ => {
+                let mut response = error_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method_not_allowed",
+                    "only GET is allowed on this route",
+                );
+                response
+                    .headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("GET"));
+                return response;
+            }
+        }
+    }
+
     if request.method() != Method::GET {
         let mut response = error_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "only GET is allowed on the read-only API",
+            "only GET and authenticated POST writes are allowed",
         );
         response
             .headers_mut()
@@ -314,14 +386,6 @@ async fn handle_request(State(state): State<ApiState>, request: Request) -> Resp
     }
 
     let uri = request.uri();
-    let path = uri.path();
-    if path.len() > MAX_PATH_BYTES {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "request_too_large",
-            format!("request path exceeds {MAX_PATH_BYTES} bytes"),
-        );
-    }
     let params = match parse_query(uri.query()) {
         Ok(params) => params,
         Err(failure) => return failure_response(failure),
@@ -340,6 +404,21 @@ async fn handle_request(State(state): State<ApiState>, request: Request) -> Resp
             decode_segment(raw_id).and_then(|id| handle_metrics(&state, &id, &params))
         }
         ["", "v1", "events"] => Ok(handle_events(&state)),
+        ["", "v1", "tasks"] => handle_tasks(&state, &params),
+        ["", "v1", "tasks", raw_id] => {
+            decode_segment(raw_id).and_then(|id| handle_task_detail(&state, &id))
+        }
+        ["", "v1", "sessions", _, action] if matches!(*action, "turns" | "interrupt") => {
+            let mut response = error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "only POST is allowed on this route",
+            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            Ok(response)
+        }
         _ => Err(ApiFailure::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -349,6 +428,486 @@ async fn handle_request(State(state): State<ApiState>, request: Request) -> Resp
     match result {
         Ok(response) => response,
         Err(failure) => failure_response(failure),
+    }
+}
+
+fn write_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Result<(), Response> {
+    if request.uri().query().is_some_and(|query| !query.is_empty()) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "query_not_allowed",
+            "write routes do not accept query parameters, including tokens",
+        ));
+    }
+    if !has_loopback_origin(request.headers()) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "Origin must name localhost, a 127.0.0.0/8 address or [::1]",
+        ));
+    }
+    if !has_valid_bearer_token(request.headers(), &state.api_token) {
+        let mut response = error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or invalid bearer token",
+        );
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return Err(response);
+    }
+    Ok(())
+}
+
+fn has_loopback_origin(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    value.to_str().is_ok_and(is_loopback_origin)
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(authority) = rest else {
+        return false;
+    };
+    if authority
+        .bytes()
+        .any(|byte| matches!(byte, b'/' | b'?' | b'#'))
+    {
+        return false;
+    }
+    is_loopback_host_authority(authority)
+}
+
+fn has_valid_bearer_token(headers: &HeaderMap, expected: &ApiToken) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer")
+        && !token.is_empty()
+        && constant_time_eq(token.as_bytes(), expected.expose().as_bytes())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let max_len = left.len().max(right.len());
+    let mut diff = left.len() ^ right.len();
+    for index in 0..max_len {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
+async fn read_json_body(request: Request) -> Result<Value, ApiFailure> {
+    let content_type = {
+        let mut values = request.headers().get_all(header::CONTENT_TYPE).iter();
+        let Some(value) = values.next() else {
+            return Err(ApiFailure::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Content-Type must be application/json",
+            ));
+        };
+        if values.next().is_some() {
+            return Err(ApiFailure::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "exactly one Content-Type header is required",
+            ));
+        }
+        value.to_str().ok().map(str::to_string).ok_or_else(|| {
+            ApiFailure::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "Content-Type must be application/json",
+            )
+        })?
+    };
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/json") {
+        return Err(ApiFailure::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+        ));
+    }
+    if request.headers().contains_key(header::TRANSFER_ENCODING) {
+        return Err(ApiFailure::bad_request(
+            "invalid_request",
+            "Transfer-Encoding is not supported; send Content-Length",
+        ));
+    }
+    let content_length = {
+        let mut values = request.headers().get_all(header::CONTENT_LENGTH).iter();
+        let Some(value) = values.next() else {
+            return Err(ApiFailure::new(
+                StatusCode::LENGTH_REQUIRED,
+                "length_required",
+                "Content-Length header is required on write routes",
+            ));
+        };
+        if values.next().is_some() {
+            return Err(ApiFailure::bad_request(
+                "invalid_content_length",
+                "exactly one Content-Length header is required",
+            ));
+        }
+        let length = value
+            .to_str()
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .ok_or_else(|| {
+                ApiFailure::bad_request(
+                    "invalid_content_length",
+                    "Content-Length must be a non-negative integer",
+                )
+            })?;
+        if length > MAX_API_BODY_BYTES {
+            return Err(ApiFailure::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                format!("request body exceeds {MAX_API_BODY_BYTES} bytes"),
+            ));
+        }
+        length
+    };
+    let body = axum::body::to_bytes(request.into_body(), MAX_API_BODY_BYTES)
+        .await
+        .map_err(|_| ApiFailure::bad_request("invalid_request", "could not read request body"))?;
+    if body.len() != content_length {
+        return Err(ApiFailure::bad_request(
+            "invalid_request",
+            "request body length does not match Content-Length",
+        ));
+    }
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|_| ApiFailure::bad_request("invalid_json", "request body is not valid JSON"))?;
+    if !value.is_object() {
+        return Err(ApiFailure::bad_request(
+            "invalid_json",
+            "request body must be a JSON object",
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_session_id(session_id: &str) -> Result<(), ApiFailure> {
+    if session_id.is_empty()
+        || session_id.len() > MAX_SESSION_ID_BYTES
+        || session_id.chars().any(|ch| ch.is_control())
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_session_id",
+            "session id must be non-empty, bounded and free of control characters",
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_post_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: CreateSessionRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected optional string field 'title'",
+            ))
+        }
+    };
+    let title = match parsed.title {
+        None => None,
+        Some(title) => {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > MAX_API_SESSION_TITLE_BYTES {
+                return failure_response(ApiFailure::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "title_too_long",
+                    format!("session title exceeds {MAX_API_SESSION_TITLE_BYTES} bytes"),
+                ));
+            } else if trimmed.chars().any(|ch| ch.is_control()) {
+                return failure_response(ApiFailure::bad_request(
+                    "invalid_request",
+                    "session title must not contain control characters",
+                ));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+    match state.daemon.create_api_session(title.clone()).await {
+        Ok(session) => {
+            let response = SessionCreateResponse {
+                session: session_meta_json(&session, title),
+            };
+            respond_json(StatusCode::CREATED, &response, MAX_WRITE_RESPONSE_BYTES)
+        }
+        Err(_) => failure_response(store_failure("create_session")),
+    }
+}
+
+async fn handle_post_turn<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let session_id = match decode_segment(raw_id).and_then(|id| {
+        validate_session_id(&id)?;
+        Ok(id)
+    }) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: TurnSubmitRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected string field 'prompt'",
+            ))
+        }
+    };
+    let prompt = parsed.prompt.trim();
+    if prompt.is_empty() {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "'prompt' must not be empty",
+        ));
+    }
+    if prompt.len() > MAX_API_PROMPT_BYTES {
+        return failure_response(ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "prompt_too_long",
+            format!("prompt exceeds {MAX_API_PROMPT_BYTES} bytes"),
+        ));
+    }
+    let (outcome, events) = state.daemon.submit_api_turn(&session_id, prompt).await;
+    match outcome {
+        Ok(success) => {
+            let response = TurnSubmitResponse {
+                ok: true,
+                session_id,
+                answer: success.answer,
+                metrics: MetricsSummary::from(&success.metrics),
+                events,
+            };
+            respond_json(StatusCode::OK, &response, MAX_WRITE_RESPONSE_BYTES)
+        }
+        Err(failure) => {
+            let status = turn_failure_status(&failure);
+            error_response(status, failure.code, failure.message)
+        }
+    }
+}
+
+fn turn_failure_status(failure: &TurnFailure) -> StatusCode {
+    match failure.code {
+        "too_many_active_turns" | "session_limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
+        "turn_in_progress" | "interrupted" | "session_overflow" => StatusCode::CONFLICT,
+        "shutting_down" => StatusCode::SERVICE_UNAVAILABLE,
+        "provider_error" => StatusCode::BAD_GATEWAY,
+        "history_invalid" => StatusCode::BAD_REQUEST,
+        "archive_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "persistence_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+async fn handle_post_interrupt<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let session_id = match decode_segment(raw_id).and_then(|id| {
+        validate_session_id(&id)?;
+        Ok(id)
+    }) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    let exists = {
+        let store = lock_store(&state.store);
+        match store.load_session(&session_id) {
+            Ok(session) => session.is_some(),
+            Err(_) => return failure_response(store_failure("load_session")),
+        }
+    };
+    if !exists {
+        return failure_response(session_not_found());
+    }
+    let interrupted = state.daemon.interrupt_session(&session_id);
+    let response = InterruptResponse {
+        ok: true,
+        session_id,
+        interrupted,
+    };
+    respond_json(StatusCode::OK, &response, MAX_WRITE_RESPONSE_BYTES)
+}
+
+async fn handle_post_task<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: TaskLaunchRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected string field 'input' and optional booleans 'push' and 'pr'",
+            ))
+        }
+    };
+    let input = parsed.input.trim();
+    if input.is_empty() {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "'input' must not be empty",
+        ));
+    }
+    if input.len() > MAX_API_PROMPT_BYTES {
+        return failure_response(ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "prompt_too_long",
+            format!("task input exceeds {MAX_API_PROMPT_BYTES} bytes"),
+        ));
+    }
+    match state
+        .daemon
+        .launch_task(input, parsed.push, parsed.pr)
+        .await
+    {
+        Ok(task) => respond_json(
+            StatusCode::ACCEPTED,
+            &TaskEnvelope {
+                task: TaskJson::from(task),
+            },
+            MAX_TASKS_RESPONSE_BYTES,
+        ),
+        Err(TaskLaunchError::TooMany { max }) => failure_response(ApiFailure::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_task_runs",
+            format!("at most {max} task processes may run concurrently"),
+        )),
+        Err(TaskLaunchError::ShuttingDown) => failure_response(ApiFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "daemon is shutting down",
+        )),
+        Err(TaskLaunchError::Spawn(message)) => failure_response(ApiFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "task_spawn_failed",
+            message,
+        )),
+        Err(TaskLaunchError::Store) => failure_response(store_failure("launch_task")),
+    }
+}
+
+fn handle_tasks<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_TASKS_LIMIT, MAX_TASKS_LIMIT)?;
+    let rows = {
+        let store = lock_store(&state.store);
+        store
+            .list_task_runs(limit)
+            .map_err(|_| store_failure("list_task_runs"))?
+    };
+    let tasks = rows.into_iter().map(TaskJson::from).collect();
+    let response = TasksResponse { limit, tasks };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_TASKS_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_task_detail<P: LlmProvider>(
+    state: &ApiState<P>,
+    task_id: &str,
+) -> Result<Response, ApiFailure> {
+    if task_id.is_empty()
+        || task_id.len() > MAX_SESSION_ID_BYTES
+        || task_id.chars().any(|ch| ch.is_control())
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_task_id",
+            "task id must be non-empty, bounded and free of control characters",
+        ));
+    }
+    let task = {
+        let store = lock_store(&state.store);
+        store
+            .load_task_run(task_id)
+            .map_err(|_| store_failure("load_task_run"))?
+    };
+    match task {
+        Some(task) => Ok(respond_json(
+            StatusCode::OK,
+            &TaskEnvelope {
+                task: TaskJson::from(task),
+            },
+            MAX_TASKS_RESPONSE_BYTES,
+        )),
+        None => Err(ApiFailure::new(
+            StatusCode::NOT_FOUND,
+            "task_not_found",
+            "unknown task",
+        )),
     }
 }
 
@@ -400,7 +959,7 @@ fn is_valid_host_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok()
 }
 
-fn handle_health(state: &ApiState) -> Result<Response, ApiFailure> {
+fn handle_health<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
     let snapshot: HealthSnapshot = lock_health(&state.health).snapshot();
     Ok(respond_json(
         StatusCode::OK,
@@ -409,28 +968,42 @@ fn handle_health(state: &ApiState) -> Result<Response, ApiFailure> {
     ))
 }
 
-fn handle_sessions(state: &ApiState, params: &[(String, String)]) -> Result<Response, ApiFailure> {
+fn handle_sessions<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
     let limit = parse_limit(params, DEFAULT_SESSIONS_LIMIT, MAX_SESSIONS_LIMIT)?;
     let (before_updated_at, before_id) = parse_sessions_before(params)?;
-    let rows = {
+    let (rows, titles) = {
         let store = lock_store(&state.store);
-        store
+        let rows = store
             .list_sessions(
                 limit.saturating_add(1),
                 before_updated_at,
                 before_id.as_deref(),
             )
-            .map_err(|_| store_failure("list_sessions"))?
+            .map_err(|_| store_failure("list_sessions"))?;
+        let titles = rows
+            .iter()
+            .map(|row| {
+                store
+                    .get_setting(&session_title_setting_key(&row.id))
+                    .ok()
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        (rows, titles)
     };
     let has_more = rows.len() > limit;
     let mut sessions = Vec::with_capacity(rows.len().min(limit));
-    for row in rows.into_iter().take(limit) {
+    for (row, title) in rows.into_iter().zip(titles).take(limit) {
         sessions.push(SessionJson {
             id: row.id,
             created_at: row.created_at,
             updated_at: row.updated_at,
             message_count: row.message_count,
             archived_count: row.archived_count,
+            title,
         });
     }
     let next_before = if has_more {
@@ -452,7 +1025,10 @@ fn handle_sessions(state: &ApiState, params: &[(String, String)]) -> Result<Resp
     ))
 }
 
-fn handle_session_detail(state: &ApiState, session_id: &str) -> Result<Response, ApiFailure> {
+fn handle_session_detail<P: LlmProvider>(
+    state: &ApiState<P>,
+    session_id: &str,
+) -> Result<Response, ApiFailure> {
     let store = lock_store(&state.store);
     let session = store
         .load_session(session_id)
@@ -473,6 +1049,10 @@ fn handle_session_detail(state: &ApiState, session_id: &str) -> Result<Response,
             ),
         ));
     }
+    let title = store
+        .get_setting(&session_title_setting_key(&session.id))
+        .ok()
+        .flatten();
     let messages = store
         .load_messages(session_id)
         .map_err(|_| store_failure("load_messages"))?;
@@ -487,11 +1067,7 @@ fn handle_session_detail(state: &ApiState, session_id: &str) -> Result<Response,
         })
         .collect();
     let response = SessionDetailResponse {
-        session: SessionMetaJson {
-            id: session.id,
-            created_at: session.created_at,
-            updated_at: session.updated_at,
-        },
+        session: session_meta_json(&session, title),
         messages,
     };
     Ok(respond_json(
@@ -501,8 +1077,8 @@ fn handle_session_detail(state: &ApiState, session_id: &str) -> Result<Response,
     ))
 }
 
-fn handle_archive(
-    state: &ApiState,
+fn handle_archive<P: LlmProvider>(
+    state: &ApiState<P>,
     session_id: &str,
     params: &[(String, String)],
 ) -> Result<Response, ApiFailure> {
@@ -572,8 +1148,8 @@ fn handle_archive(
     ))
 }
 
-fn handle_metrics(
-    state: &ApiState,
+fn handle_metrics<P: LlmProvider>(
+    state: &ApiState<P>,
     session_id: &str,
     params: &[(String, String)],
 ) -> Result<Response, ApiFailure> {
@@ -616,7 +1192,7 @@ fn handle_metrics(
     ))
 }
 
-fn handle_events(state: &ApiState) -> Response {
+fn handle_events<P: LlmProvider>(state: &ApiState<P>) -> Response {
     let receiver = state.events.subscribe();
     let shutdown = state.shutdown.clone();
     let stream = sse_stream(receiver, shutdown, state.keepalive);
@@ -917,6 +1493,8 @@ struct SessionJson {
     updated_at: i64,
     message_count: u64,
     archived_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -931,6 +1509,97 @@ struct SessionMetaJson {
     id: String,
     created_at: i64,
     updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+fn session_meta_json(session: &Session, title: Option<String>) -> SessionMetaJson {
+    SessionMetaJson {
+        id: session.id.clone(),
+        created_at: session.created_at,
+        updated_at: session.updated_at,
+        title,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSessionRequest {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SessionCreateResponse {
+    session: SessionMetaJson,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnSubmitRequest {
+    #[serde(alias = "message", alias = "content")]
+    prompt: String,
+}
+
+#[derive(Serialize)]
+struct TurnSubmitResponse {
+    ok: bool,
+    session_id: String,
+    answer: String,
+    metrics: MetricsSummary,
+    events: Vec<EventRecord>,
+}
+
+#[derive(Serialize)]
+struct InterruptResponse {
+    ok: bool,
+    session_id: String,
+    interrupted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskLaunchRequest {
+    #[serde(alias = "prompt", alias = "issue")]
+    input: String,
+    #[serde(default)]
+    push: bool,
+    #[serde(default)]
+    pr: bool,
+}
+
+#[derive(Serialize)]
+struct TaskJson {
+    task_id: String,
+    session_id: String,
+    status: String,
+    created_at: i64,
+    updated_at: i64,
+    report: Value,
+}
+
+impl From<TaskRunState> for TaskJson {
+    fn from(state: TaskRunState) -> Self {
+        Self {
+            task_id: state.task_id,
+            session_id: state.session_id,
+            status: state.status,
+            created_at: state.created_at,
+            updated_at: state.updated_at,
+            report: state.payload,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TaskEnvelope {
+    task: TaskJson,
+}
+
+#[derive(Serialize)]
+struct TasksResponse {
+    limit: usize,
+    tasks: Vec<TaskJson>,
 }
 
 #[derive(Serialize)]
