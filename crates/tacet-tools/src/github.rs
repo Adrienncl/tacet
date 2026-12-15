@@ -756,7 +756,7 @@ esac
             json!({
                 "action": "comment",
                 "number": 12,
-                "body": "leaked ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+                "body": concat!("leaked ghp_", "abcdefghijklmnopqrstuvwxyz0123456789")
             }),
         )
         .await;
