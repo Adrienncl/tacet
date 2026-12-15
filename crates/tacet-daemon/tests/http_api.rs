@@ -171,6 +171,25 @@ impl LlmProvider for StubProvider {
                 })
             });
         }
+        if let Some(command) = current_user_input.strip_prefix("shell-tool ") {
+            if scratchpad.entries().is_empty() {
+                let arguments_json = serde_json::to_string(&json!({"command": command})).unwrap();
+                return Box::pin(async move {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_shell".to_string(),
+                            name: "run_shell".to_string(),
+                            arguments_json,
+                        }]),
+                        usage: TokenUsage {
+                            prompt_tokens: 10,
+                            completion_tokens: 2,
+                            cached_tokens: 0,
+                        },
+                    })
+                });
+            }
+        }
         if current_user_input.starts_with("big-answer") {
             let answer = format!("{}TAIL", "y".repeat(MAX_EVENT_TEXT_BYTES * 2));
             return Box::pin(async move { Ok(final_response(&answer, TokenUsage::default())) });
@@ -1310,7 +1329,7 @@ async fn sse_streams_ordered_bounded_events_to_multiple_subscribers() {
                 );
                 assert_eq!(keys(&event["metrics"]), metrics_summary_keys());
             }
-            "turn_started" => {}
+            "turn_started" | "session_created" => {}
             other => panic!("unexpected event type {other} in {events_a:?}"),
         }
         assert_eq!(keys(event), expected);
@@ -1407,7 +1426,7 @@ async fn sse_streams_ordered_bounded_events_to_multiple_subscribers() {
                     ])
                 );
             }
-            "turn_started" => {
+            "turn_started" | "session_created" => {
                 assert_eq!(
                     keys(event),
                     expected_keys(&[
@@ -2219,6 +2238,41 @@ fn write_test_script(dir: &Path, name: &str, content: &str) -> PathBuf {
     path
 }
 
+fn process_running(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.trim_start().chars().next())
+        .unwrap_or(None);
+    !matches!(state, Some('Z') | Some('X') | None)
+}
+
+async fn wait_for_pid_file(path: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if let Ok(pid) = content.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for pid file");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until_process_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_running(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "descendant process {pid} is still running"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn wait_for_task_status(addr: SocketAddr, task_id: &str, expected: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -2461,20 +2515,25 @@ async fn http_write_api_authenticates_sessions_turns_and_guards() {
         unknown_interrupt.json()["error"]["code"],
         "session_not_found"
     );
+    let unknown_post = http_post_json(addr, "/v1/nope", Some(TEST_API_TOKEN), &json!({})).await;
+    assert_eq!(unknown_post.status, 404);
+    assert_eq!(unknown_post.json()["error"]["code"], "not_found");
 
     let events = collect_sse_until(&mut sse, |events| {
-        event_types(events)
-            .iter()
-            .any(|kind| kind == "session_created")
-            && event_types(events)
-                .iter()
-                .any(|kind| kind == "turn_completed")
+        events.iter().any(|event| {
+            event["type"] == "session_created" && event["session_id"] == "api-new-session"
+        })
     })
     .await;
     assert!(events.iter().any(|event| {
         event["type"] == "session_created"
             && event["session_id"] == session_id.as_str()
             && event["title"] == "Demo session"
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"] == "session_created"
+            && event["session_id"] == "api-new-session"
+            && event.get("title").is_none()
     }));
     assert!(events.iter().any(|event| {
         event["type"] == "turn_completed" && event["session_id"] == session_id.as_str()
@@ -2590,6 +2649,65 @@ async fn http_interrupt_cancels_active_turn_and_idle_is_noop() {
     assert_eq!(idle.json()["interrupted"], false);
 
     release.notify_waiters();
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_interrupt_kills_running_shell_tool_process_group() {
+    let tmp = TempDir::new("interrupt_shell");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Shell interrupt"}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid_path = tmp.path().join("shell-child.pid");
+    let prompt = format!(
+        "shell-tool sleep 30 & echo $! > '{}'; wait",
+        pid_path.display()
+    );
+    let turn_addr = addr;
+    let turn_session = session_id.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{turn_session}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": prompt}),
+        )
+        .await
+    });
+    let pid = wait_for_pid_file(&pid_path).await;
+    let interrupt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(interrupt.status, 200);
+    assert_eq!(interrupt.json()["interrupted"], true);
+    let turn_response = tokio::time::timeout(Duration::from_secs(2), turn_task)
+        .await
+        .expect("interrupted shell turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+    wait_until_process_gone(pid).await;
+
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
@@ -2902,6 +3020,124 @@ async fn http_task_timeout_and_output_bounds_mark_runs_failed() {
         .contains("exceeded"));
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_task_process_group_is_killed_on_timeout_exit_and_shutdown() {
+    // Timeout kills descendants too.
+    {
+        let tmp = TempDir::new("task_group_timeout");
+        let mut config = auth_config(&tmp, EngineConfig::default());
+        config.api_max_task_processes = 2;
+        config.api_task_timeout = Duration::from_millis(300);
+        let pid_path = tmp.path().join("descendant.pid");
+        let script = write_test_script(
+            tmp.path(),
+            "timeout-group.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwait\n",
+                pid_path.display()
+            ),
+        );
+        config.task_cli_path = Some(script);
+        let daemon = Daemon::new(
+            config.clone(),
+            StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "timeout group"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let task_id = launched.json()["task"]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let failed = wait_for_task_status(addr, &task_id, "failed").await;
+        assert_eq!(failed["task"]["report"]["error_step"], "timeout");
+        let pid = wait_for_pid_file(&pid_path).await;
+        wait_until_process_gone(pid).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    // Normal exit also cleans up lingering descendants and closes their pipes.
+    {
+        let tmp = TempDir::new("task_group_exit");
+        let mut config = auth_config(&tmp, EngineConfig::default());
+        config.api_task_timeout = Duration::from_secs(2);
+        let pid_path = tmp.path().join("descendant.pid");
+        let script = write_test_script(
+            tmp.path(),
+            "exit-group.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 >/dev/null 2>&1 & echo $! > '{}'\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+                pid_path.display()
+            ),
+        );
+        config.task_cli_path = Some(script);
+        let daemon = Daemon::new(
+            config.clone(),
+            StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "exit group"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let task_id = launched.json()["task"]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let done = wait_for_task_status(addr, &task_id, "success").await;
+        assert_eq!(done["task"]["report"]["status"], "success");
+        let pid = wait_for_pid_file(&pid_path).await;
+        wait_until_process_gone(pid).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    // Daemon shutdown kills the running task process group.
+    {
+        let tmp = TempDir::new("task_group_shutdown");
+        let mut config = auth_config(&tmp, EngineConfig::default());
+        config.api_task_timeout = Duration::from_secs(10);
+        let pid_path = tmp.path().join("descendant.pid");
+        let script = write_test_script(
+            tmp.path(),
+            "shutdown-group.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwait\n",
+                pid_path.display()
+            ),
+        );
+        config.task_cli_path = Some(script);
+        let daemon = Daemon::new(
+            config.clone(),
+            StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "shutdown group"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let pid = wait_for_pid_file(&pid_path).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+        wait_until_process_gone(pid).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

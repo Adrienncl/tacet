@@ -328,6 +328,19 @@ impl ApiFailure {
     }
 }
 
+fn is_known_get_route(segments: &[&str]) -> bool {
+    match segments {
+        ["", "v1", "health"]
+        | ["", "v1", "sessions"]
+        | ["", "v1", "sessions", _]
+        | ["", "v1", "events"]
+        | ["", "v1", "tasks"]
+        | ["", "v1", "tasks", _] => true,
+        ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
+        _ => false,
+    }
+}
+
 async fn handle_request<P: LlmProvider + 'static>(
     State(state): State<ApiState<P>>,
     request: Request,
@@ -360,6 +373,9 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "tasks"] => return handle_post_task(state, request).await,
             _ => {
+                if !is_known_get_route(&segments) {
+                    return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
+                }
                 let mut response = error_response(
                     StatusCode::METHOD_NOT_ALLOWED,
                     "method_not_allowed",

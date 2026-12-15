@@ -1308,11 +1308,16 @@ impl Store {
         Ok(orphaned.len())
     }
 
-    /// Deletes a session and cascades its messages and archived turns.
+    /// Deletes a session, its optional title setting, and cascades its messages
+    /// and archived turns.
     pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("session.title.{session_id}")],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 }
@@ -1904,6 +1909,50 @@ mod tests {
         assert!(store.load_messages("s2").unwrap().is_empty());
         assert!(store.load_archived_turns("s2").unwrap().is_empty());
         assert_eq!(store.load_messages("s3").unwrap().len(), 1);
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("keep-me")
+        );
+    }
+
+    #[test]
+    fn session_titles_are_removed_on_eviction_and_deletion() {
+        let policy = RetentionPolicy::new(2, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.set_setting("model", "keep-me").unwrap();
+        for id in ["s1", "s2"] {
+            store.create_session(id).unwrap();
+            store
+                .set_setting(&format!("session.title.{id}"), &format!("title {id}"))
+                .unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 10 WHERE id = 's1'", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 20 WHERE id = 's2'", [])
+            .unwrap();
+
+        store.create_session("s3").unwrap();
+        store.set_setting("session.title.s3", "title s3").unwrap();
+        assert_eq!(store.get_setting("session.title.s1").unwrap(), None);
+        assert_eq!(
+            store.get_setting("session.title.s2").unwrap().as_deref(),
+            Some("title s2")
+        );
+        assert_eq!(
+            store.get_setting("session.title.s3").unwrap().as_deref(),
+            Some("title s3")
+        );
+
+        assert!(store.delete_session("s2").unwrap());
+        assert_eq!(store.get_setting("session.title.s2").unwrap(), None);
+        assert_eq!(
+            store.get_setting("session.title.s3").unwrap().as_deref(),
+            Some("title s3")
+        );
         assert_eq!(
             store.get_setting("model").unwrap().as_deref(),
             Some("keep-me")

@@ -126,17 +126,24 @@ pub(crate) fn evict_excess_sessions(
 ) -> Result<(), StoreError> {
     let count: i64 = tx.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
     let excess = count_to_usize(count, "session count")?.saturating_sub(max_sessions);
-    if excess == 0 {
-        return Ok(());
+    if excess > 0 {
+        tx.execute(
+            "DELETE FROM sessions WHERE id IN (
+                SELECT id FROM sessions
+                WHERE id <> ?1
+                ORDER BY updated_at ASC, id ASC
+                LIMIT ?2
+            )",
+            params![keep_session_id, limit_to_i64(excess)],
+        )?;
     }
+    // Titles live in `settings` under `session.title.<session-id>`; drop any
+    // whose session no longer exists so eviction does not leak them forever.
     tx.execute(
-        "DELETE FROM sessions WHERE id IN (
-            SELECT id FROM sessions
-            WHERE id <> ?1
-            ORDER BY updated_at ASC, id ASC
-            LIMIT ?2
-        )",
-        params![keep_session_id, limit_to_i64(excess)],
+        "DELETE FROM settings
+         WHERE key LIKE 'session.title.%'
+           AND substr(key, length('session.title.') + 1) NOT IN (SELECT id FROM sessions)",
+        [],
     )?;
     Ok(())
 }

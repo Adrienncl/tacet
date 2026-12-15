@@ -28,6 +28,7 @@ use tacet_store::{
     CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError, TaskRunState,
     TurnAccounting, TurnMetricsRecord,
 };
+use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub};
 use crate::config::{
@@ -700,6 +701,7 @@ impl<P: LlmProvider + 'static> State<P> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_process_group(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -714,6 +716,7 @@ impl<P: LlmProvider + 'static> State<P> {
                 return Err(TaskLaunchError::Spawn(message));
             }
         };
+        let group = ProcessGroupGuard::new(child.id());
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         self.events.publish(
@@ -727,7 +730,16 @@ impl<P: LlmProvider + 'static> State<P> {
         let state_for_task = Arc::clone(self);
         let spawned_task_id = task_id.clone();
         let handle = tokio::spawn(async move {
-            monitor_task(state_for_task, spawned_task_id, slot, child, stdout, stderr).await;
+            monitor_task(
+                state_for_task,
+                spawned_task_id,
+                slot,
+                child,
+                group,
+                stdout,
+                stderr,
+            )
+            .await;
         });
         {
             let mut handles = self
@@ -1238,6 +1250,15 @@ impl<P: LlmProvider + 'static> State<P> {
                     .map_err(|err| persistence_failure(err, "turn"))?;
             }
         }
+        if is_new_session {
+            let record = EventRecord::SessionCreated { title: None };
+            if matches!(events.last(), Some(EventRecord::TurnCompleted { .. })) {
+                events.insert(events.len() - 1, record.clone());
+            } else {
+                events.push(record.clone());
+            }
+            self.events.publish(&request.session_id, record);
+        }
         if let Some(record) = completed_event {
             self.events.publish(&request.session_id, record);
         }
@@ -1291,11 +1312,12 @@ async fn monitor_task<P: LlmProvider + 'static>(
     task_id: String,
     _slot: TaskSlot,
     mut child: tokio::process::Child,
+    mut group: ProcessGroupGuard,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
 ) {
-    let stdout_handle = tokio::spawn(read_bounded_output(stdout, MAX_API_TASK_STDOUT_BYTES));
-    let stderr_handle = tokio::spawn(read_bounded_output(stderr, MAX_API_TASK_STDERR_BYTES));
+    let mut stdout_handle = tokio::spawn(read_bounded_output(stdout, MAX_API_TASK_STDOUT_BYTES));
+    let mut stderr_handle = tokio::spawn(read_bounded_output(stderr, MAX_API_TASK_STDERR_BYTES));
     enum WaitOutcome {
         Exited(std::io::Result<std::process::ExitStatus>),
         TimedOut,
@@ -1307,11 +1329,12 @@ async fn monitor_task<P: LlmProvider + 'static>(
         _ = tokio::time::sleep(timeout_duration) => WaitOutcome::TimedOut,
     };
     let timed_out = matches!(wait_outcome, WaitOutcome::TimedOut);
+    // Kill the whole process group on timeout, abort (via Drop) and after a
+    // normal exit so descendants cannot keep running or hold output pipes open.
+    group.kill();
     if timed_out {
         let _ = child.kill().await;
         let _ = child.wait().await;
-        // A killed child may have left descendants holding its pipes open;
-        // do not let them delay recording the timeout.
         stdout_handle.abort();
         stderr_handle.abort();
         let message = if timeout_duration.as_secs() == 0 {
@@ -1336,11 +1359,20 @@ async fn monitor_task<P: LlmProvider + 'static>(
         return;
     }
     let (stdout_bytes, stdout_truncated) =
-        match tokio::time::timeout(Duration::from_secs(5), stdout_handle).await {
+        match tokio::time::timeout(Duration::from_secs(5), &mut stdout_handle).await {
             Ok(Ok(output)) => output,
-            _ => (Vec::new(), false),
+            _ => {
+                stdout_handle.abort();
+                (Vec::new(), false)
+            }
         };
-    let _ = tokio::time::timeout(Duration::from_secs(5), stderr_handle).await;
+    let _ = match tokio::time::timeout(Duration::from_secs(5), &mut stderr_handle).await {
+        Ok(Ok(output)) => output,
+        _ => {
+            stderr_handle.abort();
+            (Vec::new(), false)
+        }
+    };
 
     let exit_status = match wait_outcome {
         WaitOutcome::Exited(Ok(status)) => status,
