@@ -1,6 +1,7 @@
 //! `tacet-tools` — fast native Rust tools (millisecond execution, 0 filtering tokens).
 
 pub mod git;
+pub mod github;
 pub mod shell;
 pub mod web;
 
@@ -10,6 +11,7 @@ use std::path::{Component, Path};
 use std::pin::Pin;
 
 pub use git::GitTool;
+pub use github::GithubTool;
 use serde_json::Value;
 pub use shell::RunShellTool;
 pub use tacet_core::tool::{BoundedOutput, Tool, ToolSpec};
@@ -25,6 +27,7 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
         Box::new(HttpFetchTool::default()),
         Box::new(RunShellTool),
         Box::new(GitTool),
+        Box::new(GithubTool::default()),
     ]
 }
 
