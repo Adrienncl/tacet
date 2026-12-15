@@ -22,6 +22,7 @@ const MAX_BODY_CHARS: usize = 4000;
 
 enum RepoSource {
     Env,
+    #[cfg(test)]
     Fixed(Option<String>),
 }
 
@@ -50,7 +51,10 @@ impl GithubTool {
 
     fn resolve_repo(&self) -> Result<String, String> {
         match &self.repo_source {
-            RepoSource::Env => resolve_allowlist(std::env::var("TACET_GITHUB_REPO").ok().as_deref()),
+            RepoSource::Env => {
+                resolve_allowlist(std::env::var("TACET_GITHUB_REPO").ok().as_deref())
+            }
+            #[cfg(test)]
             RepoSource::Fixed(repo) => resolve_allowlist(repo.as_deref()),
         }
     }
@@ -154,9 +158,8 @@ impl GithubTool {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let mut summary = format!(
-            "#{number} {title}\nstate: {state}\nlabels: {labels}\nbody:\n{body}"
-        );
+        let mut summary =
+            format!("#{number} {title}\nstate: {state}\nlabels: {labels}\nbody:\n{body}");
         if !comments.is_empty() {
             summary.push_str(&format!("\ncomments ({}):", comments.len()));
             for comment in comments.iter().take(MAX_COMMENTS_SHOWN) {
@@ -200,9 +203,7 @@ impl GithubTool {
             .filter(|b| !b.is_empty())
             .ok_or_else(|| "Parameter 'body' must not be empty".to_string())?;
         if body.chars().count() > MAX_BODY_CHARS {
-            return Err(format!(
-                "PR body exceeds {MAX_BODY_CHARS} characters"
-            ));
+            return Err(format!("PR body exceeds {MAX_BODY_CHARS} characters"));
         }
         if contains_secret_like(body) {
             return Err("Refusing PR body that looks like it contains a secret".to_string());
@@ -274,8 +275,9 @@ impl GithubTool {
             .rev()
             .find(|line| line.starts_with("http") && line.contains("/pull/"))
             .ok_or_else(|| "gh pr create did not return a pull request URL".to_string())?;
-        let pr_number = parse_pull_number(url)
-            .ok_or_else(|| "gh pr create returned a URL without a pull request number".to_string())?;
+        let pr_number = parse_pull_number(url).ok_or_else(|| {
+            "gh pr create returned a URL without a pull request number".to_string()
+        })?;
         Ok(truncate_chars(
             &format!("PR #{pr_number}: {url}"),
             MAX_OUTPUT_CHARS,
@@ -291,9 +293,7 @@ impl GithubTool {
             .filter(|b| !b.is_empty())
             .ok_or_else(|| "Parameter 'body' must not be empty".to_string())?;
         if body.chars().count() > MAX_BODY_CHARS {
-            return Err(format!(
-                "Comment body exceeds {MAX_BODY_CHARS} characters"
-            ));
+            return Err(format!("Comment body exceeds {MAX_BODY_CHARS} characters"));
         }
         if contains_secret_like(body) {
             return Err("Refusing comment that looks like it contains a secret".to_string());
@@ -339,11 +339,8 @@ fn issue_number(args: &Value) -> Result<u64, String> {
 /// Validates the repository allowlist (`owner/name`) and rejects anything else.
 pub fn resolve_allowlist(raw: Option<&str>) -> Result<String, String> {
     let value = raw
-        .map(str::trim)
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            "Missing TACET_GITHUB_REPO allowlist (expected 'owner/name')".to_string()
-        })?;
+        .ok_or_else(|| "Missing TACET_GITHUB_REPO allowlist (expected 'owner/name')".to_string())?;
     let mut parts = value.split('/');
     let owner = parts.next().unwrap_or("");
     let name = parts.next().unwrap_or("");
@@ -354,9 +351,7 @@ pub fn resolve_allowlist(raw: Option<&str>) -> Result<String, String> {
         && owner.len() <= 100
         && !owner.starts_with('-')
         && !owner.ends_with('-')
-        && owner
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+        && owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     let name_ok = !name.is_empty()
         && name.len() <= 100
         && name != "."
@@ -474,7 +469,6 @@ fn contains_secret_like(text: &str) -> bool {
         })
 }
 
-
 fn summarize_stderr(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let trimmed = stderr.trim();
@@ -496,9 +490,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        find_linked_issues, parse_pull_number, resolve_allowlist, GithubTool,
-    };
+    use super::{find_linked_issues, parse_pull_number, resolve_allowlist, GithubTool};
     use serde_json::json;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -594,9 +586,10 @@ esac
             "Adrienncl/tacet"
         );
         assert_eq!(
-            resolve_allowlist(Some("  owner/repo.rs  ")).unwrap(),
+            resolve_allowlist(Some("owner/repo.rs")).unwrap(),
             "owner/repo.rs"
         );
+        assert!(resolve_allowlist(Some("  owner/repo.rs  ")).is_err());
         assert!(resolve_allowlist(None).is_err());
         assert!(resolve_allowlist(Some("")).is_err());
         assert!(resolve_allowlist(Some("owner")).is_err());
@@ -620,7 +613,10 @@ esac
             parse_pull_number("https://github.com/owner/repo/pull/123"),
             Some(123)
         );
-        assert_eq!(parse_pull_number("https://github.com/owner/repo/issues/1"), None);
+        assert_eq!(
+            parse_pull_number("https://github.com/owner/repo/issues/1"),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -718,15 +714,13 @@ esac
         assert!(result.contains("https://github.com/Adrienncl/tacet/pull/77"));
         let calls = fake.calls();
         assert_eq!(calls.len(), 2);
-        assert!(calls.iter().all(|args| args
-            .windows(2)
-            .any(|w| w == ["-R", "Adrienncl/tacet"])));
+        assert!(calls
+            .iter()
+            .all(|args| args.windows(2).any(|w| w == ["-R", "Adrienncl/tacet"])));
         let pr_args = &calls[1];
         assert_eq!(&pr_args[0], "pr");
         assert_eq!(&pr_args[1], "create");
-        assert!(pr_args
-            .windows(2)
-            .any(|w| w == ["--base", "main"]));
+        assert!(pr_args.windows(2).any(|w| w == ["--base", "main"]));
         assert!(pr_args
             .windows(2)
             .any(|w| w == ["--head", "feat/issue-70-github-tool"]));
