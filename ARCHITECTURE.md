@@ -31,7 +31,7 @@ You can only optimize what you measure. Every turn emits exact metrics:
 
 ### 4. Headless Event-Driven Engine (`EngineEvent`)
 - `tacet-core` has zero UI dependencies (no terminal, no Tauri, no Telegram).
-- It emits `EngineEvent` values consumed today by `tacet-cli`, next by a 24/7 daemon, and later by a Tauri desktop dashboard.
+- It emits `EngineEvent` values consumed today by `tacet-cli`, the 24/7 `tacet-daemon` (with its scheduler and Telegram/Discord gateways), and the read-only Tauri desktop dashboard.
 
 ## Turn budgets
 
@@ -48,5 +48,5 @@ A turn always ends with an answer, never with a budget error:
 - [x] **Step 0**: Cargo workspace skeleton + Rust type contracts + Memory isolation unit tests.
 - [x] **Step 1**: OpenAI-compatible / OpenCode Go HTTP client + Native Rust tools + Interactive CLI with live telemetry ticket.
 - [x] **Step 1.5**: Automated benchmark suite (`tacet eval`) + Token optimizations (`-51%`) + Async tools (`http_fetch` with Rust HTML stripper, guarded `run_shell`).
-- [ ] **Step 2**: SQLite persistence + 24/7 daemon mode (Cron/Timers, Telegram/Discord gateways).
-- [ ] **Step 3**: Tauri dashboard client connected to the daemon.
+- [x] **Step 2**: SQLite persistence + 24/7 daemon mode (Cron/Timers, Telegram/Discord gateways).
+- [x] **Step 3**: Tauri dashboard client connected to the daemon.

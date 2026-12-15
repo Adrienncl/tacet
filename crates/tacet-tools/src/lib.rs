@@ -1,14 +1,16 @@
 //! `tacet-tools` — fast native Rust tools (millisecond execution, 0 filtering tokens).
 
+pub mod git;
 pub mod github;
 pub mod shell;
 pub mod web;
 
 use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::pin::Pin;
 
+pub use git::GitTool;
 pub use github::GithubTool;
 use serde_json::Value;
 pub use shell::RunShellTool;
@@ -20,9 +22,11 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(ListFilesTool),
         Box::new(ReadFileTool),
+        Box::new(WriteFileTool),
         Box::new(SearchTextTool),
         Box::new(HttpFetchTool::default()),
         Box::new(RunShellTool),
+        Box::new(GitTool),
         Box::new(GithubTool::default()),
     ]
 }
@@ -137,7 +141,71 @@ impl Tool for ReadFileTool {
     }
 }
 
-/// 3. Fast native Rust keyword search in a file or directory (with context lines).
+/// 3. Creates or overwrites a text file (creates parent directories as needed).
+pub struct WriteFileTool;
+
+impl Tool for WriteFileTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "write_file",
+            short_description: "Create or overwrite a text file (creates parent dirs).",
+            parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#,
+        }
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let args: Value =
+                serde_json::from_str(arguments_json).map_err(|e| format!("JSON invalide: {e}"))?;
+            let path_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Paramètre 'path' manquant".to_string())?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Paramètre 'content' manquant".to_string())?;
+
+            let path = Path::new(path_str);
+            for component in path.components() {
+                match component {
+                    Component::ParentDir => {
+                        return Err(format!(
+                            "Chemin refusé '{path_str}': composant '..' interdit"
+                        ));
+                    }
+                    Component::Normal(part) if part == ".git" => {
+                        return Err(format!(
+                            "Chemin refusé '{path_str}': composant '.git' interdit"
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("Impossible de créer '{}': {e}", parent.display()))?;
+                }
+            }
+
+            fs::write(path, content)
+                .map_err(|e| format!("Impossible d'écrire '{path_str}': {e}"))?;
+
+            let bytes = content.len();
+            let lines = content.lines().count();
+            Ok(format!(
+                "Écrit: {path_str} ({bytes} octets, {lines} lignes)"
+            ))
+        })
+    }
+}
+
+/// 4. Fast native Rust keyword search in a file or directory (with context lines).
 pub struct SearchTextTool;
 
 /// Files above this size are not read by the search: scanning them costs more than the answer is
@@ -335,7 +403,7 @@ fn search_recursive(
 mod tests {
     use std::fs;
 
-    use super::{search_file, ReadFileTool, SearchTextTool, Tool};
+    use super::{search_file, ReadFileTool, SearchTextTool, Tool, WriteFileTool};
 
     /// Builds a text file just above the search size cap, with a marker at the end.
     fn write_oversize_log(path: &std::path::Path) -> u64 {
@@ -430,6 +498,96 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         assert_eq!(out, "[lines 4..5 / 5]\n4:l4\n5:l5");
+    }
+
+    #[tokio::test]
+    async fn write_file_writes_content_and_returns_bounded_summary() {
+        let path = std::env::temp_dir().join("tacet_test_write_summary.txt");
+        let _ = fs::remove_file(&path);
+
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "content": "hello\nworld\n"
+        })
+        .to_string();
+        let out = WriteFileTool.execute_raw(&args).await.unwrap();
+
+        assert_eq!(
+            out,
+            format!("Écrit: {} (12 octets, 2 lignes)", path.to_string_lossy())
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello\nworld\n");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn write_file_overwrites_existing_content() {
+        let path = std::env::temp_dir().join("tacet_test_write_overwrite.txt");
+        fs::write(&path, "old content that is longer\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "content": "new"
+        })
+        .to_string();
+        let out = WriteFileTool.execute_raw(&args).await.unwrap();
+
+        assert_eq!(
+            out,
+            format!("Écrit: {} (3 octets, 1 lignes)", path.to_string_lossy())
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn write_file_creates_parent_directories() {
+        let dir = std::env::temp_dir().join("tacet_test_write_parents");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join("deep").join("file.txt");
+
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "content": "created\n"
+        })
+        .to_string();
+        let out = WriteFileTool.execute_raw(&args).await.unwrap();
+
+        assert!(out.starts_with("Écrit: "));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "created\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_parent_dir_component() {
+        let path = std::env::temp_dir()
+            .join("tacet_test_write_refuse")
+            .join("..")
+            .join("escape.txt");
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "content": "nope"
+        })
+        .to_string();
+        let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
+
+        assert!(err.contains("'..'"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_git_component() {
+        let path = std::env::temp_dir()
+            .join("tacet_test_write_refuse")
+            .join(".git")
+            .join("config");
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "content": "nope"
+        })
+        .to_string();
+        let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
+
+        assert!(err.contains(".git"), "unexpected error: {err}");
     }
 
     #[test]

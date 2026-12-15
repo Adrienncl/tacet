@@ -24,10 +24,10 @@ flowchart LR
 ```
 
 - **Zéro pollution par les outils** : `ConversationRole` n'autorise que `System | User | Assistant`. Le `TurnScratchpad` est consommé par valeur (`purge_into_archive(self)`) à la fin de chaque tâche.
-- **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust), `run_shell` (timeout + garde-fou) et `github` (actions `gh` bornées issue/PR/commentaire, dépôt sur allowlist).
+- **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust), `run_shell` (timeout + garde-fou), `git` (worktree, commit, status bornés ; jamais sur `main`) et `github` (actions `gh` bornées issue/PR/commentaire, dépôt sur allowlist).
 - **Folding respectueux du KV-Cache & Vault Head+Tail** : `read_vault` reste déclaré statiquement pour ne jamais casser le préfixe cache ; le pliage ne se déclenche qu'au-delà d'un seuil de budget, et les grosses sorties conservent début (45 %) + fin (55 %) avec pagination par lignes/tail.
 - **Historique borné** : entre deux tours, les plus anciens messages `User`/`Assistant` se replient dans un résumé déterministe dès que l'historique dépasse son budget, pour qu'une session 24h/24 ne déborde jamais de la fenêtre de contexte du modèle.
-- **Moteur Headless par événements** : `tacet-core` émet des `EngineEvent` utilisables par le CLI aujourd'hui, un daemon 24/7 demain et un dashboard Tauri ensuite.
+- **Moteur Headless par événements** : `tacet-core` émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, `tacet-daemon` (avec son planificateur et ses passerelles Telegram/Discord) et le dashboard desktop Tauri en lecture seule.
 
 ---
 
@@ -69,6 +69,15 @@ Une passe est une estimation ponctuelle, pas une barre d'erreur, et même k=9 n'
 ---
 
 ## Démarrage rapide
+
+### Prérequis
+
+- **Chaîne d'outils Rust** : Rust stable avec Cargo (composants `rustfmt` et `clippy` pour les vérifications du dépôt, comme en CI). Aucune chaîne d'outils Node/npm n'est nécessaire : le frontend du dashboard est un ensemble statique HTML/CSS/JS committé.
+- **Dashboard desktop Linux (et vérifications CI de tout le workspace)** : `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev` et `librsvg2-dev`, les mêmes paquets que ceux installés par l'étape CI de vérification, par exemple `sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev`. La fenêtre nécessite une session graphique ; un environnement headless peut compiler la coquille et lancer les tests de bibliothèque/intégration sans serveur d'affichage.
+- **Dashboard desktop macOS** : en amont, Tauri 2 liste les Xcode Command Line Tools (`xcode-select --install`). La CI de ce dépôt est uniquement Linux : les prérequis GUI macOS n'ont donc pas été vérifiés ici.
+- **Dashboard desktop Windows** : en amont, Tauri 2 liste Microsoft C++ Build Tools et le runtime WebView2. La CI de ce dépôt est uniquement Linux : les prérequis GUI Windows n'ont donc pas été vérifiés ici.
+
+Pour lancer le dashboard, démarrez d'abord le daemon puis lancez `cargo run -p tacet-dashboard` dans un terminal graphique, comme indiqué dans [Dashboard desktop Tacet](#dashboard-desktop-tacet).
 
 ### 1. Configurer `.env`
 Copie `.env.example` vers `.env` et ajoute ta clé API compatible OpenAI (OpenCode Go, OpenRouter, Ollama, xAI...) :
@@ -168,7 +177,7 @@ Chaque job a un `id` unique, une `schedule` cron UTC à 5 champs (`minute heure 
 
 Les plafonds quotidiens s'appliquent par session et par jour UTC aux tours socket comme aux tours planifiés avant leur démarrage. `TACET_SESSION_MAX_TURNS_PER_DAY` plafonne les tours terminés et `TACET_SESSION_MAX_TOKENS_PER_DAY` les tokens prompt + complétion terminés ; `0` désactive le plafond correspondant. Les compteurs sont persistés dans `daily_session_usage`, survivent aux redémarrages, ne comptent que les tours terminés, sont indépendants par session et repartent à minuit UTC. Un tour refusé renvoie une erreur structurée `session_limit_exceeded` (ou enregistre un run planifié en échec) en précisant le plafond de tours ou de tokens atteint.
 
-L'état des jobs, l'historique borné des runs (FIFO plafonné à 256 entrées et 64 Kio) et l'usage quotidien vivent dans le schéma SQLite v2 additif, les données v1 étant préservées. Chaque job stocke sa prochaine échéance et son résultat. Au redémarrage, un job actif en retard rattrape au plus une fois, puis avance à l'occurrence suivante après l'heure courante ; les périodes manquées sont sautées et une période déjà terminée n'est jamais rejouée. Un job en échec enregistre son échec et avance comme un succès sans bloquer les autres jobs ; aucun message, archive ou usage partiel n'est écrit en cas d'échec. Les runs planifiés réussis et échoués sont journalisés en JSON structuré sur stderr avec id du job, id de session, résultat, tokens et code d'erreur, jamais de prompt ni de secret.
+L'état des jobs, l'historique borné des runs (FIFO plafonné à 256 entrées et 64 Kio) et l'usage quotidien vivent dans le schéma SQLite v2 additif, préservé par le schéma v3 actuel qui ajoute les `turn_metrics` persistées (décrites dans [API HTTP locale en lecture seule](#api-http-locale-en-lecture-seule)). Chaque job stocke sa prochaine échéance et son résultat. Au redémarrage, un job actif en retard rattrape au plus une fois, puis avance à l'occurrence suivante après l'heure courante ; les périodes manquées sont sautées et une période déjà terminée n'est jamais rejouée. Un job en échec enregistre son échec et avance comme un succès sans bloquer les autres jobs ; aucun message, archive ou usage partiel n'est écrit en cas d'échec. Les runs planifiés réussis et échoués sont journalisés en JSON structuré sur stderr avec id du job, id de session, résultat, tokens et code d'erreur, jamais de prompt ni de secret.
 
 L'instantané de santé est écrit atomiquement (fichier temporaire puis renommage) avec `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed`, `last_turn_at` et un résumé `scheduler` (`enabled_jobs`, `next_due_at`, `last_run_at`, `last_run_job_id`, `last_run_outcome`, `last_run_tokens`, `max_turns_per_day`, `max_tokens_per_day`), et renvoyé aussi par `{"op":"health"}`. Il ne contient jamais de prompt ni de clé API. `SIGTERM` et `SIGINT` arrêtent l'acceptation des connexions et la planification de nouveaux runs, attendent la fin et la persistance des tours en cours dans la limite du délai de grâce, écrivent `stopped`, suppriment la socket et sortent avec le code `0` ; un second signal ou un délai expiré force la sortie sans prétendre avoir persisté le tour. Un JSON invalide ou une opération inconnue renvoie une erreur structurée sans arrêter le daemon. Les lignes de requête sont limitées à 1 Mio ; une ligne trop grande renvoie une erreur structurée `request_too_large` et est ignorée sans affecter les autres requêtes. Le prompt système, le premier tour et l'archive d'une nouvelle session sont validés dans une seule transaction du store : un tour en échec n'évince donc jamais une session existante.
 
@@ -187,7 +196,7 @@ L'instantané de santé est écrit atomiquement (fichier temporaire puis renomma
 
 Un `limit` au-dessus du maximum est plafonné (`limit` dans la réponse est la valeur appliquée) ; zéro, une valeur non numérique ou un encodage pourcent mal formé renvoient une erreur structurée `400`. Les réponses JSON portent `Cache-Control: no-store`, les flux SSE portent `Cache-Control: no-cache`, et les erreurs ont la forme `{"error":{"code":"...","message":"..."}}`. Les flux SSE ouverts se ferment proprement sur `SIGTERM`/`SIGINT` dans le délai de grâce.
 
-Chaque tour socket ou planifié réussi écrit ses messages `user`/`assistant`, son archive éventuelle, l'usage quotidien/l'état du planificateur et un résumé `TurnMetrics` sûr dans une seule transaction SQLite (migration v3 `turn_metrics`, avec cascade sur la session). Un tour en échec ou une persistance en échec n'écrit rien. La rétention des métriques est FIFO par session et bornée dans `RetentionPolicy` : 200 entrées et 1 Mio par défaut, toute limite nulle rejetée.
+Chaque tour socket ou planifié réussi écrit ses messages `user`/`assistant`, son archive éventuelle, l'usage quotidien/l'état du planificateur et un résumé `TurnMetrics` sûr dans une seule transaction SQLite (migration v3 `turn_metrics`, avec cascade sur la session). Un tour en échec ou une persistance en échec n'écrit rien. La rétention des métriques est FIFO par session et bornée dans `RetentionPolicy` : 200 entrées et 1 Mio par défaut, toute limite nulle rejetée. Pour le déploiement en service, les contrôles de santé, la sauvegarde/restauration SQLite en ligne et le détail de la rétention, voir le [guide d'exploitation](docs/OPERATIONS.md) (en anglais).
 
 Chaque ligne SSE `data:` est une enveloppe JSON aux champs stables `schema_version` (`1`), `cursor` (strictement croissant), `timestamp` (secondes Unix), `session_id` et `type`, plus les champs d'événement assainis : `turn_started` (sans prompt), `tool_started` (`tool_name`, `arguments_json`), `tool_completed` (`tool_name`, `duration_ms`, `raw_chars`, `sent_chars`, `vault_id`), `scratchpad_purged` (`entries_cleared`), `history_compacted` (`removed`, `kept`), `tool_budget_exhausted` (`calls_used`), `turn_completed` (`final_answer`, `metrics` = `MetricsSummary`) et `scheduler_run_finished` (`job_id`, `outcome`, `tokens`, `error_code`, `next_run_at`). Les événements ne contiennent jamais de prompt système ni de secret, et `turn_completed` n'est publié qu'après la persistance réussie.
 
@@ -204,9 +213,9 @@ curl -N -H 'Accept: text/event-stream' http://127.0.0.1:7878/v1/events
 
 `crates/tacet-dashboard` est une fenêtre desktop Tauri 2 en lecture seule branchée sur l'API HTTP/SSE loopback du daemon. C'est un pur client d'API : toutes les requêtes HTTP et SSE passent par le backend Rust via `reqwest`/`tokio` de l'espace de travail, et la fine coquille Tauri les expose par commandes/événements. Le frontend est un ensemble statique HTML/CSS/JS committé, en français, sans outil Node/npm requis. Le dashboard ne lit jamais `.env`, SQLite, les fichiers du moteur, les clés API ni les jetons des passerelles, n'écrit rien dans le daemon et ne le démarre ni ne l'arrête jamais.
 
-Prérequis (Linux, mêmes paquets que l'étape CI de vérification) : `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev`, `librsvg2-dev` (par exemple `sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev`). La fenêtre nécessite une session graphique ; un environnement headless peut compiler la coquille et lancer les tests de bibliothèque/intégration sans serveur d'affichage. Dans l'environnement de vérification headless, la coquille compilée a seulement été démarrée en fumée sous un affichage X virtuel sans inspection visuelle ; le comportement est couvert par les tests headless et une sonde sur daemon réel.
+Les prérequis sont listés dans [Prérequis](#prérequis). Dans l'environnement de vérification headless, la coquille compilée a seulement été démarrée en fumée sous un affichage X virtuel sans inspection visuelle ; le comportement est couvert par les tests headless et une sonde sur daemon réel.
 
-`TACET_DASHBOARD_API_URL` définit l'URL de base de l'API du daemon (défaut `http://127.0.0.1:7878`, cohérent avec `TACET_DAEMON_API_BIND`). Seules les origines `http://` loopback sont acceptées : `localhost`, `127.0.0.0/8` ou `[::1]`. Toute valeur non loopback ou mal formée est refusée avec un message clair en français ; les identifiants, chemins, requêtes et fragments sont rejetés.
+`TACET_DASHBOARD_API_URL`, lue depuis l'environnement du processus, définit l'URL de base de l'API du daemon (défaut `http://127.0.0.1:7878`, cohérent avec `TACET_DAEMON_API_BIND`). Seules les origines `http://` loopback sont acceptées : `localhost`, `127.0.0.0/8` ou `[::1]`. Toute valeur non loopback ou mal formée est refusée avec un message clair en français ; les identifiants, chemins, requêtes et fragments sont rejetés.
 
 ```bash
 # 1. Lancer le daemon (API loopback sur 127.0.0.1:7878 par défaut)
@@ -265,13 +274,22 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 ## Arborescence du workspace
 
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
-- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `github`).
+- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`).
 - `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises et lanceur de benchmark `tacet eval`.
 - `crates/tacet-daemon` — Daemon local headless sur socket Unix et API HTTP/SSE locale en lecture seule, avec sessions durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
 - `crates/tacet-telegram` — Passerelle Telegram en long polling pour les chats autorisés via la socket Unix du daemon, avec offset atomique et arrêt propre.
 - `crates/tacet-discord` — Passerelle Discord Gateway v10 WebSocket pour les utilisateurs autorisés via la socket Unix du daemon, avec réponses REST, état atomique des messages traités et arrêt propre.
 - `crates/tacet-dashboard` — Dashboard desktop Tauri 2 en lecture seule avec bibliothèque Rust pure (client HTTP/SSE loopback, view-model, tampon d'événements borné) et frontend statique français committé, sans Node/npm requis.
 - `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés, métriques de tours sûres et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (la v3 ajoute `turn_metrics` ; utilisée par la CLI interactive et le daemon, pas par `tacet-core`).
+
+---
+
+## Limites connues
+
+- **Dashboard en lecture seule** : la fenêtre Tauri ne fait que lire l'API du daemon ; elle ne peut ni envoyer de prompt, ni modifier des sessions, ni vider les archives, ni démarrer ou arrêter le daemon.
+- **API loopback sans authentification ni TLS** : `tacet-daemon` refuse les binds non loopback et vérifie l'en-tête `Host`, mais tout client local pouvant joindre le port loopback est considéré comme de confiance ; ne l'exposez pas via un proxy ou un tunnel.
+- **Payloads vaultés expirés ou absents** : l'`OutputVault` est borné et uniquement en mémoire, donc les payloads bruts complets peuvent expirer ou disparaître au redémarrage ; la vue archive n'affiche que ce que l'API en lecture seule renvoie encore.
+- **Prérequis GUI par plateforme non entièrement vérifiés** : les paquets Linux sont installés en CI et la coquille a été démarrée en fumée sans affichage sous un X virtuel ; les prérequis Tauri macOS et Windows sont ceux attendus en amont et la fenêtre desktop n'y a pas été vérifiée.
 
 ---
 

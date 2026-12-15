@@ -31,7 +31,7 @@ On n'optimise que ce qu'on mesure. Chaque tâche retourne un bilan chiffré :
 
 ### 4. Moteur Headless découplé par événements (`EngineEvent`)
 - `tacet-core` ne dépend d'aucune interface (ni terminal, ni Tauri, ni Telegram).
-- Il émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, demain par un daemon 24/7, puis par un tableau de bord Tauri.
+- Il émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, le daemon 24/7 `tacet-daemon` (avec son planificateur et ses passerelles Telegram/Discord) et le dashboard desktop Tauri en lecture seule.
 
 ## Budgets de tour
 
@@ -48,5 +48,5 @@ Un tour se termine toujours par une réponse, jamais par une erreur de budget :
 - [x] **Étape 0** : Squelette Cargo Workspace + Contrats de types Rust + Tests d'isolation mémoire.
 - [x] **Étape 1** : Client HTTP OpenCode Go (OpenAI-compatible) + Premiers outils Rust + CLI interactif avec ticket de télémétrie.
 - [x] **Étape 1.5** : Banc d'essai (`tacet eval`) + Optimisations tokens (`-51 %`) + Outils async (`http_fetch` HTML->texte, `run_shell` sécurisé).
-- [ ] **Étape 2** : Persistance SQLite + Daemon 24/7 (Timers/Cron, Messageries).
-- [ ] **Étape 3** : Dashboard Tauri connecté en client au daemon.
+- [x] **Étape 2** : Persistance SQLite + Daemon 24/7 (Timers/Cron, Messageries).
+- [x] **Étape 3** : Dashboard Tauri connecté en client au daemon.
