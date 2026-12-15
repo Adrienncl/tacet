@@ -157,6 +157,37 @@ async fn commit(args: &Value, path: &str) -> Result<String, String> {
     }
     for file in &files {
         validate_repo_path(file)?;
+        let metadata = fs::symlink_metadata(repo.join(file))
+            .map_err(|e| format!("Cannot read '{file}': {e}"))?;
+        if metadata.is_dir() {
+            return Err(format!(
+                "Refusing directory path '{file}': list explicit files"
+            ));
+        }
+    }
+
+    let staged_before = run_git(
+        &repo,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+        ],
+    )
+    .await?;
+    if !staged_before.status.success() {
+        return Err(format!(
+            "git diff --cached failed: {}",
+            summarize_stderr(&staged_before)
+        ));
+    }
+    if staged_before.stdout.iter().any(|b| *b != 0) {
+        return Err(
+            "Refusing to commit with pre-staged changes; stage files explicitly via 'files'"
+                .to_string(),
+        );
     }
 
     let mut add_args = vec![
@@ -171,7 +202,39 @@ async fn commit(args: &Value, path: &str) -> Result<String, String> {
         return Err(format!("git add failed: {}", summarize_stderr(&add)));
     }
 
-    let commit = run_git(&repo, &["commit", "-m", message]).await?;
+    let staged_after = run_git(
+        &repo,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+        ],
+    )
+    .await?;
+    if !staged_after.status.success() {
+        return Err(format!(
+            "git diff --cached failed: {}",
+            summarize_stderr(&staged_after)
+        ));
+    }
+    let staged_text = String::from_utf8_lossy(&staged_after.stdout);
+    for name in staged_text.split('\0').filter(|s| !s.is_empty()) {
+        validate_repo_path(name)?;
+    }
+
+    let mut commit_args = vec![
+        "--literal-pathspecs".to_string(),
+        "commit".to_string(),
+        "--only".to_string(),
+        "-m".to_string(),
+        message.to_string(),
+        "--".to_string(),
+    ];
+    commit_args.extend(files.iter().cloned());
+    let commit_refs: Vec<&str> = commit_args.iter().map(String::as_str).collect();
+    let commit = run_git(&repo, &commit_refs).await?;
     if !commit.status.success() {
         return Err(format!("git commit failed: {}", summarize_stderr(&commit)));
     }
@@ -339,10 +402,15 @@ fn is_secret_name(name: &str) -> bool {
 
 async fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
+    cmd.arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-C")
         .arg(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .kill_on_drop(true);
     timeout(GIT_TIMEOUT, cmd.output())
@@ -671,6 +739,81 @@ mod tests {
             .unwrap();
         assert!(after.contains("?? untracked.txt"));
         assert!(!after.contains("hello.txt"));
+    }
+
+    #[tokio::test]
+    async fn commit_refuses_directory_paths_and_skips_nested_forbidden_files() {
+        let repo = TempRepo::new();
+        let worktree = add_worktree(&repo).await;
+        fs::create_dir_all(worktree.join("config")).unwrap();
+        fs::write(worktree.join("config").join(".env"), "SECRET=1\n").unwrap();
+        let result = call(json!({
+            "action": "commit",
+            "path": worktree.to_string_lossy(),
+            "files": ["config"],
+            "message": "nope"
+        }))
+        .await;
+        assert!(result.is_err());
+        let staged = Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&staged.stdout).trim().is_empty());
+    }
+
+    #[tokio::test]
+    async fn commit_refuses_pre_staged_changes() {
+        let repo = TempRepo::new();
+        let worktree = add_worktree(&repo).await;
+        fs::write(worktree.join("other.txt"), "other\n").unwrap();
+        let staged = Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(["add", "other.txt"])
+            .output()
+            .unwrap();
+        assert!(staged.status.success());
+        fs::write(worktree.join("hello.txt"), "hello\n").unwrap();
+        let result = call(json!({
+            "action": "commit",
+            "path": worktree.to_string_lossy(),
+            "files": ["hello.txt"],
+            "message": "should not commit"
+        }))
+        .await;
+        assert!(result.is_err());
+        let log = Command::new("git")
+            .arg("-C")
+            .arg(&worktree)
+            .args(["rev-list", "--count", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_ignores_git_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = TempRepo::new();
+        let hook = repo.repo.join(".git").join("hooks").join("pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho blocked >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let worktree = add_worktree(&repo).await;
+        fs::write(worktree.join("hello.txt"), "hello\n").unwrap();
+        let result = call(json!({
+            "action": "commit",
+            "path": worktree.to_string_lossy(),
+            "files": ["hello.txt"],
+            "message": "feat: add hello"
+        }))
+        .await;
+        assert!(result.is_ok(), "hook should be ignored: {result:?}");
+        assert!(result.unwrap().starts_with("commit "));
     }
 
     #[tokio::test]
