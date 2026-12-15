@@ -24,7 +24,7 @@ flowchart LR
 ```
 
 - **Zero Tool Pollution**: `ConversationRole` only allows `System | User | Assistant`. `TurnScratchpad` is consumed by value (`purge_into_archive(self)`) at the end of every turn.
-- **Native Rust Speed & Filtering**: `list_files`, `read_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), and `run_shell` (timeout + safety guard).
+- **Native Rust Speed & Filtering**: `list_files`, `read_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), `run_shell` (timeout + safety guard), and `git` (bounded worktree, commit, status; never on `main`).
 - **KV-Cache Friendly Folding & Head+Tail Vault**: `read_vault` stays statically declared so the tool prefix never mutates mid-turn; older tool results fold in batches only above a budget threshold, and oversized outputs keep both head (45%) and tail (55%) with line/tail pagination.
 - **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its budget, so a 24/7 session never overflows the model context window.
 - **Headless Event Bus**: `tacet-core` emits `EngineEvent`s consumed today by `tacet-cli`, `tacet-daemon` (with its scheduler and Telegram/Discord gateways), and the read-only Tauri desktop dashboard.
@@ -274,7 +274,7 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 ## Workspace Layout
 
 - `crates/tacet-core` — Engine loop, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, OpenAI-compatible client.
-- `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
+- `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`).
 - `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions and `tacet eval` benchmark runner.
 - `crates/tacet-daemon` — Headless local daemon over a Unix socket and loopback read-only HTTP/SSE API, with durable sessions, atomic health snapshots and SIGTERM/SIGINT graceful shutdown.
 - `crates/tacet-telegram` — Telegram long-polling gateway for allowlisted chats over the daemon Unix socket, with atomic update offset and graceful shutdown.
