@@ -27,7 +27,7 @@ flowchart LR
 - **Native Rust Speed & Filtering**: `list_files`, `read_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), and `run_shell` (timeout + safety guard).
 - **KV-Cache Friendly Folding & Head+Tail Vault**: `read_vault` stays statically declared so the tool prefix never mutates mid-turn; older tool results fold in batches only above a budget threshold, and oversized outputs keep both head (45%) and tail (55%) with line/tail pagination.
 - **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its budget, so a 24/7 session never overflows the model context window.
-- **Headless Event Bus**: `tacet-core` emits `EngineEvent`s for CLI today, a 24/7 daemon next, and a Tauri dashboard later.
+- **Headless Event Bus**: `tacet-core` emits `EngineEvent`s consumed today by `tacet-cli`, `tacet-daemon` (with its scheduler and Telegram/Discord gateways), and the read-only Tauri desktop dashboard.
 
 ---
 
@@ -69,6 +69,15 @@ One pass is a point estimate, not an error bar, and even k=9 is not a fixed numb
 ---
 
 ## Quickstart
+
+### Prerequisites
+
+- **Rust toolchain**: stable Rust with Cargo (`rustfmt` and `clippy` components for the repository checks, as in CI). No Node/npm toolchain is needed: the dashboard frontend is a committed static HTML/CSS/JS bundle.
+- **Linux desktop dashboard (and workspace-wide CI checks)**: `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev` and `librsvg2-dev`, the same packages installed by the CI check job, for example `sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev`. The window needs a graphical session; headless environments can build the shell and run library/integration tests without a display server.
+- **macOS desktop dashboard**: upstream Tauri 2 lists Xcode Command Line Tools (`xcode-select --install`). This repository's CI is Linux-only, so macOS GUI prerequisites have not been verified here.
+- **Windows desktop dashboard**: upstream Tauri 2 lists Microsoft C++ Build Tools and the WebView2 runtime. This repository's CI is Linux-only, so Windows GUI prerequisites have not been verified here.
+
+To launch the dashboard, start the daemon first and then run `cargo run -p tacet-dashboard` in a graphical terminal, as shown in [Tacet desktop dashboard](#tacet-desktop-dashboard).
 
 ### 1. Configure `.env`
 Copy `.env.example` to `.env` and add your OpenAI-compatible API key (e.g. OpenCode Go, OpenRouter, Ollama, xAI):
@@ -168,7 +177,7 @@ Each job has a unique `id`, a 5-field UTC cron `schedule` (`minute hour day-of-m
 
 Daily caps apply per session and UTC day to both socket and scheduled turns before they start. `TACET_SESSION_MAX_TURNS_PER_DAY` limits completed turns and `TACET_SESSION_MAX_TOKENS_PER_DAY` limits completed prompt + completion tokens; `0` disables that cap. Counters are persisted in `daily_session_usage`, survive restarts, count only completed turns, are independent per session and reset at UTC midnight. A refused turn returns a structured `session_limit_exceeded` error (or records a failed scheduled run) identifying the turn or token cap.
 
-Scheduler job state, bounded run history (FIFO capped at 256 entries and 64 KiB) and daily usage live in additive SQLite schema v2, with v1 data preserved. Each job stores its next due time and outcome. On restart, an overdue enabled job catches up at most once, then advances to the next occurrence after the current time; missed backlog periods are skipped, and an already completed period is never executed twice. A failed job records its failure and advances like a successful one without blocking other jobs; no partial messages, archive or usage are written on failure. Failed and successful scheduled runs are logged as structured JSON on stderr with job id, session id, outcome, tokens and error code, never prompts or secrets.
+Scheduler job state, bounded run history (FIFO capped at 256 entries and 64 KiB) and daily usage live in additive SQLite schema v2, preserved by the current schema v3, which adds persisted `turn_metrics` (described under [Read-only local HTTP API](#read-only-local-http-api)). Each job stores its next due time and outcome. On restart, an overdue enabled job catches up at most once, then advances to the next occurrence after the current time; missed backlog periods are skipped, and an already completed period is never executed twice. A failed job records its failure and advances like a successful one without blocking other jobs; no partial messages, archive or usage are written on failure. Failed and successful scheduled runs are logged as structured JSON on stderr with job id, session id, outcome, tokens and error code, never prompts or secrets.
 
 The health snapshot is written atomically (temporary file then rename) with `pid`, `started_at`, `state` (`starting`, `ready`, `busy`, `shutting_down`, `stopped`), `turns_completed`, `turns_failed`, `last_turn_at` and a `scheduler` summary (`enabled_jobs`, `next_due_at`, `last_run_at`, `last_run_job_id`, `last_run_outcome`, `last_run_tokens`, `max_turns_per_day`, `max_tokens_per_day`), and is also returned by `{"op":"health"}`. It never contains prompts or API keys. `SIGTERM` and `SIGINT` stop accepting connections and scheduling new runs, wait for in-flight turns to finish and be persisted within the grace period, write `stopped`, remove the socket and exit with code `0`; a second signal or an expired grace period forces exit without pretending the turn was persisted. Malformed JSON and unknown operations return a structured error while the daemon keeps running. Request lines are capped at 1 MiB; an oversized line returns a structured `request_too_large` error and is discarded without affecting other requests. A new session's system prompt, first turn and archive are committed in one store transaction, so a failed turn never evicts an existing session.
 
@@ -187,7 +196,7 @@ The health snapshot is written atomically (temporary file then rename) with `pid
 
 Limits above the maximum are capped (`limit` in the response is the applied value); zero or non-numeric limits and malformed percent-encoding return structured `400` errors. JSON responses use `Cache-Control: no-store`, SSE streams use `Cache-Control: no-cache`, and errors have the shape `{"error":{"code":"...","message":"..."}}`. Open SSE streams close cleanly on `SIGTERM`/`SIGINT` within the shutdown grace period.
 
-Every successful socket or scheduled turn writes its `user`/`assistant` messages, optional archive, daily usage/scheduler state and one safe `TurnMetrics` summary in a single SQLite transaction (migration v3 `turn_metrics`, cascading with the session). Failed turns or failed persistence write nothing. Metrics retention is FIFO per session and bounded in `RetentionPolicy`: 200 entries and 1 MiB by default, with zero limits rejected.
+Every successful socket or scheduled turn writes its `user`/`assistant` messages, optional archive, daily usage/scheduler state and one safe `TurnMetrics` summary in a single SQLite transaction (migration v3 `turn_metrics`, cascading with the session). Failed turns or failed persistence write nothing. Metrics retention is FIFO per session and bounded in `RetentionPolicy`: 200 entries and 1 MiB by default, with zero limits rejected. For service deployment, health checks, online SQLite backup/restore and retention details, see the [Operations guide](docs/OPERATIONS.md).
 
 Each SSE `data:` line is a JSON envelope with stable fields `schema_version` (`1`), `cursor` (strictly increasing), `timestamp` (Unix seconds), `session_id` and `type`, plus the sanitized event fields: `turn_started` (no prompt), `tool_started` (`tool_name`, `arguments_json`), `tool_completed` (`tool_name`, `duration_ms`, `raw_chars`, `sent_chars`, `vault_id`), `scratchpad_purged` (`entries_cleared`), `history_compacted` (`removed`, `kept`), `tool_budget_exhausted` (`calls_used`), `turn_completed` (`final_answer`, `metrics` = `MetricsSummary`) and `scheduler_run_finished` (`job_id`, `outcome`, `tokens`, `error_code`, `next_run_at`). Events never include system prompts or secrets, and `turn_completed` is published only after persistence succeeded.
 
@@ -204,9 +213,9 @@ curl -N -H 'Accept: text/event-stream' http://127.0.0.1:7878/v1/events
 
 `crates/tacet-dashboard` is a read-only Tauri 2 desktop window over the daemon's loopback HTTP/SSE API. It is a pure API client: all HTTP and SSE calls run in the Rust backend via workspace `reqwest`/`tokio`, and the thin Tauri shell exposes them through commands/events. The frontend is a committed static HTML/CSS/JS bundle rendered in French, so no Node/npm toolchain is needed. The dashboard never reads `.env`, SQLite, engine files, API keys or gateway tokens, never writes to the daemon, and never starts or stops it.
 
-Prerequisites (Linux, same packages installed by the CI check job): `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev`, `librsvg2-dev` (for example `sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev`). The GUI needs a graphical session; headless environments can build the shell and run the library/integration tests without a display server. In the headless verification environment, the compiled shell was only smoke-started under a virtual X display without visual inspection; behavior is covered by headless tests and a real-daemon probe.
+Prerequisites are listed under [Prerequisites](#prerequisites). In the headless verification environment, the compiled shell was only smoke-started under a virtual X display without visual inspection; behavior is covered by headless tests and a real-daemon probe.
 
-`TACET_DASHBOARD_API_URL` sets the daemon API base URL (default `http://127.0.0.1:7878`, matching `TACET_DAEMON_API_BIND`). Only loopback `http://` origins are accepted: `localhost`, `127.0.0.0/8` or `[::1]`. Non-loopback or malformed values are refused with a clear French error; credentials, paths, queries and fragments are rejected.
+`TACET_DASHBOARD_API_URL`, read from the process environment, sets the daemon API base URL (default `http://127.0.0.1:7878`, matching `TACET_DAEMON_API_BIND`). Only loopback `http://` origins are accepted: `localhost`, `127.0.0.0/8` or `[::1]`. Non-loopback or malformed values are refused with a clear French error; credentials, paths, queries and fragments are rejected.
 
 ```bash
 # 1. Start the daemon (loopback API on 127.0.0.1:7878 by default)
@@ -272,6 +281,15 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 - `crates/tacet-discord` — Discord Gateway v10 WebSocket gateway for allowlisted users over the daemon Unix socket, with REST replies, atomic handled-message state and graceful shutdown.
 - `crates/tacet-dashboard` — Read-only Tauri 2 desktop dashboard with a pure Rust library (loopback HTTP/SSE client, view-model, bounded event buffer) and a committed French static frontend, no Node/npm required.
 - `crates/tacet-store` — Synchronous SQLite persistence layer for sessions, messages, archived turns, safe turn metrics and non-secret settings, with bounded FIFO retention by entry count and byte cap and ordered transactional migrations (v3 adds `turn_metrics`; used by the interactive CLI and the daemon, not by `tacet-core`).
+
+---
+
+## Known limits
+
+- **Dashboard is read-only**: the Tauri window only reads the daemon API; it cannot send prompts, edit sessions, clear archives, or start/stop the daemon.
+- **Loopback API without authentication or TLS**: `tacet-daemon` rejects non-loopback binds and checks the `Host` header, but any local client that can reach the loopback port is trusted; do not expose it through a proxy or tunnel.
+- **Expired or missing vaulted payloads**: `OutputVault` is bounded and in memory only, so full raw payloads may expire or be lost on restart; the archive view shows only what the read-only API still returns.
+- **Platform GUI prerequisites not fully verified**: Linux packages are installed in CI and the shell was smoke-started headlessly under a virtual X display; macOS and Windows Tauri prerequisites are upstream expectations and the desktop window has not been verified there.
 
 ---
 
