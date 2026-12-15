@@ -1,5 +1,6 @@
 mod eval;
 mod session;
+mod task;
 
 use std::env;
 use std::fs;
@@ -72,9 +73,44 @@ async fn main() {
         }
     }
 
+    let mut task_options = None;
+    if args.first().map(|s| s.as_str()) == Some("task") {
+        if args[1..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| a == "--help" || a == "-h")
+        {
+            task::print_help();
+            return;
+        }
+        match task::parse_task_options(&args[1..]) {
+            Ok(options) => task_options = Some(options),
+            Err(err) => {
+                let json_requested = args[1..]
+                    .iter()
+                    .take_while(|arg| arg.as_str() != "--")
+                    .any(|arg| arg == "--json");
+                if json_requested {
+                    let code = task::report_preflight_failure(true, &err);
+                    std::process::exit(code);
+                }
+                eprintln!("Erreur : {err}");
+                eprintln!("{}", task::usage());
+                std::process::exit(1);
+            }
+        }
+    }
+
     let api_key = match env::var("TACET_API_KEY") {
         Ok(k) if !k.trim().is_empty() && !k.contains("colle_ta_cle") => k,
         _ => {
+            if let Some(options) = task_options.as_ref().filter(|options| options.json) {
+                let code = task::report_preflight_failure(
+                    options.json,
+                    "TACET_API_KEY absente ou non configurée.",
+                );
+                std::process::exit(code);
+            }
             eprintln!("Erreur : variable TACET_API_KEY absente ou non configurée.");
             eprintln!("Copie `.env.example` vers `.env` et colle ta clé OpenCode Go.");
             std::process::exit(1);
@@ -103,6 +139,13 @@ async fn main() {
             let eval_opts = parse_eval_options(&args[1..]);
             let eval_client = client.with_temperature(eval_opts.temperature);
             eval::run_eval_suite(eval_client, SYSTEM_PROMPT, engine_config, eval_opts).await;
+        }
+        Some("task") => {
+            let options = task_options.expect("task options parsed before client setup");
+            let exit_code = task::run_task(client, engine_config, options).await;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
         }
         Some("ask") => {
             let prompt = args[1..].join(" ");

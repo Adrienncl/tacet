@@ -166,6 +166,17 @@ pub struct SchedulerRunUpdate<'a> {
     pub error_code: Option<&'a str>,
 }
 
+/// Persisted state of a non-interactive `tacet task` run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRunState {
+    pub task_id: String,
+    pub session_id: String,
+    pub status: String,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// Daily usage accounting written atomically with a completed turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnAccounting<'a> {

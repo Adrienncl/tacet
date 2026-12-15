@@ -123,6 +123,12 @@ cargo run -p tacet-cli -- resume <session-id>
 # Question rapide (one-shot)
 cargo run -p tacet-cli -- ask "Liste les crates du projet et résume ARCHITECTURE.md"
 
+# Tâche non interactive dans une branche/worktree isolé (sans push ni PR par défaut)
+cargo run -p tacet-cli -- task "Corrige le test du parseur"
+
+# Rapport JSON, push opt-in et PR liée à une issue (ne fusionne jamais)
+cargo run -p tacet-cli -- task --json --pr "#73"
+
 # Lancer la suite réaliste de 20 tâches (workspace isolé OrbitPay) et sauvegarder une baseline
 cargo run -p tacet-cli -- eval --runs 3 --temp 0 --json-out .tacet/baseline.json
 
@@ -137,6 +143,12 @@ cargo run -p tacet-cli -- eval --list --suite all
 ```
 
 Les chats interactifs persistent uniquement les messages propres `system`/`user`/`assistant` dans `messages`, et stockent séparément les archives d'outils terminées dans `archived_turns` avec une rétention FIFO bornée. Les messages d'un tour et son archive éventuelle sont écrits dans une seule transaction ; une erreur de persistance arrête la session plutôt que de continuer avec un historique désynchronisé. La reprise recharge uniquement les messages stockés dans `SessionHistory`, réapplique le budget de compaction configuré avant le premier prompt et ne transmet jamais les traces d'outils archivées au LLM. L'`OutputVault` en mémoire n'est pas persisté : les sorties brutes archivées ne survivent pas à un redémarrage du processus.
+
+### Tâche non interactive (`tacet task`)
+
+Exécute une tâche de code autonome sans prompt interactif depuis une branche ou un worktree isolé (la commande refuse `main` et un HEAD détaché). L'entrée peut être un prompt libre, `#<issue>` ou une URL d'issue GitHub (lecture seule via `gh`). L'agent utilise les outils bornés existants et les budgets `EngineConfig` (`TACET_MAX_STEPS`, `TACET_MAX_TOOL_CALLS`), puis la commande lance `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` et `cargo test --workspace`. Ce n'est que si toutes les vérifications passent qu'elle crée un commit local contenant uniquement les fichiers modifiés pendant le tour ; `.env`, `.tacet/` et tout contenu ressemblant à un secret sont refusés, et les changements préexistants non liés restent intacts.
+
+Par défaut, rien ne touche au dépôt distant. `--push` pousse la branche vers `origin` ; `--pr` ouvre en plus une PR vers `main` (implique `--push`) et ne fusionne jamais. `--json` n'affiche que le rapport JSON stable avec statut, étapes, tokens, durée, fichiers modifiés et résumé du diff, résultats des vérifications, références de commit/PR et l'étape/erreur en échec le cas échéant. Toute étape en échec sort avec un code non nul. L'état de la tâche (id de session, statut, étapes et vérifications) est stocké dans la table `task_runs` de la base SQLite des sessions ; `tacet resume <session-id>` permet de reprendre la conversation persistée.
 
 ### Daemon headless (socket Unix)
 
@@ -275,12 +287,12 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
 - `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`).
-- `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises et lanceur de benchmark `tacet eval`.
+- `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises, lanceur de tâches non interactif `tacet task` et lanceur de benchmark `tacet eval`.
 - `crates/tacet-daemon` — Daemon local headless sur socket Unix et API HTTP/SSE locale en lecture seule, avec sessions durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
 - `crates/tacet-telegram` — Passerelle Telegram en long polling pour les chats autorisés via la socket Unix du daemon, avec offset atomique et arrêt propre.
 - `crates/tacet-discord` — Passerelle Discord Gateway v10 WebSocket pour les utilisateurs autorisés via la socket Unix du daemon, avec réponses REST, état atomique des messages traités et arrêt propre.
 - `crates/tacet-dashboard` — Dashboard desktop Tauri 2 en lecture seule avec bibliothèque Rust pure (client HTTP/SSE loopback, view-model, tampon d'événements borné) et frontend statique français committé, sans Node/npm requis.
-- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés, métriques de tours sûres et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (la v3 ajoute `turn_metrics` ; utilisée par la CLI interactive et le daemon, pas par `tacet-core`).
+- `crates/tacet-store` — Couche de persistance SQLite synchrone pour sessions, messages, tours archivés, métriques de tours sûres, états de tâches et réglages non secrets, avec rétention FIFO bornée en nombre d'entrées et en octets et migrations ordonnées et transactionnelles (la v3 ajoute `turn_metrics`, la v4 ajoute `task_runs` ; utilisée par la CLI interactive, `tacet task` et le daemon, pas par `tacet-core`).
 
 ---
 

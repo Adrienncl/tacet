@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -83,6 +83,17 @@ CREATE TABLE turn_metrics (
 );
 "#;
 
+const SCHEMA_V4: &str = r#"
+CREATE TABLE task_runs (
+    task_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
 pub(crate) enum MigrationStep {
     Sql(&'static str),
     #[cfg_attr(not(test), allow(dead_code))]
@@ -119,6 +130,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, SCHEMA_V1),
     Migration::sql(2, SCHEMA_V2),
     Migration::sql(3, SCHEMA_V3),
+    Migration::sql(4, SCHEMA_V4),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -278,11 +290,12 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 3);
-        assert_eq!(MIGRATIONS.len(), 3);
+        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(MIGRATIONS.len(), 4);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
+        assert_eq!(MIGRATIONS[3].target_version, 4);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
     }
 
@@ -300,6 +313,7 @@ mod tests {
             "scheduler_runs",
             "daily_session_usage",
             "turn_metrics",
+            "task_runs",
         ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
@@ -329,6 +343,7 @@ mod tests {
             "scheduler_runs",
             "daily_session_usage",
             "turn_metrics",
+            "task_runs",
         ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
@@ -378,9 +393,10 @@ mod tests {
 
         run_migrations(&mut conn, MIGRATIONS, SCHEMA_VERSION).unwrap();
 
-        assert_eq!(pragma_i64(&conn, "user_version"), 3);
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert_eq!(pragma_i64(&conn, "foreign_keys"), 1);
         assert!(table_exists(&conn, "turn_metrics"));
+        assert!(table_exists(&conn, "task_runs"));
         let content: String = conn
             .query_row(
                 "SELECT content FROM messages WHERE session_id = 's1'",
