@@ -86,6 +86,14 @@ async fn main() {
         match task::parse_task_options(&args[1..]) {
             Ok(options) => task_options = Some(options),
             Err(err) => {
+                let json_requested = args[1..]
+                    .iter()
+                    .take_while(|arg| arg.as_str() != "--")
+                    .any(|arg| arg == "--json");
+                if json_requested {
+                    let code = task::report_preflight_failure(true, &err);
+                    std::process::exit(code);
+                }
                 eprintln!("Erreur : {err}");
                 eprintln!("{}", task::usage());
                 std::process::exit(1);
@@ -96,6 +104,13 @@ async fn main() {
     let api_key = match env::var("TACET_API_KEY") {
         Ok(k) if !k.trim().is_empty() && !k.contains("colle_ta_cle") => k,
         _ => {
+            if let Some(options) = task_options.as_ref().filter(|options| options.json) {
+                let code = task::report_preflight_failure(
+                    options.json,
+                    "TACET_API_KEY absente ou non configurée.",
+                );
+                std::process::exit(code);
+            }
             eprintln!("Erreur : variable TACET_API_KEY absente ou non configurée.");
             eprintln!("Copie `.env.example` vers `.env` et colle ta clé OpenCode Go.");
             std::process::exit(1);

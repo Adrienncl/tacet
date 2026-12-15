@@ -257,7 +257,7 @@ fn task_success_json_runs_checks_commits_only_changed_files_and_persists_state()
         tool_call_response("src/lib.rs", "pub fn answer() -> i32 {\n    42\n}\n"),
         final_response("Updated the answer."),
     ]);
-    let db_path = dir.join("state.sqlite");
+    let db_path = repo.join(".tacet").join("tacet.sqlite");
     let target_dir = dir.join("target");
     let output = run_task(
         &repo,
@@ -265,7 +265,7 @@ fn task_success_json_runs_checks_commits_only_changed_files_and_persists_state()
         &stub.base_url(),
         &target_dir,
         &["task", "--json", "Update", "answer"],
-        &[],
+        &[("TACET_DB_PATH", String::new())],
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -320,8 +320,16 @@ fn task_success_json_runs_checks_commits_only_changed_files_and_persists_state()
         "unrelated pre-existing file must stay untracked: {status}"
     );
     assert!(
+        status.contains("?? .tacet/"),
+        "default task store must stay untracked in the target repo: {status}"
+    );
+    assert!(
         !status.contains("src/lib.rs"),
         "changed file must be clean after commit: {status}"
+    );
+    assert!(
+        db_path.exists(),
+        "default task store must exist in the repo"
     );
 
     let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -490,5 +498,117 @@ fn task_check_failure_exits_nonzero_and_reports_failing_step_in_json() {
     let payload: Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(payload["error_step"], "checks");
     drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_refuses_main_with_json_preflight_report() {
+    let dir = unique_dir("main_refusal");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    git_ok(&repo, &["checkout", "main"]);
+    let stub = StubLlm::start(vec![final_response("unused")]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "answer"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+        panic!("stdout must be valid JSON: {err}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "preflight");
+    assert!(report["error"].as_str().unwrap().contains("main"));
+    assert!(report["commit"].is_null());
+    let steps = report["steps"].as_array().unwrap();
+    assert!(steps.iter().all(|step| step["status"] == "skipped"));
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 1, "main refusal must not commit");
+    assert!(
+        !db_path.exists(),
+        "main refusal must not open the session store"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_pr_pushes_branch_and_opens_pr_through_gh() {
+    let dir = unique_dir("pr_push");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let remote = dir.join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git_ok(&remote, &["init", "--bare"]);
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_gh = fake_bin.join("gh");
+    fs::write(
+        &fake_gh,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_LOG\"\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n  printf '%s\\n' \"https://github.com/example/task-fixture/pull/42\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&fake_gh).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_gh, permissions).unwrap();
+    }
+    let gh_log = dir.join("gh.log");
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", "pub fn answer() -> i32 {\n    9\n}\n"),
+        final_response("Updated the answer to 9."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "--pr", "Update", "answer"],
+        &[("PATH", path), ("GH_LOG", gh_log.display().to_string())],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(report["status"], "success");
+    assert_eq!(
+        report["pr"]["url"],
+        "https://github.com/example/task-fixture/pull/42"
+    );
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps[3]["status"], "success");
+    assert_eq!(steps[4]["status"], "success");
+    let commit_sha = report["commit"]["sha"].as_str().unwrap();
+    let remote_ref = git_ok(&remote, &["rev-parse", "refs/heads/feat/task-test"]);
+    assert_eq!(remote_ref.trim(), commit_sha);
+    let gh_calls = fs::read_to_string(&gh_log).unwrap();
+    assert!(
+        gh_calls.contains("pr create --base main --head feat/task-test"),
+        "gh calls: {gh_calls}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

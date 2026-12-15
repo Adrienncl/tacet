@@ -20,6 +20,7 @@ use tacet_core::metrics::TurnMetrics;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::Store;
 use tacet_tools::default_tools;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -35,8 +36,11 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_CHECK_OUTPUT_CHARS: usize = 2000;
+const MAX_CHECK_OUTPUT_BYTES: usize = MAX_CHECK_OUTPUT_CHARS * 4 + 64;
+const MAX_GH_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ISSUE_BODY_CHARS: usize = 8000;
 const MAX_COMMIT_SUMMARY_CHARS: usize = 72;
+const PREFLIGHT_STEP: &str = "preflight";
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -399,21 +403,29 @@ async fn resolve_input(input: &TaskInput, cwd: &Path) -> Result<ResolvedInput, S
             cmd.args(["--json", "number,title,body,state,labels"])
                 .env("GH_PROMPT_DISABLED", "1")
                 .env("NO_COLOR", "1")
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .kill_on_drop(true);
-            let output = timeout(GH_TIMEOUT, cmd.output())
-                .await
-                .map_err(|_| "gh issue view timed out".to_string())?
-                .map_err(|e| format!("failed to launch gh: {e}"))?;
+                .current_dir(cwd);
+            let output = match run_command_bounded(cmd, GH_TIMEOUT, MAX_GH_OUTPUT_BYTES).await {
+                Ok(output) => output,
+                Err(BoundedRunError::Failed(err)) => {
+                    return Err(format!("failed to launch gh: {err}"));
+                }
+                Err(BoundedRunError::Timeout) => {
+                    return Err("gh issue view timed out".to_string());
+                }
+            };
+            if output.stdout.truncated {
+                return Err(format!(
+                    "gh issue view output exceeded {MAX_GH_OUTPUT_BYTES} bytes"
+                ));
+            }
             if !output.status.success() {
                 return Err(format!(
                     "failed to read issue #{} (read-only): {}",
                     issue.number,
-                    summarize_output(&output.stdout, &output.stderr)
+                    summarize_output(&output.stdout.tail, &output.stderr.tail)
                 ));
             }
-            let data: Value = serde_json::from_slice(&output.stdout)
+            let data: Value = serde_json::from_slice(&output.stdout.tail)
                 .map_err(|e| format!("invalid JSON returned by gh issue view: {e}"))?;
             let title = data
                 .get("title")
@@ -495,12 +507,10 @@ async fn repo_context(cwd: &Path) -> Result<RepoContext, String> {
     if branch.is_empty() {
         return Err("could not determine the current git branch".to_string());
     }
-    let entries = status_entries(&root).await?;
-    let baseline = entries.into_iter().map(|entry| entry.path).collect();
     Ok(RepoContext {
         root,
         branch,
-        baseline,
+        baseline: BTreeSet::new(),
     })
 }
 
@@ -522,46 +532,73 @@ pub(crate) async fn run_task<P: LlmProvider>(
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
-            eprintln!("Erreur : impossible de lire le dossier courant : {err}");
-            return 1;
+            return preflight_failure(
+                options.json,
+                started,
+                format!("impossible de lire le dossier courant : {err}"),
+            );
         }
     };
     let resolved = match resolve_input(&options.input, &cwd).await {
         Ok(resolved) => resolved,
-        Err(err) => {
-            eprintln!("Erreur : {err}");
-            return 1;
-        }
+        Err(err) => return preflight_failure(options.json, started, err),
     };
-    let context = match repo_context(&cwd).await {
+    let mut context = match repo_context(&cwd).await {
         Ok(context) => context,
-        Err(err) => {
-            eprintln!("Erreur : {err}");
-            return 1;
-        }
+        Err(err) => return preflight_failure(options.json, started, err),
     };
 
     let db_path = crate::session::database_path();
     let mut store = match crate::session::open_session_store(&db_path) {
         Ok(store) => store,
         Err(err) => {
-            eprintln!("Erreur ouverture base de sessions : {err}");
-            return 1;
+            return preflight_failure(
+                options.json,
+                started,
+                format!("Erreur ouverture base de sessions : {err}"),
+            );
         }
     };
     let session_id = match crate::session::create_persisted_session(&mut store, TASK_SYSTEM_PROMPT)
     {
         Ok(id) => id,
         Err(err) => {
-            eprintln!("Erreur création session : {err}");
-            return 1;
+            return preflight_failure(
+                options.json,
+                started,
+                format!("Erreur création session : {err}"),
+            );
         }
     };
     let task_id = generate_task_id();
     let mut report = TaskReport::new(task_id, session_id.clone());
     if let Err(err) = persist_report(&mut store, &report) {
-        eprintln!("Erreur persistance état de tâche : {err}");
-        return 1;
+        return finish_failure(
+            report,
+            &mut store,
+            PREFLIGHT_STEP,
+            format!("Erreur persistance état de tâche : {err}"),
+            started,
+            options.json,
+        );
+    }
+    // Snapshot the baseline only after the session store is opened and its
+    // default `.tacet/tacet.sqlite` file exists, so harness state inside the
+    // target repository is never reported or committed as a task change.
+    match status_entries(&context.root).await {
+        Ok(entries) => {
+            context.baseline = entries.into_iter().map(|entry| entry.path).collect();
+        }
+        Err(err) => {
+            return finish_failure(
+                report,
+                &mut store,
+                PREFLIGHT_STEP,
+                format!("cannot snapshot changed files baseline: {err}"),
+                started,
+                options.json,
+            );
+        }
     }
 
     let mut engine = TacetEngine::new(client, TASK_SYSTEM_PROMPT, task_tools(), engine_config);
@@ -791,14 +828,7 @@ pub(crate) async fn run_task<P: LlmProvider>(
     0
 }
 
-fn finish_failure(
-    mut report: TaskReport,
-    store: &mut Store,
-    step: &str,
-    message: String,
-    started: Instant,
-    json: bool,
-) -> i32 {
+fn finalize_failure(report: &mut TaskReport, step: &str, message: String, started: Instant) {
     let detail = Some(message.clone());
     for entry in &mut report.steps {
         if entry.name == step {
@@ -813,11 +843,33 @@ fn finish_failure(
     report.error_step = Some(step.to_string());
     report.error = Some(message);
     report.duration_ms = elapsed_ms(started);
+}
+
+fn finish_failure(
+    mut report: TaskReport,
+    store: &mut Store,
+    step: &str,
+    message: String,
+    started: Instant,
+    json: bool,
+) -> i32 {
+    finalize_failure(&mut report, step, message, started);
     if let Err(err) = persist_report(store, &report) {
         eprintln!("Erreur persistance état de tâche : {err}");
     }
     print_report(&report, json);
     1
+}
+
+fn preflight_failure(json: bool, started: Instant, message: String) -> i32 {
+    let mut report = TaskReport::new(generate_task_id(), String::new());
+    finalize_failure(&mut report, PREFLIGHT_STEP, message, started);
+    print_report(&report, json);
+    1
+}
+
+pub(crate) fn report_preflight_failure(json: bool, message: &str) -> i32 {
+    preflight_failure(json, Instant::now(), message.to_string())
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -928,15 +980,48 @@ async fn run_git(
     limit: Duration,
 ) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
-    cmd.args(args)
+    cmd.arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .args(args)
         .current_dir(repo)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .kill_on_drop(true);
     timeout(limit, cmd.output())
         .await
         .map_err(|_| format!("git {} timed out", args.join(" ")))?
         .map_err(|err| format!("failed to launch git: {err}"))
+}
+
+fn parse_status_entries(bytes: &[u8]) -> Vec<StatusEntry> {
+    let mut chunks = bytes
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty());
+    let mut entries = Vec::new();
+    while let Some(raw) = chunks.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let xy = String::from_utf8_lossy(&raw[..2]).to_string();
+        let path = String::from_utf8_lossy(&raw[3..]).to_string();
+        if xy.contains('R') || xy.contains('C') {
+            if let Some(old_raw) = chunks.next() {
+                if xy.contains('R') {
+                    entries.push(StatusEntry {
+                        xy: "D ".to_string(),
+                        path: String::from_utf8_lossy(old_raw).to_string(),
+                    });
+                }
+            }
+        }
+        entries.push(StatusEntry { xy, path });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    entries.dedup_by(|left, right| left.path == right.path);
+    entries
 }
 
 async fn status_entries(root: &Path) -> Result<Vec<StatusEntry>, String> {
@@ -952,25 +1037,7 @@ async fn status_entries(root: &Path) -> Result<Vec<StatusEntry>, String> {
             summarize_output(&output.stdout, &output.stderr)
         ));
     }
-    let bytes = output.stdout;
-    let mut chunks = bytes
-        .split(|byte| *byte == 0)
-        .filter(|chunk| !chunk.is_empty());
-    let mut entries = Vec::new();
-    while let Some(raw) = chunks.next() {
-        if raw.len() < 4 {
-            continue;
-        }
-        let xy = String::from_utf8_lossy(&raw[..2]).to_string();
-        let path = String::from_utf8_lossy(&raw[3..]).to_string();
-        if xy.contains('R') || xy.contains('C') {
-            let _ = chunks.next();
-        }
-        entries.push(StatusEntry { xy, path });
-    }
-    entries.sort_by(|left, right| left.path.cmp(&right.path));
-    entries.dedup_by(|left, right| left.path == right.path);
-    Ok(entries)
+    Ok(parse_status_entries(&output.stdout))
 }
 
 async fn changed_entries(
@@ -1111,47 +1178,128 @@ fn validate_committable_files(root: &Path, files: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+struct BoundedStream {
+    tail: Vec<u8>,
+    truncated: bool,
+}
+
+struct BoundedCommandOutput {
+    status: std::process::ExitStatus,
+    stdout: BoundedStream,
+    stderr: BoundedStream,
+}
+
+enum BoundedRunError {
+    Failed(std::io::Error),
+    Timeout,
+}
+
+async fn read_stream_tail<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> BoundedStream {
+    let mut tail = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                tail.extend_from_slice(&buffer[..read]);
+                let excess = tail.len().saturating_sub(max_bytes);
+                if excess > 0 {
+                    tail.copy_within(excess.., 0);
+                    tail.truncate(max_bytes);
+                    truncated = true;
+                }
+            }
+        }
+    }
+    BoundedStream { tail, truncated }
+}
+
+async fn read_stream_tail_opt<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> BoundedStream {
+    match reader {
+        Some(reader) => read_stream_tail(reader, max_bytes).await,
+        None => BoundedStream {
+            tail: Vec::new(),
+            truncated: false,
+        },
+    }
+}
+
+async fn run_command_bounded(
+    mut cmd: Command,
+    limit: Duration,
+    max_bytes: usize,
+) -> Result<BoundedCommandOutput, BoundedRunError> {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(BoundedRunError::Failed)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let run = async {
+        let (stdout, stderr) = tokio::join!(
+            read_stream_tail_opt(stdout, max_bytes),
+            read_stream_tail_opt(stderr, max_bytes),
+        );
+        let status = child.wait().await.map_err(BoundedRunError::Failed)?;
+        Ok::<_, BoundedRunError>(BoundedCommandOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    match timeout(limit, run).await {
+        Ok(result) => result,
+        Err(_) => Err(BoundedRunError::Timeout),
+    }
+}
+
 async fn run_checks(root: &Path) -> Vec<CheckResult> {
     let mut results = Vec::with_capacity(CHECKS.len());
     for (name, command_label, args) in CHECKS {
         let started = Instant::now();
         let mut cmd = Command::new("cargo");
-        cmd.args(*args)
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        let (status, exit_code, output) = match timeout(CHECK_TIMEOUT, cmd.output()).await {
-            Ok(Ok(output)) => {
-                let status = if output.status.success() {
-                    StepStatus::Success
-                } else {
-                    StepStatus::Failed
-                };
-                let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                if !stderr.trim().is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
+        cmd.args(*args).current_dir(root);
+        let (status, exit_code, output) =
+            match run_command_bounded(cmd, CHECK_TIMEOUT, MAX_CHECK_OUTPUT_BYTES).await {
+                Ok(output) => {
+                    let status = if output.status.success() {
+                        StepStatus::Success
+                    } else {
+                        StepStatus::Failed
+                    };
+                    let mut combined = String::from_utf8_lossy(&output.stdout.tail).to_string();
+                    let stderr = String::from_utf8_lossy(&output.stderr.tail);
+                    if !stderr.trim().is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
                     }
-                    combined.push_str(&stderr);
+                    (
+                        status,
+                        output.status.code(),
+                        tail_chars(combined.trim(), MAX_CHECK_OUTPUT_CHARS),
+                    )
                 }
-                (
-                    status,
-                    output.status.code(),
-                    tail_chars(combined.trim(), MAX_CHECK_OUTPUT_CHARS),
-                )
-            }
-            Ok(Err(err)) => (
-                StepStatus::Failed,
-                None,
-                format!("failed to launch cargo: {err}"),
-            ),
-            Err(_) => (
-                StepStatus::Failed,
-                None,
-                format!("command timed out after {}s", CHECK_TIMEOUT.as_secs()),
-            ),
-        };
+                Err(BoundedRunError::Failed(err)) => (
+                    StepStatus::Failed,
+                    None,
+                    format!("failed to launch cargo: {err}"),
+                ),
+                Err(BoundedRunError::Timeout) => (
+                    StepStatus::Failed,
+                    None,
+                    format!("command timed out after {}s", CHECK_TIMEOUT.as_secs()),
+                ),
+            };
         results.push(CheckResult {
             name: (*name).to_string(),
             command: (*command_label).to_string(),
@@ -1178,21 +1326,57 @@ fn commit_message(prompt: &str) -> String {
     format!("tacet task: {summary}")
 }
 
+async fn stage_changed_files(root: &Path, files: &[String]) -> Result<(), String> {
+    let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
+    add_args.extend(files.iter().map(String::as_str));
+    let add = run_git(root, &add_args, GIT_TIMEOUT).await?;
+    if add.status.success() {
+        return Ok(());
+    }
+    let mut first_error = None;
+    for file in files {
+        let single = run_git(
+            root,
+            &["--literal-pathspecs", "add", "-A", "--", file.as_str()],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        if single.status.success() {
+            continue;
+        }
+        // `git mv` already staged the deletion of the old path, so it no longer
+        // matches the worktree even though its index change is ready to commit.
+        let missing_in_worktree = fs::symlink_metadata(root.join(file)).is_err();
+        let staged = run_git(
+            root,
+            &[
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--quiet",
+                "--",
+                file.as_str(),
+            ],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        if !(missing_in_worktree && !staged.status.success()) {
+            first_error.get_or_insert_with(|| summarize_output(&single.stdout, &single.stderr));
+        }
+    }
+    match first_error {
+        Some(err) => Err(format!("git add failed: {err}")),
+        None => Ok(()),
+    }
+}
+
 async fn commit_changed_files(
     root: &Path,
     branch: &str,
     files: &[String],
     message: &str,
 ) -> Result<CommitInfo, String> {
-    let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
-    add_args.extend(files.iter().map(String::as_str));
-    let add = run_git(root, &add_args, GIT_TIMEOUT).await?;
-    if !add.status.success() {
-        return Err(format!(
-            "git add failed: {}",
-            summarize_output(&add.stdout, &add.stderr)
-        ));
-    }
+    stage_changed_files(root, files).await?;
 
     let mut commit_args: Vec<&str> = vec![
         "--literal-pathspecs",
@@ -1254,20 +1438,21 @@ async fn create_pr(
     ])
     .env("GH_PROMPT_DISABLED", "1")
     .env("NO_COLOR", "1")
-    .current_dir(root)
-    .stdin(Stdio::null())
-    .kill_on_drop(true);
-    let output = timeout(GH_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| "gh pr create timed out".to_string())?
-        .map_err(|err| format!("failed to launch gh: {err}"))?;
+    .current_dir(root);
+    let output = match run_command_bounded(cmd, GH_TIMEOUT, MAX_GH_OUTPUT_BYTES).await {
+        Ok(output) => output,
+        Err(BoundedRunError::Failed(err)) => {
+            return Err(format!("failed to launch gh: {err}"));
+        }
+        Err(BoundedRunError::Timeout) => return Err("gh pr create timed out".to_string()),
+    };
     if !output.status.success() {
         return Err(format!(
             "gh pr create failed: {}",
-            summarize_output(&output.stdout, &output.stderr)
+            summarize_output(&output.stdout.tail, &output.stderr.tail)
         ));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout.tail);
     let url = stdout
         .lines()
         .map(str::trim)
@@ -1403,8 +1588,12 @@ fn task_tools() -> Vec<Box<dyn Tool>> {
 }
 
 fn shell_policy_violation(command: &str) -> Option<&'static str> {
-    let tokens: Vec<String> = command
+    let normalized: String = command
         .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    let tokens: Vec<String> = normalized
         .split_whitespace()
         .map(|token| {
             token
@@ -1610,6 +1799,67 @@ mod tests {
     }
 
     #[test]
+    fn status_entries_include_both_paths_of_a_rename() {
+        let entries = parse_status_entries(b"R  new.txt\0old.txt\0?? extra.txt\0");
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec!["extra.txt", "new.txt", "old.txt"]);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|entry| entry.path == "old.txt")
+                .unwrap()
+                .xy,
+            "D "
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_changed_files_commits_both_sides_of_git_mv() {
+        let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "tacet_task_unit_rename_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let git = |args: &'static [&'static str]| {
+            let root = root.clone();
+            async move { run_git(&root, args, GIT_TIMEOUT).await.unwrap() }
+        };
+        assert!(git(&["init"]).await.status.success());
+        assert!(git(&["config", "user.name", "Tacet Test"])
+            .await
+            .status
+            .success());
+        assert!(git(&["config", "user.email", "test@example.invalid"])
+            .await
+            .status
+            .success());
+        assert!(git(&["config", "commit.gpgsign", "false"])
+            .await
+            .status
+            .success());
+        fs::write(root.join("old.txt"), "hello\n").unwrap();
+        assert!(git(&["add", "old.txt"]).await.status.success());
+        assert!(git(&["commit", "-m", "initial"]).await.status.success());
+        assert!(git(&["checkout", "-b", "feat/rename"])
+            .await
+            .status
+            .success());
+        assert!(git(&["mv", "old.txt", "new.txt"]).await.status.success());
+        let files = vec!["new.txt".to_string(), "old.txt".to_string()];
+        commit_changed_files(&root, "feat/rename", &files, "tacet task: rename")
+            .await
+            .unwrap();
+        let status = git(&["status", "--porcelain"]).await;
+        assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+        let show = git(&["show", "--name-status", "--format=", "HEAD"]).await;
+        let show = String::from_utf8_lossy(&show.stdout);
+        assert!(show.contains("R100\told.txt\tnew.txt"), "show: {show}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn shell_and_tool_policy_block_remote_mutations() {
         let shell = TaskTool {
             inner: default_tools().into_iter().nth(5).unwrap(),
@@ -1617,6 +1867,12 @@ mod tests {
         };
         assert!(shell
             .policy_violation(r#"{"command":"git push origin feat/x"}"#)
+            .is_some());
+        assert!(shell
+            .policy_violation(r#"{"command":"git pu''sh origin feat/x"}"#)
+            .is_some());
+        assert!(shell
+            .policy_violation(r#"{"command":"g\"it\" push origin feat/x"}"#)
             .is_some());
         assert!(shell
             .policy_violation(r#"{"command":"gh pr create --fill"}"#)
