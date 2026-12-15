@@ -339,6 +339,7 @@ impl Store {
             }
         }
         let mut conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         schema::configure_and_initialize(&mut conn)?;
         Ok(Self {
             conn,
@@ -1225,11 +1226,98 @@ impl Store {
         }
     }
 
-    /// Deletes a session and cascades its messages and archived turns.
+    /// Lists persisted task runs newest `updated_at` first (ties by `task_id`).
+    pub fn list_task_runs(&self, limit: usize) -> Result<Vec<TaskRunState>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, session_id, status, payload, created_at, updated_at \
+             FROM task_runs ORDER BY updated_at DESC, task_id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            let (task_id, session_id, status, payload, created_at, updated_at) = row?;
+            let payload: Value = serde_json::from_str(&payload)?;
+            tasks.push(TaskRunState {
+                task_id,
+                session_id,
+                status,
+                payload,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(tasks)
+    }
+
+    /// Marks every task run still marked `running` as failed after a daemon
+    /// restart, preserving its last known session id and report fields.
+    pub fn mark_orphaned_task_runs_failed(&mut self, now: i64) -> Result<usize, StoreError> {
+        let orphaned: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT task_id, payload FROM task_runs WHERE status = 'running'")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+        if orphaned.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        for (task_id, payload_json) in &orphaned {
+            let mut payload: Value = serde_json::from_str(payload_json).unwrap_or_else(|_| {
+                let mut map = serde_json::Map::new();
+                map.insert("task_id".to_string(), Value::String(task_id.clone()));
+                map.insert("status".to_string(), Value::String("failed".to_string()));
+                Value::Object(map)
+            });
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("status".to_string(), Value::String("failed".to_string()));
+                object.insert(
+                    "error_step".to_string(),
+                    Value::String("startup".to_string()),
+                );
+                object.insert(
+                    "error".to_string(),
+                    Value::String("daemon restarted before task completed".to_string()),
+                );
+            }
+            let updated_payload = serde_json::to_string(&payload)?;
+            tx.execute(
+                "UPDATE task_runs SET status = 'failed', payload = ?1, updated_at = ?2 \
+                 WHERE task_id = ?3",
+                params![updated_payload, now, task_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(orphaned.len())
+    }
+
+    /// Deletes a session, its optional title setting, and cascades its messages
+    /// and archived turns.
     pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let tx = self.conn.transaction()?;
+        let affected = tx.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("session.title.{session_id}")],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 }
@@ -1821,6 +1909,50 @@ mod tests {
         assert!(store.load_messages("s2").unwrap().is_empty());
         assert!(store.load_archived_turns("s2").unwrap().is_empty());
         assert_eq!(store.load_messages("s3").unwrap().len(), 1);
+        assert_eq!(
+            store.get_setting("model").unwrap().as_deref(),
+            Some("keep-me")
+        );
+    }
+
+    #[test]
+    fn session_titles_are_removed_on_eviction_and_deletion() {
+        let policy = RetentionPolicy::new(2, 32, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION).unwrap();
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        store.set_setting("model", "keep-me").unwrap();
+        for id in ["s1", "s2"] {
+            store.create_session(id).unwrap();
+            store
+                .set_setting(&format!("session.title.{id}"), &format!("title {id}"))
+                .unwrap();
+        }
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 10 WHERE id = 's1'", [])
+            .unwrap();
+        store
+            .conn
+            .execute("UPDATE sessions SET updated_at = 20 WHERE id = 's2'", [])
+            .unwrap();
+
+        store.create_session("s3").unwrap();
+        store.set_setting("session.title.s3", "title s3").unwrap();
+        assert_eq!(store.get_setting("session.title.s1").unwrap(), None);
+        assert_eq!(
+            store.get_setting("session.title.s2").unwrap().as_deref(),
+            Some("title s2")
+        );
+        assert_eq!(
+            store.get_setting("session.title.s3").unwrap().as_deref(),
+            Some("title s3")
+        );
+
+        assert!(store.delete_session("s2").unwrap());
+        assert_eq!(store.get_setting("session.title.s2").unwrap(), None);
+        assert_eq!(
+            store.get_setting("session.title.s3").unwrap().as_deref(),
+            Some("title s3")
+        );
         assert_eq!(
             store.get_setting("model").unwrap().as_deref(),
             Some("keep-me")

@@ -56,6 +56,7 @@ pub(crate) fn now_unix() -> i64 {
 pub(crate) struct HealthManager {
     path: PathBuf,
     snapshot: HealthSnapshot,
+    active_turns: usize,
 }
 
 impl HealthManager {
@@ -71,6 +72,7 @@ impl HealthManager {
                 last_turn_at: None,
                 scheduler: SchedulerHealth::default(),
             },
+            active_turns: 0,
         }
     }
 
@@ -98,6 +100,7 @@ impl HealthManager {
             return Ok(false);
         }
         self.snapshot.state = HealthState::Busy;
+        self.active_turns = self.active_turns.saturating_add(1);
         self.write()?;
         Ok(true)
     }
@@ -110,11 +113,16 @@ impl HealthManager {
             self.snapshot.turns_failed = self.snapshot.turns_failed.saturating_add(1);
         }
         self.snapshot.last_turn_at = Some(now_unix());
+        self.active_turns = self.active_turns.saturating_sub(1);
         if !matches!(
             self.snapshot.state,
             HealthState::ShuttingDown | HealthState::Stopped
         ) {
-            self.snapshot.state = HealthState::Ready;
+            self.snapshot.state = if self.active_turns == 0 {
+                HealthState::Ready
+            } else {
+                HealthState::Busy
+            };
         }
         self.write()?;
         Ok(self.snapshot())

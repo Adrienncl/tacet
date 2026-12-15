@@ -9,3 +9,6 @@ tacet-core = { path = "../tacet-core" }
 serde_json.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

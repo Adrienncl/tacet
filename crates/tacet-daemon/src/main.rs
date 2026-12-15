@@ -7,10 +7,11 @@ use serde_json::json;
 use tacet_core::engine::EngineConfig;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_daemon::{
-    parse_api_bind, Daemon, DaemonConfig, SessionLimits, DEFAULT_DAEMON_API_BIND,
-    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
-    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
-    DEFAULT_SYSTEM_PROMPT,
+    parse_api_bind, Daemon, DaemonConfig, SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS,
+    DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND,
+    DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
+    DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
+    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
 };
 
 #[tokio::main]
@@ -66,6 +67,13 @@ async fn main() {
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|&secs| secs > 0)
         .unwrap_or(DEFAULT_SHUTDOWN_GRACE.as_secs());
+    let task_timeout_secs = env_u64_positive(
+        "TACET_DAEMON_TASK_TIMEOUT_SECS",
+        DEFAULT_API_TASK_TIMEOUT.as_secs(),
+    );
+    let task_cli_path = env::var_os("TACET_CLI_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let config = DaemonConfig {
         socket_path: env_path("TACET_DAEMON_SOCKET", DEFAULT_DAEMON_SOCKET_PATH),
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
@@ -86,6 +94,18 @@ async fn main() {
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         shutdown_grace: Duration::from_secs(grace_secs),
         api_bind,
+        api_token: None,
+        api_token_path: env_path("TACET_DAEMON_API_TOKEN_PATH", DEFAULT_DAEMON_API_TOKEN_PATH),
+        api_max_active_turns: env_usize(
+            "TACET_DAEMON_API_MAX_ACTIVE_TURNS",
+            DEFAULT_API_MAX_ACTIVE_TURNS,
+        ),
+        api_max_task_processes: env_usize(
+            "TACET_DAEMON_API_MAX_TASK_PROCESSES",
+            DEFAULT_API_MAX_TASK_PROCESSES,
+        ),
+        api_task_timeout: Duration::from_secs(task_timeout_secs),
+        task_cli_path,
         ..DaemonConfig::default()
     };
 
@@ -112,6 +132,14 @@ fn env_u64(name: &str, default: u64) -> u64 {
     env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_u64_positive(name: &str, default: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&value| value > 0)
         .unwrap_or(default)
 }
 

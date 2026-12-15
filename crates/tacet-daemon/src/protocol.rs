@@ -100,6 +100,17 @@ pub enum EventRecord {
         error_code: Option<String>,
         next_run_at: i64,
     },
+    SessionCreated {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    TurnInterrupted,
+    TaskStatusChanged {
+        task_id: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+    },
 }
 
 impl EventRecord {
@@ -131,10 +142,27 @@ impl EventRecord {
                     *code = bound_event_text(code);
                 }
             }
+            Self::SessionCreated { title } => {
+                if let Some(title) = title {
+                    *title = bound_event_text(title);
+                }
+            }
+            Self::TaskStatusChanged {
+                task_id,
+                status,
+                error_code,
+            } => {
+                *task_id = bound_event_text(task_id);
+                *status = bound_event_text(status);
+                if let Some(code) = error_code {
+                    *code = bound_event_text(code);
+                }
+            }
             Self::TurnStarted
             | Self::ScratchpadPurged { .. }
             | Self::HistoryCompacted { .. }
-            | Self::ToolBudgetExhausted { .. } => {}
+            | Self::ToolBudgetExhausted { .. }
+            | Self::TurnInterrupted => {}
         }
     }
 }

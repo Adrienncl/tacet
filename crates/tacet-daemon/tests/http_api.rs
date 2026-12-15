@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
@@ -15,10 +16,12 @@ use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolC
 use tacet_core::memory::{SessionHistory, TurnScratchpad};
 use tacet_core::tool::ToolSpec;
 use tacet_daemon::{
-    parse_api_bind, Daemon, DaemonConfig, DaemonError, API_SCHEMA_VERSION, MAX_ARCHIVE_LIMIT,
-    MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_EVENT_TEXT_BYTES,
-    MAX_METRICS_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
-    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+    parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError,
+    API_SCHEMA_VERSION, DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES,
+    MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT, MAX_ARCHIVE_PAYLOAD_BYTES,
+    MAX_ARCHIVE_RESPONSE_BYTES, MAX_EVENT_TEXT_BYTES, MAX_METRICS_RESPONSE_BYTES,
+    MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
+    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
 };
 use tacet_store::{MessageRole, RetentionPolicy, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -167,6 +170,25 @@ impl LlmProvider for StubProvider {
                     },
                 })
             });
+        }
+        if let Some(command) = current_user_input.strip_prefix("shell-tool ") {
+            if scratchpad.entries().is_empty() {
+                let arguments_json = serde_json::to_string(&json!({"command": command})).unwrap();
+                return Box::pin(async move {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_shell".to_string(),
+                            name: "run_shell".to_string(),
+                            arguments_json,
+                        }]),
+                        usage: TokenUsage {
+                            prompt_tokens: 10,
+                            completion_tokens: 2,
+                            cached_tokens: 0,
+                        },
+                    })
+                });
+            }
         }
         if current_user_input.starts_with("big-answer") {
             let answer = format!("{}TAIL", "y".repeat(MAX_EVENT_TEXT_BYTES * 2));
@@ -1307,7 +1329,7 @@ async fn sse_streams_ordered_bounded_events_to_multiple_subscribers() {
                 );
                 assert_eq!(keys(&event["metrics"]), metrics_summary_keys());
             }
-            "turn_started" => {}
+            "turn_started" | "session_created" => {}
             other => panic!("unexpected event type {other} in {events_a:?}"),
         }
         assert_eq!(keys(event), expected);
@@ -1404,7 +1426,7 @@ async fn sse_streams_ordered_bounded_events_to_multiple_subscribers() {
                     ])
                 );
             }
-            "turn_started" => {
+            "turn_started" | "session_created" => {
                 assert_eq!(
                     keys(event),
                     expected_keys(&[
@@ -2163,4 +2185,1098 @@ async fn daemon_persists_metrics_with_completed_turn_messages() {
     assert_eq!(api_metrics["metrics"].as_array().unwrap().len(), 2);
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
+}
+
+const TEST_API_TOKEN: &str = "synthetic-api-token-for-http-tests";
+
+fn auth_config(tmp: &TempDir, engine_config: EngineConfig) -> DaemonConfig {
+    let mut config = base_config(tmp, engine_config, Duration::from_secs(2));
+    config.api_token = Some(ApiToken::new(TEST_API_TOKEN).unwrap());
+    config
+}
+
+async fn http_post_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
+async fn http_post_custom(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    let mut raw = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
+fn write_test_script(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, content).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn process_running(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let state = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.trim_start().chars().next())
+        .unwrap_or(None);
+    !matches!(state, Some('Z') | Some('X') | None)
+}
+
+async fn wait_for_pid_file(path: &Path) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if let Ok(pid) = content.trim().parse::<u32>() {
+                return pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for pid file");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_until_process_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_running(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "descendant process {pid} is still running"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_task_status(addr: SocketAddr, task_id: &str, expected: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = http_get(addr, &format!("/v1/tasks/{task_id}")).await;
+        if response.status == 200 {
+            let value = response.json();
+            if value["task"]["status"] == expected {
+                return value;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for task {task_id} status {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_write_api_authenticates_sessions_turns_and_guards() {
+    let tmp = TempDir::new("write_api");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    // Missing and wrong bearer tokens fail closed before any route logic.
+    let missing = http_post_json(addr, "/v1/sessions", None, &json!({})).await;
+    assert_eq!(missing.status, 401);
+    assert_eq!(missing.json()["error"]["code"], "unauthorized");
+    assert_eq!(missing.header("www-authenticate"), Some("Bearer"));
+    let wrong = http_post_json(addr, "/v1/sessions", Some("wrong-token"), &json!({})).await;
+    assert_eq!(wrong.status, 401);
+    let unknown_interrupt = http_post_json(
+        addr,
+        "/v1/sessions/missing-session/interrupt",
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unknown_interrupt.status, 401);
+    assert_ne!(
+        unknown_interrupt.json()["error"]["code"],
+        "session_not_found",
+        "401 must not reveal whether a session exists"
+    );
+
+    // Tokens in URLs, non-loopback Origin and wrong media/length headers are refused.
+    let query_token = http_post_json(
+        addr,
+        &format!("/v1/sessions?token={TEST_API_TOKEN}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(query_token.status, 400);
+    assert_eq!(query_token.json()["error"]["code"], "query_not_allowed");
+    let bad_origin = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Origin", "http://evil.example"),
+            ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(bad_origin.status, 403);
+    assert_eq!(bad_origin.json()["error"]["code"], "forbidden_origin");
+    let bad_media = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+            ("Content-Type", "text/plain"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(bad_media.status, 415);
+    let missing_length = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+            ("Content-Type", "application/json"),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(missing_length.status, 411);
+    let oversized_header = format!(
+        "POST /v1/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer {TEST_API_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        MAX_API_BODY_BYTES + 1
+    );
+    let oversized = send_raw_http(addr, oversized_header.as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(oversized.status, 413);
+    assert_eq!(oversized.json()["error"]["code"], "request_too_large");
+
+    // Titled session creation, read-only visibility and optional title omission.
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Demo session"}),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        201,
+        "created: {:?}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let created_body = created.json();
+    let session_id = created_body["session"]["id"].as_str().unwrap().to_string();
+    assert!(session_id.starts_with("session-"));
+    assert_eq!(created_body["session"]["title"], "Demo session");
+    let detail = http_get(addr, &format!("/v1/sessions/{session_id}"))
+        .await
+        .json();
+    assert_eq!(detail["session"]["title"], "Demo session");
+    let messages = detail["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["role"], "system");
+    let listed = http_get(addr, "/v1/sessions").await.json();
+    let listed_session = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == session_id.as_str())
+        .unwrap();
+    assert_eq!(listed_session["title"], "Demo session");
+    let untitled = http_post_json(addr, "/v1/sessions", Some(TEST_API_TOKEN), &json!({})).await;
+    assert_eq!(untitled.status, 201);
+    assert!(untitled.json()["session"].get("title").is_none());
+
+    // Submitting a turn to an existing session and to a newly created session id.
+    let turn_existing = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "hello from api"}),
+    )
+    .await;
+    assert_eq!(
+        turn_existing.status,
+        200,
+        "turn existing: {}",
+        String::from_utf8_lossy(&turn_existing.body)
+    );
+    let turn_body = turn_existing.json();
+    assert_eq!(turn_body["ok"], true);
+    assert_eq!(turn_body["session_id"], session_id);
+    assert!(turn_body["answer"].as_str().unwrap().contains("answer for"));
+    assert!(turn_body["metrics"]["total_tokens"].as_u64().unwrap() > 0);
+    let detail = http_get(addr, &format!("/v1/sessions/{session_id}"))
+        .await
+        .json();
+    let roles: Vec<&str> = detail["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, vec!["system", "user", "assistant"]);
+    let metrics = http_get(addr, &format!("/v1/sessions/{session_id}/metrics"))
+        .await
+        .json();
+    assert_eq!(metrics["metrics"].as_array().unwrap().len(), 1);
+
+    let new_turn = http_post_json(
+        addr,
+        "/v1/sessions/api-new-session/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "created by turn"}),
+    )
+    .await;
+    assert_eq!(new_turn.status, 200);
+    let new_detail = http_get(addr, "/v1/sessions/api-new-session").await.json();
+    assert_eq!(new_detail["messages"].as_array().unwrap().len(), 3);
+
+    // Validation errors stay structured.
+    let empty_prompt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "   "}),
+    )
+    .await;
+    assert_eq!(empty_prompt.status, 400);
+    let long_prompt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "p".repeat(MAX_API_PROMPT_BYTES + 1)}),
+    )
+    .await;
+    assert_eq!(long_prompt.status, 413);
+    assert_eq!(long_prompt.json()["error"]["code"], "prompt_too_long");
+    let long_title = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "t".repeat(MAX_API_SESSION_TITLE_BYTES + 1)}),
+    )
+    .await;
+    assert_eq!(long_title.status, 413);
+    assert_eq!(long_title.json()["error"]["code"], "title_too_long");
+    let invalid_json = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "3"),
+        ],
+        b"{no",
+    )
+    .await;
+    assert_eq!(invalid_json.status, 400);
+    assert_eq!(invalid_json.json()["error"]["code"], "invalid_json");
+    let unknown_interrupt = http_post_json(
+        addr,
+        "/v1/sessions/missing-session/interrupt",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unknown_interrupt.status, 404);
+    assert_eq!(
+        unknown_interrupt.json()["error"]["code"],
+        "session_not_found"
+    );
+    let unknown_post = http_post_json(addr, "/v1/nope", Some(TEST_API_TOKEN), &json!({})).await;
+    assert_eq!(unknown_post.status, 404);
+    assert_eq!(unknown_post.json()["error"]["code"], "not_found");
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "session_created" && event["session_id"] == "api-new-session"
+        })
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "session_created"
+            && event["session_id"] == session_id.as_str()
+            && event["title"] == "Demo session"
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"] == "session_created"
+            && event["session_id"] == "api-new-session"
+            && event.get("title").is_none()
+    }));
+    assert!(events.iter().any(|event| {
+        event["type"] == "turn_completed" && event["session_id"] == session_id.as_str()
+    }));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_interrupt_cancels_active_turn_and_idle_is_noop() {
+    let tmp = TempDir::new("interrupt");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Interruptible"}),
+    )
+    .await
+    .json();
+    let session_id = created["session"]["id"].as_str().unwrap().to_string();
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let turn_addr = addr;
+    let turn_session = session_id.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{turn_session}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow turn"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("timed out waiting for slow turn")
+        .unwrap();
+    let second_same_session = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "slow turn"}),
+    )
+    .await;
+    assert_eq!(second_same_session.status, 409);
+    assert_eq!(
+        second_same_session.json()["error"]["code"],
+        "turn_in_progress"
+    );
+
+    let interrupt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(interrupt.status, 200);
+    assert_eq!(interrupt.json()["ok"], true);
+    assert_eq!(interrupt.json()["interrupted"], true);
+    let turn_response = tokio::time::timeout(Duration::from_secs(2), turn_task)
+        .await
+        .expect("interrupted turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+
+    let detail = http_get(addr, &format!("/v1/sessions/{session_id}"))
+        .await
+        .json();
+    assert_eq!(
+        detail["messages"].as_array().unwrap().len(),
+        1,
+        "interrupted turn must leave no partial messages"
+    );
+    let metrics = http_get(addr, &format!("/v1/sessions/{session_id}/metrics"))
+        .await
+        .json();
+    assert!(metrics["metrics"].as_array().unwrap().is_empty());
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["state"], "ready");
+    assert_eq!(health["turns_completed"], 0);
+    assert_eq!(health["turns_failed"], 1);
+
+    let events = collect_sse_until(&mut sse, |events| {
+        event_types(events)
+            .iter()
+            .any(|kind| kind == "turn_interrupted")
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "turn_interrupted" && event["session_id"] == session_id.as_str()
+    }));
+
+    let idle = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(idle.status, 200);
+    assert_eq!(idle.json()["interrupted"], false);
+
+    release.notify_waiters();
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_interrupt_kills_running_shell_tool_process_group() {
+    let tmp = TempDir::new("interrupt_shell");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Shell interrupt"}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid_path = tmp.path().join("shell-child.pid");
+    let prompt = format!(
+        "shell-tool sleep 30 & echo $! > '{}'; wait",
+        pid_path.display()
+    );
+    let turn_addr = addr;
+    let turn_session = session_id.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{turn_session}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": prompt}),
+        )
+        .await
+    });
+    let pid = wait_for_pid_file(&pid_path).await;
+    let interrupt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(interrupt.status, 200);
+    assert_eq!(interrupt.json()["interrupted"], true);
+    let turn_response = tokio::time::timeout(Duration::from_secs(2), turn_task)
+        .await
+        .expect("interrupted shell turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+    wait_until_process_gone(pid).await;
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_write_concurrency_and_size_limits_return_structured_errors() {
+    let tmp = TempDir::new("write_limits");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_max_active_turns = 1;
+    config.api_max_task_processes = 1;
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let first_addr = addr;
+    let first_turn = tokio::spawn(async move {
+        http_post_json(
+            first_addr,
+            "/v1/sessions/s1/turns",
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow turn"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("timed out waiting for slow turn")
+        .unwrap();
+    let overloaded = http_post_json(
+        addr,
+        "/v1/sessions/s2/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "another turn"}),
+    )
+    .await;
+    assert_eq!(overloaded.status, 429);
+    assert_eq!(overloaded.json()["error"]["code"], "too_many_active_turns");
+    release.notify_one();
+    let first_response = first_turn.await.unwrap();
+    assert_eq!(first_response.status, 200);
+
+    // Per-route payload limits stay below the fixed body cap.
+    let oversized_body = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+            ("Content-Type", "application/json"),
+            ("Content-Length", &(MAX_API_BODY_BYTES + 10).to_string()),
+        ],
+        b"",
+    )
+    .await;
+    assert_eq!(oversized_body.status, 413);
+    assert_eq!(oversized_body.json()["error"]["code"], "request_too_large");
+
+    let token_in_query = http_post_json(
+        addr,
+        &format!("/v1/tasks?access_token={TEST_API_TOKEN}"),
+        Some(TEST_API_TOKEN),
+        &json!({"input": "#75"}),
+    )
+    .await;
+    assert_eq!(token_in_query.status, 400);
+    assert_eq!(token_in_query.json()["error"]["code"], "query_not_allowed");
+
+    // Task process concurrency gate.
+    let release_marker = tmp.path().join("release-task");
+    let script = write_test_script(
+        tmp.path(),
+        "slow-task.sh",
+        &format!(
+            "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+            release_marker.display()
+        ),
+    );
+    let mut task_config = config.clone();
+    task_config.task_cli_path = Some(script);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    let daemon = Daemon::new(
+        task_config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(task_config, daemon).await;
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "#75"}),
+    )
+    .await;
+    assert_eq!(
+        launched.status,
+        202,
+        "launch: {}",
+        String::from_utf8_lossy(&launched.body)
+    );
+    let first_task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "second task"}),
+    )
+    .await;
+    assert_eq!(second.status, 429);
+    assert_eq!(second.json()["error"]["code"], "too_many_task_runs");
+    fs::write(&release_marker, "go").unwrap();
+    let detail = wait_for_task_status(addr, &first_task_id, "success").await;
+    assert_eq!(detail["task"]["task_id"], first_task_id);
+    assert_eq!(detail["task"]["report"]["task_id"], first_task_id);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_tasks_launches_lists_and_survives_restart() {
+    let tmp = TempDir::new("tasks_api");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    let script = write_test_script(
+        tmp.path(),
+        "fake-tacet.sh",
+        "#!/bin/sh\nprintf '{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session-1\",\"status\":\"success\",\"steps\":[],\"tokens\":{\"prompt\":1,\"completion\":1,\"cached\":0,\"total\":2},\"duration_ms\":1,\"changed_files\":[],\"diff_summary\":{\"files_changed\":0,\"insertions\":0,\"deletions\":0},\"checks\":[],\"commit\":null,\"pr\":null,\"error_step\":null,\"error\":null}\\n' \"$TACET_TASK_ID\"\n",
+    );
+    config.task_cli_path = Some(script);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "#75", "push": false, "pr": false}),
+    )
+    .await;
+    assert_eq!(
+        launched.status,
+        202,
+        "launch: {}",
+        String::from_utf8_lossy(&launched.body)
+    );
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(launched.json()["task"]["status"], "running");
+    let detail = wait_for_task_status(addr, &task_id, "success").await;
+    assert_eq!(detail["task"]["session_id"], "task-session-1");
+    assert_eq!(detail["task"]["report"]["status"], "success");
+    assert_eq!(detail["task"]["report"]["tokens"]["total"], 2);
+
+    let list = http_get(addr, "/v1/tasks").await;
+    assert_eq!(list.status, 200);
+    let list_body = list.json();
+    assert_eq!(list_body["limit"], DEFAULT_TASKS_LIMIT);
+    assert!(list_body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|task| task["task_id"] == task_id.as_str()));
+    let unknown = http_get(addr, "/v1/tasks/missing-task").await;
+    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.json()["error"]["code"], "task_not_found");
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "task_status_changed"
+                && event["task_id"] == task_id.as_str()
+                && event["status"] == "success"
+        })
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "task_status_changed" && event["task_id"] == task_id.as_str()
+    }));
+
+    // Create a session and turn, stop the daemon, seed an orphaned running
+    // task, then restart and verify persistence plus clean startup recovery.
+    let session_turn = http_post_json(
+        addr,
+        "/v1/sessions/persisted/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "persist me"}),
+    )
+    .await;
+    assert_eq!(session_turn.status, 200);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .save_task_run(
+                "orphan-task",
+                "orphan-session",
+                "running",
+                &json!({"task_id": "orphan-task", "session_id": "orphan-session", "status": "running"}),
+            )
+            .unwrap();
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let persisted = http_get(addr, "/v1/sessions/persisted").await.json();
+    assert_eq!(persisted["messages"].as_array().unwrap().len(), 3);
+    let persisted_metrics = http_get(addr, "/v1/sessions/persisted/metrics")
+        .await
+        .json();
+    assert_eq!(persisted_metrics["metrics"].as_array().unwrap().len(), 1);
+    let completed_task = http_get(addr, &format!("/v1/tasks/{task_id}")).await.json();
+    assert_eq!(completed_task["task"]["status"], "success");
+    let orphan = http_get(addr, "/v1/tasks/orphan-task").await.json();
+    assert_eq!(orphan["task"]["status"], "failed");
+    assert_eq!(orphan["task"]["report"]["error_step"], "startup");
+    assert!(orphan["task"]["report"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("restarted"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_task_timeout_and_output_bounds_mark_runs_failed() {
+    let tmp = TempDir::new("task_bounds");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_max_task_processes = 2;
+    config.api_task_timeout = Duration::from_millis(150);
+    let timeout_script = write_test_script(
+        tmp.path(),
+        "timeout-task.sh",
+        "#!/bin/sh\nsleep 5\nprintf '{\"task_id\":\"%s\",\"status\":\"success\"}\\n' \"$TACET_TASK_ID\"\n",
+    );
+    config.task_cli_path = Some(timeout_script);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "slow task"}),
+    )
+    .await;
+    assert_eq!(launched.status, 202);
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let timed_out = wait_for_task_status(addr, &task_id, "failed").await;
+    assert_eq!(timed_out["task"]["report"]["error_step"], "timeout");
+    assert!(timed_out["task"]["report"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("timed out"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+
+    // Oversized stdout is drained without unbounded memory and marks the run failed.
+    let huge_script = write_test_script(
+        tmp.path(),
+        "huge-task.sh",
+        "#!/bin/sh\nhead -c 600000 /dev/zero | tr '\\0' 'x'\n",
+    );
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_task_timeout = Duration::from_secs(2);
+    config.task_cli_path = Some(huge_script);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "huge output"}),
+    )
+    .await;
+    assert_eq!(launched.status, 202);
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let failed = wait_for_task_status(addr, &task_id, "failed").await;
+    assert_eq!(failed["task"]["report"]["error_step"], "output");
+    assert!(failed["task"]["report"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("exceeded"));
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_task_process_group_is_killed_on_timeout_exit_and_shutdown() {
+    // Timeout kills descendants too.
+    {
+        let tmp = TempDir::new("task_group_timeout");
+        let mut config = auth_config(&tmp, EngineConfig::default());
+        config.api_max_task_processes = 2;
+        config.api_task_timeout = Duration::from_millis(300);
+        let pid_path = tmp.path().join("descendant.pid");
+        let script = write_test_script(
+            tmp.path(),
+            "timeout-group.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwait\n",
+                pid_path.display()
+            ),
+        );
+        config.task_cli_path = Some(script);
+        let daemon = Daemon::new(
+            config.clone(),
+            StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "timeout group"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let task_id = launched.json()["task"]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let failed = wait_for_task_status(addr, &task_id, "failed").await;
+        assert_eq!(failed["task"]["report"]["error_step"], "timeout");
+        let pid = wait_for_pid_file(&pid_path).await;
+        wait_until_process_gone(pid).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    // Normal exit also cleans up lingering descendants and closes their pipes.
+    {
+        let tmp = TempDir::new("task_group_exit");
+        let mut config = auth_config(&tmp, EngineConfig::default());
+        config.api_task_timeout = Duration::from_secs(2);
+        let pid_path = tmp.path().join("descendant.pid");
+        let script = write_test_script(
+            tmp.path(),
+            "exit-group.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 >/dev/null 2>&1 & echo $! > '{}'\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+                pid_path.display()
+            ),
+        );
+        config.task_cli_path = Some(script);
+        let daemon = Daemon::new(
+            config.clone(),
+            StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "exit group"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let task_id = launched.json()["task"]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let done = wait_for_task_status(addr, &task_id, "success").await;
+        assert_eq!(done["task"]["report"]["status"], "success");
+        let pid = wait_for_pid_file(&pid_path).await;
+        wait_until_process_gone(pid).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+    }
+
+    // Daemon shutdown kills the running task process group.
+    {
+        let tmp = TempDir::new("task_group_shutdown");
+        let mut config = auth_config(&tmp, EngineConfig::default());
+        config.api_task_timeout = Duration::from_secs(10);
+        let pid_path = tmp.path().join("descendant.pid");
+        let script = write_test_script(
+            tmp.path(),
+            "shutdown-group.sh",
+            &format!(
+                "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwait\n",
+                pid_path.display()
+            ),
+        );
+        config.task_cli_path = Some(script);
+        let daemon = Daemon::new(
+            config.clone(),
+            StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+        );
+        let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "shutdown group"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let pid = wait_for_pid_file(&pid_path).await;
+        shutdown_tx.send(()).unwrap();
+        handle.await.unwrap().unwrap();
+        wait_until_process_gone(pid).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_token_file_is_generated_owner_only_and_env_token_wins() {
+    let tmp = TempDir::new("token_file");
+    let config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    let expected_token_path = tmp.path().join("api-token");
+    assert_eq!(config.api_token_path, expected_token_path);
+    let token = resolve_api_token(&config).unwrap();
+    let metadata = fs::metadata(&expected_token_path).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let raw = fs::read_to_string(&expected_token_path).unwrap();
+    let trimmed = raw.trim();
+    assert_eq!(trimmed.len(), 64);
+    assert!(trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(!format!("{token:?}").contains(trimmed));
+    assert!(!format!("{config:?}").contains(trimmed));
+    // Reading again returns the same persisted token.
+    let reread = resolve_api_token(&config).unwrap();
+    assert_eq!(reread, token);
+    let known = ApiToken::new("synthetic-token-value").unwrap();
+    assert!(!format!("{known:?}").contains("synthetic-token-value"));
+    // A token file readable by group/others is refused.
+    fs::set_permissions(&expected_token_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(resolve_api_token(&config).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_token_authenticates_library_daemon() {
+    let tmp = TempDir::new("token_auth");
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    config.api_token = None;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let token = fs::read_to_string(&config.api_token_path).unwrap();
+    let token = token.trim();
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(token),
+        &json!({"title": "Authed"}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[test]
+fn binary_env_token_authenticates_writes_and_is_never_logged() {
+    use std::io::{Read as _, Write as _};
+
+    let tmp = TempDir::new("binary_write_token");
+    let socket = tmp.path().join("daemon.sock");
+    let health = tmp.path().join("daemon-health.json");
+    let database = tmp.path().join("sessions.sqlite");
+    let token_path = tmp.path().join("api-token");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_addr = probe.local_addr().unwrap();
+    drop(probe);
+    let token = "synthetic-local-bearer-token-never-logged";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tacet-daemon"))
+        .env("TACET_DAEMON_SOCKET", &socket)
+        .env("TACET_DAEMON_HEALTH", &health)
+        .env("TACET_DB_PATH", &database)
+        .env("TACET_DAEMON_API_BIND", api_addr.to_string())
+        .env("TACET_DAEMON_API_TOKEN", token)
+        .env("TACET_DAEMON_API_TOKEN_PATH", &token_path)
+        .env("TACET_DAEMON_SHUTDOWN_GRACE_SECS", "2")
+        .env("TACET_API_KEY", "synthetic-token-http-write-test")
+        .env("TACET_API_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("TACET_MODEL", "stub-model")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(tmp.path())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(content) = fs::read_to_string(&health) {
+            if let Ok(value) = serde_json::from_str::<Value>(&content) {
+                if value["state"] == "ready" {
+                    break;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "daemon did not become ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !token_path.exists(),
+        "env token must win over generating a token file"
+    );
+
+    let body = b"{}";
+    let request = format!(
+        "POST /v1/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut stream = std::net::TcpStream::connect(api_addr).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    stream.flush().unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 201"),
+        "unexpected response: {response}"
+    );
+    assert!(!response.contains(token));
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => {
+                assert!(status.success(), "daemon exited with {status}");
+                break;
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                panic!("daemon did not exit after SIGTERM");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr).unwrap();
+    }
+    assert!(!stderr.contains(token), "token leaked to stderr: {stderr}");
+    assert!(!stderr.contains("Authorization"));
 }

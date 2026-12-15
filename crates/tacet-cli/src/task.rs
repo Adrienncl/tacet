@@ -515,6 +515,17 @@ async fn repo_context(cwd: &Path) -> Result<RepoContext, String> {
 }
 
 fn generate_task_id() -> String {
+    if let Ok(task_id) = env::var("TACET_TASK_ID") {
+        let trimmed = task_id.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 128
+            && trimmed
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return trimmed.to_string();
+        }
+    }
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())

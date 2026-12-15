@@ -1,20 +1,23 @@
 //! Socket server, durable turn execution, health transitions and graceful shutdown.
 
+use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::process::Command;
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
 use tacet_core::engine::TacetEngine;
 use tacet_core::llm::{LlmProvider, LlmResponse};
@@ -22,12 +25,16 @@ use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, 
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::tool::ToolSpec;
 use tacet_store::{
-    CompletedTurn, MessageRole, SchedulerRunUpdate, Store, StoreError, TurnAccounting,
-    TurnMetricsRecord,
+    CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError, TaskRunState,
+    TurnAccounting, TurnMetricsRecord,
 };
+use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub};
-use crate::config::{validate_api_bind, DaemonConfig, SessionLimitKind};
+use crate::config::{
+    resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
+    MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
+};
 use crate::error::DaemonError;
 use crate::health::{now_unix, HealthManager, HealthState, SchedulerHealth};
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
@@ -35,6 +42,158 @@ use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+const PENDING_TASK_SESSION_ID: &str = "pending";
+
+#[derive(Debug)]
+pub(crate) enum TaskLaunchError {
+    TooMany { max: usize },
+    ShuttingDown,
+    Store,
+    Spawn(String),
+}
+
+/// Setting key prefix storing optional session titles without changing the
+/// existing read-only session row schema.
+pub(crate) fn session_title_setting_key(session_id: &str) -> String {
+    format!("session.title.{session_id}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnStartError {
+    AlreadyActive,
+    TooManyActive,
+}
+
+/// Registry of currently active turns keyed by session id, with one
+/// cancellation handle per active turn.
+struct ActiveTurns {
+    entries: StdMutex<HashMap<String, watch::Sender<bool>>>,
+}
+
+impl ActiveTurns {
+    fn new() -> Self {
+        Self {
+            entries: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        session_id: &str,
+        max_active: usize,
+    ) -> Result<ActiveTurnGuard, TurnStartError> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.contains_key(session_id) {
+            return Err(TurnStartError::AlreadyActive);
+        }
+        if entries.len() >= max_active {
+            return Err(TurnStartError::TooManyActive);
+        }
+        let (sender, receiver) = watch::channel(false);
+        entries.insert(session_id.to_string(), sender);
+        Ok(ActiveTurnGuard {
+            registry: Arc::clone(self),
+            session_id: session_id.to_string(),
+            cancel: receiver,
+        })
+    }
+
+    fn interrupt(&self, session_id: &str) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match entries.get(session_id) {
+            Some(sender) => {
+                let _ = sender.send(true);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+struct ActiveTurnGuard {
+    registry: Arc<ActiveTurns>,
+    session_id: String,
+    cancel: watch::Receiver<bool>,
+}
+
+impl ActiveTurnGuard {
+    fn cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    async fn wait_cancelled(&mut self) {
+        if *self.cancel.borrow() {
+            return;
+        }
+        let _ = self.cancel.changed().await;
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.registry
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.session_id);
+    }
+}
+
+/// Bounded concurrency slots for API-launched task child processes.
+struct TaskSlots {
+    max: usize,
+    active: AtomicUsize,
+}
+
+impl TaskSlots {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> Option<TaskSlot> {
+        let mut current = self.active.load(Ordering::SeqCst);
+        loop {
+            if current >= self.max {
+                return None;
+            }
+            match self.active.compare_exchange(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    return Some(TaskSlot {
+                        slots: Arc::clone(self),
+                    })
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+struct TaskSlot {
+    slots: Arc<TaskSlots>,
+}
+
+impl Drop for TaskSlot {
+    fn drop(&mut self) {
+        self.slots.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShutdownPhase {
@@ -144,6 +303,21 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 "api_sse_keepalive must be greater than zero".to_string(),
             ));
         }
+        if config.api_max_active_turns == 0 {
+            return Err(DaemonError::InvalidApiConfig(
+                "api_max_active_turns must be greater than zero".to_string(),
+            ));
+        }
+        if config.api_max_task_processes == 0 {
+            return Err(DaemonError::InvalidApiConfig(
+                "api_max_task_processes must be greater than zero".to_string(),
+            ));
+        }
+        if config.api_task_timeout.is_zero() {
+            return Err(DaemonError::InvalidApiConfig(
+                "api_task_timeout must be greater than zero".to_string(),
+            ));
+        }
         let schedules = scheduler::load_schedules(&config.schedules_path)?;
         let listener = bind_listener(&config.socket_path)?;
         let api_listener = match TcpListener::bind(config.api_bind).await {
@@ -158,6 +332,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             Err(err) => {
                 remove_socket(&config.socket_path);
                 return Err(DaemonError::ApiBind(err));
+            }
+        };
+        let api_token = match resolve_api_token(&config) {
+            Ok(token) => token,
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(err);
             }
         };
         if let Some(slot) = api_addr_slot.as_ref() {
@@ -179,6 +360,16 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             }
         };
         let clock_now = (clock)();
+        match store.mark_orphaned_task_runs_failed(clock_now) {
+            Ok(count) if count > 0 => {
+                log_event("warn", "orphaned_task_runs_failed", json!({"count": count}));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(err.into());
+            }
+        }
         let active_ids: Vec<String> = schedules.iter().map(|job| job.id.clone()).collect();
         if let Err(err) = store.prune_scheduler_jobs(&active_ids) {
             remove_socket(&config.socket_path);
@@ -224,13 +415,6 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.api_event_queue_capacity,
             Arc::clone(&clock),
         ));
-        let api_state = ApiState::new(
-            Arc::new(StdMutex::new(api_store)),
-            Arc::clone(&health),
-            Arc::clone(&events),
-            shutdown_rx.clone(),
-            config.api_sse_keepalive,
-        );
         let state = Arc::new(State {
             config: config.clone(),
             provider,
@@ -238,8 +422,18 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             health: Arc::clone(&health),
             shutting_down: AtomicBool::new(false),
             clock: Arc::clone(&clock),
-            events,
+            events: Arc::clone(&events),
+            active_turns: Arc::new(ActiveTurns::new()),
+            task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
+            task_handles: StdMutex::new(Vec::new()),
         });
+        let api_state = ApiState::new(
+            Arc::new(StdMutex::new(api_store)),
+            Arc::clone(&state),
+            api_token,
+            shutdown_rx.clone(),
+            config.api_sse_keepalive,
+        );
         let enabled_jobs = schedules.iter().filter(|job| job.enabled).count();
         log_event(
             "info",
@@ -312,6 +506,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         drop(listener);
 
         if forced_phase {
+            state.abort_tasks();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
             write_final_health(&health, HealthState::Stopped);
@@ -362,6 +557,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         }
 
         if let Some(reason) = forced_reason {
+            state.abort_tasks();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
             write_final_health(&health, HealthState::Stopped);
@@ -374,6 +570,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             });
         }
 
+        state.abort_tasks();
         if let Err(err) = lock_health(&health).set_state(HealthState::Stopped) {
             remove_socket(&socket_path);
             log_event("error", "health_write_failed", json!({"kind": err.code()}));
@@ -385,17 +582,275 @@ impl<P: LlmProvider + 'static> Daemon<P> {
     }
 }
 
-struct State<P: LlmProvider> {
-    config: DaemonConfig,
-    provider: Arc<P>,
-    store: AsyncMutex<Store>,
-    health: Arc<StdMutex<HealthManager>>,
-    shutting_down: AtomicBool,
-    clock: Clock,
-    events: Arc<EventHub>,
+pub(crate) struct State<P: LlmProvider> {
+    pub(crate) config: DaemonConfig,
+    pub(crate) provider: Arc<P>,
+    pub(crate) store: AsyncMutex<Store>,
+    pub(crate) health: Arc<StdMutex<HealthManager>>,
+    pub(crate) shutting_down: AtomicBool,
+    pub(crate) clock: Clock,
+    pub(crate) events: Arc<EventHub>,
+    active_turns: Arc<ActiveTurns>,
+    task_slots: Arc<TaskSlots>,
+    task_handles: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl<P: LlmProvider + 'static> State<P> {
+    pub(crate) async fn create_api_session(
+        &self,
+        title: Option<String>,
+    ) -> Result<Session, StoreError> {
+        let session_id = generate_session_id();
+        let mut store = self.store.lock().await;
+        let created = store.create_session(&session_id)?;
+        if let Err(err) =
+            store.append_message(&session_id, MessageRole::System, &self.config.system_prompt)
+        {
+            let _ = store.delete_session(&session_id);
+            return Err(err);
+        }
+        if let Some(title) = title.as_ref() {
+            if let Err(err) = store.set_setting(&session_title_setting_key(&session_id), title) {
+                let _ = store.delete_session(&session_id);
+                return Err(err);
+            }
+        }
+        let session = store.load_session(&session_id)?.unwrap_or(created);
+        drop(store);
+        self.events.publish(
+            &session_id,
+            EventRecord::SessionCreated {
+                title: title.clone(),
+            },
+        );
+        Ok(session)
+    }
+
+    pub(crate) async fn submit_api_turn(
+        &self,
+        session_id: &str,
+        prompt: &str,
+    ) -> (Result<TurnSuccess, TurnFailure>, Vec<EventRecord>) {
+        let request = TurnRequest {
+            session_id: session_id.to_string(),
+            prompt: prompt.to_string(),
+        };
+        self.run_turn_pipeline(&request, None).await
+    }
+
+    pub(crate) fn interrupt_session(&self, session_id: &str) -> bool {
+        self.active_turns.interrupt(session_id)
+    }
+
+    pub(crate) fn abort_tasks(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .task_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            handle.abort();
+        }
+    }
+
+    pub(crate) async fn launch_task(
+        self: &Arc<Self>,
+        input: &str,
+        push: bool,
+        pr: bool,
+    ) -> Result<TaskRunState, TaskLaunchError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(TaskLaunchError::ShuttingDown);
+        }
+        let slot = self.task_slots.acquire().ok_or(TaskLaunchError::TooMany {
+            max: self.config.api_max_task_processes,
+        })?;
+        let task_id = generate_task_id();
+        let initial_payload = initial_task_payload(&task_id);
+        let state = {
+            let mut store = self.store.lock().await;
+            store
+                .save_task_run(
+                    &task_id,
+                    PENDING_TASK_SESSION_ID,
+                    "running",
+                    &initial_payload,
+                )
+                .map_err(|_| TaskLaunchError::Store)?;
+            store
+                .load_task_run(&task_id)
+                .map_err(|_| TaskLaunchError::Store)?
+                .ok_or(TaskLaunchError::Store)?
+        };
+        let cli = self.task_cli_command();
+        let mut command = Command::new(&cli);
+        command.arg("task").arg("--json");
+        if pr {
+            command.arg("--pr");
+        } else if push {
+            command.arg("--push");
+        }
+        command.arg("--").arg(input);
+        command
+            .env("TACET_DB_PATH", &self.config.database_path)
+            .env("TACET_TASK_ID", &task_id);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_process_group(&mut command);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let message = format!("could not spawn tacet task: {err}");
+                if self
+                    .finalize_task_failure(&task_id, "spawn", &message, Some("spawn_failed"))
+                    .await
+                    .is_err()
+                {
+                    return Err(TaskLaunchError::Store);
+                }
+                return Err(TaskLaunchError::Spawn(message));
+            }
+        };
+        let group = ProcessGroupGuard::new(child.id());
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        self.events.publish(
+            &task_id,
+            EventRecord::TaskStatusChanged {
+                task_id: task_id.clone(),
+                status: "running".to_string(),
+                error_code: None,
+            },
+        );
+        let state_for_task = Arc::clone(self);
+        let spawned_task_id = task_id.clone();
+        let handle = tokio::spawn(async move {
+            monitor_task(
+                state_for_task,
+                spawned_task_id,
+                slot,
+                child,
+                group,
+                stdout,
+                stderr,
+            )
+            .await;
+        });
+        {
+            let mut handles = self
+                .task_handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            handles.retain(|handle| !handle.is_finished());
+            handles.push(handle);
+        }
+        Ok(state)
+    }
+
+    fn task_cli_command(&self) -> PathBuf {
+        if let Some(path) = &self.config.task_cli_path {
+            return path.clone();
+        }
+        if let Ok(path) = std::env::var("TACET_CLI_BIN") {
+            if !path.trim().is_empty() {
+                return PathBuf::from(path);
+            }
+        }
+        if let Ok(current) = std::env::current_exe() {
+            if let Some(parent) = current.parent() {
+                let sibling = parent.join("tacet");
+                if sibling.is_file() {
+                    return sibling;
+                }
+            }
+        }
+        PathBuf::from("tacet")
+    }
+
+    async fn persist_task_result(
+        &self,
+        task_id: &str,
+        status: &str,
+        payload: &Value,
+        report_session_id: Option<String>,
+        error_code: Option<String>,
+    ) -> Result<(), StoreError> {
+        let session_id = {
+            let mut store = self.store.lock().await;
+            let existing = store.load_task_run(task_id)?;
+            let session_id = report_session_id
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|state| state.session_id.clone())
+                        .filter(|value| value != PENDING_TASK_SESSION_ID)
+                })
+                .unwrap_or_else(|| PENDING_TASK_SESSION_ID.to_string());
+            store.save_task_run(task_id, &session_id, status, payload)?;
+            session_id
+        };
+        let envelope_session = if session_id == PENDING_TASK_SESSION_ID {
+            task_id
+        } else {
+            &session_id
+        };
+        self.events.publish(
+            envelope_session,
+            EventRecord::TaskStatusChanged {
+                task_id: task_id.to_string(),
+                status: status.to_string(),
+                error_code,
+            },
+        );
+        Ok(())
+    }
+
+    async fn finalize_task_failure(
+        &self,
+        task_id: &str,
+        step: &str,
+        message: &str,
+        error_code: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut store = self.store.lock().await;
+        let existing = store.load_task_run(task_id)?;
+        let (session_id, mut payload) = match existing {
+            Some(state) => (state.session_id, state.payload),
+            None => (
+                PENDING_TASK_SESSION_ID.to_string(),
+                initial_task_payload(task_id),
+            ),
+        };
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("task_id".to_string(), json!(task_id));
+            object.insert("status".to_string(), json!("failed"));
+            object.insert("error_step".to_string(), json!(step));
+            object.insert("error".to_string(), json!(message));
+        }
+        store.save_task_run(task_id, &session_id, "failed", &payload)?;
+        drop(store);
+        let envelope_session = if session_id == PENDING_TASK_SESSION_ID {
+            task_id
+        } else {
+            &session_id
+        };
+        self.events.publish(
+            envelope_session,
+            EventRecord::TaskStatusChanged {
+                task_id: task_id.to_string(),
+                status: "failed".to_string(),
+                error_code: error_code.map(str::to_string),
+            },
+        );
+        Ok(())
+    }
+
     async fn handle_line(&self, line: &str) -> DaemonResponse {
         let value: Value = match serde_json::from_str(line) {
             Ok(value) => value,
@@ -469,7 +924,34 @@ impl<P: LlmProvider + 'static> State<P> {
             );
         }
 
-        let mut store = self.store.lock().await;
+        let mut active = match self
+            .active_turns
+            .register(&request.session_id, self.config.api_max_active_turns)
+        {
+            Ok(active) => active,
+            Err(TurnStartError::AlreadyActive) => {
+                return (
+                    Err(TurnFailure::new(
+                        "turn_in_progress",
+                        "a turn is already active for this session",
+                    )),
+                    Vec::new(),
+                )
+            }
+            Err(TurnStartError::TooManyActive) => {
+                return (
+                    Err(TurnFailure::new(
+                        "too_many_active_turns",
+                        format!(
+                            "at most {} turns may run concurrently",
+                            self.config.api_max_active_turns
+                        ),
+                    )),
+                    Vec::new(),
+                )
+            }
+        };
+
         if self.shutting_down.load(Ordering::SeqCst) {
             return (
                 Err(TurnFailure::new("shutting_down", "daemon is shutting down")),
@@ -479,16 +961,19 @@ impl<P: LlmProvider + 'static> State<P> {
 
         let now = (self.clock)();
         let day = utc_day_string(now);
-        let usage = match store.load_daily_usage(&request.session_id, &day) {
-            Ok(usage) => usage,
-            Err(err) => {
-                return (
-                    Err(TurnFailure::new(
-                        "persistence_error",
-                        format!("could not load daily usage: {err}"),
-                    )),
-                    Vec::new(),
-                )
+        let usage = {
+            let store = self.store.lock().await;
+            match store.load_daily_usage(&request.session_id, &day) {
+                Ok(usage) => usage,
+                Err(err) => {
+                    return (
+                        Err(TurnFailure::new(
+                            "persistence_error",
+                            format!("could not load daily usage: {err}"),
+                        )),
+                        Vec::new(),
+                    )
+                }
             }
         };
         let turns_used = usage.as_ref().map_or(0, |usage| usage.turns);
@@ -543,7 +1028,7 @@ impl<P: LlmProvider + 'static> State<P> {
         );
         let mut events = Vec::new();
         let outcome = self
-            .execute_turn(&mut store, request, &day, scheduled, &mut events)
+            .execute_turn(request, &day, scheduled, &mut events, &mut active)
             .await;
         match outcome {
             Ok(success) => {
@@ -562,6 +1047,11 @@ impl<P: LlmProvider + 'static> State<P> {
                 let mut fields = turn_log_fields(&request.session_id, scheduled);
                 fields["code"] = json!(failure.code);
                 log_event("warn", "turn_failed", fields);
+                if failure.code == "interrupted" {
+                    let record = EventRecord::TurnInterrupted;
+                    self.events.publish(&request.session_id, record.clone());
+                    events.push(record);
+                }
                 (Err(failure), events)
             }
         }
@@ -569,16 +1059,20 @@ impl<P: LlmProvider + 'static> State<P> {
 
     async fn execute_turn(
         &self,
-        store: &mut Store,
         request: &TurnRequest,
         day: &str,
         scheduled: Option<&ScheduledRunContext>,
         events: &mut Vec<EventRecord>,
+        active: &mut ActiveTurnGuard,
     ) -> Result<TurnSuccess, TurnFailure> {
-        let stored_messages = store
-            .load_messages(&request.session_id)
-            .map_err(|err| TurnFailure::new("persistence_error", format!("load failed: {err}")))?;
-        let is_new_session = stored_messages.is_empty();
+        let (stored_messages, is_new_session) = {
+            let store = self.store.lock().await;
+            let stored = store.load_messages(&request.session_id).map_err(|err| {
+                TurnFailure::new("persistence_error", format!("load failed: {err}"))
+            })?;
+            let is_new = stored.is_empty();
+            (stored, is_new)
+        };
 
         let (history, next_turn_index) = if is_new_session {
             let history = SessionHistory::from_messages(vec![ConversationMessage {
@@ -633,6 +1127,10 @@ impl<P: LlmProvider + 'static> State<P> {
             (history, next_turn_index)
         };
 
+        if active.cancelled() {
+            return Err(TurnFailure::new("interrupted", "turn interrupted"));
+        }
+
         let mut engine = TacetEngine::with_history(
             SharedProvider(Arc::clone(&self.provider)),
             history,
@@ -649,8 +1147,8 @@ impl<P: LlmProvider + 'static> State<P> {
         let event_hub = Arc::clone(&self.events);
         let event_session_id = request.session_id.clone();
         let mut completed_event: Option<EventRecord> = None;
-        let (answer, metrics) = engine
-            .run_turn(&request.prompt, |event| {
+        let (answer, metrics) = {
+            let run = engine.run_turn(&request.prompt, |event| {
                 let record = EventRecord::from(event);
                 if matches!(record, EventRecord::TurnCompleted { .. }) {
                     // Publish `turn_completed` only after the store transaction
@@ -660,9 +1158,16 @@ impl<P: LlmProvider + 'static> State<P> {
                     event_hub.publish(&event_session_id, record.clone());
                 }
                 events.push(record);
-            })
-            .await
-            .map_err(|err| TurnFailure::new("provider_error", err))?;
+            });
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                result = &mut run => result.map_err(|err| TurnFailure::new("provider_error", err))?,
+                _ = active.wait_cancelled() => {
+                    return Err(TurnFailure::new("interrupted", "turn interrupted"));
+                }
+            }
+        };
 
         let archived_payload = match if metrics.tool_calls_count > 0 {
             engine.archived_turns().last()
@@ -722,20 +1227,37 @@ impl<P: LlmProvider + 'static> State<P> {
                 summary: &metrics_summary,
             },
         };
+        {
+            let mut store = self.store.lock().await;
+            if is_new_session {
+                store
+                    .create_session_with_completed_turn(
+                        &request.session_id,
+                        &self.config.system_prompt,
+                        &request.prompt,
+                        &answer,
+                        completion,
+                    )
+                    .map_err(|err| persistence_failure(err, "turn"))?;
+            } else {
+                store
+                    .append_completed_turn(
+                        &request.session_id,
+                        &request.prompt,
+                        &answer,
+                        completion,
+                    )
+                    .map_err(|err| persistence_failure(err, "turn"))?;
+            }
+        }
         if is_new_session {
-            store
-                .create_session_with_completed_turn(
-                    &request.session_id,
-                    &self.config.system_prompt,
-                    &request.prompt,
-                    &answer,
-                    completion,
-                )
-                .map_err(|err| persistence_failure(err, "turn"))?;
-        } else {
-            store
-                .append_completed_turn(&request.session_id, &request.prompt, &answer, completion)
-                .map_err(|err| persistence_failure(err, "turn"))?;
+            let record = EventRecord::SessionCreated { title: None };
+            if matches!(events.last(), Some(EventRecord::TurnCompleted { .. })) {
+                events.insert(events.len() - 1, record.clone());
+            } else {
+                events.push(record.clone());
+            }
+            self.events.publish(&request.session_id, record);
         }
         if let Some(record) = completed_event {
             self.events.publish(&request.session_id, record);
@@ -749,16 +1271,266 @@ impl<P: LlmProvider + 'static> State<P> {
     }
 }
 
+fn current_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
+}
+
+fn generate_session_id() -> String {
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("session-{}-{}-{seq}", current_millis(), std::process::id())
+}
+
+fn generate_task_id() -> String {
+    let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("task-{}-{}-{seq}", current_millis(), std::process::id())
+}
+
+fn initial_task_payload(task_id: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "task_id": task_id,
+        "session_id": "",
+        "status": "running",
+        "steps": [],
+        "tokens": {"prompt": 0, "completion": 0, "cached": 0, "total": 0},
+        "duration_ms": 0,
+        "changed_files": [],
+        "diff_summary": {"files_changed": 0, "insertions": 0, "deletions": 0},
+        "checks": [],
+        "commit": null,
+        "pr": null,
+        "error_step": null,
+        "error": null
+    })
+}
+
+async fn monitor_task<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    task_id: String,
+    _slot: TaskSlot,
+    mut child: tokio::process::Child,
+    mut group: ProcessGroupGuard,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+) {
+    let mut stdout_handle = tokio::spawn(read_bounded_output(stdout, MAX_API_TASK_STDOUT_BYTES));
+    let mut stderr_handle = tokio::spawn(read_bounded_output(stderr, MAX_API_TASK_STDERR_BYTES));
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+    }
+    let timeout_duration = state.config.api_task_timeout;
+    let wait_outcome = tokio::select! {
+        biased;
+        status = child.wait() => WaitOutcome::Exited(status),
+        _ = tokio::time::sleep(timeout_duration) => WaitOutcome::TimedOut,
+    };
+    let timed_out = matches!(wait_outcome, WaitOutcome::TimedOut);
+    // Kill the whole process group on timeout, abort (via Drop) and after a
+    // normal exit so descendants cannot keep running or hold output pipes open.
+    group.kill();
+    if timed_out {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stdout_handle.abort();
+        stderr_handle.abort();
+        let message = if timeout_duration.as_secs() == 0 {
+            format!("task timed out after {} ms", timeout_duration.as_millis())
+        } else {
+            format!(
+                "task timed out after {} seconds",
+                timeout_duration.as_secs()
+            )
+        };
+        if state
+            .finalize_task_failure(&task_id, "timeout", &message, Some("task_timeout"))
+            .await
+            .is_err()
+        {
+            log_event(
+                "error",
+                "task_persist_failed",
+                json!({"task_id": task_id, "kind": "store_error"}),
+            );
+        }
+        return;
+    }
+    let (stdout_bytes, stdout_truncated) =
+        match tokio::time::timeout(Duration::from_secs(5), &mut stdout_handle).await {
+            Ok(Ok(output)) => output,
+            _ => {
+                stdout_handle.abort();
+                (Vec::new(), false)
+            }
+        };
+    let _ = match tokio::time::timeout(Duration::from_secs(5), &mut stderr_handle).await {
+        Ok(Ok(output)) => output,
+        _ => {
+            stderr_handle.abort();
+            (Vec::new(), false)
+        }
+    };
+
+    let exit_status = match wait_outcome {
+        WaitOutcome::Exited(Ok(status)) => status,
+        WaitOutcome::Exited(Err(err)) => {
+            let message = format!("could not wait for task process: {err}");
+            if state
+                .finalize_task_failure(&task_id, "spawn", &message, Some("task_wait_failed"))
+                .await
+                .is_err()
+            {
+                log_event(
+                    "error",
+                    "task_persist_failed",
+                    json!({"task_id": task_id, "kind": "store_error"}),
+                );
+            }
+            return;
+        }
+        WaitOutcome::TimedOut => unreachable!("timeout handled above"),
+    };
+
+    if stdout_truncated {
+        let message = format!("task output exceeded {} bytes", MAX_API_TASK_STDOUT_BYTES);
+        if state
+            .finalize_task_failure(&task_id, "output", &message, Some("output_too_large"))
+            .await
+            .is_err()
+        {
+            log_event(
+                "error",
+                "task_persist_failed",
+                json!({"task_id": task_id, "kind": "store_error"}),
+            );
+        }
+        return;
+    }
+
+    let parsed = serde_json::from_slice::<Value>(&stdout_bytes)
+        .ok()
+        .filter(|value| value.is_object());
+    let Some(mut payload) = parsed else {
+        let message = format!("task command exited with {exit_status} without a valid JSON report");
+        if state
+            .finalize_task_failure(&task_id, "report", &message, Some("invalid_task_report"))
+            .await
+            .is_err()
+        {
+            log_event(
+                "error",
+                "task_persist_failed",
+                json!({"task_id": task_id, "kind": "store_error"}),
+            );
+        }
+        return;
+    };
+    let reported_status =
+        payload
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(if exit_status.success() {
+                "success"
+            } else {
+                "failed"
+            });
+    let normalized_status = if exit_status.success() && reported_status == "success" {
+        "success"
+    } else {
+        "failed"
+    };
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("task_id".to_string(), Value::String(task_id.clone()));
+        object.insert(
+            "status".to_string(),
+            Value::String(normalized_status.to_string()),
+        );
+        if !exit_status.success() {
+            if !object.contains_key("error") {
+                object.insert(
+                    "error".to_string(),
+                    Value::String(format!("task command exited with {exit_status}")),
+                );
+            }
+            if !object.contains_key("error_step") {
+                object.insert("error_step".to_string(), Value::String("task".to_string()));
+            }
+        }
+    }
+    let report_session_id = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let error_code = payload
+        .get("error_step")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| (normalized_status == "failed").then(|| "task_failed".to_string()));
+    if state
+        .persist_task_result(
+            &task_id,
+            normalized_status,
+            &payload,
+            report_session_id,
+            error_code,
+        )
+        .await
+        .is_err()
+    {
+        log_event(
+            "error",
+            "task_persist_failed",
+            json!({"task_id": task_id, "kind": "store_error"}),
+        );
+    }
+}
+
+async fn read_bounded_output<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let Some(mut reader) = reader else {
+        return (Vec::new(), false);
+    };
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                if captured.len() < max_bytes {
+                    let remaining = max_bytes - captured.len();
+                    let take = remaining.min(read);
+                    captured.extend_from_slice(&buffer[..take]);
+                    if take < read {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (captured, truncated)
+}
+
 struct ScheduledRunContext {
     job_id: String,
     due_at: i64,
     schedule: CronSchedule,
 }
 
-struct TurnSuccess {
-    answer: String,
-    metrics: TurnMetrics,
-    next_run_at: Option<i64>,
+pub(crate) struct TurnSuccess {
+    pub(crate) answer: String,
+    pub(crate) metrics: TurnMetrics,
+    pub(crate) next_run_at: Option<i64>,
 }
 
 fn turn_log_fields(session_id: &str, scheduled: Option<&ScheduledRunContext>) -> Value {
@@ -769,9 +1541,9 @@ fn turn_log_fields(session_id: &str, scheduled: Option<&ScheduledRunContext>) ->
     fields
 }
 
-struct TurnFailure {
-    code: &'static str,
-    message: String,
+pub(crate) struct TurnFailure {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 impl TurnFailure {
