@@ -123,6 +123,12 @@ cargo run -p tacet-cli -- resume <session-id>
 # One-shot prompt
 cargo run -p tacet-cli -- ask "List the project crates and summarize ARCHITECTURE.md"
 
+# Non-interactive task in an isolated branch/worktree (no push or PR by default)
+cargo run -p tacet-cli -- task "Fix the failing parser test"
+
+# JSON report, opt-in push and PR linked to an issue (never merges)
+cargo run -p tacet-cli -- task --json --pr "#73"
+
 # Run the realistic 20-task benchmark suite (isolated OrbitPay workspace)
 cargo run -p tacet-cli -- eval --runs 3 --temp 0 --json-out .tacet/baseline.json
 
@@ -137,6 +143,12 @@ cargo run -p tacet-cli -- eval --list --suite all
 ```
 
 Interactive chats persist only the clean `system`/`user`/`assistant` messages in `messages`, and store finished tool archives separately in `archived_turns` with bounded FIFO retention. Each turn's messages and optional archive are committed in one transaction; a persistence error stops the session instead of continuing out of sync. Resuming loads only stored messages into `SessionHistory`, reapplies the configured history compaction budget before the first prompt, and never feeds archived tool traces to the LLM. The in-memory `OutputVault` is not persisted, so raw vaulted outputs do not survive a process restart.
+
+### Non-interactive task (`tacet task`)
+
+Run one autonomous code task without an interactive prompt from an isolated branch or worktree (the command refuses `main` and detached HEAD). The input can be a free-form prompt, `#<issue>` or a GitHub issue URL (read-only via `gh`). The agent uses the existing bounded tools and `EngineConfig` budgets (`TACET_MAX_STEPS`, `TACET_MAX_TOOL_CALLS`), then the command runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Only when all checks pass does it create a local commit containing only the files changed during the turn; `.env`, `.tacet/` and secret-like content are refused, and pre-existing unrelated changes are left untouched.
+
+By default nothing touches the remote. `--push` pushes the branch to `origin`; `--pr` also opens a PR to `main` (implies `--push`) and never merges. `--json` prints only a stable JSON report with status, steps, tokens, duration, changed files and diff summary, check results, commit/PR references and the failing step/error on failure. Any failed step exits non-zero. Task state (session id, status, steps and checks) is stored in the `task_runs` table of the session SQLite database; `tacet resume <session-id>` continues the persisted conversation.
 
 ### Headless daemon (Unix socket)
 
@@ -275,12 +287,12 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 
 - `crates/tacet-core` — Engine loop, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, OpenAI-compatible client.
 - `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`).
-- `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions and `tacet eval` benchmark runner.
+- `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions, non-interactive `tacet task` runner and `tacet eval` benchmark runner.
 - `crates/tacet-daemon` — Headless local daemon over a Unix socket and loopback read-only HTTP/SSE API, with durable sessions, atomic health snapshots and SIGTERM/SIGINT graceful shutdown.
 - `crates/tacet-telegram` — Telegram long-polling gateway for allowlisted chats over the daemon Unix socket, with atomic update offset and graceful shutdown.
 - `crates/tacet-discord` — Discord Gateway v10 WebSocket gateway for allowlisted users over the daemon Unix socket, with REST replies, atomic handled-message state and graceful shutdown.
 - `crates/tacet-dashboard` — Read-only Tauri 2 desktop dashboard with a pure Rust library (loopback HTTP/SSE client, view-model, bounded event buffer) and a committed French static frontend, no Node/npm required.
-- `crates/tacet-store` — Synchronous SQLite persistence layer for sessions, messages, archived turns, safe turn metrics and non-secret settings, with bounded FIFO retention by entry count and byte cap and ordered transactional migrations (v3 adds `turn_metrics`; used by the interactive CLI and the daemon, not by `tacet-core`).
+- `crates/tacet-store` — Synchronous SQLite persistence layer for sessions, messages, archived turns, safe turn metrics, task run states and non-secret settings, with bounded FIFO retention by entry count and byte cap and ordered transactional migrations (v3 adds `turn_metrics`, v4 adds `task_runs`; used by the interactive CLI, `tacet task` and the daemon, not by `tacet-core`).
 
 ---
 

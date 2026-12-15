@@ -1,0 +1,494 @@
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!(
+        "tacet_task_it_{label}_{}_{}_{ts}_{seq}",
+        std::process::id(),
+        seq
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn git(dir: &Path, args: &[&str]) -> Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap()
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let output = git(dir, args);
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn init_repo(repo: &Path) {
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"task_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn answer() -> i32 {\n    0\n}\n",
+    )
+    .unwrap();
+    git_ok(repo, &["init"]);
+    git_ok(repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_ok(repo, &["config", "user.name", "Tacet Test"]);
+    git_ok(repo, &["config", "user.email", "test@example.invalid"]);
+    git_ok(repo, &["add", "Cargo.toml", "src/lib.rs"]);
+    git_ok(repo, &["commit", "-m", "initial"]);
+    git_ok(repo, &["checkout", "-b", "feat/task-test"]);
+}
+
+struct StubLlm {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl StubLlm {
+    fn start(responses: Vec<Value>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut index = 0usize;
+            while !stop_for_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = handle_connection(&mut stream, &responses, &mut index);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+}
+
+impl Drop for StubLlm {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_connection(
+    stream: &mut TcpStream,
+    responses: &[Value],
+    index: &mut usize,
+) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > 1_000_000 {
+            return Ok(());
+        }
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_lowercase();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("content-length:")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buffer.len() < body_start + content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let response = responses
+        .get(*index)
+        .or_else(|| responses.last())
+        .expect("stub must have at least one response");
+    *index += 1;
+    let body = serde_json::to_string(response).unwrap();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(reply.as_bytes())?;
+    stream.flush()
+}
+
+fn tool_call_response(path: &str, content: &str) -> Value {
+    let arguments = json!({
+        "path": path,
+        "content": content,
+    })
+    .to_string();
+    json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": arguments,
+                    }
+                }]
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 20,
+            "completion_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 2}
+        }
+    })
+}
+
+fn final_response(text: &str) -> Value {
+    json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": text,
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 30,
+            "completion_tokens": 7
+        }
+    })
+}
+
+fn with_env_override(mut command: Command, overrides: &[(&str, String)]) -> Command {
+    for (key, value) in overrides {
+        command.env(key, value);
+    }
+    command
+}
+
+fn run_task(
+    repo: &Path,
+    db_path: &Path,
+    base_url: &str,
+    target_dir: &Path,
+    args: &[&str],
+    env_overrides: &[(&str, String)],
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tacet"));
+    command
+        .args(args)
+        .current_dir(repo)
+        .env("TACET_API_KEY", "synthetic-placeholder")
+        .env("TACET_API_BASE_URL", base_url)
+        .env("TACET_MODEL", "stub-model")
+        .env("TACET_DB_PATH", db_path)
+        .env("TACET_MAX_STEPS", "4")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("NO_PROXY", "*")
+        .env_remove("TACET_GITHUB_REPO");
+    command = with_env_override(command, env_overrides);
+    command.output().unwrap()
+}
+
+#[test]
+fn task_success_json_runs_checks_commits_only_changed_files_and_persists_state() {
+    let dir = unique_dir("success_json");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    fs::write(repo.join("unrelated.txt"), "pre-existing untracked file\n").unwrap();
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", "pub fn answer() -> i32 {\n    42\n}\n"),
+        final_response("Updated the answer."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "answer"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["status"], "success");
+    assert!(!report["session_id"].as_str().unwrap().is_empty());
+    let task_id = report["task_id"].as_str().unwrap().to_string();
+    let session_id = report["session_id"].as_str().unwrap().to_string();
+    assert!(report["tokens"]["total"].as_u64().unwrap() > 0);
+    assert!(report["duration_ms"].is_u64());
+    assert_eq!(report["changed_files"], json!(["src/lib.rs"]));
+    assert_eq!(report["diff_summary"]["files_changed"], 1);
+    assert!(report["diff_summary"]["insertions"].as_u64().unwrap() > 0);
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    for (check, name) in checks.iter().zip(["fmt", "clippy", "test"]) {
+        assert_eq!(check["name"], name);
+        assert_eq!(check["status"], "success");
+        assert_eq!(check["exit_code"], 0);
+    }
+    assert_eq!(report["commit"]["branch"], "feat/task-test");
+    assert_eq!(report["commit"]["sha"].as_str().unwrap().len(), 40);
+    assert!(report["commit"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("tacet task:"));
+    assert!(report["pr"].is_null());
+    assert!(report["error_step"].is_null());
+    assert!(report["error"].is_null());
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["status"], "success");
+    assert_eq!(steps[1]["status"], "success");
+    assert_eq!(steps[2]["status"], "success");
+    assert_eq!(steps[3]["status"], "skipped");
+    assert_eq!(steps[4]["status"], "skipped");
+
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 2, "exactly one new commit expected");
+    let committed = git_ok(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    let committed: Vec<&str> = committed.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(committed, vec!["src/lib.rs"]);
+    let shown = git_ok(&repo, &["show", "HEAD:src/lib.rs"]);
+    assert!(shown.contains("42"));
+    let status = git_ok(&repo, &["status", "--porcelain"]);
+    assert!(
+        status.contains("?? unrelated.txt"),
+        "unrelated pre-existing file must stay untracked: {status}"
+    );
+    assert!(
+        !status.contains("src/lib.rs"),
+        "changed file must be clean after commit: {status}"
+    );
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (status, stored_session, payload): (String, String, String) = conn
+        .query_row(
+            "SELECT status, session_id, payload FROM task_runs WHERE task_id = ?1",
+            [task_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "success");
+    assert_eq!(stored_session, session_id);
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["status"], "success");
+    let message_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            [session_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        message_count >= 3,
+        "system, user and assistant must be stored"
+    );
+
+    drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_default_reports_text_and_never_pushes_or_calls_gh() {
+    let dir = unique_dir("success_text");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let remote = dir.join("remote.git");
+    fs::create_dir_all(&remote).unwrap();
+    git_ok(&remote, &["init", "--bare"]);
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_gh = fake_bin.join("gh");
+    fs::write(
+        &fake_gh,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_LOG\"\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&fake_gh).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_gh, permissions).unwrap();
+    }
+    let gh_log = dir.join("gh.log");
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        env::var("PATH").unwrap_or_default()
+    );
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", "pub fn answer() -> i32 {\n    7\n}\n"),
+        final_response("Updated the answer to 7."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "Make answer 7"],
+        &[("PATH", path), ("GH_LOG", gh_log.display().to_string())],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("Status: success"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Changed files: src/lib.rs"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("Commit:"), "stdout: {stdout}");
+    assert!(stdout.contains("push: skipped"), "stdout: {stdout}");
+    assert!(stdout.contains("pr: skipped"), "stdout: {stdout}");
+    assert!(
+        !gh_log.exists() || fs::read_to_string(&gh_log).unwrap().trim().is_empty(),
+        "gh must not be called by default"
+    );
+    let remote_refs = git(&remote, &["show-ref"]);
+    assert!(
+        !remote_refs.status.success() || remote_refs.stdout.is_empty(),
+        "default task must not push to origin"
+    );
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_check_failure_exits_nonzero_and_reports_failing_step_in_json() {
+    let dir = unique_dir("check_failure");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let failing_source = "pub fn answer() -> i32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        let value = std::hint::black_box(1);\n        assert_eq!(value, 3);\n    }\n}\n";
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", failing_source),
+        final_response("Broke the test."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Break the test"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+        panic!("stdout must be valid JSON: {err}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "checks");
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("cargo test --workspace"));
+    assert_eq!(report["changed_files"], json!(["src/lib.rs"]));
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 3);
+    assert_eq!(checks[0]["name"], "fmt");
+    assert_eq!(checks[0]["status"], "success");
+    assert_eq!(checks[1]["name"], "clippy");
+    assert_eq!(checks[1]["status"], "success");
+    assert_eq!(checks[2]["name"], "test");
+    assert_eq!(checks[2]["status"], "failed");
+    assert_ne!(checks[2]["exit_code"], 0);
+    assert!(report["commit"].is_null());
+    assert!(report["pr"].is_null());
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["status"], "success");
+    assert_eq!(steps[1]["status"], "failed");
+    assert_eq!(steps[2]["status"], "skipped");
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 1, "failed checks must not commit");
+    let task_id = report["task_id"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (status, payload): (String, String) = conn
+        .query_row(
+            "SELECT status, payload FROM task_runs WHERE task_id = ?1",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "failed");
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["error_step"], "checks");
+    drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}

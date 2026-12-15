@@ -22,7 +22,7 @@ pub use error::StoreError;
 pub use models::{
     ArchivedTurn, CompletedTurn, DailySessionUsage, Message, MessageRole, MessageStats,
     SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionSummary,
-    StoredTurnMetrics, TurnAccounting, TurnMetricsRecord,
+    StoredTurnMetrics, TaskRunState, TurnAccounting, TurnMetricsRecord,
 };
 pub use retention::{
     RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
@@ -1157,6 +1157,74 @@ impl Store {
         Ok(value)
     }
 
+    /// Inserts or updates the persisted state of a non-interactive task run.
+    pub fn save_task_run(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        status: &str,
+        payload: &Value,
+    ) -> Result<(), StoreError> {
+        if task_id.trim().is_empty()
+            || session_id.trim().is_empty()
+            || status.trim().is_empty()
+            || task_id.len() > 128
+            || session_id.len() > 128
+            || status.len() > 32
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "task run id, session id and status must be non-empty and bounded".to_string(),
+            ));
+        }
+        let payload_json = serde_json::to_string(payload)?;
+        let now = now_unix();
+        self.conn.execute(
+            "INSERT INTO task_runs (task_id, session_id, status, payload, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+             ON CONFLICT(task_id) DO UPDATE SET \
+             session_id = excluded.session_id, status = excluded.status, \
+             payload = excluded.payload, updated_at = excluded.updated_at",
+            params![task_id, session_id, status, payload_json, now],
+        )?;
+        Ok(())
+    }
+
+    /// Returns a persisted task run state by id, or `None` when it is absent.
+    pub fn load_task_run(&self, task_id: &str) -> Result<Option<TaskRunState>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT task_id, session_id, status, payload, created_at, updated_at \
+                 FROM task_runs WHERE task_id = ?1",
+                params![task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((task_id, session_id, status, payload, created_at, updated_at)) => {
+                let payload: Value = serde_json::from_str(&payload)?;
+                Ok(Some(TaskRunState {
+                    task_id,
+                    session_id,
+                    status,
+                    payload,
+                    created_at,
+                    updated_at,
+                }))
+            }
+        }
+    }
+
     /// Deletes a session and cascades its messages and archived turns.
     pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
         let affected = self
@@ -1233,6 +1301,7 @@ mod tests {
                 "scheduler_runs",
                 "sessions",
                 "settings",
+                "task_runs",
                 "turn_metrics",
             ]
         );
@@ -2909,5 +2978,37 @@ mod tests {
         );
         drop(ro);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn task_run_state_roundtrips_and_updates_in_place() {
+        let mut store = Store::open_in_memory().unwrap();
+        let initial = json!({"status": "running", "steps": [], "checks": []});
+        store
+            .save_task_run("task-1", "session-1", "running", &initial)
+            .unwrap();
+        let stored = store.load_task_run("task-1").unwrap().unwrap();
+        assert_eq!(stored.session_id, "session-1");
+        assert_eq!(stored.status, "running");
+        assert_eq!(stored.payload, initial);
+
+        let created_at = stored.created_at;
+        let finished = json!({"status": "success", "steps": [{"name": "agent"}], "checks": []});
+        store
+            .save_task_run("task-1", "session-1", "success", &finished)
+            .unwrap();
+        let stored = store.load_task_run("task-1").unwrap().unwrap();
+        assert_eq!(stored.status, "success");
+        assert_eq!(stored.payload, finished);
+        assert_eq!(stored.created_at, created_at);
+        assert!(stored.updated_at >= stored.created_at);
+        assert!(store.load_task_run("missing").unwrap().is_none());
+
+        assert!(store
+            .save_task_run("", "session-1", "running", &initial)
+            .is_err());
+        assert!(store
+            .save_task_run("task-1", "session-1", "", &initial)
+            .is_err());
     }
 }

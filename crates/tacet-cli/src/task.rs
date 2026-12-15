@@ -1,0 +1,1641 @@
+//! Non-interactive `tacet task` command: one autonomous turn, verification,
+//! local commit and opt-in push/PR, with a stable text or JSON report.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tacet_core::engine::{EngineConfig, TacetEngine};
+use tacet_core::llm::LlmProvider;
+use tacet_core::metrics::TurnMetrics;
+use tacet_core::tool::{Tool, ToolSpec};
+use tacet_store::Store;
+use tacet_tools::default_tools;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+pub(crate) const TASK_SCHEMA_VERSION: u32 = 1;
+pub(crate) const TASK_SYSTEM_PROMPT: &str = "You are Tacet in non-interactive task mode. Complete the user's coding task in the current repository worktree by editing only the files the task needs. \
+Use read_file and search_text to inspect, write_file to modify, and git status when useful. \
+Do not run git commit, git push, gh pr create/comment or any other remote mutation: the harness runs checks, creates the local commit only after checks pass, and pushes or opens a PR only when the corresponding opt-in flag is set. \
+Never modify .env, .tacet/ or secrets. Stay on the current isolated branch and never commit on main. \
+Finish with a concise summary of the changes made.";
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+const GH_TIMEOUT: Duration = Duration::from_secs(60);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
+const MAX_CHECK_OUTPUT_CHARS: usize = 2000;
+const MAX_ISSUE_BODY_CHARS: usize = 8000;
+const MAX_COMMIT_SUMMARY_CHARS: usize = 72;
+
+static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const CHECKS: &[(&str, &str, &[&str])] = &[
+    (
+        "fmt",
+        "cargo fmt --all -- --check",
+        &["fmt", "--all", "--", "--check"],
+    ),
+    (
+        "clippy",
+        "cargo clippy --workspace --all-targets -- -D warnings",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    ("test", "cargo test --workspace", &["test", "--workspace"]),
+];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunStatus {
+    Running,
+    Success,
+    Failed,
+}
+
+impl RunStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Running => "running",
+            RunStatus::Success => "success",
+            RunStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StepStatus {
+    Pending,
+    Running,
+    Success,
+    Failed,
+    Skipped,
+}
+
+impl StepStatus {
+    fn label(self) -> &'static str {
+        match self {
+            StepStatus::Pending => "pending",
+            StepStatus::Running => "running",
+            StepStatus::Success => "success",
+            StepStatus::Failed => "failed",
+            StepStatus::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct StepResult {
+    pub name: String,
+    pub status: StepStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct TokenReport {
+    pub prompt: u32,
+    pub completion: u32,
+    pub cached: u32,
+    pub total: u32,
+}
+
+impl TokenReport {
+    fn from_metrics(metrics: &TurnMetrics) -> Self {
+        Self {
+            prompt: metrics.prompt_tokens,
+            completion: metrics.completion_tokens,
+            cached: metrics.cached_tokens,
+            total: metrics.total_tokens(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CheckResult {
+    pub name: String,
+    pub command: String,
+    pub status: StepStatus,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct DiffSummary {
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct CommitInfo {
+    pub sha: String,
+    pub branch: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct PrInfo {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct TaskReport {
+    pub schema_version: u32,
+    pub task_id: String,
+    pub session_id: String,
+    pub status: RunStatus,
+    pub steps: Vec<StepResult>,
+    pub tokens: TokenReport,
+    pub duration_ms: u64,
+    pub changed_files: Vec<String>,
+    pub diff_summary: DiffSummary,
+    pub checks: Vec<CheckResult>,
+    pub commit: Option<CommitInfo>,
+    pub pr: Option<PrInfo>,
+    pub error_step: Option<String>,
+    pub error: Option<String>,
+}
+
+impl TaskReport {
+    fn new(task_id: String, session_id: String) -> Self {
+        let steps = ["agent", "checks", "commit", "push", "pr"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| StepResult {
+                name: name.to_string(),
+                status: if index == 0 {
+                    StepStatus::Running
+                } else {
+                    StepStatus::Pending
+                },
+                detail: None,
+            })
+            .collect();
+        Self {
+            schema_version: TASK_SCHEMA_VERSION,
+            task_id,
+            session_id,
+            status: RunStatus::Running,
+            steps,
+            tokens: TokenReport::default(),
+            duration_ms: 0,
+            changed_files: Vec::new(),
+            diff_summary: DiffSummary::default(),
+            checks: Vec::new(),
+            commit: None,
+            pr: None,
+            error_step: None,
+            error: None,
+        }
+    }
+
+    fn set_step(&mut self, name: &str, status: StepStatus, detail: Option<String>) {
+        if let Some(step) = self.steps.iter_mut().find(|step| step.name == name) {
+            step.status = status;
+            step.detail = detail;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssueRef {
+    pub number: u64,
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskInput {
+    Prompt(String),
+    Issue(IssueRef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskOptions {
+    pub input: TaskInput,
+    pub json: bool,
+    pub push: bool,
+    pub pr: bool,
+}
+
+pub(crate) fn usage() -> &'static str {
+    "Usage: tacet task [OPTIONS] <prompt | #issue | https://github.com/<owner>/<repo>/issues/<N>>"
+}
+
+pub(crate) fn print_help() {
+    println!("{}", usage());
+    println!("  --json    Print only the stable JSON report on stdout");
+    println!("  --push    Push the isolated branch to origin after checks and commit");
+    println!("  --pr      Push and open a PR to main (implies --push; never merges)");
+    println!("  -h, --help  Show this help");
+    println!();
+    println!(
+        "Runs one autonomous turn in the current isolated branch/worktree (refuses main), runs fmt, clippy and test, commits changed files only after checks pass, and prints a final report. Task state is persisted in SQLite."
+    );
+}
+
+pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String> {
+    let mut json = false;
+    let mut push = false;
+    let mut pr = false;
+    let mut literal = false;
+    let mut positional = Vec::new();
+
+    for arg in args {
+        if !literal {
+            match arg.as_str() {
+                "--" => {
+                    literal = true;
+                    continue;
+                }
+                "--json" => {
+                    json = true;
+                    continue;
+                }
+                "--push" => {
+                    push = true;
+                    continue;
+                }
+                "--pr" => {
+                    pr = true;
+                    continue;
+                }
+                value if value.starts_with('-') => {
+                    return Err(format!("unknown option '{value}'"));
+                }
+                _ => {}
+            }
+        }
+        positional.push(arg.clone());
+    }
+
+    let text = positional.join(" ");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty task prompt or issue reference".to_string());
+    }
+    if pr {
+        push = true;
+    }
+    Ok(TaskOptions {
+        input: parse_task_input(trimmed)?,
+        json,
+        push,
+        pr,
+    })
+}
+
+pub(crate) fn parse_task_input(text: &str) -> Result<TaskInput, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("empty task prompt or issue reference".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let number = parse_issue_number(rest)?;
+        return Ok(TaskInput::Issue(IssueRef { number, repo: None }));
+    }
+    if trimmed.starts_with("https://github.com/") || trimmed.starts_with("http://github.com/") {
+        return parse_issue_url(trimmed).map(TaskInput::Issue);
+    }
+    Ok(TaskInput::Prompt(trimmed.to_string()))
+}
+
+fn parse_issue_number(raw: &str) -> Result<u64, String> {
+    if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!(
+            "invalid issue reference '#{raw}'; expected #<positive number> or a GitHub issue URL"
+        ));
+    }
+    let number: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid issue number '#{raw}'"))?;
+    if number == 0 {
+        return Err("issue number must be positive".to_string());
+    }
+    Ok(number)
+}
+
+fn parse_issue_url(raw: &str) -> Result<IssueRef, String> {
+    let without_scheme = raw
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or_else(|| "invalid GitHub issue URL".to_string())?;
+    let path = without_scheme
+        .strip_prefix("github.com/")
+        .ok_or_else(|| "invalid GitHub issue URL".to_string())?;
+    let path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() != 4 || parts[2] != "issues" {
+        return Err(
+            "invalid GitHub issue URL; expected https://github.com/<owner>/<repo>/issues/<N>"
+                .to_string(),
+        );
+    }
+    let owner = parts[0];
+    let repo = parts[1];
+    if !valid_repo_part(owner) || !valid_repo_part(repo) {
+        return Err("invalid GitHub repository in issue URL".to_string());
+    }
+    let number = parse_issue_number(parts[3])?;
+    Ok(IssueRef {
+        number,
+        repo: Some(format!("{owner}/{repo}")),
+    })
+}
+
+fn valid_repo_part(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && !value.starts_with('-')
+        && !value.starts_with('.')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+struct ResolvedInput {
+    prompt: String,
+    issue_number: Option<u64>,
+}
+
+async fn resolve_input(input: &TaskInput, cwd: &Path) -> Result<ResolvedInput, String> {
+    match input {
+        TaskInput::Prompt(prompt) => Ok(ResolvedInput {
+            prompt: prompt.clone(),
+            issue_number: None,
+        }),
+        TaskInput::Issue(issue) => {
+            let mut cmd = Command::new("gh");
+            cmd.args(["issue", "view", &issue.number.to_string()]);
+            if let Some(repo) = &issue.repo {
+                cmd.args(["-R", repo]);
+            } else if let Ok(repo) = env::var("TACET_GITHUB_REPO") {
+                let repo = repo.trim();
+                if !repo.is_empty() {
+                    cmd.args(["-R", repo]);
+                }
+            }
+            cmd.args(["--json", "number,title,body,state,labels"])
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("NO_COLOR", "1")
+                .current_dir(cwd)
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            let output = timeout(GH_TIMEOUT, cmd.output())
+                .await
+                .map_err(|_| "gh issue view timed out".to_string())?
+                .map_err(|e| format!("failed to launch gh: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "failed to read issue #{} (read-only): {}",
+                    issue.number,
+                    summarize_output(&output.stdout, &output.stderr)
+                ));
+            }
+            let data: Value = serde_json::from_slice(&output.stdout)
+                .map_err(|e| format!("invalid JSON returned by gh issue view: {e}"))?;
+            let title = data
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(no title)");
+            let state = data
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("UNKNOWN");
+            let labels = data
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(|label| label.get("name").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "none".to_string());
+            let body = data
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let body = truncate_chars(body, MAX_ISSUE_BODY_CHARS);
+            let prompt = format!(
+                "Implement GitHub issue #{}: {title}\nState: {state}\nLabels: {labels}\n\n{body}\n\nWork only on the files needed for this issue.",
+                issue.number
+            );
+            Ok(ResolvedInput {
+                prompt,
+                issue_number: Some(issue.number),
+            })
+        }
+    }
+}
+
+struct RepoContext {
+    root: PathBuf,
+    branch: String,
+    baseline: BTreeSet<String>,
+}
+
+struct StatusEntry {
+    xy: String,
+    path: String,
+}
+
+async fn repo_context(cwd: &Path) -> Result<RepoContext, String> {
+    let top = run_git(cwd, &["rev-parse", "--show-toplevel"], GIT_TIMEOUT).await?;
+    if !top.status.success() {
+        return Err(format!(
+            "not inside a git repository: {}",
+            summarize_output(&top.stdout, &top.stderr)
+        ));
+    }
+    let root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let branch_out = run_git(
+        &root,
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    if !branch_out.status.success() {
+        return Err(
+            "refusing to run task on detached HEAD; use an isolated branch/worktree".to_string(),
+        );
+    }
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    if branch == "main" {
+        return Err(
+            "refusing to run task on main; create an isolated worktree/branch first".to_string(),
+        );
+    }
+    if branch.is_empty() {
+        return Err("could not determine the current git branch".to_string());
+    }
+    let entries = status_entries(&root).await?;
+    let baseline = entries.into_iter().map(|entry| entry.path).collect();
+    Ok(RepoContext {
+        root,
+        branch,
+        baseline,
+    })
+}
+
+fn generate_task_id() -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("task-{millis}-{}-{seq}", std::process::id())
+}
+
+pub(crate) async fn run_task<P: LlmProvider>(
+    client: P,
+    engine_config: EngineConfig,
+    options: TaskOptions,
+) -> i32 {
+    let started = Instant::now();
+    let cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            eprintln!("Erreur : impossible de lire le dossier courant : {err}");
+            return 1;
+        }
+    };
+    let resolved = match resolve_input(&options.input, &cwd).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            eprintln!("Erreur : {err}");
+            return 1;
+        }
+    };
+    let context = match repo_context(&cwd).await {
+        Ok(context) => context,
+        Err(err) => {
+            eprintln!("Erreur : {err}");
+            return 1;
+        }
+    };
+
+    let db_path = crate::session::database_path();
+    let mut store = match crate::session::open_session_store(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!("Erreur ouverture base de sessions : {err}");
+            return 1;
+        }
+    };
+    let session_id = match crate::session::create_persisted_session(&mut store, TASK_SYSTEM_PROMPT)
+    {
+        Ok(id) => id,
+        Err(err) => {
+            eprintln!("Erreur création session : {err}");
+            return 1;
+        }
+    };
+    let task_id = generate_task_id();
+    let mut report = TaskReport::new(task_id, session_id.clone());
+    if let Err(err) = persist_report(&mut store, &report) {
+        eprintln!("Erreur persistance état de tâche : {err}");
+        return 1;
+    }
+
+    let mut engine = TacetEngine::new(client, TASK_SYSTEM_PROMPT, task_tools(), engine_config);
+    let mut turn_index = 0u32;
+    let turn_result = crate::session::run_turn_and_persist(
+        &mut engine,
+        &mut store,
+        &session_id,
+        &mut turn_index,
+        &resolved.prompt,
+        |_| {},
+    )
+    .await;
+    match turn_result {
+        Ok((_answer, metrics)) => {
+            report.tokens = TokenReport::from_metrics(&metrics);
+            report.set_step("agent", StepStatus::Success, None);
+        }
+        Err(err) => {
+            return finish_failure(
+                report,
+                &mut store,
+                "agent",
+                format!("agent turn failed: {err}"),
+                started,
+                options.json,
+            );
+        }
+    }
+
+    let entries = match changed_entries(&context.root, &context.baseline).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            return finish_failure(
+                report,
+                &mut store,
+                "agent",
+                format!("cannot inspect changed files: {err}"),
+                started,
+                options.json,
+            );
+        }
+    };
+    report.changed_files = entries.iter().map(|entry| entry.path.clone()).collect();
+    report.diff_summary = match diff_summary(&context.root, &entries).await {
+        Ok(summary) => summary,
+        Err(err) => {
+            return finish_failure(
+                report,
+                &mut store,
+                "agent",
+                format!("cannot compute diff summary: {err}"),
+                started,
+                options.json,
+            );
+        }
+    };
+    report.set_step("checks", StepStatus::Running, None);
+    if let Err(err) = persist_report(&mut store, &report) {
+        eprintln!("Erreur persistance état de tâche : {err}");
+        return 1;
+    }
+
+    report.checks = run_checks(&context.root).await;
+    let failed_check = report
+        .checks
+        .iter()
+        .find(|check| check.status == StepStatus::Failed)
+        .map(|check| check.command.clone());
+    if let Some(command) = failed_check {
+        return finish_failure(
+            report,
+            &mut store,
+            "checks",
+            format!("check failed: {command}"),
+            started,
+            options.json,
+        );
+    }
+    report.set_step(
+        "checks",
+        StepStatus::Success,
+        Some(format!("{} checks passed", report.checks.len())),
+    );
+    if let Err(err) = persist_report(&mut store, &report) {
+        eprintln!("Erreur persistance état de tâche : {err}");
+        return 1;
+    }
+
+    if report.changed_files.is_empty() {
+        report.set_step(
+            "commit",
+            StepStatus::Skipped,
+            Some("no changed files".to_string()),
+        );
+    } else {
+        report.set_step("commit", StepStatus::Running, None);
+        if let Err(message) = validate_committable_files(&context.root, &report.changed_files) {
+            return finish_failure(report, &mut store, "commit", message, started, options.json);
+        }
+        let message = commit_message(&resolved.prompt);
+        match commit_changed_files(
+            &context.root,
+            &context.branch,
+            &report.changed_files,
+            &message,
+        )
+        .await
+        {
+            Ok(commit) => {
+                report.commit = Some(commit);
+                report.set_step(
+                    "commit",
+                    StepStatus::Success,
+                    report.commit.as_ref().map(|commit| commit.sha.clone()),
+                );
+            }
+            Err(message) => {
+                return finish_failure(
+                    report,
+                    &mut store,
+                    "commit",
+                    message,
+                    started,
+                    options.json,
+                );
+            }
+        }
+    }
+    if let Err(err) = persist_report(&mut store, &report) {
+        eprintln!("Erreur persistance état de tâche : {err}");
+        return 1;
+    }
+
+    let wants_push = options.push || options.pr;
+    if wants_push || options.pr {
+        if report.commit.is_none() {
+            if wants_push {
+                report.set_step(
+                    "push",
+                    StepStatus::Skipped,
+                    Some("no commit to push".to_string()),
+                );
+            }
+            if options.pr {
+                report.set_step(
+                    "pr",
+                    StepStatus::Skipped,
+                    Some("no commit to open a PR from".to_string()),
+                );
+            }
+        } else {
+            report.set_step("push", StepStatus::Running, None);
+            if let Err(message) = push_branch(&context.root, &context.branch).await {
+                if options.pr {
+                    report.set_step(
+                        "pr",
+                        StepStatus::Skipped,
+                        Some("not run after push failure".to_string()),
+                    );
+                }
+                return finish_failure(report, &mut store, "push", message, started, options.json);
+            }
+            report.set_step(
+                "push",
+                StepStatus::Success,
+                Some(format!("pushed branch {}", context.branch)),
+            );
+            if let Err(err) = persist_report(&mut store, &report) {
+                eprintln!("Erreur persistance état de tâche : {err}");
+                return 1;
+            }
+            if options.pr {
+                report.set_step("pr", StepStatus::Running, None);
+                match create_pr(
+                    &context.root,
+                    &context.branch,
+                    &report.task_id,
+                    &resolved.prompt,
+                    resolved.issue_number,
+                )
+                .await
+                {
+                    Ok(pr) => {
+                        report.set_step("pr", StepStatus::Success, Some(pr.url.clone()));
+                        report.pr = Some(pr);
+                    }
+                    Err(message) => {
+                        return finish_failure(
+                            report,
+                            &mut store,
+                            "pr",
+                            message,
+                            started,
+                            options.json,
+                        );
+                    }
+                }
+            } else {
+                report.set_step(
+                    "pr",
+                    StepStatus::Skipped,
+                    Some("disabled (use --pr)".to_string()),
+                );
+            }
+        }
+    } else {
+        report.set_step(
+            "push",
+            StepStatus::Skipped,
+            Some("disabled (use --push)".to_string()),
+        );
+        report.set_step(
+            "pr",
+            StepStatus::Skipped,
+            Some("disabled (use --pr)".to_string()),
+        );
+    }
+
+    report.status = RunStatus::Success;
+    report.duration_ms = elapsed_ms(started);
+    if let Err(err) = persist_report(&mut store, &report) {
+        eprintln!("Erreur persistance état de tâche : {err}");
+        return 1;
+    }
+    print_report(&report, options.json);
+    0
+}
+
+fn finish_failure(
+    mut report: TaskReport,
+    store: &mut Store,
+    step: &str,
+    message: String,
+    started: Instant,
+    json: bool,
+) -> i32 {
+    let detail = Some(message.clone());
+    for entry in &mut report.steps {
+        if entry.name == step {
+            entry.status = StepStatus::Failed;
+            entry.detail = detail.clone();
+        } else if matches!(entry.status, StepStatus::Pending | StepStatus::Running) {
+            entry.status = StepStatus::Skipped;
+            entry.detail = Some("not run after failure".to_string());
+        }
+    }
+    report.status = RunStatus::Failed;
+    report.error_step = Some(step.to_string());
+    report.error = Some(message);
+    report.duration_ms = elapsed_ms(started);
+    if let Err(err) = persist_report(store, &report) {
+        eprintln!("Erreur persistance état de tâche : {err}");
+    }
+    print_report(&report, json);
+    1
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn persist_report(store: &mut Store, report: &TaskReport) -> Result<(), String> {
+    let payload = serde_json::to_value(report).map_err(|err| err.to_string())?;
+    store
+        .save_task_run(
+            &report.task_id,
+            &report.session_id,
+            report.status.as_str(),
+            &payload,
+        )
+        .map_err(|err| err.to_string())
+}
+
+fn print_report(report: &TaskReport, json: bool) {
+    if json {
+        match serde_json::to_string_pretty(report) {
+            Ok(serialized) => println!("{serialized}"),
+            Err(err) => eprintln!("Erreur sérialisation rapport JSON : {err}"),
+        }
+    } else {
+        print!("{}", format_text_report(report));
+    }
+}
+
+fn format_text_report(report: &TaskReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Tacet task {}", report.task_id);
+    let _ = writeln!(out, "Status: {}", report.status.as_str());
+    let _ = writeln!(out, "Session: {}", report.session_id);
+    let _ = writeln!(out, "Duration: {} ms", report.duration_ms);
+    let _ = writeln!(
+        out,
+        "Tokens: {} prompt + {} completion = {} total ({} cached)",
+        report.tokens.prompt, report.tokens.completion, report.tokens.total, report.tokens.cached
+    );
+    let _ = writeln!(
+        out,
+        "Changed files: {}",
+        if report.changed_files.is_empty() {
+            "(none)".to_string()
+        } else {
+            report.changed_files.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "Diff: {} file(s), +{} / -{}",
+        report.diff_summary.files_changed,
+        report.diff_summary.insertions,
+        report.diff_summary.deletions
+    );
+    let _ = writeln!(out, "Steps:");
+    for step in &report.steps {
+        let detail = step
+            .detail
+            .as_deref()
+            .map(|value| format!(" ({value})"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  - {}: {}{detail}", step.name, step.status.label());
+    }
+    let _ = writeln!(out, "Checks:");
+    if report.checks.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    } else {
+        for check in &report.checks {
+            let exit = check
+                .exit_code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            let _ = writeln!(
+                out,
+                "  - {} `{}`: {} ({} ms, exit {})",
+                check.name,
+                check.command,
+                check.status.label(),
+                check.duration_ms,
+                exit
+            );
+        }
+    }
+    if let Some(commit) = &report.commit {
+        let _ = writeln!(
+            out,
+            "Commit: {} on {} ({})",
+            commit.sha, commit.branch, commit.message
+        );
+    }
+    if let Some(pr) = &report.pr {
+        let _ = writeln!(out, "PR: {}", pr.url);
+    }
+    if let Some(step) = &report.error_step {
+        let _ = writeln!(out, "Error step: {step}");
+    }
+    if let Some(error) = &report.error {
+        let _ = writeln!(out, "Error: {error}");
+    }
+    out
+}
+
+async fn run_git(
+    repo: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    timeout(limit, cmd.output())
+        .await
+        .map_err(|_| format!("git {} timed out", args.join(" ")))?
+        .map_err(|err| format!("failed to launch git: {err}"))
+}
+
+async fn status_entries(root: &Path) -> Result<Vec<StatusEntry>, String> {
+    let output = run_git(
+        root,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        GIT_TIMEOUT,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            summarize_output(&output.stdout, &output.stderr)
+        ));
+    }
+    let bytes = output.stdout;
+    let mut chunks = bytes
+        .split(|byte| *byte == 0)
+        .filter(|chunk| !chunk.is_empty());
+    let mut entries = Vec::new();
+    while let Some(raw) = chunks.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let xy = String::from_utf8_lossy(&raw[..2]).to_string();
+        let path = String::from_utf8_lossy(&raw[3..]).to_string();
+        if xy.contains('R') || xy.contains('C') {
+            let _ = chunks.next();
+        }
+        entries.push(StatusEntry { xy, path });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    entries.dedup_by(|left, right| left.path == right.path);
+    Ok(entries)
+}
+
+async fn changed_entries(
+    root: &Path,
+    baseline: &BTreeSet<String>,
+) -> Result<Vec<StatusEntry>, String> {
+    let entries = status_entries(root).await?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| !baseline.contains(&entry.path))
+        .collect())
+}
+
+async fn diff_summary(root: &Path, entries: &[StatusEntry]) -> Result<DiffSummary, String> {
+    let mut summary = DiffSummary {
+        files_changed: entries.len(),
+        ..DiffSummary::default()
+    };
+    for entry in entries {
+        if entry.xy == "??" {
+            let path = root.join(&entry.path);
+            if let Ok(content) = fs::read(&path) {
+                let text = String::from_utf8_lossy(&content);
+                summary.insertions += text.lines().count();
+            }
+            continue;
+        }
+        let output = run_git(
+            root,
+            &["diff", "HEAD", "--numstat", "--", entry.path.as_str()],
+            GIT_TIMEOUT,
+        )
+        .await?;
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(line) = stdout.lines().next() {
+            let columns: Vec<&str> = line.split('\t').collect();
+            if columns.len() >= 2 {
+                if let (Ok(added), Ok(deleted)) =
+                    (columns[0].parse::<usize>(), columns[1].parse::<usize>())
+                {
+                    summary.insertions += added;
+                    summary.deletions += deleted;
+                }
+            }
+        }
+    }
+    Ok(summary)
+}
+
+fn is_forbidden_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let components: Vec<&str> = normalized
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    if components
+        .iter()
+        .any(|component| *component == ".tacet" || *component == ".git")
+    {
+        return true;
+    }
+    match components.last().copied() {
+        Some(".env") => true,
+        Some(name) if name.starts_with(".env.") && name != ".env.example" => true,
+        _ => false,
+    }
+}
+
+fn looks_like_secret(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.contains("PRIVATE KEY-----") && trimmed.contains("BEGIN") {
+        return true;
+    }
+    let prefixes = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "sk-proj-",
+        "sk-ant-",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+    ];
+    let lower = trimmed.to_lowercase();
+    if lower.contains("example")
+        || lower.contains("placeholder")
+        || lower.contains("synthetic")
+        || lower.contains("redacted")
+    {
+        return false;
+    }
+    for prefix in prefixes {
+        if let Some(index) = trimmed.find(prefix) {
+            let rest = &trimmed[index + prefix.len()..];
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .take(20)
+                .collect();
+            let minimum = if prefix == "AKIA" { 16 } else { 20 };
+            if token.chars().count() >= minimum {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_committable_files(root: &Path, files: &[String]) -> Result<(), String> {
+    for file in files {
+        if is_forbidden_path(file) {
+            return Err(format!("refusing to commit forbidden path '{file}'"));
+        }
+        let path = root.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        let content =
+            fs::read(&path).map_err(|err| format!("cannot read changed file '{file}': {err}"))?;
+        if content.contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&content);
+        for (index, line) in text.lines().enumerate() {
+            if looks_like_secret(line) {
+                return Err(format!(
+                    "refusing to commit secret-like content in '{file}' at line {}",
+                    index + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_checks(root: &Path) -> Vec<CheckResult> {
+    let mut results = Vec::with_capacity(CHECKS.len());
+    for (name, command_label, args) in CHECKS {
+        let started = Instant::now();
+        let mut cmd = Command::new("cargo");
+        cmd.args(*args)
+            .current_dir(root)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let (status, exit_code, output) = match timeout(CHECK_TIMEOUT, cmd.output()).await {
+            Ok(Ok(output)) => {
+                let status = if output.status.success() {
+                    StepStatus::Success
+                } else {
+                    StepStatus::Failed
+                };
+                let mut combined = String::from_utf8_lossy(&output.stdout).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.trim().is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                (
+                    status,
+                    output.status.code(),
+                    tail_chars(combined.trim(), MAX_CHECK_OUTPUT_CHARS),
+                )
+            }
+            Ok(Err(err)) => (
+                StepStatus::Failed,
+                None,
+                format!("failed to launch cargo: {err}"),
+            ),
+            Err(_) => (
+                StepStatus::Failed,
+                None,
+                format!("command timed out after {}s", CHECK_TIMEOUT.as_secs()),
+            ),
+        };
+        results.push(CheckResult {
+            name: (*name).to_string(),
+            command: (*command_label).to_string(),
+            status,
+            exit_code,
+            duration_ms: elapsed_ms(started),
+            output,
+        });
+    }
+    results
+}
+
+fn commit_message(prompt: &str) -> String {
+    let first = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("complete task");
+    let cleaned: String = first
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let summary = truncate_chars(cleaned.trim(), MAX_COMMIT_SUMMARY_CHARS);
+    format!("tacet task: {summary}")
+}
+
+async fn commit_changed_files(
+    root: &Path,
+    branch: &str,
+    files: &[String],
+    message: &str,
+) -> Result<CommitInfo, String> {
+    let mut add_args: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
+    add_args.extend(files.iter().map(String::as_str));
+    let add = run_git(root, &add_args, GIT_TIMEOUT).await?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add failed: {}",
+            summarize_output(&add.stdout, &add.stderr)
+        ));
+    }
+
+    let mut commit_args: Vec<&str> = vec![
+        "--literal-pathspecs",
+        "commit",
+        "--only",
+        "-m",
+        message,
+        "--",
+    ];
+    commit_args.extend(files.iter().map(String::as_str));
+    let commit = run_git(root, &commit_args, GIT_TIMEOUT).await?;
+    if !commit.status.success() {
+        return Err(format!(
+            "git commit failed: {}",
+            summarize_output(&commit.stdout, &commit.stderr)
+        ));
+    }
+    let sha = run_git(root, &["rev-parse", "HEAD"], GIT_TIMEOUT).await?;
+    if !sha.status.success() {
+        return Err(format!(
+            "git rev-parse HEAD failed: {}",
+            summarize_output(&sha.stdout, &sha.stderr)
+        ));
+    }
+    Ok(CommitInfo {
+        sha: String::from_utf8_lossy(&sha.stdout).trim().to_string(),
+        branch: branch.to_string(),
+        message: message.to_string(),
+    })
+}
+
+async fn push_branch(root: &Path, branch: &str) -> Result<(), String> {
+    let output = run_git(root, &["push", "-u", "origin", branch], PUSH_TIMEOUT).await?;
+    if !output.status.success() {
+        return Err(format!(
+            "git push failed: {}",
+            summarize_output(&output.stdout, &output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+async fn create_pr(
+    root: &Path,
+    branch: &str,
+    task_id: &str,
+    prompt: &str,
+    issue_number: Option<u64>,
+) -> Result<PrInfo, String> {
+    let title = commit_message(prompt);
+    let mut body =
+        format!("Automated task run by `tacet task` ({task_id}).\n\nBranch: `{branch}`\n");
+    if let Some(number) = issue_number {
+        body.push_str(&format!("\nCloses #{number}\n"));
+    }
+    let mut cmd = Command::new("gh");
+    cmd.args([
+        "pr", "create", "--base", "main", "--head", branch, "--title", &title, "--body", &body,
+    ])
+    .env("GH_PROMPT_DISABLED", "1")
+    .env("NO_COLOR", "1")
+    .current_dir(root)
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
+    let output = timeout(GH_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| "gh pr create timed out".to_string())?
+        .map_err(|err| format!("failed to launch gh: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "gh pr create failed: {}",
+            summarize_output(&output.stdout, &output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let url = stdout
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| line.starts_with("http") && line.contains("/pull/"))
+        .ok_or_else(|| "gh pr create did not return a pull request URL".to_string())?;
+    Ok(PrInfo {
+        url: url.to_string(),
+    })
+}
+
+fn summarize_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut combined = String::from_utf8_lossy(stdout).trim().to_string();
+    let err = String::from_utf8_lossy(stderr);
+    let err = err.trim();
+    if !err.is_empty() {
+        if !combined.is_empty() {
+            combined.push_str(" | ");
+        }
+        combined.push_str(err);
+    }
+    if combined.is_empty() {
+        combined = "no output".to_string();
+    }
+    tail_chars(&combined, 600)
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let kept: String = value.chars().take(max_chars.saturating_sub(3)).collect();
+    format!("{}...", kept.trim_end())
+}
+
+fn tail_chars(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_string();
+    }
+    let skip = count.saturating_sub(max_chars);
+    value.chars().skip(skip).collect()
+}
+
+#[derive(Clone, Copy)]
+enum ToolPolicy {
+    Pass,
+    Github,
+    Git,
+    Shell,
+}
+
+struct TaskTool {
+    inner: Box<dyn Tool>,
+    policy: ToolPolicy,
+}
+
+impl TaskTool {
+    fn wrap(inner: Box<dyn Tool>) -> Box<dyn Tool> {
+        let policy = match inner.spec().name {
+            "github" => ToolPolicy::Github,
+            "git" => ToolPolicy::Git,
+            "run_shell" => ToolPolicy::Shell,
+            _ => ToolPolicy::Pass,
+        };
+        if matches!(policy, ToolPolicy::Pass) {
+            inner
+        } else {
+            Box::new(Self { inner, policy })
+        }
+    }
+
+    fn policy_violation(&self, arguments_json: &str) -> Option<String> {
+        let args: Option<Value> = serde_json::from_str(arguments_json).ok();
+        match self.policy {
+            ToolPolicy::Pass => None,
+            ToolPolicy::Github => {
+                let action = args
+                    .as_ref()
+                    .and_then(|value| value.get("action"))
+                    .and_then(Value::as_str);
+                match action {
+                    Some("read_issue") | None => None,
+                    Some(other) => Some(format!(
+                        "github action '{other}' is disabled during tacet task; the harness opens a PR only with --pr after checks pass"
+                    )),
+                }
+            }
+            ToolPolicy::Git => {
+                let action = args
+                    .as_ref()
+                    .and_then(|value| value.get("action"))
+                    .and_then(Value::as_str);
+                if action == Some("commit") {
+                    Some(
+                        "git commit is disabled during tacet task; the harness commits changed files only after checks pass"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                }
+            }
+            ToolPolicy::Shell => {
+                let command = args
+                    .as_ref()
+                    .and_then(|value| value.get("command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                shell_policy_violation(command).map(str::to_string)
+            }
+        }
+    }
+}
+
+impl Tool for TaskTool {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        if let Some(reason) = self.policy_violation(arguments_json) {
+            return Box::pin(async move { Err(reason) });
+        }
+        self.inner.execute_raw(arguments_json)
+    }
+}
+
+fn task_tools() -> Vec<Box<dyn Tool>> {
+    default_tools().into_iter().map(TaskTool::wrap).collect()
+}
+
+fn shell_policy_violation(command: &str) -> Option<&'static str> {
+    let tokens: Vec<String> = command
+        .to_lowercase()
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                .to_string()
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has_git = tokens.iter().any(|token| token == "git");
+    if has_git
+        && tokens
+            .iter()
+            .any(|token| token == "push" || token == "commit")
+    {
+        return Some(
+            "git push/commit is disabled during tacet task; the harness commits after checks and pushes only with --push",
+        );
+    }
+    let has_gh = tokens
+        .iter()
+        .any(|token| token == "gh" || token.ends_with("/gh"));
+    if has_gh
+        && tokens.iter().any(|token| {
+            matches!(
+                token.as_str(),
+                "pr" | "issue" | "api" | "repo" | "release" | "gist"
+            )
+        })
+    {
+        return Some(
+            "gh commands are disabled during tacet task; the harness opens a PR only with --pr",
+        );
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_prompt_with_flags() {
+        let options =
+            parse_task_options(&args(&["--json", "Fix", "the", "bug", "--push", "--pr"])).unwrap();
+        assert_eq!(options.input, TaskInput::Prompt("Fix the bug".to_string()));
+        assert!(options.json);
+        assert!(options.push);
+        assert!(options.pr);
+    }
+
+    #[test]
+    fn parse_flags_defaults_are_off_and_pr_implies_push() {
+        let plain = parse_task_options(&args(&["do the thing"])).unwrap();
+        assert!(!plain.json);
+        assert!(!plain.push);
+        assert!(!plain.pr);
+        let pr = parse_task_options(&args(&["--pr", "do the thing"])).unwrap();
+        assert!(pr.push);
+        assert!(pr.pr);
+    }
+
+    #[test]
+    fn parse_issue_reference_hash_and_url() {
+        let hash = parse_task_options(&args(&["#73"])).unwrap();
+        assert_eq!(
+            hash.input,
+            TaskInput::Issue(IssueRef {
+                number: 73,
+                repo: None
+            })
+        );
+        let url =
+            parse_task_options(&args(&["https://github.com/Adrienncl/tacet/issues/73"])).unwrap();
+        assert_eq!(
+            url.input,
+            TaskInput::Issue(IssueRef {
+                number: 73,
+                repo: Some("Adrienncl/tacet".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn parse_rejects_empty_input_and_unknown_options() {
+        assert!(parse_task_options(&args(&[])).is_err());
+        assert!(parse_task_options(&args(&["   "])).is_err());
+        assert!(parse_task_options(&args(&["--json"])).is_err());
+        assert!(parse_task_options(&args(&["--unknown", "x"])).is_err());
+        assert!(parse_task_options(&args(&["#not-a-number"])).is_err());
+        assert!(parse_task_options(&args(&["#0"])).is_err());
+        assert!(parse_task_options(&args(&["https://github.com/owner/repo/pull/1"])).is_err());
+    }
+
+    #[test]
+    fn parse_allows_literal_prompt_after_double_dash() {
+        let options = parse_task_options(&args(&["--", "--json-looking prompt"])).unwrap();
+        assert_eq!(
+            options.input,
+            TaskInput::Prompt("--json-looking prompt".to_string())
+        );
+        assert!(!options.json);
+    }
+
+    #[test]
+    fn report_json_has_stable_fields_and_roundtrips() {
+        let mut report = TaskReport::new("task-1".to_string(), "session-1".to_string());
+        report.status = RunStatus::Success;
+        report.tokens = TokenReport {
+            prompt: 10,
+            completion: 5,
+            cached: 2,
+            total: 15,
+        };
+        report.changed_files = vec!["src/lib.rs".to_string()];
+        report.diff_summary = DiffSummary {
+            files_changed: 1,
+            insertions: 3,
+            deletions: 1,
+        };
+        report.checks = vec![CheckResult {
+            name: "test".to_string(),
+            command: "cargo test --workspace".to_string(),
+            status: StepStatus::Success,
+            exit_code: Some(0),
+            duration_ms: 12,
+            output: "ok".to_string(),
+        }];
+        report.commit = Some(CommitInfo {
+            sha: "abc123".to_string(),
+            branch: "feat/issue-73".to_string(),
+            message: "tacet task: test".to_string(),
+        });
+        report.set_step("agent", StepStatus::Success, None);
+        let value = serde_json::to_value(&report).unwrap();
+        for key in [
+            "schema_version",
+            "task_id",
+            "session_id",
+            "status",
+            "steps",
+            "tokens",
+            "duration_ms",
+            "changed_files",
+            "diff_summary",
+            "checks",
+            "commit",
+            "pr",
+            "error_step",
+            "error",
+        ] {
+            assert!(value.get(key).is_some(), "missing json field {key}");
+        }
+        assert_eq!(value["status"], "success");
+        assert!(value["pr"].is_null());
+        let decoded: TaskReport = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, report);
+        let text = format_text_report(&report);
+        assert!(text.contains("Status: success"));
+        assert!(text.contains("src/lib.rs"));
+        assert!(text.contains("Commit: abc123"));
+    }
+
+    #[test]
+    fn failure_step_is_reported() {
+        let report = TaskReport::new("task-1".to_string(), "session-1".to_string());
+        let mut store = Store::open_in_memory().unwrap();
+        let code = finish_failure(
+            report,
+            &mut store,
+            "checks",
+            "check failed: cargo test --workspace".to_string(),
+            Instant::now(),
+            true,
+        );
+        assert_eq!(code, 1);
+        let stored = store.load_task_run("task-1").unwrap().unwrap();
+        assert_eq!(stored.status, "failed");
+        assert_eq!(stored.payload["error_step"], "checks");
+        assert_eq!(stored.payload["steps"][1]["status"], "failed");
+    }
+
+    #[test]
+    fn forbidden_paths_and_secret_like_content_are_detected() {
+        assert!(is_forbidden_path(".env"));
+        assert!(is_forbidden_path("nested/.env.local"));
+        assert!(is_forbidden_path(".tacet/tacet.sqlite"));
+        assert!(!is_forbidden_path(".env.example"));
+        assert!(!is_forbidden_path("src/lib.rs"));
+        let fake_token = format!(
+            "let token = \"{}abcdefghijklmnopqrstuvwxyz0123456789\";",
+            concat!("gh", "p_")
+        );
+        assert!(looks_like_secret(&fake_token));
+        assert!(!looks_like_secret("let token = \"synthetic-placeholder\";"));
+        assert!(!looks_like_secret(&format!(
+            "the {} prefix is documented",
+            concat!("gh", "p_")
+        )));
+    }
+
+    #[test]
+    fn shell_and_tool_policy_block_remote_mutations() {
+        let shell = TaskTool {
+            inner: default_tools().into_iter().nth(5).unwrap(),
+            policy: ToolPolicy::Shell,
+        };
+        assert!(shell
+            .policy_violation(r#"{"command":"git push origin feat/x"}"#)
+            .is_some());
+        assert!(shell
+            .policy_violation(r#"{"command":"gh pr create --fill"}"#)
+            .is_some());
+        assert!(shell
+            .policy_violation(r#"{"command":"git status"}"#)
+            .is_none());
+        let git = TaskTool {
+            inner: default_tools()
+                .into_iter()
+                .find(|tool| tool.spec().name == "git")
+                .unwrap(),
+            policy: ToolPolicy::Git,
+        };
+        assert!(git
+            .policy_violation(r#"{"action":"commit","path":"."}"#)
+            .is_some());
+        assert!(git
+            .policy_violation(r#"{"action":"status","path":"."}"#)
+            .is_none());
+    }
+}
