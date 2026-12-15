@@ -24,7 +24,7 @@ flowchart LR
 ```
 
 - **Zéro pollution par les outils** : `ConversationRole` n'autorise que `System | User | Assistant`. Le `TurnScratchpad` est consommé par valeur (`purge_into_archive(self)`) à la fin de chaque tâche.
-- **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust) et `run_shell` (timeout + garde-fou).
+- **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust), `run_shell` (timeout + garde-fou) et `git` (worktree, commit, status bornés ; jamais sur `main`).
 - **Folding respectueux du KV-Cache & Vault Head+Tail** : `read_vault` reste déclaré statiquement pour ne jamais casser le préfixe cache ; le pliage ne se déclenche qu'au-delà d'un seuil de budget, et les grosses sorties conservent début (45 %) + fin (55 %) avec pagination par lignes/tail.
 - **Historique borné** : entre deux tours, les plus anciens messages `User`/`Assistant` se replient dans un résumé déterministe dès que l'historique dépasse son budget, pour qu'une session 24h/24 ne déborde jamais de la fenêtre de contexte du modèle.
 - **Moteur Headless par événements** : `tacet-core` émet des `EngineEvent` utilisables par le CLI aujourd'hui, un daemon 24/7 demain et un dashboard Tauri ensuite.
@@ -265,7 +265,7 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 ## Arborescence du workspace
 
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
-- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`).
+- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`).
 - `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises et lanceur de benchmark `tacet eval`.
 - `crates/tacet-daemon` — Daemon local headless sur socket Unix et API HTTP/SSE locale en lecture seule, avec sessions durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
 - `crates/tacet-telegram` — Passerelle Telegram en long polling pour les chats autorisés via la socket Unix du daemon, avec offset atomique et arrêt propre.
