@@ -1866,6 +1866,11 @@ mod tests {
         let collapsed = scratchpad.collapse_older_results(1, &mut vault);
         assert_eq!(collapsed, 2);
 
+        let reference = result_model_content(&scratchpad, "c1");
+        assert!(
+            reference.contains(&format!("{} chars", raw.chars().count())),
+            "reference must report the full vaulted size, not the truncated preview: {reference}"
+        );
         let folded_id = result_vault_id(&scratchpad, "c1");
         assert_eq!(folded_id, Some(id));
         let recovered = vault
@@ -2978,8 +2983,14 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                engine.history().total_chars() <= engine.context_budget().history_max_chars(),
-                "history must fit its token-budget share"
+                engine.history().non_system_chars() <= engine.context_budget().history_max_chars(),
+                "conversation history must fit its token-budget share"
+            );
+            assert!(
+                engine.history().total_chars()
+                    <= engine.history().system_prompt_chars()
+                        + engine.context_budget().history_max_chars(),
+                "history plus system prompt must fit their combined shares"
             );
             let _ = metrics;
         }
@@ -2988,6 +2999,198 @@ mod tests {
             "token budget must trigger history compaction"
         );
         assert!(engine.history().total_chars() < 40_000);
+    }
+
+    #[tokio::test]
+    async fn oversized_system_prompt_never_pushes_the_prompt_over_the_total_budget() {
+        // System prompt is 1600 chars (~400 tokens) against a 1000-token total,
+        // so it exceeds its reserved 10% share. The seeded conversation is two
+        // protected turns (3972 chars total including system), which cannot be
+        // compacted further: the working share must absorb the history overage
+        // and drop the tool pair instead of letting the prompt exceed 1000.
+        let mut history = SessionHistory::with_system_prompt("R".repeat(1_600));
+        for _ in 0..2 {
+            history.push_user("u".repeat(593));
+            history.push_assistant("a".repeat(593));
+        }
+        assert_eq!(history.total_chars(), 3_972);
+
+        let budget_tokens = 1_000;
+        let (provider, _snapshots, prompt_estimates) =
+            BudgetRecorderProvider::new(vec![("tool_ping", "{}")], budget_tokens);
+        let mut engine = TacetEngine::with_history(
+            provider,
+            history,
+            vec![Box::new(StaticOutputTool {
+                name: "tool_ping",
+                payload: "pong".to_string(),
+            })],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 4,
+                ..EngineConfig::default()
+            },
+        )
+        .expect("seeded history is valid");
+
+        engine.run_turn("go", |_| {}).await.unwrap();
+
+        let estimates = prompt_estimates.lock().unwrap();
+        assert_eq!(estimates.len(), 2);
+        assert!(
+            estimates.iter().all(|&estimate| estimate <= budget_tokens),
+            "prompt estimates {estimates:?} must stay within {budget_tokens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_vault_result_collapses_to_its_source_vault_without_a_nested_vault() {
+        let budget_tokens = 2_000;
+        let (provider, snapshots, prompt_estimates) = BudgetRecorderProvider::new(
+            vec![
+                ("huge_log", "{}"),
+                ("read_vault", r#"{"vault_id":1,"max_chars":100}"#),
+                ("tool_ping", "{}"),
+            ],
+            budget_tokens,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(HugeLogTool),
+                Box::new(StaticOutputTool {
+                    name: "tool_ping",
+                    payload: "pong".to_string(),
+                }),
+            ],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 6,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Lis le log", |_| {}).await.unwrap();
+
+        let estimates = prompt_estimates.lock().unwrap();
+        assert!(estimates.iter().all(|&estimate| estimate <= budget_tokens));
+        let snapshots = snapshots.lock().unwrap();
+        // Step 3: the read_vault result was consumed and collapsed after the
+        // following tool call. It keeps its source vault link and never creates
+        // a nested vault entry.
+        assert_eq!(snapshots[3].len(), 3);
+        let read_vault_ref = &snapshots[3][1].model_content;
+        assert!(
+            read_vault_ref.starts_with("[result ref: read_vault call_1,"),
+            "expected read_vault reference, got: {read_vault_ref}"
+        );
+        assert!(
+            read_vault_ref.contains("vault#1; read_vault(vault_id=1)"),
+            "collapsed read_vault must keep its source vault: {read_vault_ref}"
+        );
+        assert!(!read_vault_ref.contains("vault#2"));
+        assert_eq!(
+            engine.vault_entries_count(),
+            1,
+            "read_vault must never be vaulted again"
+        );
+        let archived_read_vault = tool_results_for(&engine, "read_vault");
+        assert_eq!(archived_read_vault.len(), 1);
+        assert!(archived_read_vault[0].contains("LOG_LINE"));
+    }
+
+    #[tokio::test]
+    async fn oversized_tool_arguments_are_omitted_whole_to_stay_within_budget() {
+        let huge_args = format!(r#"{{"payload":"{}"}}"#, "x".repeat(5_000));
+        let budget_tokens = 500;
+        let (provider, _snapshots, prompt_estimates) =
+            BudgetRecorderProvider::new(vec![("tool_ping", huge_args.as_str())], budget_tokens);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(StaticOutputTool {
+                name: "tool_ping",
+                payload: "pong".to_string(),
+            })],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 4,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Lance l'outil", |_| {}).await.unwrap();
+
+        let estimates = prompt_estimates.lock().unwrap();
+        assert_eq!(estimates.len(), 2);
+        assert!(
+            estimates.iter().all(|&estimate| estimate <= budget_tokens),
+            "oversized arguments must not push the prompt over budget: {estimates:?}"
+        );
+        assert_eq!(
+            engine.vault_entries_count(),
+            1,
+            "the omitted pair result is vaulted before leaving the model context"
+        );
+        assert_eq!(
+            tool_results_for(&engine, "tool_ping").len(),
+            1,
+            "the omitted result stays in the out-of-context archive"
+        );
+    }
+
+    #[test]
+    fn fit_working_budget_omits_whole_old_pairs_and_keeps_references_intact() {
+        let mut vault = OutputVault::new();
+        let mut scratchpad = TurnScratchpad::new();
+        for i in 1..=4 {
+            scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"a.txt"}"#);
+            scratchpad.record_result(
+                format!("c{i}"),
+                "read_file",
+                format!("CONTENT_{i}_{}", "x".repeat(500)),
+                None,
+            );
+        }
+        scratchpad.collapse_consumed_results(&mut vault);
+        assert_eq!(vault.total_entries(), 4);
+        let full_used = scratchpad.estimate_model_tokens("go", None);
+        let budget = full_used.saturating_sub(20);
+
+        scratchpad.fit_working_budget(budget, "go", None, &mut vault);
+        assert!(scratchpad.estimate_model_tokens("go", None) <= budget);
+
+        let mut visible = Vec::new();
+        let mut hidden = Vec::new();
+        for entry in scratchpad.entries() {
+            if let ScratchpadEntry::BoundedToolResult {
+                call_id,
+                preview_for_llm,
+                ..
+            } = entry
+            {
+                match entry.model_content() {
+                    Some(content) => {
+                        visible.push(call_id.clone());
+                        assert!(
+                            content.starts_with("[result ref: read_file ")
+                                && content.contains("read_vault(vault_id="),
+                            "every kept reference must stay intact and linked: {content}"
+                        );
+                    }
+                    None => {
+                        hidden.push(call_id.clone());
+                        assert!(
+                            preview_for_llm.contains("CONTENT_"),
+                            "hidden results stay full in the archive"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(hidden, vec!["c1"], "the oldest pair is omitted whole");
+        assert_eq!(visible, vec!["c2", "c3", "c4"]);
     }
 
     fn seeded_history(turns: usize, filler: usize) -> SessionHistory {

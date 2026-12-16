@@ -109,54 +109,69 @@ impl OpenAiCompatibleClient {
             "content": current_user_input,
         }));
 
-        // Groups consecutive ToolRequests into a single assistant `tool_calls` message
+        // Groups consecutive visible ToolRequests into a single assistant
+        // `tool_calls` message. Pairs omitted to respect the token budget are
+        // skipped on both sides so every tool result still answers a call.
         let entries = scratchpad.entries();
         let mut i = 0;
         while i < entries.len() {
             match &entries[i] {
-                ScratchpadEntry::ToolRequest { .. } => {
+                ScratchpadEntry::ToolRequest {
+                    model_hidden: false,
+                    ..
+                } => {
                     let mut tool_calls = Vec::new();
                     while i < entries.len() {
-                        if let ScratchpadEntry::ToolRequest {
-                            call_id,
-                            tool_name,
-                            arguments_json,
-                        } = &entries[i]
-                        {
-                            tool_calls.push(json!({
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": tool_name,
-                                    "arguments": arguments_json,
-                                }
-                            }));
-                            i += 1;
-                        } else {
-                            break;
+                        match &entries[i] {
+                            ScratchpadEntry::ToolRequest {
+                                call_id,
+                                tool_name,
+                                arguments_json,
+                                model_hidden: false,
+                            } => {
+                                tool_calls.push(json!({
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tool_name,
+                                        "arguments": arguments_json,
+                                    }
+                                }));
+                                i += 1;
+                            }
+                            ScratchpadEntry::ToolRequest {
+                                model_hidden: true, ..
+                            } => i += 1,
+                            _ => break,
                         }
                     }
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": Value::Null,
-                        "tool_calls": tool_calls,
-                    }));
+                    if !tool_calls.is_empty() {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": tool_calls,
+                        }));
+                    }
                 }
+                ScratchpadEntry::ToolRequest { .. } => i += 1,
                 ScratchpadEntry::BoundedToolResult {
                     call_id,
                     preview_for_llm,
                     model_reference,
+                    model_hidden,
                     ..
                 } => {
-                    // Collapsed results keep the same tool_call_id pairing and
-                    // only send the compact reference; the full preview stays
-                    // archived and retrievable through read_vault.
-                    let content = model_reference.as_deref().unwrap_or(preview_for_llm);
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": content,
-                    }));
+                    if !*model_hidden {
+                        // Collapsed results keep the same tool_call_id pairing
+                        // and only send the compact reference; the full preview
+                        // stays archived and retrievable through read_vault.
+                        let content = model_reference.as_deref().unwrap_or(preview_for_llm);
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": content,
+                        }));
+                    }
                     i += 1;
                 }
             }

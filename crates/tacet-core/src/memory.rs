@@ -171,6 +171,34 @@ impl SessionHistory {
             .unwrap_or(0)
     }
 
+    /// Character count of the leading system prompt, if any.
+    pub fn system_prompt_chars(&self) -> usize {
+        self.messages
+            .first()
+            .filter(|message| message.role == ConversationRole::System)
+            .map(|message| message.content.chars().count())
+            .unwrap_or(0)
+    }
+
+    /// Deterministic token estimate of the permanent history after the leading
+    /// system prompt (the part bounded by the history share of the budget).
+    pub fn non_system_tokens(&self) -> usize {
+        self.messages
+            .iter()
+            .skip_while(|message| message.role == ConversationRole::System)
+            .map(|message| crate::context::estimate_tokens(&message.content))
+            .sum()
+    }
+
+    /// Characters held by the permanent history after the leading system prompt.
+    pub fn non_system_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .skip_while(|message| message.role == ConversationRole::System)
+            .map(|message| message.content.chars().count())
+            .sum()
+    }
+
     /// Total prompt characters held by the permanent history.
     pub fn total_chars(&self) -> usize {
         self.messages
@@ -697,6 +725,10 @@ pub enum ScratchpadEntry {
         call_id: String,
         tool_name: String,
         arguments_json: String,
+        /// Omitted from the model projection to keep the working context within
+        /// its token budget. Never serialized into the audit archive.
+        #[serde(skip)]
+        model_hidden: bool,
     },
     BoundedToolResult {
         call_id: String,
@@ -707,20 +739,26 @@ pub enum ScratchpadEntry {
         /// serialized into the audit archive, which keeps full entries.
         #[serde(skip)]
         model_reference: Option<String>,
+        /// Omitted from the model projection together with its request pair.
+        #[serde(skip)]
+        model_hidden: bool,
     },
 }
 
 impl ScratchpadEntry {
     /// Model-facing result projection: the compact reference once collapsed,
-    /// otherwise the full bounded preview. `None` for tool requests.
+    /// otherwise the full bounded preview. `None` for tool requests and for
+    /// entries omitted from the model projection to respect the budget.
     pub fn model_content(&self) -> Option<&str> {
         match self {
             Self::ToolRequest { .. } => None,
             Self::BoundedToolResult {
                 preview_for_llm,
                 model_reference,
+                model_hidden,
                 ..
-            } => Some(model_reference.as_deref().unwrap_or(preview_for_llm)),
+            } if !*model_hidden => Some(model_reference.as_deref().unwrap_or(preview_for_llm)),
+            Self::BoundedToolResult { .. } => None,
         }
     }
 }
@@ -767,6 +805,7 @@ impl TurnScratchpad {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
             arguments_json: arguments_json.into(),
+            model_hidden: false,
         });
     }
 
@@ -783,6 +822,7 @@ impl TurnScratchpad {
             preview_for_llm: preview_for_llm.into(),
             vault_id,
             model_reference: None,
+            model_hidden: false,
         });
     }
 
@@ -829,17 +869,43 @@ impl TurnScratchpad {
                 preview_for_llm,
                 vault_id,
                 model_reference,
+                model_hidden,
             } = &mut self.entries[idx]
             {
-                if model_reference.is_some() {
+                if *model_hidden || model_reference.is_some() {
                     continue;
                 }
-                let orig_chars = preview_for_llm.chars().count();
+                let preview_chars = preview_for_llm.chars().count();
                 // Golden Rule #2: never destroy a result that the vault cannot
-                // return. A result under the output budget has no `vault_id` yet,
-                // so store its full preview now before the model only sees a ref.
-                let id = *vault_id
-                    .get_or_insert_with(|| vault.store(tool_name.clone(), preview_for_llm.clone()));
+                // return. A normal result under the output budget has no
+                // `vault_id` yet, so store its full preview now before the model
+                // only sees a ref. A `read_vault` result already points at its
+                // source vault: it must never be vaulted again (no nested vault).
+                let orig_chars;
+                let id = if tool_name == "read_vault" {
+                    match *vault_id {
+                        Some(source_id) => {
+                            orig_chars = preview_chars;
+                            source_id
+                        }
+                        None => {
+                            *model_reference = Some(format!(
+                                "[result ref: {tool_name} {call_id}, {preview_chars} chars]"
+                            ));
+                            collapsed_count += 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    let id = *vault_id.get_or_insert_with(|| {
+                        vault.store(tool_name.clone(), preview_for_llm.clone())
+                    });
+                    orig_chars = vault
+                        .raw_output(id)
+                        .map(|raw| raw.chars().count())
+                        .unwrap_or(preview_chars);
+                    id
+                };
                 *model_reference = Some(collapsed_result_reference(
                     tool_name, call_id, orig_chars, id,
                 ));
@@ -852,7 +918,8 @@ impl TurnScratchpad {
 
     /// Local deterministic token estimate of everything the current-turn
     /// working context contributes to the prompt: user input, optional forced
-    /// nudge, tool requests and model-facing (full or reference) tool results.
+    /// nudge, visible tool requests and model-facing (full or reference) tool
+    /// results.
     pub fn estimate_model_tokens(&self, user_input: &str, nudge: Option<&str>) -> usize {
         let mut total = crate::context::estimate_tokens(user_input);
         if let Some(nudge) = nudge {
@@ -864,7 +931,8 @@ impl TurnScratchpad {
                     call_id,
                     tool_name,
                     arguments_json,
-                } => {
+                    model_hidden,
+                } if !*model_hidden => {
                     total = total
                         .saturating_add(crate::context::estimate_tokens(arguments_json))
                         .saturating_add(crate::context::estimate_tokens(tool_name))
@@ -874,87 +942,107 @@ impl TurnScratchpad {
                     call_id,
                     preview_for_llm,
                     model_reference,
+                    model_hidden,
                     ..
-                } => {
+                } if !*model_hidden => {
                     let content = model_reference.as_deref().unwrap_or(preview_for_llm);
                     total = total
                         .saturating_add(crate::context::estimate_tokens(call_id))
                         .saturating_add(crate::context::estimate_tokens(content));
                 }
+                _ => {}
             }
         }
         total
     }
 
     /// Fits the model-facing working context into `working_token_budget`.
-    /// Older references are trimmed first so the latest step's full results stay
-    /// intact as long as the budget allows. Returns remaining excess tokens (0
-    /// when the projected context fits), which can only be non-zero when fixed
-    /// tool-call arguments alone exceed the budget.
+    /// Older references are dropped whole first (request and result pair), so a
+    /// kept reference is never truncated and always keeps its `read_vault` link;
+    /// the latest step's full results stay intact as long as the budget allows.
+    /// When needed, remaining full results are collapsed and whole oldest pairs
+    /// are omitted from the model projection (the archive keeps them) until the
+    /// projected context fits or only the fixed user input/nudge remains.
     pub fn fit_working_budget(
         &mut self,
         working_token_budget: usize,
         user_input: &str,
         nudge: Option<&str>,
         vault: &mut OutputVault,
-    ) -> usize {
+    ) {
         let mut used = self.estimate_model_tokens(user_input, nudge);
         if used <= working_token_budget {
-            return 0;
+            return;
         }
 
-        // First trim already-collapsed older references, oldest first.
-        self.trim_oldest_references_to_budget(working_token_budget, user_input, nudge);
-        used = self.estimate_model_tokens(user_input, nudge);
+        // Drop already-collapsed older pairs whole instead of slicing their
+        // reference line, which would lose the vault link.
+        while used > working_token_budget {
+            let Some(call_id) = self.oldest_visible_collapsed_pair() else {
+                break;
+            };
+            self.hide_pair(&call_id);
+            used = self.estimate_model_tokens(user_input, nudge);
+        }
         if used <= working_token_budget {
-            return 0;
+            return;
         }
 
-        // Only when references alone cannot absorb the excess, collapse any
-        // remaining full result (e.g. an over-budget injected latest result).
+        // References alone cannot absorb the excess: collapse any remaining
+        // full result, then omit whole oldest pairs oldest first if still over.
         self.collapse_older_results(0, vault);
-        self.trim_oldest_references_to_budget(working_token_budget, user_input, nudge);
         used = self.estimate_model_tokens(user_input, nudge);
-        used.saturating_sub(working_token_budget)
+        while used > working_token_budget {
+            let Some(call_id) = self.oldest_visible_pair() else {
+                break;
+            };
+            self.hide_pair(&call_id);
+            used = self.estimate_model_tokens(user_input, nudge);
+        }
     }
 
-    fn trim_oldest_references_to_budget(
-        &mut self,
-        working_token_budget: usize,
-        user_input: &str,
-        nudge: Option<&str>,
-    ) {
-        loop {
-            let used = self.estimate_model_tokens(user_input, nudge);
-            if used <= working_token_budget {
-                return;
-            }
-            let excess = used - working_token_budget;
-            let Some(idx) = self.entries.iter().position(|entry| {
-                matches!(
-                    entry,
-                    ScratchpadEntry::BoundedToolResult {
-                        model_reference: Some(reference),
-                        ..
-                    } if !reference.is_empty()
-                )
-            }) else {
-                return;
-            };
-            if let ScratchpadEntry::BoundedToolResult {
-                model_reference: Some(reference),
+    fn oldest_visible_collapsed_pair(&self) -> Option<String> {
+        self.entries.iter().find_map(|entry| match entry {
+            ScratchpadEntry::BoundedToolResult {
+                call_id,
+                model_reference: Some(_),
+                model_hidden: false,
                 ..
-            } = &mut self.entries[idx]
-            {
-                let current_chars = reference.chars().count();
-                let new_len =
-                    current_chars.saturating_sub(excess * crate::context::CHARS_PER_TOKEN);
-                let owned = std::mem::take(reference);
-                if new_len == 0 {
-                    reference.clear();
-                } else {
-                    *reference = truncate_to_chars(owned, new_len);
+            } => Some(call_id.clone()),
+            _ => None,
+        })
+    }
+
+    fn oldest_visible_pair(&self) -> Option<String> {
+        self.entries.iter().find_map(|entry| match entry {
+            ScratchpadEntry::ToolRequest {
+                call_id,
+                model_hidden: false,
+                ..
+            }
+            | ScratchpadEntry::BoundedToolResult {
+                call_id,
+                model_hidden: false,
+                ..
+            } => Some(call_id.clone()),
+            _ => None,
+        })
+    }
+
+    fn hide_pair(&mut self, call_id: &str) {
+        for entry in &mut self.entries {
+            match entry {
+                ScratchpadEntry::ToolRequest {
+                    call_id: id,
+                    model_hidden,
+                    ..
                 }
+                | ScratchpadEntry::BoundedToolResult {
+                    call_id: id,
+                    model_hidden,
+                    ..
+                } if id == call_id => *model_hidden = true,
+                _ => {}
             }
         }
     }

@@ -25,7 +25,7 @@ use crate::memory::{
     VaultId,
 };
 use crate::metrics::TurnMetrics;
-use crate::tool::{enforce_output_budget, Tool, ToolSpec};
+use crate::tool::{enforce_output_budget, BoundedOutput, Tool, ToolSpec};
 
 /// Default number of finished turns kept out of context for audit/UI.
 pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
@@ -192,6 +192,13 @@ fn format_ranges(ranges: &[(usize, usize)], offset: usize) -> String {
         parts.push(format!("(+{} more)", ranges.len() - MAX_DISPLAYED_RANGES));
     }
     parts.join(",")
+}
+
+/// Source vault id requested by a `read_vault` call, if its arguments carry a
+/// valid integer `vault_id`.
+fn read_vault_source_id(arguments_json: &str) -> Option<VaultId> {
+    let parsed: Value = serde_json::from_str(arguments_json).ok()?;
+    parsed.get("vault_id").and_then(Value::as_u64).map(VaultId)
 }
 
 fn truncate_chars(text: String, max_chars: usize) -> String {
@@ -552,8 +559,6 @@ impl<P: LlmProvider> TacetEngine<P> {
             user_input: user_input.to_string(),
         });
 
-        let context_budget = self.context_budget();
-        let working_token_budget = context_budget.working_tokens;
         let mut scratchpad = TurnScratchpad::new();
         let mut metrics = TurnMetrics {
             context_token_budget: self.config.context_token_budget,
@@ -562,6 +567,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         // A restored or older history may exceed the token-derived history share;
         // compact it before the first prompt so the whole prompt fits the budget.
         self.compact_history(&mut metrics, &mut on_event);
+        let working_token_budget = self.working_token_budget();
         let mut budget_stop: Option<BudgetStop> = None;
         // Ephemeral per-turn read dedup state: dropped when this turn returns.
         let read_state = Mutex::new(ReadTurnState::default());
@@ -738,12 +744,27 @@ impl<P: LlmProvider> TacetEngine<P> {
                             (raw_output, None)
                         };
 
-                        let mut bounded = enforce_output_budget(
-                            &call.name,
-                            raw_output,
-                            content_budget,
-                            &mut self.vault,
-                        );
+                        let mut bounded = if call.name == READ_VAULT_SPEC.name {
+                            // `read_vault` output is already clamped to the
+                            // preview budget and belongs to its source vault:
+                            // never vault it again (no nested `vault#N`).
+                            let raw_chars = raw_output.chars().count();
+                            let preview_for_llm = truncate_chars(raw_output, content_budget);
+                            let sent_chars = preview_for_llm.chars().count();
+                            BoundedOutput {
+                                preview_for_llm,
+                                raw_chars,
+                                sent_chars,
+                                vault_id: None,
+                            }
+                        } else {
+                            enforce_output_budget(
+                                &call.name,
+                                raw_output,
+                                content_budget,
+                                &mut self.vault,
+                            )
+                        };
                         if let Some(original_chars) = suppressed_raw_chars {
                             bounded.raw_chars = original_chars;
                         }
@@ -755,11 +776,18 @@ impl<P: LlmProvider> TacetEngine<P> {
                         metrics.raw_tool_chars += bounded.raw_chars;
                         metrics.sent_tool_chars += bounded.sent_chars;
 
+                        // A collapsed `read_vault` result keeps pointing at its
+                        // source vault instead of creating a nested entry.
+                        let result_vault_id = if call.name == READ_VAULT_SPEC.name {
+                            read_vault_source_id(&call.arguments_json)
+                        } else {
+                            bounded.vault_id
+                        };
                         scratchpad.record_result(
                             call.id,
                             call.name.clone(),
                             bounded.preview_for_llm,
-                            bounded.vault_id,
+                            result_vault_id,
                         );
 
                         on_event(EngineEvent::ToolCompleted {
@@ -923,10 +951,12 @@ impl<P: LlmProvider> TacetEngine<P> {
         F: FnMut(EngineEvent),
     {
         let context_budget = self.context_budget();
-        let history_max_chars = self
-            .config
-            .history_max_chars
-            .min(context_budget.history_max_chars());
+        // The history share covers the compacted conversation; the system prompt
+        // has its own share and is excluded from the history payload cap.
+        let history_payload_max_chars = context_budget
+            .history_max_chars()
+            .saturating_add(self.history.system_prompt_chars());
+        let history_max_chars = self.config.history_max_chars.min(history_payload_max_chars);
         let Some(report) = self
             .history
             .compact_to_budget(history_max_chars, self.config.history_keep_recent_turns)
@@ -967,6 +997,18 @@ impl<P: LlmProvider> TacetEngine<P> {
             self.config.context_token_budget,
             self.history.system_prompt_tokens(),
         )
+    }
+
+    /// Working-context allowance after accounting for history that could not
+    /// be compacted below its share (e.g. protected recent turns), so the
+    /// rendered prompt still targets the configured total budget.
+    fn working_token_budget(&self) -> usize {
+        let budget = self.context_budget();
+        let history_overage = self
+            .history
+            .non_system_tokens()
+            .saturating_sub(budget.history_tokens);
+        budget.working_tokens.saturating_sub(history_overage)
     }
 
     fn active_tool_specs(&self) -> Vec<ToolSpec> {
@@ -1375,6 +1417,7 @@ fn archived_turn_bytes(turn: &ArchivedTurn) -> usize {
                 call_id,
                 tool_name,
                 arguments_json,
+                ..
             } => {
                 std::mem::size_of::<ScratchpadEntry>()
                     + call_id.len()
