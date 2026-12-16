@@ -634,14 +634,17 @@ fn utc_day_now() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Wraps the task LLM client so a multi-step turn stops before the next model
-/// call once the daily task token budget is exhausted, while counting every
-/// consumed token for the shared UTC-day counter.
+/// Wraps the task LLM client so every consumed token is persisted for the
+/// shared UTC-day counter as soon as each model response arrives, and a
+/// response that pushes the daily task budget over the cap fails before its
+/// tool calls can run. Killing the task mid-turn therefore never erases
+/// already-consumed tokens.
 struct BudgetedClient<P> {
     inner: P,
-    spent: Arc<std::sync::atomic::AtomicU64>,
-    day_start: u64,
+    db_path: PathBuf,
+    day: String,
     max_tokens: u64,
+    totals: Arc<std::sync::Mutex<TokenReport>>,
 }
 
 impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
@@ -654,9 +657,15 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
         nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         if self.max_tokens != 0 {
-            let used = self
-                .day_start
-                .saturating_add(self.spent.load(std::sync::atomic::Ordering::SeqCst));
+            let used = match Store::open(&self.db_path)
+                .and_then(|store| store.load_task_daily_usage(&self.day))
+            {
+                Ok(usage) => usage.map_or(0, |usage| usage.tokens),
+                Err(err) => {
+                    let message = format!("Erreur comptabilité budget tâches : {err}");
+                    return Box::pin(async move { Err(message) });
+                }
+            };
             if used >= self.max_tokens {
                 let message = format!(
                     "{BUDGET_ERROR_MARKER} daily task token limit reached (limit: {})",
@@ -665,15 +674,40 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
                 return Box::pin(async move { Err(message) });
             }
         }
-        let spent = Arc::clone(&self.spent);
+        let db_path = self.db_path.clone();
+        let day = self.day.clone();
+        let max_tokens = self.max_tokens;
+        let totals = Arc::clone(&self.totals);
         let future = self
             .inner
             .complete(history, current_user_input, scratchpad, tools, nudge);
         Box::pin(async move {
             let response = future.await?;
-            let used = u64::from(response.usage.prompt_tokens)
-                .saturating_add(u64::from(response.usage.completion_tokens));
-            spent.fetch_add(used, std::sync::atomic::Ordering::SeqCst);
+            let prompt_tokens = response.usage.prompt_tokens;
+            let completion_tokens = response.usage.completion_tokens;
+            let used = u64::from(prompt_tokens).saturating_add(u64::from(completion_tokens));
+            {
+                let mut totals = totals
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                totals.prompt = totals.prompt.saturating_add(prompt_tokens);
+                totals.completion = totals.completion.saturating_add(completion_tokens);
+                totals.cached = totals.cached.saturating_add(response.usage.cached_tokens);
+                totals.total = totals
+                    .total
+                    .saturating_add(prompt_tokens)
+                    .saturating_add(completion_tokens);
+            }
+            let mut store = Store::open(&db_path)
+                .map_err(|err| format!("Erreur comptabilité budget tâches : {err}"))?;
+            let hit = store
+                .add_task_tokens(&day, used, max_tokens)
+                .map_err(|err| format!("Erreur comptabilité budget tâches : {err}"))?;
+            if hit == Some(TaskBudgetKind::Tokens) {
+                return Err(format!(
+                    "{BUDGET_ERROR_MARKER} daily task token limit reached for {day} (limit: {max_tokens})"
+                ));
+            }
             Ok(response)
         })
     }
@@ -831,25 +865,13 @@ pub(crate) async fn run_task<P: LlmProvider>(
         }
     }
 
-    let day_tokens_start = match store.load_task_daily_usage(&day) {
-        Ok(usage) => usage.map_or(0, |usage| usage.tokens),
-        Err(err) => {
-            return finish_failure(
-                report,
-                &mut store,
-                "agent",
-                format!("Erreur lecture budget tâches : {err}"),
-                started,
-                options.json,
-            );
-        }
-    };
-    let spent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let token_totals = Arc::new(std::sync::Mutex::new(TokenReport::default()));
     let budgeted_client = BudgetedClient {
         inner: client,
-        spent: Arc::clone(&spent),
-        day_start: day_tokens_start,
+        db_path: db_path.clone(),
+        day: day.clone(),
         max_tokens: max_tokens_per_day,
+        totals: Arc::clone(&token_totals),
     };
     let mut engine = TacetEngine::new(
         budgeted_client,
@@ -867,48 +889,21 @@ pub(crate) async fn run_task<P: LlmProvider>(
         |_| {},
     )
     .await;
-    let spent_tokens = spent.load(std::sync::atomic::Ordering::SeqCst);
-    let token_budget_hit = match store.add_task_tokens(&day, spent_tokens, max_tokens_per_day) {
-        Ok(Some(TaskBudgetKind::Tokens)) => Some(format!(
-            "daily task token limit reached for {day} (limit: {max_tokens_per_day})"
-        )),
-        Ok(_) => None,
-        Err(err) => {
-            return finish_failure(
-                report,
-                &mut store,
-                "agent",
-                format!("Erreur comptabilité budget tâches : {err}"),
-                started,
-                options.json,
-            );
-        }
-    };
+    let tracked_tokens = token_totals
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     match turn_result {
         Ok((_answer, metrics)) => {
             report.tokens = TokenReport::from_metrics(&metrics);
             report.set_step("agent", StepStatus::Success, None);
-            if let Some(message) = token_budget_hit {
-                return finish_failure_with_code(
-                    report,
-                    &mut store,
-                    "agent",
-                    Some("task_budget_exceeded"),
-                    message,
-                    started,
-                    options.json,
-                );
-            }
         }
         Err(err) => {
+            report.tokens = tracked_tokens;
             let err_text = err.to_string();
             let budget_in_turn = err_text.contains(BUDGET_ERROR_MARKER);
-            if budget_in_turn || token_budget_hit.is_some() {
-                let message = if budget_in_turn {
-                    err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string()
-                } else {
-                    token_budget_hit.unwrap_or_default()
-                };
+            if budget_in_turn {
+                let message = err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string();
                 return finish_failure_with_code(
                     report,
                     &mut store,

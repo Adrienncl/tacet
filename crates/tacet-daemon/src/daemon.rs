@@ -1823,6 +1823,36 @@ async fn wait_task_stop(stop: &mut watch::Receiver<String>) {
 async fn monitor_task<P: LlmProvider + 'static>(
     state: Arc<State<P>>,
     task_id: String,
+    slot: TaskSlot,
+    child: tokio::process::Child,
+    group: ProcessGroupGuard,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    stop: watch::Receiver<String>,
+    task_guard: ActiveTaskGuard,
+) {
+    monitor_task_inner(
+        Arc::clone(&state),
+        task_id,
+        slot,
+        child,
+        group,
+        stdout,
+        stderr,
+        stop,
+        task_guard,
+    )
+    .await;
+    // Task runs now account tokens per model response and runs at launch, so
+    // refresh the persisted health snapshot and connected sockets once the
+    // process exits, including timeout and emergency-stop paths.
+    state.refresh_health_controls().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn monitor_task_inner<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    task_id: String,
     _slot: TaskSlot,
     mut child: tokio::process::Child,
     mut group: ProcessGroupGuard,

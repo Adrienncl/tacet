@@ -262,6 +262,18 @@ fn sanitize_audit_field(raw: &str, max_chars: usize) -> String {
     trimmed.chars().take(max_chars).collect()
 }
 
+/// Cleans an audit identifier (session or task id) without redacting it: ids
+/// are opaque links, not secrets, and long UUIDs must stay readable.
+fn sanitize_audit_id(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 fn apply_scheduler_update(
     tx: &Transaction<'_>,
     update: &SchedulerRunUpdate<'_>,
@@ -1406,11 +1418,11 @@ impl Store {
         }
         let session_id = input
             .session_id
-            .map(|value| sanitize_audit_field(value, 128))
+            .map(|value| sanitize_audit_id(value, 128))
             .filter(|value| !value.is_empty());
         let task_id = input
             .task_id
-            .map(|value| sanitize_audit_field(value, 128))
+            .map(|value| sanitize_audit_id(value, 128))
             .filter(|value| !value.is_empty());
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -3549,6 +3561,59 @@ mod tests {
         let kept = tight_store.list_audit_events(100, None).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].timestamp, 3);
+    }
+
+    #[test]
+    fn audit_ids_are_cleaned_and_truncated_without_redaction() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let task_id = "task-1765842012345-12345-0-7f3a9c2e4b6d8a1f";
+        let event = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 10,
+                actor: "api",
+                action: "turn_submit",
+                session_id: Some(session_id),
+                task_id: Some(task_id),
+                outcome: "success",
+                summary: "ok",
+            })
+            .unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(session_id));
+        assert_eq!(event.task_id.as_deref(), Some(task_id));
+
+        let noisy = format!("\n  {}\t{}  ", "a".repeat(200), "b".repeat(20));
+        let truncated = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 20,
+                actor: "cli",
+                action: "task_launch",
+                session_id: Some(&noisy),
+                task_id: Some("   "),
+                outcome: "success",
+                summary: "ok",
+            })
+            .unwrap();
+        let stored_session = truncated.session_id.as_deref().unwrap();
+        assert_eq!(stored_session.chars().count(), 128);
+        assert!(!stored_session.contains('\n'));
+        assert!(!stored_session.contains('\t'));
+        assert!(!stored_session.contains("[redacted]"));
+        assert_eq!(truncated.task_id, None);
+
+        let secret_like = "sk-synthetic-1234567890abcdef1234567890abcdef";
+        let event = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 30,
+                actor: "api",
+                action: "turn_submit",
+                session_id: Some(secret_like),
+                task_id: None,
+                outcome: "success",
+                summary: "ok",
+            })
+            .unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(secret_like));
     }
 
     #[test]
