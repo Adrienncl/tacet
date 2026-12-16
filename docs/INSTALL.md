@@ -44,7 +44,7 @@ If the install directory is not already on your `PATH`, add it:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Check the installed binaries with `tacet --help` and `tacet-daemon --help` (or run `tacet init --check` in a checkout).
+Check the CLI with `tacet --help`, confirm both binaries are installed and executable with `test -x "$HOME/.local/bin/tacet" && test -x "$HOME/.local/bin/tacet-daemon"` (adjust the path if you used a custom prefix), or run `tacet init --check` in a checkout. The daemon takes no `--help` flag: it validates its environment and starts directly.
 
 ## 3. Configure the API key, GitHub CLI and `tacet init`
 
