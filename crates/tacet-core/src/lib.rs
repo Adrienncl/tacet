@@ -16,7 +16,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::context::{estimate_tokens, ContextBudget, DEFAULT_CONTEXT_TOKEN_BUDGET};
-    use crate::engine::{EngineConfig, TacetEngine, FORCED_SYNTHESIS_RETRY_INSTRUCTION};
+    use crate::engine::{
+        EngineConfig, TacetEngine, FORCED_SYNTHESIS_RETRY_INSTRUCTION,
+        MAX_WRITE_MODEL_ARGUMENTS_CHARS,
+    };
     use crate::llm::{
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
     };
@@ -3191,6 +3194,369 @@ mod tests {
         }
         assert_eq!(hidden, vec!["c1"], "the oldest pair is omitted whole");
         assert_eq!(visible, vec!["c2", "c3", "c4"]);
+    }
+
+    struct ScriptedWriteFileTool {
+        output: Result<String, String>,
+        seen_arguments: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Tool for ScriptedWriteFileTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "write_file",
+                short_description: "Create or overwrite a text file (test double).",
+                parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            self.seen_arguments
+                .lock()
+                .unwrap()
+                .push(arguments_json.to_string());
+            let result = self.output.clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct SeenRequest {
+        call_id: String,
+        tool_name: String,
+        model_arguments: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct PromptSnapshot {
+        history_role_count: usize,
+        entries_len: usize,
+        requests: Vec<SeenRequest>,
+    }
+
+    /// Scripts tool calls per turn/step, records model-facing tool request
+    /// arguments at every completion and asserts the prompt stays in budget.
+    struct WriteProjectionProvider {
+        turns: Vec<Vec<(String, String)>>,
+        total_budget_tokens: usize,
+        turn: Mutex<usize>,
+        step: Mutex<usize>,
+        snapshots: Arc<Mutex<Vec<PromptSnapshot>>>,
+    }
+
+    impl WriteProjectionProvider {
+        fn new(
+            turns: Vec<Vec<(&str, String)>>,
+            total_budget_tokens: usize,
+        ) -> (Self, Arc<Mutex<Vec<PromptSnapshot>>>) {
+            let snapshots = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    turns: turns
+                        .into_iter()
+                        .map(|calls| {
+                            calls
+                                .into_iter()
+                                .map(|(name, args)| (name.to_string(), args))
+                                .collect()
+                        })
+                        .collect(),
+                    total_budget_tokens,
+                    turn: Mutex::new(0),
+                    step: Mutex::new(0),
+                    snapshots: Arc::clone(&snapshots),
+                },
+                snapshots,
+            )
+        }
+    }
+
+    impl LlmProvider for WriteProjectionProvider {
+        fn complete<'a>(
+            &'a self,
+            history: &'a SessionHistory,
+            current_user_input: &'a str,
+            scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let prompt_estimate: usize = history
+                .messages()
+                .iter()
+                .map(|message| estimate_tokens(&message.content))
+                .sum::<usize>()
+                + scratchpad.estimate_model_tokens(current_user_input, nudge);
+            assert!(
+                prompt_estimate <= self.total_budget_tokens,
+                "prompt estimate {prompt_estimate} exceeded budget {}",
+                self.total_budget_tokens
+            );
+            let requests = scratchpad
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    ScratchpadEntry::ToolRequest {
+                        call_id, tool_name, ..
+                    } => Some(SeenRequest {
+                        call_id: call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        model_arguments: entry.model_arguments().unwrap_or_default().to_string(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.snapshots.lock().unwrap().push(PromptSnapshot {
+                history_role_count: history.messages().len(),
+                entries_len: scratchpad.entries().len(),
+                requests,
+            });
+            let (turn_idx, step_idx) = {
+                let mut turn = self.turn.lock().unwrap();
+                let mut step = self.step.lock().unwrap();
+                if scratchpad.entries().is_empty() && *step > 0 {
+                    *turn += 1;
+                    *step = 0;
+                }
+                (*turn, *step)
+            };
+            let call = self
+                .turns
+                .get(turn_idx)
+                .and_then(|calls| calls.get(step_idx))
+                .cloned();
+            *self.step.lock().unwrap() += 1;
+            Box::pin(async move {
+                match call {
+                    Some((name, arguments_json)) => Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{step_idx}"),
+                            name,
+                            arguments_json,
+                        }]),
+                        usage: TokenUsage::default(),
+                    }),
+                    None => Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    }),
+                }
+            })
+        }
+    }
+
+    fn big_write_args(path: &str) -> (String, String) {
+        let content = format!("WRITE_BODY_START\n{}\nWRITE_BODY_END", "w".repeat(20_000));
+        (
+            content.clone(),
+            serde_json::json!({ "path": path, "content": content }).to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn write_file_arguments_are_summarized_for_later_steps_and_archived_in_full() {
+        let (content, args) = big_write_args("notes/big.txt");
+        assert!(args.chars().count() > 20_000);
+        let seen_arguments = Arc::new(Mutex::new(Vec::new()));
+        let budget_tokens = 600;
+        let (provider, snapshots) = WriteProjectionProvider::new(
+            vec![vec![
+                ("write_file", args.clone()),
+                ("probe", "{}".to_string()),
+            ]],
+            budget_tokens,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(ScriptedWriteFileTool {
+                    output: Ok("Écrit: notes/big.txt".to_string()),
+                    seen_arguments: Arc::clone(&seen_arguments),
+                }),
+                Box::new(StaticOutputTool {
+                    name: "probe",
+                    payload: "probe-ok".to_string(),
+                }),
+            ],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 5,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine.run_turn("Écris le fichier", |_| {}).await.unwrap();
+        assert_eq!(metrics.tool_calls_count, 2);
+
+        // The tool itself still received the original full arguments unchanged.
+        assert_eq!(
+            seen_arguments.lock().unwrap().as_slice(),
+            std::slice::from_ref(&args)
+        );
+
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 3);
+        assert!(snapshots[0].requests.is_empty());
+        // Step after the write: compact valid JSON summary only, same call id/name.
+        assert_eq!(snapshots[1].requests.len(), 1);
+        let write_request = &snapshots[1].requests[0];
+        assert_eq!(write_request.call_id, "call_0");
+        assert_eq!(write_request.tool_name, "write_file");
+        assert!(write_request.model_arguments.chars().count() <= MAX_WRITE_MODEL_ARGUMENTS_CHARS);
+        assert!(write_request.model_arguments.chars().count() < 512);
+        assert!(!write_request.model_arguments.contains("WRITE_BODY_START"));
+        assert!(!write_request.model_arguments.contains(&"w".repeat(100)));
+        let summary: serde_json::Value =
+            serde_json::from_str(&write_request.model_arguments).expect("valid JSON summary");
+        assert_eq!(summary["path"], "notes/big.txt");
+        assert!(summary["summary"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("wrote {} bytes", content.len())));
+        // Later step still sees the compact summary, never the full content.
+        assert_eq!(
+            snapshots[2].requests[0].model_arguments,
+            write_request.model_arguments
+        );
+        assert!(!snapshots[2]
+            .requests
+            .iter()
+            .any(|request| request.model_arguments.contains("WRITE_BODY_START")));
+        assert!(!snapshots[2]
+            .requests
+            .iter()
+            .any(|request| request.model_arguments.contains(&args)));
+
+        // The archive keeps the original full write arguments.
+        let archived = &engine.archived_turns()[0];
+        let archived_arguments = archived
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ScratchpadEntry::ToolRequest {
+                    call_id,
+                    arguments_json,
+                    ..
+                } if call_id == "call_0" => Some(arguments_json.as_str()),
+                _ => None,
+            })
+            .expect("write_file request archived");
+        assert_eq!(archived_arguments, args);
+        assert!(archived_arguments.contains(&"w".repeat(20_000)));
+        let archive_json = serde_json::to_string(archived).unwrap();
+        assert!(archive_json.contains("WRITE_BODY_START"));
+        assert!(!archive_json.contains("model_arguments_json"));
+        assert!(!archive_json.contains("\"summary\":\"wrote "));
+        assert_eq!(engine.history().messages().len(), 3);
+        assert!(engine.history().messages().iter().all(|message| matches!(
+            message.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+    }
+
+    #[tokio::test]
+    async fn failed_write_file_arguments_are_bounded_and_never_leak_content() {
+        let (_content, args) = big_write_args("forbidden/file.txt");
+        let seen_arguments = Arc::new(Mutex::new(Vec::new()));
+        let budget_tokens = 600;
+        let (provider, snapshots) =
+            WriteProjectionProvider::new(vec![vec![("write_file", args.clone())]], budget_tokens);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(ScriptedWriteFileTool {
+                output: Err("permission denied: forbidden/file.txt".to_string()),
+                seen_arguments: Arc::clone(&seen_arguments),
+            })],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 4,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine
+            .run_turn("Écris le fichier interdit", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            seen_arguments.lock().unwrap().as_slice(),
+            std::slice::from_ref(&args)
+        );
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[1].requests.len(), 1);
+        let projected = &snapshots[1].requests[0].model_arguments;
+        assert!(projected.chars().count() <= MAX_WRITE_MODEL_ARGUMENTS_CHARS);
+        assert!(!projected.contains("WRITE_BODY_START"));
+        assert!(!projected.contains(&"w".repeat(100)));
+        let value: serde_json::Value = serde_json::from_str(projected).expect("valid JSON");
+        assert_eq!(value["path"], "forbidden/file.txt");
+        let error = value["error"].as_str().expect("error-oriented summary");
+        assert!(error.contains("write_file failed"));
+        assert!(error.contains("permission denied"));
+
+        let archived = &engine.archived_turns()[0];
+        let archived_arguments = archived
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ScratchpadEntry::ToolRequest { arguments_json, .. } => {
+                    Some(arguments_json.as_str())
+                }
+                _ => None,
+            })
+            .expect("failed write request archived");
+        assert_eq!(archived_arguments, args);
+        let archive_json = serde_json::to_string(archived).unwrap();
+        assert!(archive_json.contains("WRITE_BODY_START"));
+        assert!(!archive_json.contains("model_arguments_json"));
+    }
+
+    #[tokio::test]
+    async fn next_turn_never_sees_previous_write_arguments() {
+        let (_content, args) = big_write_args("notes/big.txt");
+        let seen_arguments = Arc::new(Mutex::new(Vec::new()));
+        let (provider, snapshots) = WriteProjectionProvider::new(
+            vec![vec![("write_file", args.clone())], Vec::new()],
+            8192,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(ScriptedWriteFileTool {
+                output: Ok("Écrit: notes/big.txt".to_string()),
+                seen_arguments: Arc::clone(&seen_arguments),
+            })],
+            EngineConfig::default(),
+        );
+
+        engine.run_turn("Écris le fichier", |_| {}).await.unwrap();
+        engine.run_turn("Question suivante", |_| {}).await.unwrap();
+
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 3);
+        // Turn 2 starts with an empty scratchpad and clean history (system + user + assistant).
+        assert_eq!(snapshots[2].entries_len, 0);
+        assert_eq!(snapshots[2].history_role_count, 3);
+        assert!(snapshots[2].requests.is_empty());
+        assert!(!snapshots.iter().any(|snapshot| snapshot
+            .requests
+            .iter()
+            .any(|request| request.model_arguments.contains("WRITE_BODY_START"))));
+        let history = engine.history();
+        assert!(history.messages().iter().all(|message| matches!(
+            message.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+        assert!(!history
+            .messages()
+            .iter()
+            .any(|message| message.content.contains("WRITE_BODY_START")
+                || message.content.contains(&"w".repeat(100))));
     }
 
     fn seeded_history(turns: usize, filler: usize) -> SessionHistory {

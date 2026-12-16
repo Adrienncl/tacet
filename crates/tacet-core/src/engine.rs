@@ -31,6 +31,80 @@ use crate::tool::{enforce_output_budget, BoundedOutput, Tool, ToolSpec};
 pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
 /// Default heap budget (bytes) of the out-of-context archive of finished turns.
 pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
+/// Write-like tools whose executed arguments are replaced by a compact valid
+/// JSON summary in the model-facing transcript (full arguments stay archived).
+const WRITE_FILE_TOOL_NAME: &str = "write_file";
+/// Hard cap on the compact model-facing write arguments projection.
+pub const MAX_WRITE_MODEL_ARGUMENTS_CHARS: usize = 512;
+const MAX_WRITE_PATH_CHARS: usize = 120;
+const MAX_WRITE_ERROR_CHARS: usize = 160;
+
+fn is_write_like_tool(tool_name: &str) -> bool {
+    tool_name == WRITE_FILE_TOOL_NAME
+}
+
+fn bounded_write_path(arguments_json: &str) -> String {
+    let path = serde_json::from_str::<Value>(arguments_json)
+        .ok()
+        .and_then(|value| value.get("path").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    truncate_chars(path, MAX_WRITE_PATH_CHARS)
+}
+
+fn bounded_write_projection(path: &str, field: &str, message: &str) -> String {
+    let serialized = serde_json::json!({
+        "path": path,
+        field: message,
+    })
+    .to_string();
+    if serialized.chars().count() <= MAX_WRITE_MODEL_ARGUMENTS_CHARS {
+        return serialized;
+    }
+    // Keep the serialized form valid JSON and bounded even with heavy escaping.
+    let shorter = serde_json::json!({
+        "path": truncate_chars(path.to_string(), 40),
+        field: truncate_chars(message.to_string(), 200),
+    })
+    .to_string();
+    if shorter.chars().count() <= MAX_WRITE_MODEL_ARGUMENTS_CHARS {
+        shorter
+    } else {
+        serde_json::json!({
+            "tool": WRITE_FILE_TOOL_NAME,
+            "summary": "write arguments summarized",
+        })
+        .to_string()
+    }
+}
+
+/// Compact success projection for an executed write-like call:
+/// `{"path":"...","summary":"wrote N bytes to ..."}`.
+fn write_success_projection(arguments_json: &str) -> String {
+    let value = serde_json::from_str::<Value>(arguments_json).ok();
+    let path = bounded_write_path(arguments_json);
+    let bytes = value
+        .as_ref()
+        .and_then(|v| v.get("content"))
+        .and_then(Value::as_str)
+        .map(str::len)
+        .unwrap_or(0);
+    let summary = format!("wrote {bytes} bytes to {path}");
+    bounded_write_projection(&path, "summary", &summary)
+}
+
+/// Compact failure projection for a failed write-like call. It never includes
+/// the original content, only the bounded error-oriented summary.
+fn write_failure_projection(arguments_json: &str, raw_output: &str) -> String {
+    let path = bounded_write_path(arguments_json);
+    let first_line = raw_output.lines().next().unwrap_or("write_file failed");
+    let detail = truncate_chars(first_line.to_string(), MAX_WRITE_ERROR_CHARS);
+    let summary = format!("write_file failed: {detail}");
+    bounded_write_projection(&path, "error", &summary)
+}
+
+fn tool_output_is_error(raw_output: &str) -> bool {
+    raw_output.starts_with("ERREUR OUTIL ") || raw_output.starts_with("ERREUR:")
+}
 /// Prepended to a `read_vault` answer that had to be clamped to the preview budget.
 /// The text is constant so its length can be reserved before rendering the slice.
 const READ_VAULT_CLAMP_NOTICE: &str =
@@ -633,9 +707,19 @@ impl<P: LlmProvider> TacetEngine<P> {
                         .max_tool_calls
                         .is_some_and(|cap| metrics.tool_calls_count as usize + calls.len() >= cap);
 
-                    // Records every tool request of this step first
+                    // Records every tool request of this step first. Write-like
+                    // tools get a compact provisional model projection so their
+                    // large content never consumes the working-context budget;
+                    // the result loop replaces it with the final success/failure
+                    // projection once the tool has executed.
                     for call in &calls {
                         scratchpad.record_request(&call.id, &call.name, &call.arguments_json);
+                        if is_write_like_tool(&call.name) {
+                            scratchpad.set_model_arguments(
+                                &call.id,
+                                write_success_projection(&call.arguments_json),
+                            );
+                        }
                     }
 
                     // Split the working-context share left after existing entries
@@ -720,6 +804,18 @@ impl<P: LlmProvider> TacetEngine<P> {
                     {
                         metrics.tool_calls_count += 1;
                         let call_number = metrics.tool_calls_count as usize;
+
+                        // Right after a write-like tool finishes, replace its
+                        // model-facing arguments with a compact valid JSON summary
+                        // (success or bounded error). Full arguments stay archived.
+                        if is_write_like_tool(&call.name) {
+                            let projection = if tool_output_is_error(&raw_output) {
+                                write_failure_projection(&call.arguments_json, &raw_output)
+                            } else {
+                                write_success_projection(&call.arguments_json)
+                            };
+                            scratchpad.set_model_arguments(&call.id, projection);
+                        }
 
                         // Both read tools still produce a bounded result through the
                         // regular budget path; duplicates only replace the payload with a

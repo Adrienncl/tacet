@@ -127,14 +127,20 @@ impl OpenAiCompatibleClient {
                                 call_id,
                                 tool_name,
                                 arguments_json,
+                                model_arguments_json,
                                 model_hidden: false,
                             } => {
+                                // Executed write-like calls replay a compact
+                                // valid JSON summary to the model; the full
+                                // arguments stay archived.
+                                let arguments =
+                                    model_arguments_json.as_deref().unwrap_or(arguments_json);
                                 tool_calls.push(json!({
                                     "id": call_id,
                                     "type": "function",
                                     "function": {
                                         "name": tool_name,
-                                        "arguments": arguments_json,
+                                        "arguments": arguments,
                                     }
                                 }));
                                 i += 1;
@@ -445,6 +451,65 @@ mod tests {
         assert_eq!(assistant_tool_calls[1]["function"]["name"], "search_text");
         // The collapsed message is shorter, so the prompt prefix changed only there.
         assert_ne!(&step_two[..step_one.len()], &step_one[..]);
+    }
+
+    #[test]
+    fn build_messages_replays_compact_write_summary_with_same_call_id_and_name() {
+        let history = SessionHistory::with_system_prompt("You are Tacet.");
+        let user_input = "Write the file.";
+        let huge_content = format!("WRITE_SECRET_BODY_{}", "z".repeat(20_000));
+        let content_len = huge_content.len();
+        let full_args =
+            serde_json::json!({"path": "src/big.rs", "content": huge_content}).to_string();
+        let summary = serde_json::json!({
+            "path": "src/big.rs",
+            "summary": format!("wrote {content_len} bytes to src/big.rs"),
+        })
+        .to_string();
+
+        let mut scratchpad = TurnScratchpad::new();
+        scratchpad.record_request("call_write", "write_file", full_args.clone());
+        assert!(scratchpad.set_model_arguments("call_write", summary.clone()));
+        scratchpad.record_result(
+            "call_write",
+            "write_file",
+            "Écrit: src/big.rs (20016 octets, 1 lignes)",
+            None,
+        );
+
+        let messages =
+            OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad, None);
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
+            .expect("assistant tool_calls message");
+        let call = &assistant["tool_calls"][0];
+        assert_eq!(call["id"], "call_write");
+        assert_eq!(call["function"]["name"], "write_file");
+        let rendered_args = call["function"]["arguments"].as_str().unwrap();
+        assert!(rendered_args.chars().count() < 256);
+        assert!(!rendered_args.contains("WRITE_SECRET_BODY"));
+        assert_eq!(rendered_args, summary);
+        let parsed: serde_json::Value =
+            serde_json::from_str(rendered_args).expect("valid JSON arguments");
+        assert_eq!(parsed["path"], "src/big.rs");
+        assert!(parsed["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("wrote {content_len} bytes")));
+
+        // The archive still carries the complete original arguments.
+        let archived = scratchpad.purge_into_archive();
+        let archived_json = serde_json::to_string(&archived).unwrap();
+        assert!(archived_json.contains("WRITE_SECRET_BODY"));
+        assert!(!archived_json.contains("model_arguments_json"));
+        // The full original arguments are still in the archive entry itself.
+        match &archived.entries[0] {
+            crate::memory::ScratchpadEntry::ToolRequest { arguments_json, .. } => {
+                assert_eq!(arguments_json, &full_args)
+            }
+            _ => panic!("expected ToolRequest"),
+        }
     }
 
     #[test]
