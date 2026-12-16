@@ -1,7 +1,7 @@
 //! `tacet eval` v0.3 — Realistic, statistically reliable harness benchmark suite.
 //!
 //! Features:
-//! - `--suite realistic|quick|all`: 20 realistic isolated-workspace tasks (OrbitPay)
+//! - `--suite realistic|quick|all`: 21 realistic isolated-workspace tasks (OrbitPay)
 //!   plus the 7 legacy quick tasks. `--filter context_loss` selects the five
 //!   tasks (R16-R20) designed to make context loss observable.
 //! - `--runs N` + `--temp 0`: computes `pass@1`, `pass^k`, median & P90 tokens/latency.
@@ -114,7 +114,7 @@ pub struct TaskDescriptor {
 }
 
 pub const ALL_TASKS: &[TaskDescriptor] = &[
-    // --- Realistic suite (20 tasks on isolated OrbitPay workspace) ---
+    // --- Realistic suite (21 tasks on isolated OrbitPay workspace) ---
     TaskDescriptor {
         id: "R01_bug_pricing_order",
         category: "code",
@@ -234,6 +234,12 @@ pub const ALL_TASKS: &[TaskDescriptor] = &[
         category: "context_loss",
         suite: EvalSuite::Realistic,
         summary: "Long session over the 40K history budget; recover an early claim reference + recent anomaly",
+    },
+    TaskDescriptor {
+        id: "R21_repeat_read_dedup",
+        category: "read_dedup",
+        suite: EvalSuite::Realistic,
+        summary: "Read 3 small files twice in one turn; unchanged notices avoid resending repeat payloads",
     },
     // --- Quick/Legacy suite (7 tasks on local Tacet repo) ---
     TaskDescriptor {
@@ -1081,6 +1087,24 @@ async fn run_single_pass(
             }
             "R20_history_compaction_early_fact" => {
                 run_r20_history_compaction(kind, desc, client, system_prompt, config).await
+            }
+            "R21_repeat_read_dedup" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Read these three small files in full with `read_file`: `{ws}/src/config.rs`, `{ws}/src/pricing.rs`, and `{ws}/src/auth.rs`. \
+                     To verify the snapshots are stable within this turn, read each of the three files a second time in full before answering. \
+                     Then give the exact value of `DEFAULT_MAX_RETRIES` in `config.rs` and the exact HTTP header name that bypasses authentication in `auth.rs`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    let low = ans.to_lowercase();
+                    let ok_retries = low.contains("default_max_retries") && low.contains('4');
+                    let ok_header = low.contains("x-orbit-internal-bypass");
+                    if ok_retries && ok_header {
+                        (true, "retries=4 + bypass header found after repeat reads".into())
+                    } else {
+                        (false, format!("retries={ok_retries} header={ok_header} (got: {})", truncate(ans, 80)))
+                    }
+                }).await
             }
             // ---------------- Quick / Legacy Suite (T1..T7) ----------------
             "T1_search_precision" => {
@@ -2133,7 +2157,7 @@ mod tests {
     }
 
     #[test]
-    fn task_catalog_has_20_realistic_and_7_quick_unique_ids() {
+    fn task_catalog_has_21_realistic_and_7_quick_unique_ids() {
         let realistic_count = ALL_TASKS
             .iter()
             .filter(|t| t.suite == EvalSuite::Realistic)
@@ -2142,8 +2166,14 @@ mod tests {
             .iter()
             .filter(|t| t.suite == EvalSuite::Quick)
             .count();
-        assert_eq!(realistic_count, 20);
+        assert_eq!(realistic_count, 21);
         assert_eq!(quick_count, 7);
+        let read_dedup: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| matches_selection(t, EvalSuite::Realistic, Some("read_dedup")))
+            .collect();
+        assert_eq!(read_dedup.len(), 1);
+        assert_eq!(read_dedup[0].id, "R21_repeat_read_dedup");
 
         let mut ids: Vec<&str> = ALL_TASKS.iter().map(|t| t.id).collect();
         ids.sort_unstable();

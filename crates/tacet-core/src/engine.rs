@@ -5,12 +5,15 @@
 //! - Exact measurement of tokens and milliseconds in `TurnMetrics`.
 //! - Interface-agnostic `EngineEvent` emission.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::events::EngineEvent;
 use crate::llm::{contains_tool_call_markup, LlmProvider, LlmTurnOutput};
@@ -85,6 +88,320 @@ fn budget_footer(steps_remaining: usize, calls_remaining: Option<usize>) -> Stri
         }
         None => format!("\n[tool budget: {steps_remaining} {step_word} left]"),
     }
+}
+
+/// Number of already-served `read_vault` answers per vault that still carry the
+/// detailed notice; later repeats get a terse constant notice.
+const MAX_VAULT_REPEAT_NOTICES: usize = 3;
+/// Upper bound (characters) of the per-result read metadata appended to `read_vault`.
+const MAX_VAULT_METADATA_CHARS: usize = 220;
+/// Served intervals listed explicitly before collapsing the rest into a count.
+const MAX_DISPLAYED_RANGES: usize = 4;
+
+/// Sorted, disjoint, half-open integer intervals; used only for the per-turn
+/// read coverage state of the active turn.
+#[derive(Debug, Default, Clone)]
+struct RangeSet {
+    ranges: Vec<(usize, usize)>,
+}
+
+impl RangeSet {
+    fn add(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        self.ranges.push((start, end));
+        self.ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.ranges.len());
+        for (s, e) in self.ranges.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        self.ranges = merged;
+    }
+
+    fn covers(&self, start: usize, end: usize) -> bool {
+        start >= end || self.ranges.iter().any(|&(a, b)| a <= start && b >= end)
+    }
+
+    fn is_complete(&self, total: usize) -> bool {
+        total > 0 && self.covers(0, total)
+    }
+
+    /// Portions of `[start, end)` not served yet, in ascending order.
+    fn uncovered(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut gaps = Vec::new();
+        let mut cursor = start;
+        for &(a, b) in &self.ranges {
+            if b <= cursor {
+                continue;
+            }
+            if a >= end {
+                break;
+            }
+            if a > cursor {
+                gaps.push((cursor, a.min(end)));
+            }
+            cursor = cursor.max(b);
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            gaps.push((cursor, end));
+        }
+        gaps
+    }
+
+    /// Portions of `[start, end)` already covered by this set.
+    fn intersection(&self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut hits = Vec::new();
+        for &(a, b) in &self.ranges {
+            let lo = a.max(start);
+            let hi = b.min(end);
+            if lo < hi {
+                hits.push((lo, hi));
+            }
+        }
+        hits
+    }
+}
+
+/// Formats half-open intervals as inclusive ranges shifted by `offset` (1 for
+/// 1-based lines, 0 for character offsets), listing a bounded number of them.
+fn format_ranges(ranges: &[(usize, usize)], offset: usize) -> String {
+    if ranges.is_empty() {
+        return "none".to_string();
+    }
+    let mut parts: Vec<String> = ranges
+        .iter()
+        .take(MAX_DISPLAYED_RANGES)
+        .map(|&(s, e)| format!("{}-{}", s + offset, e + offset - 1))
+        .collect();
+    if ranges.len() > MAX_DISPLAYED_RANGES {
+        parts.push(format!("(+{} more)", ranges.len() - MAX_DISPLAYED_RANGES));
+    }
+    parts.join(",")
+}
+
+fn truncate_chars(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 1).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn sha256_prefix(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex.chars().take(12).collect()
+}
+
+/// Splits the raw vault payload into one character span per `.lines()` line,
+/// including the line terminator so full line coverage equals full content coverage.
+fn line_char_spans(raw: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for segment in raw.split_inclusive('\n') {
+        let end = start + segment.chars().count();
+        spans.push((start, end));
+        start = end;
+    }
+    spans
+}
+
+/// Identity of a `read_file` call inside one turn: canonical path + parsed range.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileReadKey {
+    path: String,
+    range: String,
+}
+
+#[derive(Debug, Clone)]
+struct FileReadRecord {
+    hash: String,
+    call_number: usize,
+}
+
+/// Per-vault coverage accumulated during the active turn only.
+#[derive(Debug, Default, Clone)]
+struct VaultTurnState {
+    served_lines: RangeSet,
+    served_chars: RangeSet,
+    repeat_notices: usize,
+}
+
+/// Per-turn read deduplication state. Created inside `run_turn`, so it is dropped
+/// with the turn and never leaks into `SessionHistory` or a later turn.
+#[derive(Debug, Default)]
+struct ReadTurnState {
+    file_reads: HashMap<FileReadKey, FileReadRecord>,
+    vaults: HashMap<VaultId, VaultTurnState>,
+}
+
+fn file_read_key(arguments_json: &str) -> Option<FileReadKey> {
+    let parsed: Value = serde_json::from_str(arguments_json).ok()?;
+    let raw_path = parsed.get("path")?.as_str()?;
+    let path = std::fs::canonicalize(raw_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw_path.to_string());
+    let range = if let Some(tail) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
+        format!("tail:{tail}")
+    } else {
+        let start = parsed
+            .get("start_line")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1);
+        match parsed.get("max_lines").and_then(|v| v.as_u64()) {
+            Some(max) => format!("start:{start}:max:{max}"),
+            None => format!("start:{start}:all"),
+        }
+    };
+    Some(FileReadKey { path, range })
+}
+
+/// Returns the short unchanged notice when a successful `read_file` repeats the
+/// exact same path/range with identical content in this turn; otherwise records
+/// the new content hash and lets the normal result through.
+fn dedup_file_read(
+    state: &mut ReadTurnState,
+    arguments_json: &str,
+    raw_output: &str,
+    call_number: usize,
+) -> Option<String> {
+    if raw_output.starts_with("ERREUR") {
+        return None;
+    }
+    let key = file_read_key(arguments_json)?;
+    let hash = sha256_prefix(raw_output);
+    if let Some(record) = state.file_reads.get(&key) {
+        if record.hash == hash {
+            return Some(format!(
+                "[read_file: unchanged since call {} (sha256 {}); content already in context]",
+                record.call_number, hash
+            ));
+        }
+    }
+    state
+        .file_reads
+        .insert(key, FileReadRecord { hash, call_number });
+    None
+}
+
+/// Applies served ranges to a copy of the vault state (for building metadata
+/// before committing the actual call coverage).
+fn state_with_served(
+    base: &VaultTurnState,
+    is_line_mode: bool,
+    served: &[(usize, usize)],
+    line_spans: &[(usize, usize)],
+) -> VaultTurnState {
+    let mut next = base.clone();
+    for &(s, e) in served {
+        if is_line_mode {
+            next.served_lines.add(s, e);
+            for &(cs, ce) in line_spans.iter().take(e).skip(s) {
+                next.served_chars.add(cs, ce);
+            }
+        } else {
+            next.served_chars.add(s, e);
+            for (idx, &(cs, ce)) in line_spans.iter().enumerate() {
+                if next.served_chars.covers(cs, ce) {
+                    next.served_lines.add(idx, idx + 1);
+                }
+            }
+        }
+    }
+    next
+}
+
+fn commit_served(
+    state: &mut VaultTurnState,
+    is_line_mode: bool,
+    served: &[(usize, usize)],
+    line_spans: &[(usize, usize)],
+) {
+    let updated = state_with_served(state, is_line_mode, served, line_spans);
+    state.served_lines = updated.served_lines;
+    state.served_chars = updated.served_chars;
+}
+
+fn build_served_metadata(
+    id: VaultId,
+    is_line_mode: bool,
+    already_served: &[(usize, usize)],
+    served_new: &[(usize, usize)],
+    state_after: &VaultTurnState,
+    full_after: bool,
+) -> String {
+    let (label, offset) = if is_line_mode {
+        ("lines", 1usize)
+    } else {
+        ("chars", 0usize)
+    };
+    let request_status = if already_served.is_empty() {
+        "new".to_string()
+    } else {
+        format!(
+            "overlap (already served {label} {})",
+            format_ranges(already_served, offset)
+        )
+    };
+    let all_served = if is_line_mode {
+        state_after.served_lines.ranges.as_slice()
+    } else {
+        state_after.served_chars.ranges.as_slice()
+    };
+    let coverage = format_ranges(all_served, offset);
+    let full_suffix = if full_after {
+        "; all content served; do not read again"
+    } else {
+        ""
+    };
+    format!(
+        "[vault#{id_num} served: {label} {coverage}; request {request_status}; call served {label} {}{full_suffix}]",
+        format_ranges(served_new, offset),
+        id_num = id.0
+    )
+}
+
+fn already_served_notice(
+    id: VaultId,
+    is_line_mode: bool,
+    state: &VaultTurnState,
+    terse: bool,
+) -> String {
+    if terse {
+        return format!(
+            "[read_vault: {id} already served; repeat cap reached - do not read again]"
+        );
+    }
+    let (label, offset, ranges) = if is_line_mode {
+        ("lines", 1, state.served_lines.ranges.as_slice())
+    } else {
+        ("chars", 0, state.served_chars.ranges.as_slice())
+    };
+    format!(
+        "[read_vault: already served - {id}; {label} {} already in context; do not read again]",
+        format_ranges(ranges, offset)
+    )
 }
 
 const READ_VAULT_SPEC: ToolSpec = ToolSpec {
@@ -231,6 +548,8 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut metrics = TurnMetrics::default();
         let mut last_step_tool_count = 0usize;
         let mut budget_stop: Option<BudgetStop> = None;
+        // Ephemeral per-turn read dedup state: dropped when this turn returns.
+        let read_state = Mutex::new(ReadTurnState::default());
 
         for step_index in 0..self.config.max_steps {
             // Threshold-based folding: preserves the KV-cache while the scratchpad stays under the threshold
@@ -338,11 +657,17 @@ impl<P: LlmProvider> TacetEngine<P> {
                         let c = &calls[0];
                         let t0 = Instant::now();
                         let out = self
-                            .execute_tool(&c.name, &c.arguments_json, footers_and_budgets[0].1)
+                            .execute_tool(
+                                &c.name,
+                                &c.arguments_json,
+                                footers_and_budgets[0].1,
+                                &read_state,
+                            )
                             .await;
                         vec![(out, t0.elapsed().as_millis() as u64)]
                     } else {
                         let engine_ref: &Self = &*self;
+                        let read_state_ref = &read_state;
                         let futs: Vec<_> = calls
                             .iter()
                             .enumerate()
@@ -352,8 +677,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                                 let content_budget = footers_and_budgets[offset].1;
                                 Box::pin(async move {
                                     let t0 = Instant::now();
-                                    let out =
-                                        engine_ref.execute_tool(name, args, content_budget).await;
+                                    let out = engine_ref
+                                        .execute_tool(name, args, content_budget, read_state_ref)
+                                        .await;
                                     (out, t0.elapsed().as_millis() as u64)
                                 })
                                     as Pin<Box<dyn Future<Output = (String, u64)> + Send + '_>>
@@ -367,6 +693,30 @@ impl<P: LlmProvider> TacetEngine<P> {
                         calls.into_iter().zip(raw_results).zip(footers_and_budgets)
                     {
                         metrics.tool_calls_count += 1;
+                        let call_number = metrics.tool_calls_count as usize;
+
+                        // Both read tools still produce a bounded result through the
+                        // regular budget path; duplicates only replace the payload with a
+                        // short notice, so no new vault entry is created for a repeat.
+                        let (raw_output, suppressed_raw_chars) = if call.name == "read_file" {
+                            let original_chars = raw_output.chars().count();
+                            let mut state = read_state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match dedup_file_read(
+                                &mut state,
+                                &call.arguments_json,
+                                &raw_output,
+                                call_number,
+                            ) {
+                                Some(notice) => {
+                                    (truncate_chars(notice, content_budget), Some(original_chars))
+                                }
+                                None => (raw_output, None),
+                            }
+                        } else {
+                            (raw_output, None)
+                        };
 
                         let mut bounded = enforce_output_budget(
                             &call.name,
@@ -374,6 +724,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                             content_budget,
                             &mut self.vault,
                         );
+                        if let Some(original_chars) = suppressed_raw_chars {
+                            bounded.raw_chars = original_chars;
+                        }
                         if !footer.is_empty() {
                             bounded.preview_for_llm.push_str(&footer);
                             bounded.sent_chars = bounded.preview_for_llm.chars().count();
@@ -571,9 +924,13 @@ impl<P: LlmProvider> TacetEngine<P> {
         name: &str,
         arguments_json: &str,
         preview_budget: usize,
+        read_state: &Mutex<ReadTurnState>,
     ) -> String {
         if name == READ_VAULT_SPEC.name {
-            return self.execute_read_vault(arguments_json, preview_budget);
+            let mut state = read_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            return self.execute_read_vault(arguments_json, preview_budget, &mut state);
         }
 
         match self.tools.iter().find(|t| t.spec().name == name) {
@@ -585,24 +942,50 @@ impl<P: LlmProvider> TacetEngine<P> {
         }
     }
 
-    fn execute_read_vault(&self, arguments_json: &str, preview_budget: usize) -> String {
+    fn execute_read_vault(
+        &self,
+        arguments_json: &str,
+        preview_budget: usize,
+        read_state: &mut ReadTurnState,
+    ) -> String {
         let parsed: Value = match serde_json::from_str(arguments_json) {
             Ok(v) => v,
             Err(e) => return format!("ERREUR JSON read_vault: {e}"),
         };
-
         let Some(id_num) = parsed.get("vault_id").and_then(|v| v.as_u64()) else {
             return "ERREUR read_vault: paramètre 'vault_id' (entier) requis.".to_string();
         };
         let id = VaultId(id_num);
-        if let Some(tail_lines) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
-            return match self.read_vault_tail(id, tail_lines as usize, preview_budget) {
-                Some(slice) => slice,
-                None => self.vault_missing_message(id),
-            };
+        let Some(raw) = self.vault.raw_output(id) else {
+            return self.vault_missing_message(id);
+        };
+        if preview_budget == 0 {
+            return String::new();
         }
 
-        if parsed.get("start_line").is_some() || parsed.get("max_lines").is_some() {
+        let total_chars = raw.chars().count();
+        let total_lines = raw.lines().count();
+        let line_spans = line_char_spans(raw);
+
+        let is_line_mode;
+        let is_tail_request;
+        let req_start;
+        let req_end;
+        if let Some(tail_lines) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
+            is_line_mode = true;
+            is_tail_request = true;
+            let tail_lines = tail_lines as usize;
+            if tail_lines == 0 || total_lines == 0 {
+                return truncate_chars(
+                    format!("[lines empty; total_lines={total_lines}]"),
+                    preview_budget,
+                );
+            }
+            req_start = total_lines.saturating_sub(tail_lines);
+            req_end = total_lines;
+        } else if parsed.get("start_line").is_some() || parsed.get("max_lines").is_some() {
+            is_line_mode = true;
+            is_tail_request = false;
             let start_line = parsed
                 .get("start_line")
                 .and_then(|v| v.as_u64())
@@ -611,86 +994,290 @@ impl<P: LlmProvider> TacetEngine<P> {
                 .get("max_lines")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(80) as usize;
-            return match self.read_vault_lines(id, start_line, max_lines, preview_budget) {
-                Some(slice) => slice,
-                None => self.vault_missing_message(id),
+            let normalized_start = start_line.max(1);
+            if max_lines == 0 || total_lines == 0 || normalized_start > total_lines {
+                return truncate_chars(
+                    format!("[lines empty; total_lines={total_lines}, start_line={start_line}]"),
+                    preview_budget,
+                );
+            }
+            req_start = normalized_start - 1;
+            req_end = req_start.saturating_add(max_lines).min(total_lines);
+        } else {
+            is_line_mode = false;
+            is_tail_request = false;
+            let offset = parsed
+                .get("offset_chars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let max_chars = parsed
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(preview_budget as u64) as usize;
+            if max_chars == 0 || total_chars == 0 || offset >= total_chars {
+                return String::new();
+            }
+            req_start = offset;
+            req_end = offset.saturating_add(max_chars).min(total_chars);
+        }
+
+        let state = read_state.vaults.entry(id).or_default();
+
+        // Once every line and character of the vault were served, no request for
+        // this vault may resend a slice: answer with the explicit all-served notice.
+        if state.served_lines.is_complete(total_lines)
+            && state.served_chars.is_complete(total_chars)
+        {
+            state.repeat_notices += 1;
+            let notice = if state.repeat_notices > MAX_VAULT_REPEAT_NOTICES {
+                format!("[read_vault: {id} already served; repeat cap reached - do not read again]")
+            } else {
+                format!("[read_vault: all content served; do not read again - {id}]")
             };
+            return truncate_chars(notice, preview_budget);
         }
 
-        let offset = parsed
-            .get("offset_chars")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        let max_chars = parsed
-            .get("max_chars")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(preview_budget as u64) as usize;
-
-        match self.read_vault_slice(id, offset, max_chars, preview_budget) {
-            Some(slice) => slice,
-            None => self.vault_missing_message(id),
+        let already_covered = if is_line_mode {
+            state.served_lines.covers(req_start, req_end)
+        } else {
+            state.served_chars.covers(req_start, req_end)
+        };
+        if already_covered {
+            state.repeat_notices += 1;
+            let terse = state.repeat_notices > MAX_VAULT_REPEAT_NOTICES;
+            let notice = already_served_notice(id, is_line_mode, state, terse);
+            return truncate_chars(notice, preview_budget);
         }
+
+        let (gaps, already_served_ranges) = if is_line_mode {
+            (
+                state.served_lines.uncovered(req_start, req_end),
+                state.served_lines.intersection(req_start, req_end),
+            )
+        } else {
+            (
+                state.served_chars.uncovered(req_start, req_end),
+                state.served_chars.intersection(req_start, req_end),
+            )
+        };
+        let tail_anchored =
+            is_line_mode && is_tail_request && gaps.len() == 1 && gaps[0] == (req_start, req_end);
+
+        // Build content + bounded metadata together within the preview budget.
+        // If metadata shrinks the room left for content, re-render until both fit.
+        let base_state = state.clone();
+        let meta_cap = MAX_VAULT_METADATA_CHARS.min((preview_budget * 2) / 3);
+        let mut meta_budget = 0usize;
+        let mut chosen_served: Vec<(usize, usize)> = Vec::new();
+        let mut final_result: Option<String> = None;
+        for _ in 0..8 {
+            let content_budget = preview_budget.saturating_sub(meta_budget);
+            let (content, served) = if is_line_mode {
+                let (content, served, _clamped) =
+                    self.render_line_gaps(id, &gaps, tail_anchored, content_budget);
+                (content, served)
+            } else {
+                let (content, served, _clamped) = self.render_char_gaps(id, &gaps, content_budget);
+                (content, served)
+            };
+            chosen_served = served.clone();
+            let simulated = state_with_served(&base_state, is_line_mode, &served, &line_spans);
+            let full_after = simulated.served_lines.is_complete(total_lines)
+                && simulated.served_chars.is_complete(total_chars);
+            let meta = truncate_chars(
+                build_served_metadata(
+                    id,
+                    is_line_mode,
+                    &already_served_ranges,
+                    &served,
+                    &simulated,
+                    full_after,
+                ),
+                meta_cap,
+            );
+            let content_len = content.chars().count();
+            let meta_len = meta.chars().count();
+            if content_len + meta_len <= preview_budget {
+                let combined = if meta.is_empty() {
+                    content
+                } else {
+                    format!("{content}\n{meta}")
+                };
+                final_result = Some(truncate_chars(combined, preview_budget));
+                break;
+            }
+            let overflow = content_len + meta_len - preview_budget;
+            meta_budget = meta_budget.saturating_add(overflow).max(meta_len);
+            if meta_budget > preview_budget {
+                meta_budget = preview_budget;
+            }
+        }
+
+        let result = final_result.unwrap_or_else(|| {
+            let simulated =
+                state_with_served(&base_state, is_line_mode, &chosen_served, &line_spans);
+            let full_after = simulated.served_lines.is_complete(total_lines)
+                && simulated.served_chars.is_complete(total_chars);
+            truncate_chars(
+                build_served_metadata(
+                    id,
+                    is_line_mode,
+                    &already_served_ranges,
+                    &chosen_served,
+                    &simulated,
+                    full_after,
+                ),
+                preview_budget,
+            )
+        });
+        commit_served(state, is_line_mode, &chosen_served, &line_spans);
+        result
     }
 
-    /// Reads a character slice, clamped to the preview budget. A request under the
-    /// budget is returned byte-for-byte as before; an oversized one is shortened so
-    /// the answer never crosses the budget and creates a nested `vault#N`.
-    fn read_vault_slice(
+    /// Renders the unserved line gaps, applying the existing clamp notice and
+    /// keeping the total (content + notice) within `budget`.
+    fn render_line_gaps(
         &self,
         id: VaultId,
-        offset: usize,
-        requested_chars: usize,
+        gaps: &[(usize, usize)],
+        tail_anchored: bool,
         budget: usize,
-    ) -> Option<String> {
-        if requested_chars <= budget {
-            return self.vault.read_slice(id, offset, requested_chars);
-        }
-        let (content_budget, notice) = Self::clamp_budget(budget);
-        let slice = self.vault.read_slice(id, offset, content_budget)?;
-        Some(format!("{notice}{slice}"))
-    }
-
-    /// Reads a numbered line range, clamped to the preview budget (line count and
-    /// rendered size). The notice is only added when the budget actually shortened
-    /// the read.
-    fn read_vault_lines(
-        &self,
-        id: VaultId,
-        start_line: usize,
-        requested_lines: usize,
-        budget: usize,
-    ) -> Option<String> {
-        let (content, clamped) =
-            self.vault
-                .read_lines_bounded(id, start_line, requested_lines, budget)?;
+    ) -> (String, Vec<(usize, usize)>, bool) {
+        let (content, served, clamped) = self.render_line_gaps_raw(id, gaps, tail_anchored, budget);
         if !clamped {
-            return Some(content);
+            return (content, served, clamped);
         }
         let (content_budget, notice) = Self::clamp_budget(budget);
-        let (trimmed, _) =
-            self.vault
-                .read_lines_bounded(id, start_line, requested_lines, content_budget)?;
-        Some(format!("{notice}{trimmed}"))
+        if notice.is_empty() {
+            return (content, served, clamped);
+        }
+        let (raw, served, clamped) =
+            self.render_line_gaps_raw(id, gaps, tail_anchored, content_budget);
+        (format!("{notice}{raw}"), served, clamped)
     }
 
-    /// Reads the last numbered lines, clamped to the preview budget.
-    fn read_vault_tail(
+    fn render_line_gaps_raw(
         &self,
         id: VaultId,
-        requested_lines: usize,
+        gaps: &[(usize, usize)],
+        tail_anchored: bool,
         budget: usize,
-    ) -> Option<String> {
-        let (content, clamped) = self
-            .vault
-            .read_tail_lines_bounded(id, requested_lines, budget)?;
+    ) -> (String, Vec<(usize, usize)>, bool) {
+        let mut out = String::new();
+        let mut served = Vec::new();
+        let mut remaining = budget;
+        let mut clamped = false;
+        for (idx, &(start_idx, end_idx)) in gaps.iter().enumerate() {
+            let sep = usize::from(!out.is_empty());
+            if remaining <= sep {
+                clamped = true;
+                break;
+            }
+            let available = remaining - sep;
+            let start_line = start_idx + 1;
+            let count = end_idx - start_idx;
+            let rendered = if tail_anchored && idx == 0 {
+                self.vault.read_tail_lines_bounded(id, count, available)
+            } else {
+                self.vault
+                    .read_lines_bounded(id, start_line, count, available)
+            };
+            let Some((content, gap_clamped)) = rendered else {
+                clamped = true;
+                break;
+            };
+            let chars = content.chars().count();
+            if chars > available {
+                clamped = true;
+                break;
+            }
+            let Some((first_line, last_line)) = rendered_line_span(&content) else {
+                // Empty / does-not-fit message: nothing was served for this gap.
+                if sep == 1 {
+                    out.push('\n');
+                }
+                out.push_str(&content);
+                clamped = true;
+                break;
+            };
+            if sep == 1 {
+                out.push('\n');
+            }
+            out.push_str(&content);
+            served.push((first_line - 1, last_line));
+            remaining = remaining.saturating_sub(sep + chars);
+            if gap_clamped {
+                clamped = true;
+                break;
+            }
+        }
+        if served.len() < gaps.len() {
+            clamped = true;
+        }
+        (out, served, clamped)
+    }
+
+    /// Renders the unserved character gaps, applying the existing clamp notice
+    /// and keeping the total (content + notice) within `budget`.
+    fn render_char_gaps(
+        &self,
+        id: VaultId,
+        gaps: &[(usize, usize)],
+        budget: usize,
+    ) -> (String, Vec<(usize, usize)>, bool) {
+        let (content, served, clamped) = self.render_char_gaps_raw(id, gaps, budget);
         if !clamped {
-            return Some(content);
+            return (content, served, clamped);
         }
         let (content_budget, notice) = Self::clamp_budget(budget);
-        let (trimmed, _) =
-            self.vault
-                .read_tail_lines_bounded(id, requested_lines, content_budget)?;
-        Some(format!("{notice}{trimmed}"))
+        if notice.is_empty() {
+            return (content, served, clamped);
+        }
+        let (raw, served, clamped) = self.render_char_gaps_raw(id, gaps, content_budget);
+        (format!("{notice}{raw}"), served, clamped)
+    }
+
+    fn render_char_gaps_raw(
+        &self,
+        id: VaultId,
+        gaps: &[(usize, usize)],
+        budget: usize,
+    ) -> (String, Vec<(usize, usize)>, bool) {
+        let mut out = String::new();
+        let mut served = Vec::new();
+        let mut remaining = budget;
+        let mut clamped = false;
+        for &(start, end) in gaps {
+            let want = end - start;
+            if want == 0 {
+                continue;
+            }
+            if remaining == 0 {
+                clamped = true;
+                break;
+            }
+            let take = want.min(remaining);
+            let Some(slice) = self.vault.read_slice(id, start, take) else {
+                clamped = true;
+                break;
+            };
+            let got = slice.chars().count();
+            if got == 0 {
+                clamped = true;
+                break;
+            }
+            out.push_str(&slice);
+            served.push((start, start + got));
+            remaining = remaining.saturating_sub(got);
+            if got < want {
+                clamped = true;
+                break;
+            }
+        }
+        if served.len() < gaps.len() {
+            clamped = true;
+        }
+        (out, served, clamped)
     }
 
     /// Leaves room for the clamp notice so the final answer stays within the budget.
@@ -713,6 +1300,14 @@ impl<P: LlmProvider> TacetEngine<P> {
             format!("ERREUR read_vault: {id} introuvable.")
         }
     }
+}
+
+/// Extracts `[lines A..B / total]` from a rendered vault window.
+fn rendered_line_span(content: &str) -> Option<(usize, usize)> {
+    let rest = content.strip_prefix("[lines ")?;
+    let (first, rest) = rest.split_once("..")?;
+    let (last, _) = rest.split_once(" / ")?;
+    Some((first.parse().ok()?, last.parse().ok()?))
 }
 
 /// Approximate heap footprint of one archived turn, used to bound the archive.
