@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use tacet_store::Store;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -686,5 +687,153 @@ fn task_pr_pushes_branch_and_opens_pr_through_gh() {
         gh_calls.contains("pr create --base main --head feat/task-test"),
         "gh calls: {gh_calls}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_daily_run_budget_and_emergency_stop_block_with_structured_errors() {
+    let dir = unique_dir("task_budget_guard");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let caps = [
+        ("TACET_TASK_MAX_RUNS_PER_DAY", "1".to_string()),
+        ("TACET_TASK_MAX_TOKENS_PER_DAY", "1000".to_string()),
+    ];
+
+    // First run is reserved in the shared SQLite counter and fails at the
+    // unreachable synthetic provider (fast, no real network).
+    let first = run_task(
+        &repo,
+        &db_path,
+        "http://127.0.0.1:1/v1",
+        &target_dir,
+        &["task", "--json", "First", "budgeted", "run"],
+        &caps,
+    );
+    assert_eq!(first.status.code(), Some(1));
+    let first_report: Value =
+        serde_json::from_str(&String::from_utf8_lossy(&first.stdout)).unwrap();
+    assert_eq!(first_report["status"], "failed");
+    assert_ne!(first_report["error_step"], "preflight");
+
+    // Second run is refused before any provider call, with a structured error.
+    let stub = StubLlm::start(vec![final_response("unused")]);
+    let second = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Second", "run"],
+        &caps,
+    );
+    assert_eq!(second.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&second.stdout)).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "preflight");
+    assert_eq!(report["error_code"], "task_budget_exceeded");
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("daily task run limit reached"));
+
+    // The SQLite audit trail records task lifecycle events without the prompt.
+    let audit = {
+        let store = Store::open(&db_path).unwrap();
+        store.list_audit_events(50, None).unwrap()
+    };
+    let actions: Vec<&str> = audit.iter().map(|event| event.action.as_str()).collect();
+    assert!(actions.contains(&"task_launch"), "{actions:?}");
+    assert!(actions.contains(&"task_fail"), "{actions:?}");
+    assert!(audit
+        .iter()
+        .all(|event| !event.summary.contains("budgeted")));
+
+    // Emergency stop persisted in SQLite also blocks direct CLI tasks.
+    {
+        let mut store = Store::open(&db_path).unwrap();
+        store.set_emergency_stop(true, 123).unwrap();
+    }
+    let stopped = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Blocked", "by", "stop"],
+        &[
+            ("TACET_TASK_MAX_RUNS_PER_DAY", "0".to_string()),
+            ("TACET_TASK_MAX_TOKENS_PER_DAY", "0".to_string()),
+        ],
+    );
+    assert_eq!(stopped.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&stopped.stdout)).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "preflight");
+    assert_eq!(report["error_code"], "emergency_stop_active");
+    assert!(report["error"].as_str().unwrap().contains("emergency stop"));
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 1, "blocked tasks must not commit");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_daily_token_budget_reports_structured_limit_after_turn() {
+    let dir = unique_dir("task_token_budget");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let stub = StubLlm::start(vec![final_response(
+        "This answer is computed but over budget.",
+    )]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Consume", "tokens"],
+        &[
+            ("TACET_TASK_MAX_TOKENS_PER_DAY", "10".to_string()),
+            ("TACET_TASK_MAX_RUNS_PER_DAY", "5".to_string()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "agent");
+    assert_eq!(report["error_code"], "task_budget_exceeded");
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("daily task token limit reached"));
+    assert_eq!(report["tokens"]["total"], 37);
+    assert!(report["commit"].is_null());
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 1, "over-budget task must not commit");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = now.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    let day = format!("{year:04}-{month:02}-{day:02}");
+    let store = Store::open(&db_path).unwrap();
+    let usage = store.load_task_daily_usage(&day).unwrap().unwrap();
+    assert_eq!(usage.runs, 1);
+    assert_eq!(usage.tokens, 37);
+    let audit = store.list_audit_events(10, None).unwrap();
+    assert!(audit.iter().any(|event| event.action == "task_fail"));
+    assert!(audit.iter().any(|event| event.action == "task_launch"));
+    drop(store);
     let _ = fs::remove_dir_all(&dir);
 }

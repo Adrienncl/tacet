@@ -26,7 +26,7 @@ use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tacet_core::llm::LlmProvider;
-use tacet_store::{Session, Store, TaskRunState};
+use tacet_store::{AuditEvent, Session, Store, TaskBudgetKind, TaskRunState};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -60,6 +60,10 @@ pub const MAX_METRICS_LIMIT: usize = 200;
 pub const DEFAULT_TASKS_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/tasks`; larger values are capped.
 pub const MAX_TASKS_LIMIT: usize = 200;
+/// Default page size for `GET /v1/audit`.
+pub const DEFAULT_AUDIT_LIMIT: usize = 50;
+/// Maximum page size for `GET /v1/audit`; larger values are capped.
+pub const MAX_AUDIT_LIMIT: usize = 200;
 /// Maximum serialized byte length of one SSE `data:` JSON frame.
 pub const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
 /// Maximum HTTP/1 request head (start line plus headers) accepted per request.
@@ -82,6 +86,8 @@ pub const MAX_ARCHIVE_PAYLOAD_BYTES: usize = 256 * 1024;
 pub const MAX_ARCHIVE_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum serialized response bytes for a metrics page.
 pub const MAX_METRICS_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum serialized response bytes for an audit page.
+pub const MAX_AUDIT_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum serialized response bytes for a sessions page.
 pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/health`.
@@ -336,7 +342,8 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "sessions", _]
         | ["", "v1", "events"]
         | ["", "v1", "tasks"]
-        | ["", "v1", "tasks", _] => true,
+        | ["", "v1", "tasks", _]
+        | ["", "v1", "audit"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
         _ => false,
     }
@@ -373,6 +380,12 @@ async fn handle_request<P: LlmProvider + 'static>(
                 return handle_post_interrupt(state, request, raw_id).await;
             }
             ["", "v1", "tasks"] => return handle_post_task(state, request).await,
+            ["", "v1", "emergency-stop"] => {
+                return handle_post_emergency_stop(state, request).await;
+            }
+            ["", "v1", "emergency-stop", "reset"] => {
+                return handle_post_emergency_reset(state, request).await;
+            }
             _ => {
                 if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
                     return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
@@ -427,6 +440,18 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "tasks"] => handle_tasks(&state, &params),
         ["", "v1", "tasks", raw_id] => {
             decode_segment(raw_id).and_then(|id| handle_task_detail(&state, &id))
+        }
+        ["", "v1", "audit"] => handle_audit(&state, &params),
+        ["", "v1", "emergency-stop", ..] => {
+            let mut response = error_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "only POST is allowed on this route",
+            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST"));
+            Ok(response)
         }
         ["", "v1", "sessions", _, action] if matches!(*action, "turns" | "interrupt") => {
             let mut response = error_response(
@@ -763,7 +788,9 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
 fn turn_failure_status(failure: &TurnFailure) -> StatusCode {
     match failure.code {
         "too_many_active_turns" | "session_limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
-        "turn_in_progress" | "interrupted" | "session_overflow" => StatusCode::CONFLICT,
+        "turn_in_progress" | "interrupted" | "session_overflow" | "emergency_stop_active" => {
+            StatusCode::CONFLICT
+        }
         "shutting_down" => StatusCode::SERVICE_UNAVAILABLE,
         "provider_error" => StatusCode::BAD_GATEWAY,
         "history_invalid" => StatusCode::BAD_REQUEST,
@@ -803,6 +830,10 @@ async fn handle_post_interrupt<P: LlmProvider + 'static>(
         return failure_response(session_not_found());
     }
     let interrupted = state.daemon.interrupt_session(&session_id);
+    state
+        .daemon
+        .audit_session_interrupt(&session_id, interrupted)
+        .await;
     let response = InterruptResponse {
         ok: true,
         session_id,
@@ -867,6 +898,28 @@ async fn handle_post_task<P: LlmProvider + 'static>(
             "shutting_down",
             "daemon is shutting down",
         )),
+        Err(TaskLaunchError::EmergencyStopped) => failure_response(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "emergency_stop_active",
+            "emergency stop is active; reset it before starting new work",
+        )),
+        Err(TaskLaunchError::Budget(kind)) => {
+            let message = match kind {
+                TaskBudgetKind::Runs => format!(
+                    "daily task run limit reached (limit: {})",
+                    state.daemon.config.task_limits.max_runs_per_day
+                ),
+                TaskBudgetKind::Tokens => format!(
+                    "daily task token limit reached (limit: {})",
+                    state.daemon.config.task_limits.max_tokens_per_day
+                ),
+            };
+            failure_response(ApiFailure::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "task_budget_exceeded",
+                message,
+            ))
+        }
         Err(TaskLaunchError::Spawn(message)) => failure_response(ApiFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "task_spawn_failed",
@@ -874,6 +927,143 @@ async fn handle_post_task<P: LlmProvider + 'static>(
         )),
         Err(TaskLaunchError::Store) => failure_response(store_failure("launch_task")),
     }
+}
+
+fn control_actor(source: Option<&str>) -> Result<&'static str, ApiFailure> {
+    match source.map(str::trim).unwrap_or("api") {
+        "" | "api" => Ok("api"),
+        "ui" => Ok("ui"),
+        "cli" => Ok("cli"),
+        other if other.eq_ignore_ascii_case("api") => Ok("api"),
+        other if other.eq_ignore_ascii_case("ui") => Ok("ui"),
+        other if other.eq_ignore_ascii_case("cli") => Ok("cli"),
+        _ => Err(ApiFailure::bad_request(
+            "invalid_request",
+            "'source' must be one of api, ui or cli",
+        )),
+    }
+}
+
+async fn handle_post_emergency_stop<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: EmergencyControlRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected optional string field 'source'",
+            ))
+        }
+    };
+    let actor = match control_actor(parsed.source.as_deref()) {
+        Ok(actor) => actor,
+        Err(failure) => return failure_response(failure),
+    };
+    match state.daemon.trigger_emergency_stop(actor).await {
+        Ok(outcome) => {
+            let response = EmergencyStopResponse {
+                ok: true,
+                stopped: outcome.stopped,
+                stopped_at: outcome.stopped_at,
+                interrupted_turns: outcome.interrupted_turns,
+                interrupted_tasks: outcome.interrupted_tasks,
+            };
+            respond_json(StatusCode::OK, &response, MAX_WRITE_RESPONSE_BYTES)
+        }
+        Err(_) => failure_response(store_failure("emergency_stop")),
+    }
+}
+
+async fn handle_post_emergency_reset<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: EmergencyControlRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected optional string field 'source'",
+            ))
+        }
+    };
+    let actor = match control_actor(parsed.source.as_deref()) {
+        Ok(actor) => actor,
+        Err(failure) => return failure_response(failure),
+    };
+    match state.daemon.reset_emergency_stop(actor).await {
+        Ok(()) => respond_json(
+            StatusCode::OK,
+            &EmergencyResetResponse {
+                ok: true,
+                stopped: false,
+            },
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(_) => failure_response(store_failure("emergency_stop_reset")),
+    }
+}
+
+fn handle_audit<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_AUDIT_LIMIT, MAX_AUDIT_LIMIT)?;
+    let before = match query_value(params, "before") {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                return Err(ApiFailure::bad_request(
+                    "invalid_query",
+                    "'before' must be a positive event id",
+                ))
+            }
+        },
+    };
+    let rows = {
+        let store = lock_store(&state.store);
+        store
+            .list_audit_events(limit.saturating_add(1), before)
+            .map_err(|_| store_failure("list_audit_events"))?
+    };
+    let has_more = rows.len() > limit;
+    let events: Vec<AuditEventJson> = rows
+        .into_iter()
+        .take(limit)
+        .map(AuditEventJson::from)
+        .collect();
+    let next_before = if has_more {
+        events.last().map(|event| event.id)
+    } else {
+        None
+    };
+    let response = AuditResponse {
+        limit,
+        next_before,
+        events,
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_AUDIT_RESPONSE_BYTES,
+    ))
 }
 
 fn handle_tasks<P: LlmProvider>(
@@ -979,8 +1169,22 @@ fn is_valid_host_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok()
 }
 
-fn handle_health<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
-    let snapshot: HealthSnapshot = lock_health(&state.health).snapshot();
+fn handle_health<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let mut snapshot: HealthSnapshot = lock_health(&state.health).snapshot();
+    let day = crate::scheduler::utc_day_string((state.daemon.clock)());
+    let usage = {
+        let store = lock_store(&state.store);
+        store
+            .load_task_daily_usage(&day)
+            .map_err(|_| store_failure("load_task_daily_usage"))?
+    };
+    snapshot.task_budget.day = day;
+    snapshot.task_budget.runs_used = usage.as_ref().map_or(0, |usage| usage.runs);
+    snapshot.task_budget.tokens_used = usage.as_ref().map_or(0, |usage| usage.tokens);
+    snapshot.task_budget.runs_limit = state.daemon.config.task_limits.max_runs_per_day;
+    snapshot.task_budget.tokens_limit = state.daemon.config.task_limits.max_tokens_per_day;
+    snapshot.emergency_stop.active = state.daemon.emergency_stop_active();
+    snapshot.emergency_stop.stopped_at = state.daemon.emergency_stop_timestamp();
     Ok(respond_json(
         StatusCode::OK,
         &snapshot,
@@ -1620,6 +1824,62 @@ struct TaskEnvelope {
 struct TasksResponse {
     limit: usize,
     tasks: Vec<TaskJson>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmergencyControlRequest {
+    #[serde(default)]
+    source: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EmergencyStopResponse {
+    ok: bool,
+    stopped: bool,
+    stopped_at: Option<i64>,
+    interrupted_turns: usize,
+    interrupted_tasks: usize,
+}
+
+#[derive(Serialize)]
+struct EmergencyResetResponse {
+    ok: bool,
+    stopped: bool,
+}
+
+#[derive(Serialize)]
+struct AuditEventJson {
+    id: i64,
+    timestamp: i64,
+    actor: String,
+    action: String,
+    session_id: Option<String>,
+    task_id: Option<String>,
+    outcome: String,
+    summary: String,
+}
+
+impl From<AuditEvent> for AuditEventJson {
+    fn from(event: AuditEvent) -> Self {
+        Self {
+            id: event.id,
+            timestamp: event.timestamp,
+            actor: event.actor,
+            action: event.action,
+            session_id: event.session_id,
+            task_id: event.task_id,
+            outcome: event.outcome,
+            summary: event.summary,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AuditResponse {
+    limit: usize,
+    next_before: Option<i64>,
+    events: Vec<AuditEventJson>,
 }
 
 #[derive(Serialize)]

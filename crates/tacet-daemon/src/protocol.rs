@@ -111,6 +111,12 @@ pub enum EventRecord {
         #[serde(skip_serializing_if = "Option::is_none")]
         error_code: Option<String>,
     },
+    EmergencyStopChanged {
+        stopped: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stopped_at: Option<i64>,
+        actor: String,
+    },
 }
 
 impl EventRecord {
@@ -157,6 +163,9 @@ impl EventRecord {
                 if let Some(code) = error_code {
                     *code = bound_event_text(code);
                 }
+            }
+            Self::EmergencyStopChanged { actor, .. } => {
+                *actor = bound_event_text(actor);
             }
             Self::TurnStarted
             | Self::ScratchpadPurged { .. }

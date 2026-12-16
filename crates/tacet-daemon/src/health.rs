@@ -34,6 +34,23 @@ pub struct SchedulerHealth {
     pub max_tokens_per_day: u64,
 }
 
+/// Secret-free UTC-day task budget summary exposed in health snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TaskBudgetHealth {
+    pub day: String,
+    pub runs_used: u64,
+    pub runs_limit: u64,
+    pub tokens_used: u64,
+    pub tokens_limit: u64,
+}
+
+/// Persisted emergency-stop indicator exposed in health snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EmergencyStopHealth {
+    pub active: bool,
+    pub stopped_at: Option<i64>,
+}
+
 /// Secret-free health snapshot persisted to disk and returned by `{"op":"health"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthSnapshot {
@@ -44,6 +61,8 @@ pub struct HealthSnapshot {
     pub turns_failed: u64,
     pub last_turn_at: Option<i64>,
     pub scheduler: SchedulerHealth,
+    pub task_budget: TaskBudgetHealth,
+    pub emergency_stop: EmergencyStopHealth,
 }
 
 pub(crate) fn now_unix() -> i64 {
@@ -71,6 +90,8 @@ impl HealthManager {
                 turns_failed: 0,
                 last_turn_at: None,
                 scheduler: SchedulerHealth::default(),
+                task_budget: TaskBudgetHealth::default(),
+                emergency_stop: EmergencyStopHealth::default(),
             },
             active_turns: 0,
         }
@@ -82,6 +103,18 @@ impl HealthManager {
 
     pub(crate) fn set_scheduler(&mut self, scheduler: SchedulerHealth) -> Result<(), DaemonError> {
         self.snapshot.scheduler = scheduler;
+        self.write()
+    }
+
+    pub(crate) fn set_task_budget(&mut self, task_budget: TaskBudgetHealth) {
+        self.snapshot.task_budget = task_budget;
+    }
+
+    pub(crate) fn set_emergency_stop(&mut self, emergency_stop: EmergencyStopHealth) {
+        self.snapshot.emergency_stop = emergency_stop;
+    }
+
+    pub(crate) fn write_snapshot(&self) -> Result<(), DaemonError> {
         self.write()
     }
 

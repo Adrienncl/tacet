@@ -19,6 +19,10 @@ pub const DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION: usize = 1024 * 1024;
 pub const DEFAULT_MAX_SCHEDULER_RUNS: usize = 256;
 /// Default maximum total serialized bytes kept in scheduler run history.
 pub const DEFAULT_MAX_SCHEDULER_RUN_BYTES: usize = 64 * 1024;
+/// Default maximum audit events kept across the database.
+pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 1000;
+/// Default maximum serialized summary bytes kept in audit events (512 KiB).
+pub const DEFAULT_MAX_AUDIT_BYTES: usize = 512 * 1024;
 
 /// Explicit retention bounds enforced synchronously by the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,8 @@ pub struct RetentionPolicy {
     pub max_archived_bytes_per_session: usize,
     pub max_turn_metrics_per_session: usize,
     pub max_turn_metrics_bytes_per_session: usize,
+    pub max_audit_events: usize,
+    pub max_audit_bytes: usize,
 }
 
 impl RetentionPolicy {
@@ -60,6 +66,8 @@ impl RetentionPolicy {
             max_archived_bytes_per_session,
             max_turn_metrics_per_session,
             max_turn_metrics_bytes_per_session,
+            max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
+            max_audit_bytes: DEFAULT_MAX_AUDIT_BYTES,
         };
         policy.validate()?;
         Ok(policy)
@@ -91,6 +99,16 @@ impl RetentionPolicy {
                 "max_turn_metrics_bytes_per_session must be greater than zero".to_string(),
             ));
         }
+        if self.max_audit_events == 0 {
+            return Err(StoreError::InvalidRetention(
+                "max_audit_events must be greater than zero".to_string(),
+            ));
+        }
+        if self.max_audit_bytes == 0 {
+            return Err(StoreError::InvalidRetention(
+                "max_audit_bytes must be greater than zero".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -103,6 +121,8 @@ impl Default for RetentionPolicy {
             max_archived_bytes_per_session: DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
             max_turn_metrics_per_session: DEFAULT_MAX_TURN_METRICS_PER_SESSION,
             max_turn_metrics_bytes_per_session: DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION,
+            max_audit_events: DEFAULT_MAX_AUDIT_EVENTS,
+            max_audit_bytes: DEFAULT_MAX_AUDIT_BYTES,
         }
     }
 }
@@ -241,6 +261,55 @@ pub(crate) fn evict_excess_turn_metrics(
     let mut delete_stmt = tx.prepare("DELETE FROM turn_metrics WHERE id = ?1")?;
     for (id, size) in candidates {
         if excess == 0 && total_bytes <= max_metrics_bytes_per_session {
+            break;
+        }
+        delete_stmt.execute(params![id])?;
+        excess = excess.saturating_sub(1);
+        total_bytes = total_bytes.saturating_sub(size);
+    }
+    Ok(())
+}
+
+/// Evicts the oldest audit events (by insertion `id`) until both the entry and
+/// serialized-byte caps are met, always keeping the fresh event.
+pub(crate) fn evict_excess_audit_events(
+    tx: &Transaction<'_>,
+    keep_id: i64,
+    max_events: usize,
+    max_bytes: usize,
+) -> Result<(), StoreError> {
+    const SIZE_EXPR: &str = "LENGTH(CAST(actor AS BLOB)) + LENGTH(CAST(action AS BLOB)) \
+        + LENGTH(CAST(outcome AS BLOB)) + LENGTH(CAST(summary AS BLOB)) \
+        + LENGTH(CAST(COALESCE(session_id, '') AS BLOB)) + LENGTH(CAST(COALESCE(task_id, '') AS BLOB))";
+    let (count, total_bytes): (i64, i64) = tx.query_row(
+        &format!("SELECT COUNT(*), COALESCE(SUM({SIZE_EXPR}), 0) FROM audit_events"),
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut excess = count_to_usize(count, "audit event count")?.saturating_sub(max_events);
+    let mut total_bytes = count_to_usize(total_bytes, "audit byte size")?;
+    if excess == 0 && total_bytes <= max_bytes {
+        return Ok(());
+    }
+
+    let candidates: Vec<(i64, usize)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, {SIZE_EXPR} FROM audit_events WHERE id <> ?1 ORDER BY id ASC"
+        ))?;
+        let rows = stmt.query_map(params![keep_id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (id, size) = row?;
+            candidates.push((id, count_to_usize(size, "audit event size")?));
+        }
+        candidates
+    };
+
+    let mut delete_stmt = tx.prepare("DELETE FROM audit_events WHERE id = ?1")?;
+    for (id, size) in candidates {
+        if excess == 0 && total_bytes <= max_bytes {
             break;
         }
         delete_stmt.execute(params![id])?;

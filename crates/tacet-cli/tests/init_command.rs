@@ -181,6 +181,18 @@ fn init_creates_config_and_gitignore_and_still_fails_without_key() {
         fs::read_to_string(dir.join(".gitignore")).unwrap(),
         ".tacet/\n.env\n"
     );
+    let store = tacet_store::Store::open(dir.join(".tacet/tacet.sqlite")).unwrap();
+    let audit = store.list_audit_events(10, None).unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|event| event.action == "config_update")
+            .count(),
+        1,
+        "config write is audited once and no-op rerun adds nothing"
+    );
+    assert!(audit[0].summary.contains("dry_run=true"));
+    assert!(!audit[0].summary.contains("synthetic"));
     let _ = fs::remove_dir_all(&dir);
 }
 

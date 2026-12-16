@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tacet_core::engine::{EngineConfig, TacetEngine};
-use tacet_core::llm::LlmProvider;
+use tacet_core::llm::{LlmProvider, LlmResponse};
+use tacet_core::memory::{SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::tool::{Tool, ToolSpec};
-use tacet_store::Store;
+use tacet_store::{AuditEventInput, Store, TaskBudgetKind};
 use tacet_tools::default_tools;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -175,6 +177,7 @@ pub(crate) struct TaskReport {
     pub commit: Option<CommitInfo>,
     pub pr: Option<PrInfo>,
     pub error_step: Option<String>,
+    pub error_code: Option<String>,
     pub error: Option<String>,
 }
 
@@ -207,6 +210,7 @@ impl TaskReport {
             commit: None,
             pr: None,
             error_step: None,
+            error_code: None,
             error: None,
         }
     }
@@ -563,6 +567,118 @@ fn generate_task_id() -> String {
     format!("task-{millis}-{}-{seq}", std::process::id())
 }
 
+const BUDGET_ERROR_MARKER: &str = "TACET_TASK_BUDGET_EXCEEDED:";
+
+fn is_daemon_launched() -> bool {
+    env::var("TACET_TASK_ORIGIN").ok().as_deref() == Some("daemon")
+}
+
+fn audit_cli_action(
+    store: &mut Store,
+    action: &str,
+    outcome: &str,
+    session_id: Option<&str>,
+    task_id: Option<&str>,
+    summary: &str,
+) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let _ = store.append_audit_event(&AuditEventInput {
+        timestamp,
+        actor: "cli",
+        action,
+        session_id: session_id.filter(|value| !value.is_empty()),
+        task_id,
+        outcome,
+        summary,
+    });
+}
+
+fn task_limits_from_env() -> (u64, u64) {
+    let parse = |name: &str, default: u64| {
+        env::var(name)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(default)
+    };
+    (
+        parse(
+            "TACET_TASK_MAX_RUNS_PER_DAY",
+            tacet_store::DEFAULT_TASK_MAX_RUNS_PER_DAY,
+        ),
+        parse(
+            "TACET_TASK_MAX_TOKENS_PER_DAY",
+            tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+        ),
+    )
+}
+
+fn utc_day_now() -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = timestamp.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Wraps the task LLM client so a multi-step turn stops before the next model
+/// call once the daily task token budget is exhausted, while counting every
+/// consumed token for the shared UTC-day counter.
+struct BudgetedClient<P> {
+    inner: P,
+    spent: Arc<std::sync::atomic::AtomicU64>,
+    day_start: u64,
+    max_tokens: u64,
+}
+
+impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
+    fn complete<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        if self.max_tokens != 0 {
+            let used = self
+                .day_start
+                .saturating_add(self.spent.load(std::sync::atomic::Ordering::SeqCst));
+            if used >= self.max_tokens {
+                let message = format!(
+                    "{BUDGET_ERROR_MARKER} daily task token limit reached (limit: {})",
+                    self.max_tokens
+                );
+                return Box::pin(async move { Err(message) });
+            }
+        }
+        let spent = Arc::clone(&self.spent);
+        let future = self
+            .inner
+            .complete(history, current_user_input, scratchpad, tools, nudge);
+        Box::pin(async move {
+            let response = future.await?;
+            let used = u64::from(response.usage.prompt_tokens)
+                .saturating_add(u64::from(response.usage.completion_tokens));
+            spent.fetch_add(used, std::sync::atomic::Ordering::SeqCst);
+            Ok(response)
+        })
+    }
+}
+
 pub(crate) async fn run_task<P: LlmProvider>(
     client: P,
     engine_config: EngineConfig,
@@ -599,6 +715,81 @@ pub(crate) async fn run_task<P: LlmProvider>(
             );
         }
     };
+    let task_id = generate_task_id();
+    let mut report = TaskReport::new(task_id, String::new());
+    let (max_runs_per_day, max_tokens_per_day) = task_limits_from_env();
+    let day = utc_day_now();
+    let pre_reserved = env::var("TACET_TASK_BUDGET_PRE_RESERVED").ok().as_deref() == Some("1");
+    match store.emergency_stopped_at() {
+        Ok(Some(_)) => {
+            finalize_failure_with_code(
+                &mut report,
+                PREFLIGHT_STEP,
+                Some("emergency_stop_active"),
+                "emergency stop is active; reset it before launching new tasks".to_string(),
+                started,
+            );
+            print_report(&report, options.json);
+            return 1;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            finalize_failure_with_code(
+                &mut report,
+                PREFLIGHT_STEP,
+                Some("persistence_error"),
+                format!("Erreur lecture état d'arrêt d'urgence : {err}"),
+                started,
+            );
+            print_report(&report, options.json);
+            return 1;
+        }
+    }
+    if !pre_reserved {
+        match store.reserve_task_run(&day, max_runs_per_day, max_tokens_per_day) {
+            Ok(None) => {}
+            Ok(Some(kind)) => {
+                let message = match kind {
+                    TaskBudgetKind::Runs => format!(
+                        "daily task run limit reached for {day} (limit: {max_runs_per_day})"
+                    ),
+                    TaskBudgetKind::Tokens => format!(
+                        "daily task token limit reached for {day} (limit: {max_tokens_per_day})"
+                    ),
+                };
+                finalize_failure_with_code(
+                    &mut report,
+                    PREFLIGHT_STEP,
+                    Some("task_budget_exceeded"),
+                    message,
+                    started,
+                );
+                print_report(&report, options.json);
+                return 1;
+            }
+            Err(err) => {
+                finalize_failure_with_code(
+                    &mut report,
+                    PREFLIGHT_STEP,
+                    Some("persistence_error"),
+                    format!("Erreur réservation budget tâches : {err}"),
+                    started,
+                );
+                print_report(&report, options.json);
+                return 1;
+            }
+        }
+    }
+    if !is_daemon_launched() {
+        audit_cli_action(
+            &mut store,
+            "task_launch",
+            "success",
+            None,
+            Some(&report.task_id),
+            &format!("push={} pr={}", options.push, options.pr),
+        );
+    }
     let session_id = match crate::session::create_persisted_session(&mut store, TASK_SYSTEM_PROMPT)
     {
         Ok(id) => id,
@@ -610,8 +801,7 @@ pub(crate) async fn run_task<P: LlmProvider>(
             );
         }
     };
-    let task_id = generate_task_id();
-    let mut report = TaskReport::new(task_id, session_id.clone());
+    report.session_id = session_id.clone();
     if let Err(err) = persist_report(&mut store, &report) {
         return finish_failure(
             report,
@@ -641,7 +831,32 @@ pub(crate) async fn run_task<P: LlmProvider>(
         }
     }
 
-    let mut engine = TacetEngine::new(client, TASK_SYSTEM_PROMPT, task_tools(), engine_config);
+    let day_tokens_start = match store.load_task_daily_usage(&day) {
+        Ok(usage) => usage.map_or(0, |usage| usage.tokens),
+        Err(err) => {
+            return finish_failure(
+                report,
+                &mut store,
+                "agent",
+                format!("Erreur lecture budget tâches : {err}"),
+                started,
+                options.json,
+            );
+        }
+    };
+    let spent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let budgeted_client = BudgetedClient {
+        inner: client,
+        spent: Arc::clone(&spent),
+        day_start: day_tokens_start,
+        max_tokens: max_tokens_per_day,
+    };
+    let mut engine = TacetEngine::new(
+        budgeted_client,
+        TASK_SYSTEM_PROMPT,
+        task_tools(),
+        engine_config,
+    );
     let mut turn_index = 0u32;
     let turn_result = crate::session::run_turn_and_persist(
         &mut engine,
@@ -652,17 +867,63 @@ pub(crate) async fn run_task<P: LlmProvider>(
         |_| {},
     )
     .await;
-    match turn_result {
-        Ok((_answer, metrics)) => {
-            report.tokens = TokenReport::from_metrics(&metrics);
-            report.set_step("agent", StepStatus::Success, None);
-        }
+    let spent_tokens = spent.load(std::sync::atomic::Ordering::SeqCst);
+    let token_budget_hit = match store.add_task_tokens(&day, spent_tokens, max_tokens_per_day) {
+        Ok(Some(TaskBudgetKind::Tokens)) => Some(format!(
+            "daily task token limit reached for {day} (limit: {max_tokens_per_day})"
+        )),
+        Ok(_) => None,
         Err(err) => {
             return finish_failure(
                 report,
                 &mut store,
                 "agent",
-                format!("agent turn failed: {err}"),
+                format!("Erreur comptabilité budget tâches : {err}"),
+                started,
+                options.json,
+            );
+        }
+    };
+    match turn_result {
+        Ok((_answer, metrics)) => {
+            report.tokens = TokenReport::from_metrics(&metrics);
+            report.set_step("agent", StepStatus::Success, None);
+            if let Some(message) = token_budget_hit {
+                return finish_failure_with_code(
+                    report,
+                    &mut store,
+                    "agent",
+                    Some("task_budget_exceeded"),
+                    message,
+                    started,
+                    options.json,
+                );
+            }
+        }
+        Err(err) => {
+            let err_text = err.to_string();
+            let budget_in_turn = err_text.contains(BUDGET_ERROR_MARKER);
+            if budget_in_turn || token_budget_hit.is_some() {
+                let message = if budget_in_turn {
+                    err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string()
+                } else {
+                    token_budget_hit.unwrap_or_default()
+                };
+                return finish_failure_with_code(
+                    report,
+                    &mut store,
+                    "agent",
+                    Some("task_budget_exceeded"),
+                    message,
+                    started,
+                    options.json,
+                );
+            }
+            return finish_failure(
+                report,
+                &mut store,
+                "agent",
+                format!("agent turn failed: {err_text}"),
                 started,
                 options.json,
             );
@@ -749,6 +1010,14 @@ pub(crate) async fn run_task<P: LlmProvider>(
         .await
         {
             Ok(commit) => {
+                audit_cli_action(
+                    &mut store,
+                    "git_commit",
+                    "success",
+                    Some(&report.session_id),
+                    Some(&report.task_id),
+                    &format!("sha={} files={}", commit.sha, report.changed_files.len()),
+                );
                 report.commit = Some(commit);
                 report.set_step(
                     "commit",
@@ -757,6 +1026,14 @@ pub(crate) async fn run_task<P: LlmProvider>(
                 );
             }
             Err(message) => {
+                audit_cli_action(
+                    &mut store,
+                    "git_commit",
+                    "failed",
+                    Some(&report.session_id),
+                    Some(&report.task_id),
+                    "git commit failed",
+                );
                 return finish_failure(
                     report,
                     &mut store,
@@ -793,6 +1070,14 @@ pub(crate) async fn run_task<P: LlmProvider>(
         } else {
             report.set_step("push", StepStatus::Running, None);
             if let Err(message) = push_branch(&context.root, &context.branch).await {
+                audit_cli_action(
+                    &mut store,
+                    "git_push",
+                    "failed",
+                    Some(&report.session_id),
+                    Some(&report.task_id),
+                    "git push failed",
+                );
                 if options.pr {
                     report.set_step(
                         "pr",
@@ -802,6 +1087,14 @@ pub(crate) async fn run_task<P: LlmProvider>(
                 }
                 return finish_failure(report, &mut store, "push", message, started, options.json);
             }
+            audit_cli_action(
+                &mut store,
+                "git_push",
+                "success",
+                Some(&report.session_id),
+                Some(&report.task_id),
+                &format!("branch={}", context.branch),
+            );
             report.set_step(
                 "push",
                 StepStatus::Success,
@@ -823,10 +1116,26 @@ pub(crate) async fn run_task<P: LlmProvider>(
                 .await
                 {
                     Ok(pr) => {
+                        audit_cli_action(
+                            &mut store,
+                            "git_pr",
+                            "success",
+                            Some(&report.session_id),
+                            Some(&report.task_id),
+                            &format!("url={}", pr.url),
+                        );
                         report.set_step("pr", StepStatus::Success, Some(pr.url.clone()));
                         report.pr = Some(pr);
                     }
                     Err(message) => {
+                        audit_cli_action(
+                            &mut store,
+                            "git_pr",
+                            "failed",
+                            Some(&report.session_id),
+                            Some(&report.task_id),
+                            "gh pr create failed",
+                        );
                         return finish_failure(
                             report,
                             &mut store,
@@ -860,6 +1169,16 @@ pub(crate) async fn run_task<P: LlmProvider>(
 
     report.status = RunStatus::Success;
     report.duration_ms = elapsed_ms(started);
+    if !is_daemon_launched() {
+        audit_cli_action(
+            &mut store,
+            "task_finish",
+            "success",
+            Some(&report.session_id),
+            Some(&report.task_id),
+            &format!("tokens={}", report.tokens.total),
+        );
+    }
     if let Err(err) = persist_report(&mut store, &report) {
         eprintln!("Erreur persistance état de tâche : {err}");
         return 1;
@@ -869,6 +1188,16 @@ pub(crate) async fn run_task<P: LlmProvider>(
 }
 
 fn finalize_failure(report: &mut TaskReport, step: &str, message: String, started: Instant) {
+    finalize_failure_with_code(report, step, None, message, started);
+}
+
+fn finalize_failure_with_code(
+    report: &mut TaskReport,
+    step: &str,
+    error_code: Option<&str>,
+    message: String,
+    started: Instant,
+) {
     let detail = Some(message.clone());
     for entry in &mut report.steps {
         if entry.name == step {
@@ -881,19 +1210,45 @@ fn finalize_failure(report: &mut TaskReport, step: &str, message: String, starte
     }
     report.status = RunStatus::Failed;
     report.error_step = Some(step.to_string());
+    report.error_code = error_code.map(str::to_string);
     report.error = Some(message);
     report.duration_ms = elapsed_ms(started);
 }
 
 fn finish_failure(
-    mut report: TaskReport,
+    report: TaskReport,
     store: &mut Store,
     step: &str,
     message: String,
     started: Instant,
     json: bool,
 ) -> i32 {
-    finalize_failure(&mut report, step, message, started);
+    finish_failure_with_code(report, store, step, None, message, started, json)
+}
+
+fn finish_failure_with_code(
+    mut report: TaskReport,
+    store: &mut Store,
+    step: &str,
+    error_code: Option<&str>,
+    message: String,
+    started: Instant,
+    json: bool,
+) -> i32 {
+    finalize_failure_with_code(&mut report, step, error_code, message, started);
+    if !is_daemon_launched() {
+        audit_cli_action(
+            store,
+            "task_fail",
+            "failed",
+            Some(&report.session_id),
+            Some(&report.task_id),
+            &format!(
+                "step={step} error_code={}",
+                report.error_code.as_deref().unwrap_or("none")
+            ),
+        );
+    }
     if let Err(err) = persist_report(store, &report) {
         eprintln!("Erreur persistance état de tâche : {err}");
     }
@@ -1007,6 +1362,9 @@ fn format_text_report(report: &TaskReport) -> String {
     }
     if let Some(step) = &report.error_step {
         let _ = writeln!(out, "Error step: {step}");
+    }
+    if let Some(code) = &report.error_code {
+        let _ = writeln!(out, "Error code: {code}");
     }
     if let Some(error) = &report.error {
         let _ = writeln!(out, "Error: {error}");
@@ -1791,6 +2149,7 @@ mod tests {
             "commit",
             "pr",
             "error_step",
+            "error_code",
             "error",
         ] {
             assert!(value.get(key).is_some(), "missing json field {key}");
