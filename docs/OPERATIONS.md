@@ -2,6 +2,8 @@
 
 This guide covers running `tacet-daemon` as a long-lived local service: configuration, system launch, logs, health checks, online SQLite backup and restore, retention, and troubleshooting. The examples use Linux paths such as `/var/lib/tacet` and `/run/tacet` as placeholders; adapt them to your host.
 
+For a first-time Linux install from a checkout (install script, systemd user service and local web panel), start with the [Installation guide](INSTALL.md).
+
 Examples are templates. They were smoke-tested locally with temporary directories and a local stub provider, without real API keys or external network calls.
 
 ## 1. Configuration
@@ -182,7 +184,7 @@ TACET_SESSION_MAX_TOKENS_PER_DAY=1000000
 
 ### systemd unit template
 
-Save as `/etc/systemd/system/tacet-daemon.service` and adjust paths or the user if needed:
+For a per-user install with the default `~/.local/bin` prefix, the [Installation guide](INSTALL.md) provides `deploy/tacet-daemon.service` and `deploy/tacet.env.example`. The system-wide template below is for a dedicated non-root account. Save as `/etc/systemd/system/tacet-daemon.service` and adjust paths or the user if needed:
 
 ```ini
 [Unit]
@@ -556,6 +558,7 @@ Symptoms include startup `daemon_failed` with `store_error` or `io_error`, turns
 
 ### Related documents
 
+- [Installation guide](INSTALL.md) and [guide d'installation](INSTALL.fr.md) for the Linux install script, systemd user service and local web panel
 - [README](../README.md) and [README.fr.md](../README.fr.md) for architecture, local HTTP API routes, token setup and gateway behavior
 - [Tacet desktop dashboard](../README.md#tacet-desktop-dashboard) for the read-only loopback Tauri UI, its prerequisites and `TACET_DASHBOARD_API_URL`
 - [Local web control panel](../README.md#local-web-control-panel) for the embedded browser UI served by the daemon, its token setup and views
