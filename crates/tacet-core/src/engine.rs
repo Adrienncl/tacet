@@ -32,8 +32,9 @@ pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// 4,096 characters keeps typical small source files (such as a 3.1 KB file)
 /// intact without vaulting, while larger outputs stay strictly bounded and are
-/// vaulted out of context. The extra ~274 tokens per truncated call are the
-/// documented trade-off for avoiding extra `read_vault` round-trips.
+/// vaulted out of context. The trade-off is about 274 extra tokens per
+/// truncated call; a one-pass eval measured a +4.3% prompt-token regression,
+/// documented as a known risk.
 pub const DEFAULT_TOOL_MAX_CHARS: usize = 4096;
 
 /// Prepended to a `read_vault` answer that had to be clamped to the preview budget.
