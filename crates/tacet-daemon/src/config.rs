@@ -286,6 +286,11 @@ pub struct DaemonConfig {
     pub api_max_task_processes: usize,
     pub api_task_timeout: Duration,
     pub task_cli_path: Option<PathBuf>,
+    /// Optional one-line effective configuration summary logged once the daemon
+    /// has successfully bound its sockets and opened its store at startup.
+    pub effective_config_summary: Option<String>,
+    /// Recognized override variable names actually loaded from an env file.
+    pub effective_config_env_file_overrides: Vec<String>,
 }
 
 impl DaemonConfig {
@@ -324,6 +329,8 @@ impl DaemonConfig {
             api_max_task_processes: DEFAULT_API_MAX_TASK_PROCESSES,
             api_task_timeout: DEFAULT_API_TASK_TIMEOUT,
             task_cli_path: None,
+            effective_config_summary: None,
+            effective_config_env_file_overrides: Vec::new(),
         }
     }
 }

@@ -295,6 +295,12 @@ fn task_success_json_runs_checks_commits_only_changed_files_and_persists_state()
         output.status.success(),
         "task failed\nstdout: {stdout}\nstderr: {stderr}"
     );
+    assert!(!stdout.contains("Configuration Tacet"));
+    assert!(stderr.contains("Configuration Tacet :"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("max_steps=4 (TACET_MAX_STEPS)"),
+        "effective startup config must report the env override on stderr: {stderr}"
+    );
     let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["status"], "success");

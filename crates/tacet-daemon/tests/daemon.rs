@@ -1045,6 +1045,16 @@ fn sigterm_shuts_down_cleanly_and_never_leaks_secrets() {
     }
     assert!(stderr.contains("daemon_ready"));
     assert!(stderr.contains("daemon_stopped"));
+    assert!(
+        stderr.contains("\"event\":\"effective_config\""),
+        "startup logs must include the effective config summary: {stderr}"
+    );
+    assert!(
+        stderr.contains("model=stub-model (TACET_MODEL)")
+            && stderr.contains("context_token_budget=")
+            && stderr.contains("max_tool_calls=unset (default)"),
+        "startup config summary must report effective limits and sources: {stderr}"
+    );
     assert!(!socket.exists());
 
     let health_text = fs::read_to_string(&health).unwrap();

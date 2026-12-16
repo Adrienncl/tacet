@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
-use tacet_core::engine::EngineConfig;
 use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
     parse_api_bind, Daemon, DaemonConfig, SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS,
     DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND,
@@ -17,11 +17,12 @@ use tacet_daemon::{
 
 #[tokio::main]
 async fn main() {
-    load_dotenv();
+    let loaded_env_keys = load_dotenv();
 
     let base_url =
         env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
-    let model = env::var("TACET_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".into());
+    let settings = EffectiveSettings::resolve(|name| env::var(name).ok());
+    let model = settings.model.clone();
     let api_key = match env::var("TACET_API_KEY") {
         Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => key,
         _ => {
@@ -30,28 +31,7 @@ async fn main() {
         }
     };
 
-    let default_cfg = EngineConfig::default();
-    let context_token_budget = env_usize(
-        "TACET_CONTEXT_TOKEN_BUDGET",
-        default_cfg.context_token_budget,
-    );
-    let max_steps = env_usize("TACET_MAX_STEPS", default_cfg.max_steps);
-    let max_tool_calls = env::var("TACET_MAX_TOOL_CALLS")
-        .ok()
-        .and_then(|value| value.parse().ok());
-    let history_max_chars = env_usize("TACET_HISTORY_MAX_CHARS", default_cfg.history_max_chars);
-    let history_keep_recent_turns = env_usize(
-        "TACET_HISTORY_KEEP_RECENT_TURNS",
-        default_cfg.history_keep_recent_turns,
-    );
-    let engine_config = EngineConfig {
-        max_steps,
-        max_tool_calls,
-        context_token_budget,
-        history_max_chars,
-        history_keep_recent_turns,
-        ..default_cfg
-    };
+    let engine_config = settings.config.clone();
 
     let api_bind_value =
         env::var("TACET_DAEMON_API_BIND").unwrap_or_else(|_| DEFAULT_DAEMON_API_BIND.to_string());
@@ -117,6 +97,12 @@ async fn main() {
         ),
         api_task_timeout: Duration::from_secs(task_timeout_secs),
         task_cli_path,
+        effective_config_summary: Some(settings.render_summary_with_env_file(&loaded_env_keys)),
+        effective_config_env_file_overrides: settings
+            .loaded_env_overrides(&loaded_env_keys)
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
         ..DaemonConfig::default()
     };
 
@@ -175,7 +161,8 @@ fn log_failure_with_reason(code: &str, reason: &str) {
     );
 }
 
-fn load_dotenv() {
+fn load_dotenv() -> Vec<String> {
+    let mut loaded = Vec::new();
     let candidates = [Path::new(".env"), Path::new("../../.env")];
     for path in candidates {
         if let Ok(content) = fs::read_to_string(path) {
@@ -189,10 +176,12 @@ fn load_dotenv() {
                     let value = value.trim().trim_matches('"').trim_matches('\'');
                     if env::var(key).is_err() {
                         env::set_var(key, value);
+                        loaded.push(key.to_string());
                     }
                 }
             }
             break;
         }
     }
+    loaded
 }

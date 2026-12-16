@@ -13,6 +13,7 @@ use tacet_core::events::EngineEvent;
 use tacet_core::llm::LlmProvider;
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_core::startup::EffectiveSettings;
 use tacet_store::Store;
 use tacet_tools::default_tools;
 
@@ -24,43 +25,13 @@ Réponds de façon concise.";
 
 #[tokio::main]
 async fn main() {
-    load_dotenv();
+    let loaded_env_keys = load_dotenv();
 
     let base_url =
         env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
-    let model = env::var("TACET_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".into());
-    let default_cfg = EngineConfig::default();
-    let context_token_budget: usize = env::var("TACET_CONTEXT_TOKEN_BUDGET")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_cfg.context_token_budget);
-    let max_steps: usize = env::var("TACET_MAX_STEPS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_cfg.max_steps);
-    let max_tool_calls: Option<usize> = env::var("TACET_MAX_TOOL_CALLS")
-        .ok()
-        .and_then(|v| v.parse().ok());
-    let history_max_chars: usize = env::var("TACET_HISTORY_MAX_CHARS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_cfg.history_max_chars);
-    let history_keep_recent_turns: usize = env::var("TACET_HISTORY_KEEP_RECENT_TURNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(default_cfg.history_keep_recent_turns);
-    let engine_config = EngineConfig {
-        max_steps,
-        max_tool_calls,
-        context_token_budget,
-        history_max_chars,
-        history_keep_recent_turns,
-        ..default_cfg
-    };
+    let settings = EffectiveSettings::resolve(|name| env::var(name).ok());
+    let model = settings.model.clone();
+    let engine_config = settings.config.clone();
 
     let args: Vec<String> = env::args().skip(1).collect();
 
@@ -140,6 +111,7 @@ async fn main() {
 
     let client = OpenAiCompatibleClient::new(base_url, api_key, model);
     let model_name = client.model().to_string();
+    let startup_summary = settings.render_summary_with_env_file(&loaded_env_keys);
 
     match args.first().map(|s| s.as_str()) {
         Some("models") => {
@@ -162,6 +134,7 @@ async fn main() {
             eval::run_eval_suite(eval_client, SYSTEM_PROMPT, engine_config, eval_opts).await;
         }
         Some("task") => {
+            eprintln!("{startup_summary}");
             let options = task_options.expect("task options parsed before client setup");
             let exit_code = task::run_task(client, engine_config, options).await;
             if exit_code != 0 {
@@ -174,6 +147,7 @@ async fn main() {
                 eprintln!("Usage : tacet ask \"ta question\"");
                 std::process::exit(1);
             }
+            eprintln!("{startup_summary}");
             let mut engine =
                 TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
             run_and_print(&mut engine, &prompt).await;
@@ -215,7 +189,13 @@ async fn main() {
                 mut next_turn_index,
                 compaction,
             } = resumed;
-            print_chat_header(&model_name, &engine_config, session_id, true);
+            print_chat_header(
+                &model_name,
+                &engine_config,
+                &startup_summary,
+                session_id,
+                true,
+            );
             if let Some(report) = compaction {
                 println!(
                     "[mémoire] Historique compacté à la reprise ({} messages résumés, {} conservés)",
@@ -252,7 +232,13 @@ async fn main() {
                 }
             };
             let mut next_turn_index = 0u32;
-            print_chat_header(&model_name, &engine_config, &session_id, false);
+            print_chat_header(
+                &model_name,
+                &engine_config,
+                &startup_summary,
+                &session_id,
+                false,
+            );
             let mut engine =
                 TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
             run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
@@ -260,7 +246,13 @@ async fn main() {
     }
 }
 
-fn print_chat_header(model: &str, config: &EngineConfig, session_id: &str, resumed: bool) {
+fn print_chat_header(
+    model: &str,
+    config: &EngineConfig,
+    summary: &str,
+    session_id: &str,
+    resumed: bool,
+) {
     println!("=== TACET v0.1.0 (Étape 1 — Banc d'essai CLI) ===");
     if resumed {
         println!("Session reprise : {session_id}");
@@ -271,6 +263,7 @@ fn print_chat_header(model: &str, config: &EngineConfig, session_id: &str, resum
         "Modèle : {} | Budget contexte : {} tokens (estimés) | Max étapes : {}",
         model, config.context_token_budget, config.max_steps
     );
+    println!("{summary}");
     println!("Commandes : tape ta demande, ou 'exit' pour quitter.\n");
 }
 
@@ -486,8 +479,10 @@ fn print_ticket(metrics: &TurnMetrics, history_len: usize) {
     println!("-------------------------------");
 }
 
-/// Loads a simple `.env` file (`KEY=VALUE`) with no external dependency.
-fn load_dotenv() {
+/// Loads a simple `.env` file (`KEY=VALUE`) with no external dependency and
+/// returns the variable names actually set from the file (never their values).
+fn load_dotenv() -> Vec<String> {
+    let mut loaded = Vec::new();
     let candidates = [Path::new(".env"), Path::new("../../.env")];
     for path in candidates {
         if let Ok(content) = fs::read_to_string(path) {
@@ -501,12 +496,14 @@ fn load_dotenv() {
                     let val = val.trim().trim_matches('"').trim_matches('\'');
                     if env::var(key).is_err() {
                         env::set_var(key, val);
+                        loaded.push(key.to_string());
                     }
                 }
             }
             break;
         }
     }
+    loaded
 }
 
 #[cfg(test)]
