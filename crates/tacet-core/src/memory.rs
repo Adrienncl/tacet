@@ -484,6 +484,12 @@ impl OutputVault {
         id.0 >= 1 && id.0 <= self.next_id && !self.entries.contains_key(&id)
     }
 
+    /// Raw payload still held for `id`, used by the engine to track which
+    /// character/line ranges were already served during the active turn.
+    pub(crate) fn raw_output(&self, id: VaultId) -> Option<&str> {
+        self.entries.get(&id).map(|entry| entry.raw_output.as_str())
+    }
+
     /// Lets you inspect an exact slice (in UTF-8 characters) of an archived output.
     pub fn read_slice(&self, id: VaultId, offset_chars: usize, max_chars: usize) -> Option<String> {
         let entry = self.entries.get(&id)?;

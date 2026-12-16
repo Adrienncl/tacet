@@ -672,6 +672,12 @@ mod tests {
     }
 
     fn last_tool_result<P: LlmProvider>(engine: &TacetEngine<P>, tool_name: &str) -> String {
+        tool_results_for(engine, tool_name)
+            .pop()
+            .unwrap_or_else(|| panic!("aucun résultat pour {tool_name}"))
+    }
+
+    fn tool_results_for<P: LlmProvider>(engine: &TacetEngine<P>, tool_name: &str) -> Vec<String> {
         engine
             .archived_turns()
             .iter()
@@ -684,8 +690,516 @@ mod tests {
                 } if name == tool_name => Some(preview_for_llm.clone()),
                 _ => None,
             })
-            .next_back()
-            .unwrap_or_else(|| panic!("aucun résultat pour {tool_name}"))
+            .collect()
+    }
+
+    /// Scripted provider: one `Vec<(tool_name, arguments_json)>` per turn. Each
+    /// listed call is issued on its own step, then the turn ends with "Terminé.".
+    struct ScriptedTurnProvider {
+        scripts: Vec<Vec<(String, String)>>,
+        turn: Mutex<usize>,
+        step: Mutex<usize>,
+    }
+
+    impl ScriptedTurnProvider {
+        fn new(scripts: Vec<Vec<(&str, String)>>) -> Self {
+            Self {
+                scripts: scripts
+                    .into_iter()
+                    .map(|calls| {
+                        calls
+                            .into_iter()
+                            .map(|(name, args)| (name.to_string(), args))
+                            .collect()
+                    })
+                    .collect(),
+                turn: Mutex::new(0),
+                step: Mutex::new(0),
+            }
+        }
+    }
+
+    impl LlmProvider for ScriptedTurnProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let (turn_idx, step_idx) = {
+                let mut turn = self.turn.lock().unwrap();
+                let mut step = self.step.lock().unwrap();
+                if scratchpad.entries().is_empty() && *step > 0 {
+                    *turn += 1;
+                    *step = 0;
+                }
+                (*turn, *step)
+            };
+            let call = self
+                .scripts
+                .get(turn_idx)
+                .and_then(|calls| calls.get(step_idx))
+                .cloned();
+            *self.step.lock().unwrap() += 1;
+            Box::pin(async move {
+                match call {
+                    Some((name, arguments_json)) => Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{}", step_idx + 1),
+                            name,
+                            arguments_json,
+                        }]),
+                        usage: TokenUsage::default(),
+                    }),
+                    None => Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    }),
+                }
+            })
+        }
+    }
+
+    /// Minimal `read_file` stand-in for engine dedup tests (tacet-core cannot depend
+    /// on tacet-tools without creating a dependency cycle).
+    struct TestReadFileTool;
+
+    impl Tool for TestReadFileTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "read_file",
+                short_description: "test read_file",
+                parameters_json_schema: r#"{"type":"object"}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let args: serde_json::Value = serde_json::from_str(arguments_json)
+                    .map_err(|e| format!("JSON invalide: {e}"))?;
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Paramètre 'path' manquant".to_string())?;
+                std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
+            })
+        }
+    }
+
+    struct OverwriteTestFileTool;
+
+    impl Tool for OverwriteTestFileTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "overwrite_test_file",
+                short_description: "test file overwrite",
+                parameters_json_schema: r#"{"type":"object"}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let args: serde_json::Value = serde_json::from_str(arguments_json)
+                    .map_err(|e| format!("JSON invalide: {e}"))?;
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Paramètre 'path' manquant".to_string())?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Paramètre 'content' manquant".to_string())?;
+                std::fs::write(path, content).map_err(|e| format!("write {path}: {e}"))?;
+                Ok(format!("écrit {path}: {content}"))
+            })
+        }
+    }
+
+    struct FixedTextTool {
+        payload: String,
+    }
+
+    impl Tool for FixedTextTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fixed_text",
+                short_description: "test fixed vault payload",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let payload = self.payload.clone();
+            Box::pin(async move { Ok(payload) })
+        }
+    }
+
+    fn token_payload() -> String {
+        (0..100).map(|i| format!("{i:03};")).collect()
+    }
+
+    #[tokio::test]
+    async fn read_file_repeats_are_suppressed_only_while_unchanged_and_within_one_turn() {
+        let dir = std::env::temp_dir().join("tacet_test_perf_read_file_dedup");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.txt");
+        std::fs::write(&file, format!("alpha\nbeta\ngamma\n{}\n", "x".repeat(280))).unwrap();
+        let path = file.to_string_lossy().to_string();
+        let alternate_path = dir.join(".").join("data.txt").to_string_lossy().to_string();
+
+        let args_full = serde_json::json!({ "path": path }).to_string();
+        let args_alt = serde_json::json!({ "path": alternate_path }).to_string();
+        let args_tail = serde_json::json!({ "path": path, "tail_lines": 2 }).to_string();
+        let args_slice =
+            serde_json::json!({ "path": path, "start_line": 1, "max_lines": 2 }).to_string();
+        let args_changed = serde_json::json!({ "path": path, "content": "changed!\n" }).to_string();
+
+        let provider = ScriptedTurnProvider::new(vec![
+            vec![
+                ("read_file", args_full.clone()),
+                ("read_file", args_alt),
+                ("read_file", args_tail),
+                ("read_file", args_slice),
+            ],
+            vec![
+                ("read_file", args_full.clone()),
+                ("overwrite_test_file", args_changed),
+                ("read_file", args_full.clone()),
+                ("read_file", args_full.clone()),
+            ],
+            vec![("read_file", args_full.clone())],
+        ]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(TestReadFileTool), Box::new(OverwriteTestFileTool)],
+            EngineConfig {
+                max_steps: 8,
+                tool_max_chars: 400,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, turn1_metrics) = engine.run_turn("Lis data.txt", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_file");
+        assert_eq!(results.len(), 4);
+        assert!(results[0].contains("alpha"));
+        assert!(
+            results[1].contains("unchanged since call 1 (sha256 ")
+                && results[1].contains("content already in context"),
+            "expected unchanged notice, got: {}",
+            results[1]
+        );
+        assert!(!results[1].contains("alpha"));
+        assert!(
+            results[2].contains("alpha"),
+            "tail range must work normally"
+        );
+        assert!(
+            !results[2].contains("unchanged since"),
+            "a different range must not be deduplicated"
+        );
+        assert!(
+            results[3].contains("alpha"),
+            "line slice must work normally"
+        );
+        assert!(
+            !results[3].contains("unchanged since"),
+            "a different range must not be deduplicated"
+        );
+        for result in &results {
+            assert!(result.chars().count() <= 400);
+        }
+        assert!(
+            turn1_metrics.sent_tool_chars < turn1_metrics.raw_tool_chars,
+            "suppressed repeats must show a real sent-vs-raw saving"
+        );
+        assert_eq!(engine.vault_entries_count(), 0);
+        // Only clean user/assistant messages enter the permanent history.
+        assert_eq!(engine.history().messages().len(), 3);
+
+        // Turn 2 starts fresh, sees the overwrite, and deduplicates only after it.
+        engine.run_turn("Relis data.txt", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_file");
+        assert_eq!(results.len(), 7);
+        assert!(results[4].contains("alpha"), "a new turn re-reads normally");
+        assert!(results[5].contains("changed!"));
+        assert!(
+            !results[5].contains("unchanged since"),
+            "modified content must be returned, not hidden: {}",
+            results[5]
+        );
+        assert!(
+            results[6].contains("unchanged since call 3 (sha256 ")
+                && results[6].contains("content already in context"),
+            "repeat after the change must point at the changed read: {}",
+            results[6]
+        );
+        assert!(!results[6].contains("changed!"));
+
+        // Turn 3 still starts fresh even though the file did not change between turns.
+        engine.run_turn("Encore data.txt", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_file");
+        assert_eq!(results.len(), 8);
+        assert!(results[7].contains("changed!"));
+        assert!(!results[7].contains("unchanged since"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_vault_tracks_line_coverage_and_serves_only_new_ranges() {
+        let provider = ScriptedTurnProvider::new(vec![vec![
+            ("multi_line_log", "{}".to_string()),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"start_line":1,"max_lines":10}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"start_line":5,"max_lines":11}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"start_line":1,"max_lines":10}"#.to_string(),
+            ),
+            ("read_vault", r#"{"vault_id":1,"tail_lines":5}"#.to_string()),
+        ]]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(MultiLineLogTool)],
+            EngineConfig {
+                max_steps: 8,
+                tool_max_chars: 3000,
+                ..EngineConfig::default()
+            },
+        );
+        engine.run_turn("Lis le log", |_| {}).await.unwrap();
+
+        let results = tool_results_for(&engine, "read_vault");
+        assert_eq!(results.len(), 4);
+        assert!(results[0].contains("1:LOG_LINE 1 "));
+        assert!(results[0].contains("10:LOG_LINE 10 "));
+        assert!(results[0].contains("request new"));
+        assert!(results[0].contains("served lines 1-10"));
+        assert!(!results[0].contains("all content served"));
+
+        assert!(
+            results[1].contains("overlap")
+                && results[1].contains("already served lines 5-10")
+                && results[1].contains("call served lines 11-15"),
+            "expected overlap metadata, got: {}",
+            results[1]
+        );
+        assert!(results[1].contains("[lines 11..15 / 500]"));
+        assert!(results[1].contains("11:LOG_LINE 11 "));
+        assert!(results[1].contains("15:LOG_LINE 15 "));
+        assert!(!results[1].contains("5:LOG_LINE 5 "));
+        assert!(!results[1].contains("1:LOG_LINE 1 "));
+
+        assert!(results[2].contains("already served"));
+        assert!(results[2].contains("do not read again"));
+        assert!(!results[2].contains("1:LOG_LINE 1 "));
+
+        assert!(results[3].contains("request new"));
+        assert!(results[3].contains("496:LOG_LINE 496 "));
+        assert!(results[3].contains("500:LOG_LINE 500 "));
+        for result in &results {
+            assert!(result.chars().count() <= 3000);
+        }
+        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+        assert_eq!(engine.history().messages().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn read_vault_trims_char_overlap_exposes_served_ranges_and_all_served() {
+        let provider = ScriptedTurnProvider::new(vec![vec![
+            ("fixed_text", "{}".to_string()),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"offset_chars":0,"max_chars":120}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"offset_chars":80,"max_chars":64}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"offset_chars":0,"max_chars":120}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"offset_chars":144,"max_chars":120}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"offset_chars":264,"max_chars":200}"#.to_string(),
+            ),
+            (
+                "read_vault",
+                r#"{"vault_id":1,"offset_chars":0,"max_chars":10}"#.to_string(),
+            ),
+        ]]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(FixedTextTool {
+                payload: token_payload(),
+            })],
+            EngineConfig {
+                max_steps: 10,
+                tool_max_chars: 400,
+                ..EngineConfig::default()
+            },
+        );
+        let (_, metrics) = engine.run_turn("Lis le vault", |_| {}).await.unwrap();
+        assert_eq!(metrics.tool_calls_count, 7);
+
+        let results = tool_results_for(&engine, "read_vault");
+        assert_eq!(results.len(), 6);
+        // New slice: tokens 000..029.
+        assert!(results[0].contains("000;"));
+        assert!(results[0].contains("029;"));
+        assert!(
+            !results[0].contains("030;"),
+            "unexpected future token in first read: {}",
+            results[0]
+        );
+        assert!(results[0].contains("request new"));
+
+        // Overlap: tokens 020..035 requested, only the new 030..035 are served.
+        assert!(
+            results[1].contains("overlap")
+                && results[1].contains("already served chars 80-119")
+                && results[1].contains("call served chars 120-143"),
+            "expected char overlap metadata, got: {}",
+            results[1]
+        );
+        assert!(results[1].contains("030;"));
+        assert!(results[1].contains("035;"));
+        assert!(!results[1].contains("020;"));
+
+        // Identical repeat before complete coverage: short already-served notice.
+        assert!(results[2].contains("already served"));
+        assert!(results[2].contains("do not read again"));
+        assert!(!results[2].contains("000;"));
+
+        // Continue with new tokens only.
+        assert!(results[3].contains("call served chars 144-263"));
+        assert!(results[3].contains("036;"));
+        assert!(results[3].contains("065;"));
+        assert!(!results[3].contains("all content served"));
+        assert!(!results[3].contains("000;"));
+
+        // Remaining chars complete the vault coverage.
+        assert!(results[4].contains("call served chars 264-399"));
+        assert!(results[4].contains("all content served; do not read again"));
+        assert!(results[4].contains("066;"));
+        assert!(results[4].contains("099;"));
+        assert!(!results[4].contains("000;"));
+
+        // Any later read answers only with the explicit all-served notice.
+        assert!(results[5].contains("all content served; do not read again"));
+        assert!(!results[5].contains("000;"));
+
+        for result in &results {
+            assert!(
+                result.chars().count() <= 400,
+                "read_vault result over budget: {} chars: {result}",
+                result.chars().count()
+            );
+        }
+        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+    }
+
+    #[tokio::test]
+    async fn read_vault_repeat_cap_is_terse_but_every_call_still_counts() {
+        let repeat = r#"{"vault_id":1,"offset_chars":0,"max_chars":60}"#.to_string();
+        let provider = ScriptedTurnProvider::new(vec![vec![
+            ("fixed_text", "{}".to_string()),
+            ("read_vault", repeat.clone()),
+            ("read_vault", repeat.clone()),
+            ("read_vault", repeat.clone()),
+            ("read_vault", repeat.clone()),
+            ("read_vault", repeat),
+        ]]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(FixedTextTool {
+                payload: token_payload(),
+            })],
+            EngineConfig {
+                max_steps: 10,
+                tool_max_chars: 400,
+                ..EngineConfig::default()
+            },
+        );
+        let (_, metrics) = engine
+            .run_turn("Boucle sur le vault", |_| {})
+            .await
+            .unwrap();
+        let results = tool_results_for(&engine, "read_vault");
+        assert_eq!(results.len(), 5);
+        assert!(results[0].contains("000"));
+        assert!(results[1].contains("already served"));
+        assert!(!results[2].contains("repeat cap reached"));
+        assert!(!results[3].contains("repeat cap reached"));
+        assert!(results[4].contains("repeat cap reached"));
+        assert!(!results[4].contains("000"));
+        assert_eq!(
+            metrics.tool_calls_count, 6,
+            "deduplicated repeats must still consume the global tool budget"
+        );
+        assert_eq!(engine.vault_entries_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_vault_coverage_resets_on_the_next_turn() {
+        let read = r#"{"vault_id":1,"offset_chars":0,"max_chars":60}"#.to_string();
+        // The vault persists across turns; only the per-turn coverage state resets.
+        let provider = ScriptedTurnProvider::new(vec![
+            vec![
+                ("fixed_text", "{}".to_string()),
+                ("read_vault", read.clone()),
+            ],
+            vec![("read_vault", read)],
+        ]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(FixedTextTool {
+                payload: token_payload(),
+            })],
+            EngineConfig {
+                max_steps: 6,
+                tool_max_chars: 400,
+                ..EngineConfig::default()
+            },
+        );
+        engine.run_turn("Premier tour", |_| {}).await.unwrap();
+        engine.run_turn("Second tour", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_vault");
+        assert_eq!(results.len(), 2);
+        assert!(results[1].contains("000"));
+        assert!(
+            !results[1].contains("already served"),
+            "read coverage must not persist across turns: {}",
+            results[1]
+        );
     }
 
     #[tokio::test]

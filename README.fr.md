@@ -64,6 +64,8 @@ La borne s'applique aux **deux** bras : la baseline raw est assertée mais jamai
 
 Cinq tâches `context_loss` (`R16`–`R20`) rendent la perte de qualité observable, et plus seulement le coût : deux checkpoints d'audit à 25 % et 75 % d'un log de 45 Ko (tous deux uniquement accessibles via `read_vault`), un suivi en deux tours dont le détail est absent de la réponse du tour 1, un JSON de 34 Ko dont les lignes du milieu changent l'agrégat, un sceau de manifeste absent du preview, et une session longue qui dépasse le budget par défaut de 40 000 caractères de `SessionHistory` et doit retrouver une référence de sinistre précoce dans le résumé compacté en plus d'une anomalie récente. Elles sont exécutées et rapportées avec la route (appels `read_vault`, compactions d'historique et caractères compactés) à côté de `pass@1`, `pass^k`, des tokens par succès et de la latence p95 : `--filter context_loss`.
 
+`R21_repeat_read_dedup` est un tour compact à forte lecture de 3 fichiers, chacun lu deux fois dans le même tour, pour comparer les appels répétés et les tokens (`--filter read_dedup`).
+
 Une passe est une estimation ponctuelle, pas une barre d'erreur, et même k=9 n'est pas un chiffre figé. Deux runs k=9 indépendants des quatre tâches vault (`--filter vault --runs 9 --temp 0`, même modèle et même commit, borne à 3) placent Tacet à **27 304** et **27 856** tokens médians par passe contre **61 889** et **73 532** pour la baseline raw (**−55,9 %** à **−62,1 %**), prompt effectif 10 395–11 142 contre 53 276–56 559 (**−80,3 %/−80,5 %**), cache KV 61–62 % contre 19–23 %. Aucune tâche ne s'inverse dans l'un ou l'autre run : `R05` −42,8 %/−68,0 %, `R06` −69,1 %/−70,1 %, `R07` −13,5 %/−14,4 %, `R08` −72,2 %/−72,4 %. Tacet le paie en appels d'outils (102–115 contre 80–88) ; la latence médiane est équivalente (23,3–26,8 s contre 20,5–27,0 s). Les inversions par tâche citées plus haut (`R05` +32,1 %, `R07` +29,5 %) étaient des artefacts de passe unique : le total du bras raw varie avec la chance au cache, et une passe k=3 antérieure sur ce même sous-ensemble affichait −60 %. Un total de sous-ensemble tiré d'une seule passe n'est pas une mesure.
 
 ---
@@ -135,7 +137,7 @@ cargo run -p tacet-cli -- task "Corrige le test du parseur"
 # Rapport JSON, push opt-in et PR liée à une issue (ne fusionne jamais)
 cargo run -p tacet-cli -- task --json --pr "#73"
 
-# Lancer la suite réaliste de 20 tâches (workspace isolé OrbitPay) et sauvegarder une baseline
+# Lancer la suite réaliste de 21 tâches (workspace isolé OrbitPay) et sauvegarder une baseline
 cargo run -p tacet-cli -- eval --runs 3 --temp 0 --json-out .tacet/baseline.json
 
 # Comparer une modification du harnais contre la baseline (pass@1, pass^k, médiane/P90)
