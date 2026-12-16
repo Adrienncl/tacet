@@ -47,15 +47,10 @@ const PREFLIGHT_STEP: &str = "preflight";
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const CHECKS: &[(&str, &str, &[&str])] = &[
-    (
-        "fmt",
-        "cargo fmt --all -- --check",
-        &["fmt", "--all", "--", "--check"],
-    ),
+const RUST_DEFAULT_CHECKS: &[(&str, &[&str])] = &[
+    ("fmt", &["fmt", "--all", "--", "--check"]),
     (
         "clippy",
-        "cargo clippy --workspace --all-targets -- -D warnings",
         &[
             "clippy",
             "--workspace",
@@ -65,8 +60,56 @@ const CHECKS: &[(&str, &str, &[&str])] = &[
             "warnings",
         ],
     ),
-    ("test", "cargo test --workspace", &["test", "--workspace"]),
+    ("test", &["test", "--workspace"]),
 ];
+
+/// Structured project check configured in `.tacet/config.json` or via a
+/// repeatable `tacet task --check <JSON>` flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CheckSpec {
+    pub name: String,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckCommand {
+    name: String,
+    program: String,
+    args: Vec<String>,
+}
+
+impl CheckCommand {
+    fn command_line(&self) -> String {
+        if self.args.is_empty() {
+            self.program.clone()
+        } else {
+            format!("{} {}", self.program, self.args.join(" "))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ResolvedChecks {
+    commands: Vec<CheckCommand>,
+    source: &'static str,
+    skip_reason: Option<String>,
+}
+
+impl ResolvedChecks {
+    fn preflight_detail(&self) -> String {
+        match &self.skip_reason {
+            Some(reason) => format!("will be skipped: {reason}"),
+            None => format!(
+                "{} checks resolved from {}",
+                self.commands.len(),
+                self.source
+            ),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +218,8 @@ pub(crate) struct TaskReport {
     pub changed_files: Vec<String>,
     pub diff_summary: DiffSummary,
     pub checks: Vec<CheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_skipped_reason: Option<String>,
     pub commit: Option<CommitInfo>,
     pub pr: Option<PrInfo>,
     pub error_step: Option<String>,
@@ -208,6 +253,7 @@ impl TaskReport {
             changed_files: Vec::new(),
             diff_summary: DiffSummary::default(),
             checks: Vec::new(),
+            checks_skipped_reason: None,
             commit: None,
             pr: None,
             error_step: None,
@@ -243,6 +289,7 @@ pub(crate) struct TaskOptions {
     pub push: bool,
     pub pr: bool,
     pub no_dry_run: bool,
+    pub checks: Vec<CheckSpec>,
 }
 
 pub(crate) fn usage() -> &'static str {
@@ -255,10 +302,13 @@ pub(crate) fn print_help() {
     println!("  --push    Push the isolated branch to origin after checks and commit");
     println!("  --pr      Push and open a PR to main (implies --push; never merges)");
     println!("  --no-dry-run  Explicitly bypass the dry-run refusal of --push/--pr for this run");
+    println!(
+        "  --check <JSON> Repeatable configured check for non-Cargo repositories: '{{\"name\":\"lint\",\"program\":\"npm\",\"args\":[\"run\",\"lint\"]}}' (overrides .tacet/config.json checks; direct exec, no shell)"
+    );
     println!("  -h, --help  Show this help");
     println!();
     println!(
-        "Runs one autonomous turn in the current isolated branch/worktree (refuses main), runs fmt, clippy and test, commits changed files only after checks pass, and prints a final report. Task state is persisted in SQLite."
+        "Runs one autonomous turn in the current isolated branch/worktree (refuses main). Cargo repositories run cargo fmt, clippy and test; other repositories run structured checks from .tacet/config.json or --check, or skip checks with an explicit reason. Changed files are committed only after checks pass or are explicitly skipped, and a final report is printed. Task state is persisted in SQLite."
     );
 }
 
@@ -269,8 +319,12 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     let mut no_dry_run = false;
     let mut literal = false;
     let mut positional = Vec::new();
+    let mut checks = Vec::new();
+    let mut index = 0;
 
-    for arg in args {
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
         if !literal {
             match arg.as_str() {
                 "--" => {
@@ -291,6 +345,17 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                 }
                 "--no-dry-run" => {
                     no_dry_run = true;
+                    continue;
+                }
+                "--check" => {
+                    let raw = args.get(index).ok_or_else(|| {
+                        "--check expects a JSON object {\"name\",\"program\",\"args\"}".to_string()
+                    })?;
+                    index += 1;
+                    let spec: CheckSpec = serde_json::from_str(raw)
+                        .map_err(|err| format!("invalid --check JSON: {err}"))?;
+                    validate_check_spec(&spec).map_err(|err| format!("invalid --check: {err}"))?;
+                    checks.push(spec);
                     continue;
                 }
                 value if value.starts_with('-') => {
@@ -316,7 +381,99 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
         push,
         pr,
         no_dry_run,
+        checks,
     })
+}
+
+fn validate_check_spec(spec: &CheckSpec) -> Result<(), String> {
+    let name = spec.name.trim();
+    if name.is_empty() {
+        return Err("check name must not be empty".to_string());
+    }
+    if spec.name.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "invalid check name '{}': control characters are not allowed",
+            spec.name
+        ));
+    }
+    validate_check_program(&spec.program)?;
+    for arg in &spec.args {
+        if arg.contains('\0') {
+            return Err(format!("check '{name}': argument contains a NUL character"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_check_program(program: &str) -> Result<(), String> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return Err("check program must not be empty".to_string());
+    }
+    if trimmed != program
+        || program.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '['
+                        | ']'
+                        | '*'
+                        | '?'
+                        | '!'
+                        | '\''
+                        | '"'
+                )
+        })
+    {
+        return Err(format!(
+            "invalid check program '{program}': expected a single executable path without spaces or shell metacharacters"
+        ));
+    }
+    if program.split(['/', '\\']).any(|component| {
+        component == ".."
+            || component.eq_ignore_ascii_case(".tacet")
+            || component.eq_ignore_ascii_case(".git")
+    }) || is_forbidden_path(program)
+    {
+        return Err(format!("invalid check program '{program}': unsafe path"));
+    }
+    let basename = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let basename = basename.strip_suffix(".exe").unwrap_or(&basename);
+    let shell_wrappers = [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "fish",
+        "csh",
+        "tcsh",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "busybox",
+    ];
+    if shell_wrappers.contains(&basename) {
+        return Err(format!(
+            "invalid check program '{program}': shell wrappers are not allowed; run the program directly with an args array"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses `--push`/`--pr` while `.tacet/config.json` keeps `dry_run` active.
@@ -338,6 +495,82 @@ pub(crate) fn dry_run_preflight(options: &TaskOptions) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn configured_checks(root: &Path) -> Result<Vec<CheckSpec>, String> {
+    let Some(config) = crate::init::load_config_object(root)? else {
+        return Ok(Vec::new());
+    };
+    let Some(raw) = config.get("checks") else {
+        return Ok(Vec::new());
+    };
+    let list = raw.as_array().ok_or_else(|| {
+        "invalid .tacet/config.json: checks must be an array of {\"name\",\"program\",\"args\"} objects".to_string()
+    })?;
+    let mut specs = Vec::with_capacity(list.len());
+    for (index, item) in list.iter().enumerate() {
+        let spec: CheckSpec = serde_json::from_value(item.clone())
+            .map_err(|err| format!("invalid .tacet/config.json checks[{index}]: {err}"))?;
+        validate_check_spec(&spec)
+            .map_err(|err| format!("invalid .tacet/config.json checks[{index}]: {err}"))?;
+        specs.push(spec);
+    }
+    Ok(specs)
+}
+
+fn check_commands(specs: Vec<CheckSpec>) -> Vec<CheckCommand> {
+    specs
+        .into_iter()
+        .map(|spec| CheckCommand {
+            name: spec.name,
+            program: spec.program,
+            args: spec.args,
+        })
+        .collect()
+}
+
+fn resolve_checks(root: &Path, cli_checks: &[CheckSpec]) -> Result<ResolvedChecks, String> {
+    if root.join("Cargo.toml").is_file() {
+        let commands = RUST_DEFAULT_CHECKS
+            .iter()
+            .map(|(name, args)| CheckCommand {
+                name: (*name).to_string(),
+                program: "cargo".to_string(),
+                args: args.iter().map(|arg| (*arg).to_string()).collect(),
+            })
+            .collect();
+        return Ok(ResolvedChecks {
+            commands,
+            source: "Cargo.toml",
+            skip_reason: None,
+        });
+    }
+    if !cli_checks.is_empty() {
+        for spec in cli_checks {
+            validate_check_spec(spec).map_err(|err| format!("invalid --check: {err}"))?;
+        }
+        return Ok(ResolvedChecks {
+            commands: check_commands(cli_checks.to_vec()),
+            source: "--check",
+            skip_reason: None,
+        });
+    }
+    let specs = configured_checks(root)?;
+    if specs.is_empty() {
+        return Ok(ResolvedChecks {
+            commands: Vec::new(),
+            source: "",
+            skip_reason: Some(
+                "no Cargo.toml at repository root and no checks configured in .tacet/config.json or --check"
+                    .to_string(),
+            ),
+        });
+    }
+    Ok(ResolvedChecks {
+        commands: check_commands(specs),
+        source: ".tacet/config.json",
+        skip_reason: None,
+    })
 }
 
 pub(crate) fn parse_task_input(text: &str) -> Result<TaskInput, String> {
@@ -738,6 +971,10 @@ pub(crate) async fn run_task<P: LlmProvider>(
         Ok(context) => context,
         Err(err) => return preflight_failure(options.json, started, err),
     };
+    let resolved_checks = match resolve_checks(&context.root, &options.checks) {
+        Ok(checks) => checks,
+        Err(err) => return preflight_failure(options.json, started, err),
+    };
 
     let db_path = crate::session::database_path();
     let mut store = match crate::session::open_session_store(&db_path) {
@@ -752,6 +989,11 @@ pub(crate) async fn run_task<P: LlmProvider>(
     };
     let task_id = generate_task_id();
     let mut report = TaskReport::new(task_id, String::new());
+    report.set_step(
+        "checks",
+        StepStatus::Pending,
+        Some(resolved_checks.preflight_detail()),
+    );
     let (max_runs_per_day, max_tokens_per_day) = task_limits_from_env();
     let day = utc_day_now();
     let pre_reserved = env::var("TACET_TASK_BUDGET_PRE_RESERVED").ok().as_deref() == Some("1");
@@ -953,33 +1195,40 @@ pub(crate) async fn run_task<P: LlmProvider>(
             );
         }
     };
-    report.set_step("checks", StepStatus::Running, None);
+    if let Some(reason) = &resolved_checks.skip_reason {
+        report.checks_skipped_reason = Some(reason.clone());
+        report.set_step("checks", StepStatus::Skipped, Some(reason.clone()));
+    } else {
+        report.set_step("checks", StepStatus::Running, None);
+    }
     if let Err(err) = persist_report(&mut store, &report) {
         eprintln!("Erreur persistance état de tâche : {err}");
         return 1;
     }
 
-    report.checks = run_checks(&context.root).await;
-    let failed_check = report
-        .checks
-        .iter()
-        .find(|check| check.status == StepStatus::Failed)
-        .map(|check| check.command.clone());
-    if let Some(command) = failed_check {
-        return finish_failure(
-            report,
-            &mut store,
+    if resolved_checks.skip_reason.is_none() {
+        report.checks = run_checks(&context.root, &resolved_checks.commands).await;
+        let failed_check = report
+            .checks
+            .iter()
+            .find(|check| check.status == StepStatus::Failed)
+            .map(|check| check.command.clone());
+        if let Some(command) = failed_check {
+            return finish_failure(
+                report,
+                &mut store,
+                "checks",
+                format!("check failed: {command}"),
+                started,
+                options.json,
+            );
+        }
+        report.set_step(
             "checks",
-            format!("check failed: {command}"),
-            started,
-            options.json,
+            StepStatus::Success,
+            Some(format!("{} checks passed", report.checks.len())),
         );
     }
-    report.set_step(
-        "checks",
-        StepStatus::Success,
-        Some(format!("{} checks passed", report.checks.len())),
-    );
     if let Err(err) = persist_report(&mut store, &report) {
         eprintln!("Erreur persistance état de tâche : {err}");
         return 1;
@@ -1327,7 +1576,9 @@ fn format_text_report(report: &TaskReport) -> String {
         let _ = writeln!(out, "  - {}: {}{detail}", step.name, step.status.label());
     }
     let _ = writeln!(out, "Checks:");
-    if report.checks.is_empty() {
+    if let Some(reason) = &report.checks_skipped_reason {
+        let _ = writeln!(out, "  - skipped: {reason}");
+    } else if report.checks.is_empty() {
         let _ = writeln!(out, "  (none)");
     } else {
         for check in &report.checks {
@@ -1655,48 +1906,56 @@ async fn run_command_bounded(
     }
 }
 
-async fn run_checks(root: &Path) -> Vec<CheckResult> {
-    let mut results = Vec::with_capacity(CHECKS.len());
-    for (name, command_label, args) in CHECKS {
+async fn run_checks(root: &Path, checks: &[CheckCommand]) -> Vec<CheckResult> {
+    run_checks_with_limits(root, checks, CHECK_TIMEOUT, MAX_CHECK_OUTPUT_BYTES).await
+}
+
+async fn run_checks_with_limits(
+    root: &Path,
+    checks: &[CheckCommand],
+    limit: Duration,
+    max_bytes: usize,
+) -> Vec<CheckResult> {
+    let mut results = Vec::with_capacity(checks.len());
+    for check in checks {
         let started = Instant::now();
-        let mut cmd = Command::new("cargo");
-        cmd.args(*args).current_dir(root);
-        let (status, exit_code, output) =
-            match run_command_bounded(cmd, CHECK_TIMEOUT, MAX_CHECK_OUTPUT_BYTES).await {
-                Ok(output) => {
-                    let status = if output.status.success() {
-                        StepStatus::Success
-                    } else {
-                        StepStatus::Failed
-                    };
-                    let mut combined = String::from_utf8_lossy(&output.stdout.tail).to_string();
-                    let stderr = String::from_utf8_lossy(&output.stderr.tail);
-                    if !stderr.trim().is_empty() {
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
-                        }
-                        combined.push_str(&stderr);
+        let mut cmd = Command::new(&check.program);
+        cmd.args(&check.args).current_dir(root);
+        let (status, exit_code, output) = match run_command_bounded(cmd, limit, max_bytes).await {
+            Ok(output) => {
+                let status = if output.status.success() {
+                    StepStatus::Success
+                } else {
+                    StepStatus::Failed
+                };
+                let mut combined = String::from_utf8_lossy(&output.stdout.tail).to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr.tail);
+                if !stderr.trim().is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
                     }
-                    (
-                        status,
-                        output.status.code(),
-                        tail_chars(combined.trim(), MAX_CHECK_OUTPUT_CHARS),
-                    )
+                    combined.push_str(&stderr);
                 }
-                Err(BoundedRunError::Failed(err)) => (
-                    StepStatus::Failed,
-                    None,
-                    format!("failed to launch cargo: {err}"),
-                ),
-                Err(BoundedRunError::Timeout) => (
-                    StepStatus::Failed,
-                    None,
-                    format!("command timed out after {}s", CHECK_TIMEOUT.as_secs()),
-                ),
-            };
+                (
+                    status,
+                    output.status.code(),
+                    tail_chars(combined.trim(), MAX_CHECK_OUTPUT_CHARS),
+                )
+            }
+            Err(BoundedRunError::Failed(err)) => (
+                StepStatus::Failed,
+                None,
+                format!("failed to launch {}: {err}", check.program),
+            ),
+            Err(BoundedRunError::Timeout) => (
+                StepStatus::Failed,
+                None,
+                format!("command timed out after {}s", limit.as_secs()),
+            ),
+        };
         results.push(CheckResult {
-            name: (*name).to_string(),
-            command: (*command_label).to_string(),
+            name: check.name.clone(),
+            command: check.command_line(),
             status,
             exit_code,
             duration_ms: elapsed_ms(started),
@@ -2056,6 +2315,186 @@ mod tests {
             parse_task_options(&args(&["--no-dry-run", "--push", "do the thing"])).unwrap();
         assert!(opted_out.no_dry_run);
         assert!(opted_out.push);
+    }
+
+    #[test]
+    fn parse_repeatable_check_flags_and_reject_unsafe_specs() {
+        let options = parse_task_options(&args(&[
+            "--check",
+            r#"{"name":"lint","program":"npm","args":["run","lint"]}"#,
+            "--check",
+            r#"{"name":"test","program":"make","args":["test"]}"#,
+            "Fix",
+            "bug",
+        ]))
+        .unwrap();
+        assert_eq!(options.checks.len(), 2);
+        assert_eq!(options.checks[0].program, "npm");
+        assert_eq!(options.checks[1].args, vec!["test".to_string()]);
+        for raw in [
+            r#"{"name":"","program":"echo"}"#,
+            r#"{"name":"lint","program":""}"#,
+            r#"{"name":"lint","program":"sh","args":["-c","echo hi"]}"#,
+            r#"{"name":"lint","program":"/bin/bash","args":[]}"#,
+            r#"{"name":"lint","program":"echo;rm","args":[]}"#,
+            r#"{"name":"lint","program":"../tool","args":[]}"#,
+            r#"{"name":"lint","program":".tacet/tool","args":[]}"#,
+            r#"{"name":"lint","program":"echo","extra":1}"#,
+            "not json",
+        ] {
+            let result = parse_task_options(&args(&["--check", raw, "Fix", "bug"]));
+            assert!(result.is_err(), "spec must be rejected: {raw}");
+        }
+        assert!(parse_task_options(&args(&["--check"])).is_err());
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "tacet_task_unit_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn resolve_checks_detects_cargo_config_and_skipped() {
+        let non_rust = temp_root("checks_norust");
+        let resolved = resolve_checks(&non_rust, &[]).unwrap();
+        assert!(resolved
+            .skip_reason
+            .as_deref()
+            .unwrap()
+            .contains("no Cargo.toml"));
+        assert!(resolved.commands.is_empty());
+
+        fs::write(
+            non_rust.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\n",
+        )
+        .unwrap();
+        let resolved = resolve_checks(&non_rust, &[]).unwrap();
+        assert!(resolved.skip_reason.is_none());
+        assert_eq!(resolved.commands.len(), 3);
+        let lines: Vec<String> = resolved
+            .commands
+            .iter()
+            .map(CheckCommand::command_line)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "cargo fmt --all -- --check",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+                "cargo test --workspace",
+            ]
+        );
+        let _ = fs::remove_dir_all(&non_rust);
+
+        let configured = temp_root("checks_config");
+        fs::create_dir_all(configured.join(".tacet")).unwrap();
+        fs::write(
+            configured.join(".tacet/config.json"),
+            r#"{"schema_version":1,"checks":[{"name":"lint","program":"npm","args":["run","lint"]}]}"#,
+        )
+        .unwrap();
+        let resolved = resolve_checks(&configured, &[]).unwrap();
+        assert_eq!(resolved.source, ".tacet/config.json");
+        assert_eq!(resolved.commands.len(), 1);
+        assert_eq!(resolved.commands[0].command_line(), "npm run lint");
+
+        let cli = vec![CheckSpec {
+            name: "flag".to_string(),
+            program: "echo".to_string(),
+            args: vec!["ok".to_string()],
+        }];
+        let resolved = resolve_checks(&configured, &cli).unwrap();
+        assert_eq!(resolved.source, "--check");
+        assert_eq!(resolved.commands[0].name, "flag");
+        let _ = fs::remove_dir_all(&configured);
+
+        let invalid = temp_root("checks_invalid");
+        fs::create_dir_all(invalid.join(".tacet")).unwrap();
+        fs::write(
+            invalid.join(".tacet/config.json"),
+            r#"{"schema_version":1,"checks":[{"name":"x","program":""}]}"#,
+        )
+        .unwrap();
+        let err = resolve_checks(&invalid, &[]).unwrap_err();
+        assert!(err.contains("program must not be empty"));
+        let _ = fs::remove_dir_all(&invalid);
+    }
+
+    #[tokio::test]
+    async fn configured_checks_run_directly_with_bounded_output_and_timeout() {
+        let root = temp_root("checks_exec");
+        let marker = root.join("marker");
+        let checks = vec![CheckCommand {
+            name: "echo".to_string(),
+            program: "echo".to_string(),
+            args: vec!["a;b".to_string(), format!("$(touch {})", marker.display())],
+        }];
+        let results = run_checks_with_limits(
+            &root,
+            &checks,
+            Duration::from_secs(5),
+            MAX_CHECK_OUTPUT_BYTES,
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].status, StepStatus::Success);
+        assert!(results[0].output.contains("a;b $(touch"));
+        assert!(
+            !marker.exists(),
+            "configured checks must not invoke a shell"
+        );
+
+        let long = vec![CheckCommand {
+            name: "long".to_string(),
+            program: "printf".to_string(),
+            args: vec!["0123456789abcdefghijklmnopqrstuvwxyz".to_string()],
+        }];
+        let results = run_checks_with_limits(&root, &long, Duration::from_secs(5), 8).await;
+        assert_eq!(results[0].status, StepStatus::Success);
+        assert_eq!(results[0].output, "stuvwxyz");
+
+        let slow = vec![CheckCommand {
+            name: "slow".to_string(),
+            program: "sleep".to_string(),
+            args: vec!["5".to_string()],
+        }];
+        let results = run_checks_with_limits(
+            &root,
+            &slow,
+            Duration::from_millis(100),
+            MAX_CHECK_OUTPUT_BYTES,
+        )
+        .await;
+        assert_eq!(results[0].status, StepStatus::Failed);
+        assert!(results[0].output.contains("timed out"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skipped_checks_are_reported_in_text_and_json() {
+        let reason = "no Cargo.toml at repository root and no checks configured";
+        let mut report = TaskReport::new("task-1".to_string(), "session-1".to_string());
+        report.status = RunStatus::Success;
+        report.checks_skipped_reason = Some(reason.to_string());
+        report.set_step("checks", StepStatus::Skipped, Some(reason.to_string()));
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["checks"], serde_json::json!([]));
+        assert_eq!(value["checks_skipped_reason"], reason);
+        assert_eq!(value["steps"][1]["status"], "skipped");
+        let text = format_text_report(&report);
+        assert!(text.contains("checks: skipped"), "text: {text}");
+        assert!(
+            text.contains(&format!("Checks:\n  - skipped: {reason}")),
+            "text: {text}"
+        );
+        let decoded: TaskReport = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, report);
     }
 
     #[test]

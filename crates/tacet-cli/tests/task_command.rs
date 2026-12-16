@@ -70,6 +70,27 @@ fn init_repo(repo: &Path) {
     git_ok(repo, &["checkout", "-b", "feat/task-test"]);
 }
 
+fn init_non_rust_repo(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    fs::write(repo.join("notes.md"), "initial\n").unwrap();
+    git_ok(repo, &["init"]);
+    git_ok(repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_ok(repo, &["config", "user.name", "Tacet Test"]);
+    git_ok(repo, &["config", "user.email", "test@example.invalid"]);
+    git_ok(repo, &["add", "notes.md"]);
+    git_ok(repo, &["commit", "-m", "initial"]);
+    git_ok(repo, &["checkout", "-b", "feat/task-test"]);
+}
+
+fn write_project_checks(repo: &Path, checks: &str) {
+    fs::create_dir_all(repo.join(".tacet")).unwrap();
+    fs::write(
+        repo.join(".tacet/config.json"),
+        format!("{{\"schema_version\":1,\"dry_run\":true,\"checks\":{checks}}}\n"),
+    )
+    .unwrap();
+}
+
 struct StubLlm {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -890,5 +911,301 @@ fn task_over_budget_response_persists_tokens_before_tools_run() {
     let usage = store.load_task_daily_usage(&day).unwrap().unwrap();
     assert_eq!(usage.tokens, 25);
     drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_non_rust_repo_without_checks_skips_with_reason_and_commits() {
+    let dir = unique_dir("non_rust_skipped_json");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "updated\n"),
+        final_response("Updated notes."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "notes"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(report["status"], "success");
+    assert_eq!(report["checks"], json!([]));
+    let reason = report["checks_skipped_reason"].as_str().unwrap();
+    assert!(reason.contains("no Cargo.toml"), "reason: {reason}");
+    assert!(reason.contains("no checks configured"), "reason: {reason}");
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["status"], "skipped");
+    assert!(steps[1]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no Cargo.toml"));
+    assert_eq!(steps[2]["status"], "success");
+    assert_eq!(report["changed_files"], json!(["notes.md"]));
+    assert_eq!(report["commit"]["sha"].as_str().unwrap().len(), 40);
+    assert!(report["error_step"].is_null());
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 2);
+    let committed = git_ok(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(committed.trim(), "notes.md");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_non_rust_repo_text_report_shows_skipped_checks() {
+    let dir = unique_dir("non_rust_skipped_text");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "updated again\n"),
+        final_response("Updated notes."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "Update", "notes"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("checks: skipped"), "stdout: {stdout}");
+    assert!(stdout.contains("Checks:\n  - skipped:"), "stdout: {stdout}");
+    assert!(stdout.contains("no Cargo.toml"), "stdout: {stdout}");
+    assert!(stdout.contains("Commit:"), "stdout: {stdout}");
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_non_rust_repo_configured_passing_check_runs_without_shell_and_commits() {
+    let dir = unique_dir("non_rust_configured_pass");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    write_project_checks(
+        &repo,
+        r#"[{"name":"lint","program":"echo","args":["safe;touch","$(touch should-not-exist)"]}]"#,
+    );
+    let marker = repo.join("should-not-exist");
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "checked\n"),
+        final_response("Updated notes."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "notes"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["status"], "success");
+    assert!(report["checks_skipped_reason"].is_null());
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "lint");
+    assert_eq!(
+        checks[0]["command"],
+        "echo safe;touch $(touch should-not-exist)"
+    );
+    assert_eq!(checks[0]["status"], "success");
+    assert_eq!(checks[0]["exit_code"], 0);
+    let check_output = checks[0]["output"].as_str().unwrap();
+    assert!(
+        check_output.contains("safe;touch $(touch should-not-exist)"),
+        "check output must be literal (no shell execution): {check_output}"
+    );
+    assert!(
+        !marker.exists(),
+        "configured checks must not invoke a shell"
+    );
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["status"], "success");
+    assert_eq!(steps[1]["detail"], "1 checks passed");
+    assert_eq!(report["commit"]["sha"].as_str().unwrap().len(), 40);
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_non_rust_repo_cli_check_overrides_config_checks() {
+    let dir = unique_dir("non_rust_cli_check");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    write_project_checks(&repo, r#"[{"name":"broken","program":"false","args":[]}]"#);
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "from flag\n"),
+        final_response("Updated notes."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let flag = r#"{"name":"flagcheck","program":"echo","args":["from","flag"]}"#;
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "--check", flag, "Update", "notes"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["status"], "success");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "flagcheck");
+    assert_eq!(checks[0]["command"], "echo from flag");
+    assert_eq!(checks[0]["status"], "success");
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_non_rust_repo_failing_check_blocks_commit() {
+    let dir = unique_dir("non_rust_check_fail");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    write_project_checks(&repo, r#"[{"name":"lint","program":"false","args":[]}]"#);
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "broken\n"),
+        final_response("Updated notes."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "notes"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "checks");
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("check failed: false"));
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "lint");
+    assert_eq!(checks[0]["status"], "failed");
+    assert_ne!(checks[0]["exit_code"], 0);
+    assert!(report["commit"].is_null());
+    let steps = report["steps"].as_array().unwrap();
+    assert_eq!(steps[1]["status"], "failed");
+    assert_eq!(steps[2]["status"], "skipped");
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_non_rust_repo_invalid_checks_rejected_before_agent_turn() {
+    let dir = unique_dir("non_rust_invalid_checks");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    let stub = StubLlm::start(vec![final_response("unused")]);
+    let target_dir = dir.join("target");
+    let invalid_configs = [
+        r#"{"schema_version":1,"checks":"not-an-array"}"#,
+        r#"{"schema_version":1,"checks":[{"name":"lint","program":"","args":[]}]}"#,
+        r#"{"schema_version":1,"checks":[{"name":"lint","program":"sh","args":["-c","echo hi"]}]}"#,
+        r#"{"schema_version":1,"checks":[{"name":"lint","program":"../escape.sh","args":[]}]}"#,
+        r#"{"schema_version":1,"checks":[{"name":"lint","program":"echo;rm","args":[]}]}"#,
+        r#"{"schema_version":1,"checks":[{"name":"lint","program":"echo","args":[],"command":"echo"}]}"#,
+    ];
+    for (index, config) in invalid_configs.iter().enumerate() {
+        fs::create_dir_all(repo.join(".tacet")).unwrap();
+        fs::write(repo.join(".tacet/config.json"), format!("{config}\n")).unwrap();
+        let db_path = dir.join(format!("state-{index}.sqlite"));
+        let output = run_task(
+            &repo,
+            &db_path,
+            &stub.base_url(),
+            &target_dir,
+            &["task", "--json", "Update", "notes"],
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "config must be rejected: {config}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let report: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+            panic!("stdout must be valid JSON: {err}\nstdout: {stdout}\nconfig: {config}")
+        });
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["error_step"], "preflight", "config: {config}");
+        assert_eq!(report["steps"][1]["name"], "checks");
+        assert!(
+            !db_path.exists(),
+            "invalid checks must fail before opening the session store: {config}"
+        );
+        assert!(report["commit"].is_null());
+        assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
+    }
+
+    fs::remove_file(repo.join(".tacet/config.json")).unwrap();
+    let db_path = dir.join("state-cli.sqlite");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &[
+            "task",
+            "--json",
+            "--check",
+            r#"{"name":"lint","program":"sh","args":["-c","echo hi"]}"#,
+            "Update",
+            "notes",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["error_step"], "preflight");
+    assert!(report["error"]
+        .as_str()
+        .unwrap()
+        .contains("shell wrappers are not allowed"));
+    assert!(!db_path.exists());
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -65,7 +65,7 @@ tacet init --check
 tacet init
 ```
 
-`tacet init` crée `.tacet/config.json` avec `dry_run=true` par défaut et maintient `.gitignore` couvrant `.tacet/` et `.env`. `--json` produit le rapport lisible par machine. Tant que le dry-run est actif, `tacet task --push` et `tacet task --pr` sont refusés ; désactivez-le explicitement avec `tacet init --no-dry-run` dans le dépôt où vous autorisez les mutations distantes.
+`tacet init` crée `.tacet/config.json` avec `dry_run=true` par défaut et maintient `.gitignore` couvrant `.tacet/` et `.env`. `--json` produit le rapport lisible par machine. Tant que le dry-run est actif, `tacet task --push` et `tacet task --pr` sont refusés ; désactivez-le explicitement avec `tacet init --no-dry-run` dans le dépôt où vous autorisez les mutations distantes. Sur les dépôts non-Cargo, `.tacet/config.json` peut aussi contenir un tableau optionnel `checks` (`[{"name":"lint","program":"npm","args":["run","lint"]}]`) de vérifications directes sans shell utilisées par `tacet task` ; sans `Cargo.toml` ni vérifications configurées, les vérifications sont signalées comme ignorées avec une raison explicite.
 
 Pour les fonctions GitHub, installez `gh` et lancez `gh auth login`. Un `gh` absent ou non authentifié n'est qu'un avertissement dans `tacet init`.
 
