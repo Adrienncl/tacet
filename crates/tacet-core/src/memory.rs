@@ -725,6 +725,12 @@ pub enum ScratchpadEntry {
         call_id: String,
         tool_name: String,
         arguments_json: String,
+        /// Compact model-facing projection used by `openai::build_messages`
+        /// (e.g. a post-execution `write_file` summary). The full arguments stay
+        /// in `arguments_json` for the audit archive; this field is never
+        /// serialized into `ArchivedTurn`.
+        #[serde(skip)]
+        model_arguments_json: Option<String>,
         /// Omitted from the model projection to keep the working context within
         /// its token budget. Never serialized into the audit archive.
         #[serde(skip)]
@@ -758,6 +764,20 @@ impl ScratchpadEntry {
                 model_hidden,
                 ..
             } if !*model_hidden => Some(model_reference.as_deref().unwrap_or(preview_for_llm)),
+            Self::BoundedToolResult { .. } => None,
+        }
+    }
+
+    /// Model-facing arguments projection for a tool request: the compact
+    /// rewrite once executed (for write-like tools), otherwise the raw arguments.
+    /// `None` for results.
+    pub fn model_arguments(&self) -> Option<&str> {
+        match self {
+            Self::ToolRequest {
+                arguments_json,
+                model_arguments_json,
+                ..
+            } => Some(model_arguments_json.as_deref().unwrap_or(arguments_json)),
             Self::BoundedToolResult { .. } => None,
         }
     }
@@ -805,8 +825,29 @@ impl TurnScratchpad {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
             arguments_json: arguments_json.into(),
+            model_arguments_json: None,
             model_hidden: false,
         });
+    }
+
+    /// Replaces the model-facing arguments of a recorded request (the archived
+    /// `arguments_json` stays untouched). Returns `true` when the call exists.
+    pub fn set_model_arguments(&mut self, call_id: &str, projection: impl Into<String>) -> bool {
+        let projection = projection.into();
+        for entry in &mut self.entries {
+            if let ScratchpadEntry::ToolRequest {
+                call_id: entry_call_id,
+                model_arguments_json,
+                ..
+            } = entry
+            {
+                if entry_call_id == call_id {
+                    *model_arguments_json = Some(projection);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn record_result(
@@ -931,10 +972,13 @@ impl TurnScratchpad {
                     call_id,
                     tool_name,
                     arguments_json,
+                    model_arguments_json,
                     model_hidden,
                 } if !*model_hidden => {
+                    let projected_arguments =
+                        model_arguments_json.as_deref().unwrap_or(arguments_json);
                     total = total
-                        .saturating_add(crate::context::estimate_tokens(arguments_json))
+                        .saturating_add(crate::context::estimate_tokens(projected_arguments))
                         .saturating_add(crate::context::estimate_tokens(tool_name))
                         .saturating_add(crate::context::estimate_tokens(call_id));
                 }
