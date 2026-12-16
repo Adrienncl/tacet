@@ -396,7 +396,55 @@ fn init_help_and_invalid_options() {
     assert_eq!(invalid.status.code(), Some(1));
     let report: Value = serde_json::from_str(&stdout(&invalid)).unwrap();
     assert_eq!(report["status"], "failed");
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["writes"], serde_json::json!([]));
+    assert_eq!(report["checks"], serde_json::json!([]));
+    assert!(report["paths"]["api_token"].is_string());
     assert!(report["error"].as_str().unwrap().contains("--check"));
     assert!(!dir.join(".tacet").exists());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_hides_base_url_credentials_and_covers_custom_token_and_negations() {
+    let dir = unique_dir("hardening");
+    let key = "synthetic-placeholder";
+    let output = run_init(
+        &dir,
+        &["--json"],
+        &[
+            ("TACET_API_KEY", key),
+            (
+                "TACET_API_BASE_URL",
+                "https://user:url-secret@example.com/v1?api_key=query-secret#frag",
+            ),
+            ("TACET_DAEMON_API_TOKEN_PATH", ".daemon/token"),
+        ],
+    );
+    let text_out = stdout(&output);
+    assert!(!text_out.contains("url-secret"));
+    assert!(!text_out.contains("query-secret"));
+    let report: Value = serde_json::from_str(&text_out).unwrap();
+    let llm = check_by_name(&report, "llm_config");
+    assert!(llm["message"]
+        .as_str()
+        .unwrap()
+        .contains("https://example.com/v1"));
+
+    let gitignore = fs::read_to_string(dir.join(".gitignore")).unwrap();
+    assert_eq!(gitignore, ".tacet/\n.env\n.daemon/token\n");
+    let _ = fs::remove_dir_all(&dir);
+
+    let negated = unique_dir("negation");
+    fs::write(negated.join(".gitignore"), ".tacet/\n.env\n!.env\n").unwrap();
+    let output = run_init(&negated, &["--check", "--json"], &[("TACET_API_KEY", key)]);
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(check_by_name(&report, "gitignore")["status"], "warning");
+    assert!(!negated.join(".tacet").exists());
+
+    let output = run_init(&negated, &["--json"], &[("TACET_API_KEY", key)]);
+    assert_eq!(output.status.code(), Some(0));
+    let gitignore = fs::read_to_string(negated.join(".gitignore")).unwrap();
+    assert_eq!(gitignore, ".tacet/\n.env\n!.env\n.env\n");
+    let _ = fs::remove_dir_all(&negated);
 }

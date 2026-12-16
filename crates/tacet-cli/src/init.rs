@@ -236,17 +236,55 @@ pub(crate) fn dry_run_enabled(cwd: &Path) -> Result<bool, String> {
     }
 }
 
-fn check_llm() -> CheckReport {
-    let base_url = env::var("TACET_API_BASE_URL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+fn non_empty_owned(value: Option<String>) -> Option<String> {
+    value.filter(|raw| !raw.trim().is_empty())
+}
+
+/// Keeps only `scheme://host[:port]/path`, dropping any userinfo, query or
+/// fragment so credentials embedded in `TACET_API_BASE_URL` are never printed.
+fn sanitize_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            (Some(scheme), rest)
+        }
+        _ => (None, trimmed),
+    };
+    let (authority, remainder) = match rest.find(['/', '?', '#']) {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    let path = match remainder.find(['?', '#']) {
+        Some(index) => &remainder[..index],
+        None => remainder,
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}{path}"),
+        None => format!("{host}{path}"),
+    }
+}
+
+fn llm_report(base_url: Option<&str>, model: Option<&str>, api_key: Option<&str>) -> CheckReport {
+    let base_url = base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(sanitize_url)
         .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string());
-    let model = env::var("TACET_MODEL")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-    match env::var("TACET_API_KEY") {
-        Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => CheckReport::ok(
+    let model = model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_MODEL);
+    match api_key {
+        Some(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => CheckReport::ok(
             "llm_config",
             format!("TACET_API_KEY configurée (base: {base_url}, modèle: {model}, clé masquée)."),
         ),
@@ -256,6 +294,13 @@ fn check_llm() -> CheckReport {
             "Copiez `.env.example` vers `.env` et renseignez TACET_API_KEY.",
         ),
     }
+}
+
+fn check_llm() -> CheckReport {
+    let base_url = non_empty_owned(env::var("TACET_API_BASE_URL").ok());
+    let model = non_empty_owned(env::var("TACET_MODEL").ok());
+    let api_key = env::var("TACET_API_KEY").ok();
+    llm_report(base_url.as_deref(), model.as_deref(), api_key.as_deref())
 }
 
 fn check_github() -> CheckReport {
@@ -455,41 +500,136 @@ fn write_local_config(
     Ok((desired_dry_run, message))
 }
 
-fn normalize_gitignore_pattern(line: &str) -> String {
-    line.trim()
-        .trim_end_matches('/')
-        .trim_start_matches('/')
-        .to_string()
+/// Result of checking whether `.gitignore` can cover the configured token path.
+enum TokenIgnore {
+    /// Already covered by `.tacet/`, or no custom path is configured.
+    Covered,
+    /// Relative path inside the repository that must be ignored explicitly.
+    Pattern(String),
+    /// Absolute or parent-relative path outside the repository; `.gitignore` cannot cover it.
+    Outside(String),
 }
 
-fn gitignore_lines(content: &str) -> Vec<String> {
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('!'))
-        .map(normalize_gitignore_pattern)
-        .collect()
-}
-
-fn missing_gitignore_entries(content: &str) -> Vec<&'static str> {
-    let lines = gitignore_lines(content);
-    // `.tacet/` covers both local config and the default `.tacet/api-token` file.
-    let covers_tacet_dir = lines.iter().any(|line| line == ".tacet");
-    let covers_env = lines
-        .iter()
-        .any(|line| line == ".env" || line.starts_with(".env*"));
-    let mut missing = Vec::new();
-    if !covers_tacet_dir {
-        missing.push(".tacet/");
+fn token_ignore(token_path: &str) -> TokenIgnore {
+    let raw = token_path.trim();
+    let replaced = raw.replace('\\', "/");
+    let stripped = replaced.strip_prefix("./").unwrap_or(&replaced);
+    let normalized = stripped.trim_start_matches('/').trim_end_matches('/');
+    if normalized.is_empty() || normalized == ".tacet" || normalized.starts_with(".tacet/") {
+        return TokenIgnore::Covered;
     }
-    if !covers_env {
-        missing.push(".env");
+    let is_absolute = raw.starts_with('/')
+        || raw.starts_with('\\')
+        || (normalized.len() >= 2 && normalized.as_bytes()[1] == b':');
+    let escapes_repo = normalized.split('/').any(|part| part == "..");
+    if is_absolute || escapes_repo {
+        return TokenIgnore::Outside(raw.to_string());
+    }
+    if normalized.is_empty() {
+        TokenIgnore::Covered
+    } else {
+        TokenIgnore::Pattern(normalized.to_string())
+    }
+}
+
+/// Simple gitignore glob (`*`, `?`) evaluated on one path component.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let (mut star, mut star_t) = (None, 0);
+    while t < text.len() {
+        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            star_t = t;
+            p += 1;
+        } else if let Some(star_pos) = star {
+            p = star_pos + 1;
+            star_t += 1;
+            t = star_t;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Matches a single gitignore pattern against a repository-relative file path,
+/// honouring anchored patterns, directory patterns and glob components.
+fn gitignore_pattern_matches(raw_pattern: &str, target: &str) -> bool {
+    let dir_only = raw_pattern.ends_with('/');
+    let pattern = raw_pattern.trim_end_matches('/');
+    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+    if pattern.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = target.split('/').collect();
+    if !pattern.contains('/') {
+        let limit = if dir_only {
+            parts.len().saturating_sub(1)
+        } else {
+            parts.len()
+        };
+        return parts[..limit].iter().any(|part| glob_match(pattern, part));
+    }
+    if glob_match(pattern, target) {
+        return !dir_only || parts.len() > 1;
+    }
+    // A directory pattern also covers everything nested below that directory.
+    for end in 1..parts.len() {
+        let prefix = parts[..end].join("/");
+        if glob_match(pattern, &prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates `.gitignore` rules in order, letting later negations (`!pattern`)
+/// re-include a previously ignored path, as git does.
+fn is_ignored_by_content(content: &str, target: &str) -> bool {
+    let mut ignored = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (negated, pattern) = match line.strip_prefix('!') {
+            Some(pattern) => (true, pattern),
+            None => (false, line),
+        };
+        if gitignore_pattern_matches(pattern, target) {
+            ignored = !negated;
+        }
+    }
+    ignored
+}
+
+fn missing_gitignore_entries(content: &str, token_path: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    // `.tacet/` covers both local config and the default `.tacet/api-token` file.
+    if !is_ignored_by_content(content, ".tacet/config.json") {
+        missing.push(".tacet/".to_string());
+    }
+    if !is_ignored_by_content(content, ".env") {
+        missing.push(".env".to_string());
+    }
+    if let TokenIgnore::Pattern(pattern) = token_ignore(token_path) {
+        if !is_ignored_by_content(content, &pattern) {
+            missing.push(pattern);
+        }
     }
     missing
 }
 
-fn update_gitignore_content(existing: &str) -> (String, Vec<&'static str>) {
-    let missing = missing_gitignore_entries(existing);
+fn update_gitignore_content(existing: &str, token_path: &str) -> (String, Vec<String>) {
+    let missing = missing_gitignore_entries(existing, token_path);
     if missing.is_empty() {
         return (existing.to_string(), missing);
     }
@@ -503,21 +643,35 @@ fn update_gitignore_content(existing: &str) -> (String, Vec<&'static str>) {
     (updated, missing)
 }
 
-fn check_gitignore(cwd: &Path) -> CheckReport {
+fn check_gitignore(cwd: &Path, token_path: &str) -> CheckReport {
     let path = cwd.join(GITIGNORE_PATH);
     match fs::read_to_string(&path) {
         Ok(content) => {
-            let missing = missing_gitignore_entries(&content);
-            if missing.is_empty() {
+            let missing = missing_gitignore_entries(&content, token_path);
+            let outside = match token_ignore(token_path) {
+                TokenIgnore::Outside(path) => Some(path),
+                _ => None,
+            };
+            if missing.is_empty() && outside.is_none() {
                 CheckReport::ok(
                     "gitignore",
                     format!("{GITIGNORE_PATH} couvre `.tacet/`, `.env` et le jeton local."),
                 )
             } else {
+                let mut uncovered = missing;
+                let has_outside = outside.is_some();
+                if let Some(path) = outside {
+                    uncovered.push(format!("{path} (hors du dépôt)"));
+                }
+                let fix = if has_outside {
+                    "Placez `TACET_DAEMON_API_TOKEN_PATH` sous `.tacet/` puis relancez `tacet init`."
+                } else {
+                    "Exécutez `tacet init` pour mettre à jour `.gitignore`."
+                };
                 CheckReport::warning(
                     "gitignore",
-                    format!("{GITIGNORE_PATH} ne couvre pas : {}.", missing.join(", ")),
-                    "Exécutez `tacet init` pour mettre à jour `.gitignore`.",
+                    format!("{GITIGNORE_PATH} ne couvre pas : {}.", uncovered.join(", ")),
+                    fix,
                 )
             }
         }
@@ -534,7 +688,11 @@ fn check_gitignore(cwd: &Path) -> CheckReport {
     }
 }
 
-fn write_gitignore(cwd: &Path, writes: &mut Vec<String>) -> Result<String, (String, String)> {
+fn write_gitignore(
+    cwd: &Path,
+    token_path: &str,
+    writes: &mut Vec<String>,
+) -> Result<String, (String, String)> {
     let path = cwd.join(GITIGNORE_PATH);
     let existing = match fs::read_to_string(&path) {
         Ok(content) => Some(content),
@@ -546,23 +704,30 @@ fn write_gitignore(cwd: &Path, writes: &mut Vec<String>) -> Result<String, (Stri
             ))
         }
     };
-    let (updated, added) = update_gitignore_content(existing.as_deref().unwrap_or(""));
-    if added.is_empty() {
-        return Ok(format!(
-            "{GITIGNORE_PATH} couvre déjà `.tacet/`, `.env` et le jeton local."
-        ));
+    let outside = matches!(token_ignore(token_path), TokenIgnore::Outside(_));
+    let (updated, added) = update_gitignore_content(existing.as_deref().unwrap_or(""), token_path);
+    let mut message = if added.is_empty() {
+        format!("{GITIGNORE_PATH} couvre déjà `.tacet/`, `.env` et le jeton local.")
+    } else {
+        if let Err(err) = fs::write(&path, updated) {
+            return Err((
+                format!("Impossible d'écrire {GITIGNORE_PATH} : {err}."),
+                "Vérifiez les permissions du dossier courant.".to_string(),
+            ));
+        }
+        writes.push(GITIGNORE_PATH.to_string());
+        format!(
+            "{GITIGNORE_PATH} mis à jour (ajout : {}).",
+            added.join(", ")
+        )
+    };
+    if outside {
+        let _ = write!(
+            message,
+            " Attention : le jeton local est hors du dépôt et ne peut pas être couvert par {GITIGNORE_PATH}."
+        );
     }
-    if let Err(err) = fs::write(&path, updated) {
-        return Err((
-            format!("Impossible d'écrire {GITIGNORE_PATH} : {err}."),
-            "Vérifiez les permissions du dossier courant.".to_string(),
-        ));
-    }
-    writes.push(GITIGNORE_PATH.to_string());
-    Ok(format!(
-        "{GITIGNORE_PATH} mis à jour (ajout : {}).",
-        added.join(", ")
-    ))
+    Ok(message)
 }
 
 fn check_repository(cwd: &Path) -> CheckReport {
@@ -626,6 +791,7 @@ fn local_paths() -> InitPaths {
 }
 
 fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
+    let paths = local_paths();
     let mut checks = Vec::new();
     checks.push(check_llm());
     checks.push(check_github());
@@ -636,7 +802,7 @@ fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
         let (report, effective) = check_local_config(cwd);
         dry_run = effective;
         checks.push(report);
-        checks.push(check_gitignore(cwd));
+        checks.push(check_gitignore(cwd, &paths.api_token));
     } else {
         match write_local_config(cwd, opts, &mut writes) {
             Ok((effective, message)) => {
@@ -647,7 +813,7 @@ fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
                 checks.push(CheckReport::failure("local_config", message, fix));
             }
         }
-        match write_gitignore(cwd, &mut writes) {
+        match write_gitignore(cwd, &paths.api_token, &mut writes) {
             Ok(message) => checks.push(CheckReport::ok("gitignore", message)),
             Err((message, fix)) => {
                 checks.push(CheckReport::failure("gitignore", message, fix));
@@ -666,7 +832,7 @@ fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
         dry_run,
         writes,
         checks,
-        paths: local_paths(),
+        paths,
         error: failed.then(|| "one or more required checks failed".to_string()),
     }
 }
@@ -723,18 +889,21 @@ fn print_json_report(report: &InitReport) {
     }
 }
 
-fn print_json_error(message: &str) {
-    let value = serde_json::json!({
-        "schema_version": INIT_SCHEMA_VERSION,
-        "status": "failed",
-        "check_only": false,
-        "error": message,
-        "checks": [],
-    });
-    match serde_json::to_string_pretty(&value) {
-        Ok(serialized) => println!("{serialized}"),
-        Err(err) => eprintln!("Erreur sérialisation rapport JSON : {err}"),
+fn error_report(message: &str, check_only: bool) -> InitReport {
+    InitReport {
+        schema_version: INIT_SCHEMA_VERSION,
+        status: "failed",
+        check_only,
+        dry_run: true,
+        writes: Vec::new(),
+        checks: Vec::new(),
+        paths: local_paths(),
+        error: Some(message.to_string()),
     }
+}
+
+fn print_json_error(message: &str, check_only: bool) {
+    print_json_report(&error_report(message, check_only));
 }
 
 /// Runs `tacet init` with raw CLI arguments and returns the process exit code.
@@ -747,7 +916,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Ok(opts) => opts,
         Err(err) => {
             if json_requested {
-                print_json_error(&err);
+                print_json_error(&err, false);
             } else {
                 eprintln!("Erreur : {err}");
                 eprintln!("{}", usage());
@@ -760,7 +929,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
         Err(err) => {
             let message = format!("impossible de lire le dossier courant : {err}");
             if opts.json {
-                print_json_error(&message);
+                print_json_error(&message, opts.check);
             } else {
                 eprintln!("Erreur : {message}");
             }
@@ -968,40 +1137,135 @@ mod tests {
     #[test]
     fn gitignore_updates_are_idempotent_and_preserve_existing_entries() {
         let existing = "# custom\n/node_modules\n.env.local\n.tacet/\n.env\n";
-        let (unchanged, added) = update_gitignore_content(existing);
+        let (unchanged, added) = update_gitignore_content(existing, DEFAULT_API_TOKEN_PATH);
         assert!(added.is_empty());
         assert_eq!(unchanged, existing);
 
-        let (env_local_only, added_env_local) =
-            update_gitignore_content("# custom\n/node_modules\n.env.local\n.tacet/\n");
-        assert_eq!(added_env_local, vec![".env"]);
+        let (env_local_only, added_env_local) = update_gitignore_content(
+            "# custom\n/node_modules\n.env.local\n.tacet/\n",
+            DEFAULT_API_TOKEN_PATH,
+        );
+        assert_eq!(added_env_local, vec![".env".to_string()]);
         assert_eq!(
             env_local_only,
             "# custom\n/node_modules\n.env.local\n.tacet/\n.env\n"
         );
 
         let existing_partial = "/node_modules\n.env\n";
-        let (updated, added) = update_gitignore_content(existing_partial);
-        assert_eq!(added, vec![".tacet/"]);
+        let (updated, added) = update_gitignore_content(existing_partial, DEFAULT_API_TOKEN_PATH);
+        assert_eq!(added, vec![".tacet/".to_string()]);
         assert_eq!(updated, "/node_modules\n.env\n.tacet/\n");
-        let (second, added_again) = update_gitignore_content(&updated);
+        let (second, added_again) = update_gitignore_content(&updated, DEFAULT_API_TOKEN_PATH);
         assert!(added_again.is_empty());
         assert_eq!(second, updated);
 
-        let empty = update_gitignore_content("");
-        assert_eq!(empty.1, vec![".tacet/", ".env"]);
+        let empty = update_gitignore_content("", DEFAULT_API_TOKEN_PATH);
+        assert_eq!(empty.1, vec![".tacet/".to_string(), ".env".to_string()]);
         assert_eq!(empty.0, ".tacet/\n.env\n");
-        let no_newline = update_gitignore_content("/dist");
+        let no_newline = update_gitignore_content("/dist", DEFAULT_API_TOKEN_PATH);
         assert_eq!(no_newline.0, "/dist\n.tacet/\n.env\n");
         assert_eq!(
-            missing_gitignore_entries(".tacet/api-token\n.env*\n"),
-            vec![".tacet/"]
+            missing_gitignore_entries(".tacet/api-token\n.env*\n", DEFAULT_API_TOKEN_PATH),
+            vec![".tacet/".to_string()]
         );
-        assert!(missing_gitignore_entries("/.tacet/\n/.env\n").is_empty());
+        assert!(missing_gitignore_entries("/.tacet/\n/.env\n", DEFAULT_API_TOKEN_PATH).is_empty());
         assert_eq!(
-            missing_gitignore_entries("# .tacet/\n"),
-            vec![".tacet/", ".env"]
+            missing_gitignore_entries("# .tacet/\n", DEFAULT_API_TOKEN_PATH),
+            vec![".tacet/".to_string(), ".env".to_string()]
         );
+    }
+
+    #[test]
+    fn gitignore_respects_negations_and_custom_token_path() {
+        // A later negation re-includes `.env`, so `.env` is not actually ignored.
+        let negated = ".env\n!.env\n.tacet/\n";
+        assert_eq!(
+            missing_gitignore_entries(negated, DEFAULT_API_TOKEN_PATH),
+            vec![".env".to_string()]
+        );
+        let (fixed, added) = update_gitignore_content(negated, DEFAULT_API_TOKEN_PATH);
+        assert_eq!(added, vec![".env".to_string()]);
+        assert_eq!(fixed, ".env\n!.env\n.tacet/\n.env\n");
+        assert!(missing_gitignore_entries(&fixed, DEFAULT_API_TOKEN_PATH).is_empty());
+        assert!(is_ignored_by_content(&fixed, ".env"));
+        assert!(!is_ignored_by_content(".env\n!.env\n", ".env"));
+        assert!(is_ignored_by_content("!.env\n.env\n", ".env"));
+
+        // A custom token path outside `.tacet/` must be added explicitly.
+        let token_path = ".daemon/token";
+        let base = ".tacet/\n.env\n";
+        assert_eq!(
+            missing_gitignore_entries(base, token_path),
+            vec![".daemon/token".to_string()]
+        );
+        let (updated, added) = update_gitignore_content(base, token_path);
+        assert_eq!(added, vec![".daemon/token".to_string()]);
+        assert!(updated.ends_with(".daemon/token\n"));
+        assert!(missing_gitignore_entries(&updated, token_path).is_empty());
+        assert!(missing_gitignore_entries(".daemon/\n.tacet/\n.env\n", token_path).is_empty());
+        assert!(matches!(
+            token_ignore("/tmp/outside-token"),
+            TokenIgnore::Outside(_)
+        ));
+        assert!(matches!(
+            token_ignore(".tacet/api-token"),
+            TokenIgnore::Covered
+        ));
+    }
+
+    #[test]
+    fn base_url_sanitizer_and_llm_report_hide_credentials() {
+        assert_eq!(
+            sanitize_url("https://user:secret@example.com/v1?api_key=secret#frag"),
+            "https://example.com/v1"
+        );
+        assert_eq!(
+            sanitize_url("https://example.com:8443/v1?api_key=secret"),
+            "https://example.com:8443/v1"
+        );
+        assert_eq!(
+            sanitize_url("http://127.0.0.1:1/v1"),
+            "http://127.0.0.1:1/v1"
+        );
+        assert_eq!(
+            sanitize_url("user:secret@example.com/v1?token=secret"),
+            "example.com/v1"
+        );
+
+        let report = llm_report(
+            Some("https://user:secret-password@example.com/v1?api_key=query-secret#frag"),
+            Some("stub"),
+            Some("synthetic-api-key-value"),
+        );
+        assert_eq!(report.status, CheckStatus::Ok);
+        assert!(report.message.contains("https://example.com/v1"));
+        assert!(!report.message.contains("secret"));
+        assert!(!report.message.contains("api_key"));
+        assert!(!report.message.contains("synthetic-api-key-value"));
+    }
+
+    #[test]
+    fn json_error_report_keeps_the_stable_schema() {
+        let report = error_report("unknown option '--bogus'", false);
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["schema_version"], INIT_SCHEMA_VERSION);
+        assert_eq!(value["status"], "failed");
+        assert_eq!(value["check_only"], false);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["writes"], serde_json::json!([]));
+        assert_eq!(value["checks"], serde_json::json!([]));
+        assert_eq!(value["error"], "unknown option '--bogus'");
+        for key in [
+            "config",
+            "gitignore",
+            "store",
+            "tasks",
+            "api_token",
+            "daemon_socket",
+            "daemon_health",
+        ] {
+            assert!(value["paths"][key].is_string(), "missing paths.{key}");
+        }
     }
 
     #[test]
@@ -1024,7 +1288,7 @@ mod tests {
         assert_eq!(report.status, CheckStatus::Failure);
         assert!(report.fix.unwrap().contains("--force"));
 
-        let gitignore = check_gitignore(tmp.path());
+        let gitignore = check_gitignore(tmp.path(), DEFAULT_API_TOKEN_PATH);
         assert_eq!(gitignore.status, CheckStatus::Warning);
         assert!(gitignore.fix.unwrap().contains("tacet init"));
     }
