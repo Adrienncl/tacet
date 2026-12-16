@@ -1,0 +1,22 @@
+[Unit]
+Description=Tacet headless daemon (user service)
+Documentation=https://github.com/Adrienncl/tacet/blob/main/docs/INSTALL.md
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=%h/.config/tacet/tacet.env
+ExecStart=%h/.local/bin/tacet-daemon
+Restart=on-failure
+RestartSec=2
+UMask=0077
+KillSignal=SIGTERM
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tacet-daemon
+
+[Install]
+WantedBy=default.target

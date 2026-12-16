@@ -184,7 +184,7 @@ printf '%s\n' '{"op":"health"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 printf '%s\n' '{"op":"turn","session_id":"demo","prompt":"Bonjour"}' | socat - UNIX-CONNECT:.tacet/daemon.sock
 ```
 
-Pour le déploiement en service (unité systemd, logs, contrôles de santé, sauvegarde/restauration SQLite en ligne et dépannage), voir le [guide d'exploitation](docs/OPERATIONS.md) (en anglais).
+Pour une installation Linux pas à pas (script d'installation, service utilisateur systemd et panneau web local), voir le [guide d'installation](docs/INSTALL.fr.md). Pour le déploiement en service (unité systemd, logs, contrôles de santé, sauvegarde/restauration SQLite en ligne et dépannage), voir le [guide d'exploitation](docs/OPERATIONS.md) (en anglais).
 
 ### Jobs planifiés et limites quotidiennes
 
