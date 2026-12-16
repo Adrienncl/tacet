@@ -225,13 +225,23 @@ fn render_config(map: &Map<String, Value>) -> String {
 /// returns an error so `tacet task` fails closed instead of silently ignoring
 /// an explicit configuration.
 pub(crate) fn dry_run_enabled(cwd: &Path) -> Result<bool, String> {
+    Ok(load_config_object(cwd)?
+        .map(|map| config_dry_run(&map))
+        .unwrap_or(true))
+}
+
+/// Loads `.tacet/config.json` when present and non-empty.
+///
+/// A malformed file fails closed with an explicit error. Unknown keys are
+/// preserved so additive settings such as `checks` stay readable.
+pub(crate) fn load_config_object(cwd: &Path) -> Result<Option<Map<String, Value>>, String> {
     let path = cwd.join(CONFIG_PATH);
     match fs::read_to_string(&path) {
-        Ok(raw) if raw.trim().is_empty() => Ok(true),
+        Ok(raw) if raw.trim().is_empty() => Ok(None),
         Ok(raw) => parse_config_object(&raw)
-            .map(|map| config_dry_run(&map))
+            .map(Some)
             .map_err(|err| format!("invalid {CONFIG_PATH}: {err}")),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("cannot read {CONFIG_PATH}: {err}")),
     }
 }

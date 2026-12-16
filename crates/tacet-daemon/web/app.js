@@ -1317,7 +1317,18 @@ function renderTaskDetail() {
   els.taskDetail.appendChild(checksTitle);
   const checks = Array.isArray(report.checks) ? report.checks : [];
   if (!checks.length) {
-    appendNotice(els.taskDetail, "Aucun résultat de test rapporté.", "muted");
+    const steps = Array.isArray(report.steps) ? report.steps : [];
+    const checksStep = steps.find((step) => step && step.name === "checks");
+    const skippedReason = typeof report.checks_skipped_reason === "string" && report.checks_skipped_reason
+      ? report.checks_skipped_reason
+      : checksStep && checksStep.status === "skipped" && checksStep.detail
+        ? String(checksStep.detail)
+        : "";
+    if (skippedReason) {
+      appendNotice(els.taskDetail, "Vérifications ignorées : " + skippedReason, "muted");
+    } else {
+      appendNotice(els.taskDetail, "Aucun résultat de test rapporté.", "muted");
+    }
   } else {
     const scroll = el("div", "table-scroll");
     const table = el("table", "data-table");
