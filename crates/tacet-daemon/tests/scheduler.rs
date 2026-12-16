@@ -516,7 +516,7 @@ async fn scheduled_job_compacts_long_restored_history_before_first_prompt() {
         RetentionPolicy::default(),
     );
     config.engine_config = EngineConfig {
-        history_max_chars: 1500,
+        history_max_chars: 1800,
         history_keep_recent_turns: 2,
         ..EngineConfig::default()
     };
@@ -589,7 +589,7 @@ async fn scheduled_job_compacts_long_restored_history_before_first_prompt() {
             .iter()
             .map(|message| message.content.chars().count())
             .sum();
-        assert!(total_chars <= 1500, "history has {total_chars} chars");
+        assert!(total_chars <= 1800, "history has {total_chars} chars");
         assert_eq!(history.len(), 6);
         assert_eq!(history[0].role, ConversationRole::System);
         assert_eq!(history[1].role, ConversationRole::Assistant);

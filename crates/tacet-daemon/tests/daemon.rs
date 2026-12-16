@@ -502,7 +502,7 @@ async fn long_restored_history_is_compacted_before_first_prompt() {
     let config = base_config(
         &tmp,
         EngineConfig {
-            history_max_chars: 1500,
+            history_max_chars: 1800,
             history_keep_recent_turns: 2,
             ..EngineConfig::default()
         },
@@ -572,7 +572,7 @@ async fn long_restored_history_is_compacted_before_first_prompt() {
             .map(|message| message.content.chars().count())
             .sum();
         assert!(
-            total_chars <= 1500,
+            total_chars <= 1800,
             "first prompt history has {total_chars} chars"
         );
         assert_eq!(history.len(), 6);

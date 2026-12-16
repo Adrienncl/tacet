@@ -52,6 +52,39 @@ impl BudgetStop {
             Self::ToolCalls { used } => format!("Budget de {used} appels d'outil épuisé"),
         }
     }
+
+    /// One-off instruction attached to the forced-synthesis completion. It states
+    /// the exact budget reached and that no tool is available anymore, so the model
+    /// answers from what it already gathered instead of claiming tools are down.
+    /// Never written to `SessionHistory`.
+    fn forced_synthesis_instruction(self) -> String {
+        format!(
+            "{} : aucun outil n'est plus disponible. Réponds maintenant à l'utilisateur en texte brut à partir des éléments déjà recueillis, sans appeler d'outil ni recopier de markup d'appel d'outil. Si la tâche n'est pas terminée, dis-le et résume ce qui reste à faire.",
+            self.describe()
+        )
+    }
+}
+
+/// Short deterministic footer appended to each newly produced tool result so the
+/// model sees the remaining budget without rewriting older scratchpad entries.
+fn budget_footer(steps_remaining: usize, calls_remaining: Option<usize>) -> String {
+    if steps_remaining == 0 || calls_remaining == Some(0) {
+        return "\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]".to_string();
+    }
+    let step_word = if steps_remaining == 1 {
+        "step"
+    } else {
+        "steps"
+    };
+    match calls_remaining {
+        Some(calls) => {
+            let call_word = if calls == 1 { "call" } else { "calls" };
+            format!(
+                "\n[tool budget: {steps_remaining} {step_word} left, {calls} tool {call_word} left]"
+            )
+        }
+        None => format!("\n[tool budget: {steps_remaining} {step_word} left]"),
+    }
 }
 
 const READ_VAULT_SPEC: ToolSpec = ToolSpec {
@@ -199,7 +232,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut last_step_tool_count = 0usize;
         let mut budget_stop: Option<BudgetStop> = None;
 
-        for _step in 0..self.config.max_steps {
+        for step_index in 0..self.config.max_steps {
             // Threshold-based folding: preserves the KV-cache while the scratchpad stays under the threshold
             scratchpad.fold_if_over_budget(
                 self.config.fold_trigger_chars,
@@ -264,6 +297,34 @@ impl<P: LlmProvider> TacetEngine<P> {
                         scratchpad.record_request(&call.id, &call.name, &call.arguments_json);
                     }
 
+                    // Budget footers are computed before execution so each tool result
+                    // can reserve their room within the existing preview budget. Older
+                    // scratchpad entries are never rewritten, keeping the prefix stable.
+                    let calls_before_step = metrics.tool_calls_count as usize;
+                    let steps_remaining = self.config.max_steps.saturating_sub(step_index + 1);
+                    let footers_and_budgets: Vec<(String, usize)> = calls
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, _)| {
+                            let calls_after = calls_before_step + offset + 1;
+                            let calls_remaining = self
+                                .config
+                                .max_tool_calls
+                                .map(|cap| cap.saturating_sub(calls_after));
+                            let footer = budget_footer(steps_remaining, calls_remaining);
+                            let footer = if footer.chars().count() < self.config.tool_max_chars {
+                                footer
+                            } else {
+                                String::new()
+                            };
+                            let content_budget = self
+                                .config
+                                .tool_max_chars
+                                .saturating_sub(footer.chars().count());
+                            (footer, content_budget)
+                        })
+                        .collect();
+
                     // Emits ToolStarted then runs the step's tools in parallel (0 external dependency)
                     for call in &calls {
                         on_event(EngineEvent::ToolStarted {
@@ -276,18 +337,23 @@ impl<P: LlmProvider> TacetEngine<P> {
                     let raw_results: Vec<(String, u64)> = if calls.len() == 1 {
                         let c = &calls[0];
                         let t0 = Instant::now();
-                        let out = self.execute_tool(&c.name, &c.arguments_json).await;
+                        let out = self
+                            .execute_tool(&c.name, &c.arguments_json, footers_and_budgets[0].1)
+                            .await;
                         vec![(out, t0.elapsed().as_millis() as u64)]
                     } else {
                         let engine_ref: &Self = &*self;
                         let futs: Vec<_> = calls
                             .iter()
-                            .map(|c| {
+                            .enumerate()
+                            .map(|(offset, c)| {
                                 let name = c.name.as_str();
                                 let args = c.arguments_json.as_str();
+                                let content_budget = footers_and_budgets[offset].1;
                                 Box::pin(async move {
                                     let t0 = Instant::now();
-                                    let out = engine_ref.execute_tool(name, args).await;
+                                    let out =
+                                        engine_ref.execute_tool(name, args, content_budget).await;
                                     (out, t0.elapsed().as_millis() as u64)
                                 })
                                     as Pin<Box<dyn Future<Output = (String, u64)> + Send + '_>>
@@ -297,15 +363,21 @@ impl<P: LlmProvider> TacetEngine<P> {
                     };
                     metrics.tool_rust_ms += step_start.elapsed().as_millis() as u64;
 
-                    for (call, (raw_output, duration_ms)) in calls.into_iter().zip(raw_results) {
+                    for ((call, (raw_output, duration_ms)), (footer, content_budget)) in
+                        calls.into_iter().zip(raw_results).zip(footers_and_budgets)
+                    {
                         metrics.tool_calls_count += 1;
 
-                        let bounded = enforce_output_budget(
+                        let mut bounded = enforce_output_budget(
                             &call.name,
                             raw_output,
-                            self.config.tool_max_chars,
+                            content_budget,
                             &mut self.vault,
                         );
+                        if !footer.is_empty() {
+                            bounded.preview_for_llm.push_str(&footer);
+                            bounded.sent_chars = bounded.preview_for_llm.chars().count();
+                        }
 
                         metrics.raw_tool_chars += bounded.raw_chars;
                         metrics.sent_tool_chars += bounded.sent_chars;
@@ -348,10 +420,17 @@ impl<P: LlmProvider> TacetEngine<P> {
         });
         let budget_label = budget_stop.describe();
 
+        let forced_nudge = budget_stop.forced_synthesis_instruction();
         let llm_start = Instant::now();
         let forced = self
             .provider
-            .complete(&self.history, user_input, &scratchpad, &[], None)
+            .complete(
+                &self.history,
+                user_input,
+                &scratchpad,
+                &[],
+                Some(&forced_nudge),
+            )
             .await?;
         metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
         metrics.prompt_tokens += forced.usage.prompt_tokens;
@@ -487,9 +566,14 @@ impl<P: LlmProvider> TacetEngine<P> {
         specs
     }
 
-    async fn execute_tool(&self, name: &str, arguments_json: &str) -> String {
+    async fn execute_tool(
+        &self,
+        name: &str,
+        arguments_json: &str,
+        preview_budget: usize,
+    ) -> String {
         if name == READ_VAULT_SPEC.name {
-            return self.execute_read_vault(arguments_json);
+            return self.execute_read_vault(arguments_json, preview_budget);
         }
 
         match self.tools.iter().find(|t| t.spec().name == name) {
@@ -501,7 +585,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         }
     }
 
-    fn execute_read_vault(&self, arguments_json: &str) -> String {
+    fn execute_read_vault(&self, arguments_json: &str, preview_budget: usize) -> String {
         let parsed: Value = match serde_json::from_str(arguments_json) {
             Ok(v) => v,
             Err(e) => return format!("ERREUR JSON read_vault: {e}"),
@@ -512,7 +596,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         };
         let id = VaultId(id_num);
         if let Some(tail_lines) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
-            return match self.read_vault_tail(id, tail_lines as usize) {
+            return match self.read_vault_tail(id, tail_lines as usize, preview_budget) {
                 Some(slice) => slice,
                 None => self.vault_missing_message(id),
             };
@@ -527,7 +611,7 @@ impl<P: LlmProvider> TacetEngine<P> {
                 .get("max_lines")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(80) as usize;
-            return match self.read_vault_lines(id, start_line, max_lines) {
+            return match self.read_vault_lines(id, start_line, max_lines, preview_budget) {
                 Some(slice) => slice,
                 None => self.vault_missing_message(id),
             };
@@ -540,9 +624,9 @@ impl<P: LlmProvider> TacetEngine<P> {
         let max_chars = parsed
             .get("max_chars")
             .and_then(|v| v.as_u64())
-            .unwrap_or(self.config.tool_max_chars as u64) as usize;
+            .unwrap_or(preview_budget as u64) as usize;
 
-        match self.read_vault_slice(id, offset, max_chars) {
+        match self.read_vault_slice(id, offset, max_chars, preview_budget) {
             Some(slice) => slice,
             None => self.vault_missing_message(id),
         }
@@ -556,8 +640,8 @@ impl<P: LlmProvider> TacetEngine<P> {
         id: VaultId,
         offset: usize,
         requested_chars: usize,
+        budget: usize,
     ) -> Option<String> {
-        let budget = self.config.tool_max_chars;
         if requested_chars <= budget {
             return self.vault.read_slice(id, offset, requested_chars);
         }
@@ -574,8 +658,8 @@ impl<P: LlmProvider> TacetEngine<P> {
         id: VaultId,
         start_line: usize,
         requested_lines: usize,
+        budget: usize,
     ) -> Option<String> {
-        let budget = self.config.tool_max_chars;
         let (content, clamped) =
             self.vault
                 .read_lines_bounded(id, start_line, requested_lines, budget)?;
@@ -590,8 +674,12 @@ impl<P: LlmProvider> TacetEngine<P> {
     }
 
     /// Reads the last numbered lines, clamped to the preview budget.
-    fn read_vault_tail(&self, id: VaultId, requested_lines: usize) -> Option<String> {
-        let budget = self.config.tool_max_chars;
+    fn read_vault_tail(
+        &self,
+        id: VaultId,
+        requested_lines: usize,
+        budget: usize,
+    ) -> Option<String> {
         let (content, clamped) = self
             .vault
             .read_tail_lines_bounded(id, requested_lines, budget)?;
