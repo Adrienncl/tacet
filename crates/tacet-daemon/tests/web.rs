@@ -575,6 +575,16 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(!html.contains("onclick="));
     assert!(!html.contains("onerror="));
     assert!(!html.contains("style="));
+    for expected in [
+        "id=\"emergency-stop\"",
+        "id=\"emergency-reset\"",
+        "emergency-badge",
+        "audit-list",
+        "Arrêt d'urgence",
+        "Journal d'audit",
+    ] {
+        assert!(html.contains(expected), "missing panel control: {expected}");
+    }
 
     for path in ["/app", "/app/", "/app/index.html"] {
         let response = http_get(addr, path).await;
@@ -630,6 +640,12 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "/v1/events",
         "/v1/sessions",
         "/v1/tasks",
+        "/v1/audit",
+        "/v1/emergency-stop",
+        "/v1/emergency-stop/reset",
+        "window.confirm",
+        "source: \"ui\"",
+        "emergency_stop_changed",
         "requestSubmit",
     ] {
         assert!(
@@ -747,6 +763,7 @@ async fn web_panel_read_views_need_no_token_but_writes_require_loopback_bearer()
         format!("/v1/sessions/{session_id}/archive"),
         format!("/v1/sessions/{session_id}/metrics"),
         "/v1/tasks".to_string(),
+        "/v1/audit".to_string(),
     ] {
         let response = http_get(addr, &path).await;
         assert_eq!(response.status, 200, "GET {path} without token");

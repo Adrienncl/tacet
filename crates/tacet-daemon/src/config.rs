@@ -49,6 +49,26 @@ pub const MAX_API_TASK_STDERR_BYTES: usize = 64 * 1024;
 pub const DEFAULT_SESSION_MAX_TURNS_PER_DAY: u64 = 100;
 /// Default maximum completed tokens per session and UTC day (`0` disables the cap).
 pub const DEFAULT_SESSION_MAX_TOKENS_PER_DAY: u64 = 1_000_000;
+/// Default maximum `tacet task` runs per UTC day (`0` disables the cap).
+pub const DEFAULT_TASK_MAX_RUNS_PER_DAY: u64 = tacet_store::DEFAULT_TASK_MAX_RUNS_PER_DAY;
+/// Default maximum `tacet task` tokens per UTC day (`0` disables the cap).
+pub const DEFAULT_TASK_MAX_TOKENS_PER_DAY: u64 = tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_DAY;
+
+/// Daily per-task caps shared by CLI and API-launched task runs; zero disables a cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskLimits {
+    pub max_runs_per_day: u64,
+    pub max_tokens_per_day: u64,
+}
+
+impl Default for TaskLimits {
+    fn default() -> Self {
+        Self {
+            max_runs_per_day: DEFAULT_TASK_MAX_RUNS_PER_DAY,
+            max_tokens_per_day: DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+        }
+    }
+}
 
 /// Daily per-session caps; a zero value means that cap is unlimited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +273,7 @@ pub struct DaemonConfig {
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
+    pub task_limits: TaskLimits,
     pub system_prompt: String,
     pub shutdown_grace: Duration,
     pub api_bind: SocketAddr,
@@ -287,6 +308,7 @@ impl DaemonConfig {
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),
+            task_limits: TaskLimits::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             // Embedded/test configs default to an ephemeral loopback port so

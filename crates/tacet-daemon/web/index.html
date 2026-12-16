@@ -150,6 +150,19 @@
 
         <section id="view-health" class="view" role="tabpanel" aria-labelledby="tab-health" hidden>
           <div class="health-layout">
+            <section class="panel" aria-labelledby="emergency-title">
+              <div class="panel-head">
+                <h2 id="emergency-title">Arrêt d'urgence</h2>
+                <span id="emergency-badge" class="badge status-ok" role="status">Arrêt d'urgence inactif</span>
+              </div>
+              <p class="muted small">Stoppe tous les tours et toutes les tâches actifs (groupes de processus compris), refuse les nouveaux tours et tâches jusqu'à réinitialisation explicite, et reste actif après un redémarrage. Un jeton d'API est requis ; l'action est auditée.</p>
+              <p id="emergency-status" class="status-line" role="status" aria-live="polite">État inconnu : chargez la santé du daemon.</p>
+              <div class="form-actions">
+                <button id="emergency-stop" type="button" class="danger">Arrêt d'urgence (confirmation requise)</button>
+                <button id="emergency-reset" type="button" class="secondary">Réinitialiser l'arrêt d'urgence</button>
+              </div>
+              <p id="emergency-notice" class="notice" role="status" aria-live="polite" hidden></p>
+            </section>
             <section class="panel" aria-labelledby="health-title">
               <div class="panel-head">
                 <h2 id="health-title">Santé du daemon</h2>
@@ -158,6 +171,7 @@
               <div id="health-content" class="stack" aria-live="polite">
                 <p class="muted">Chargement…</p>
               </div>
+              <p class="muted small">Les tâches quotidiennes sont comptées par jour UTC et partagées entre la CLI et les tâches lancées par l'API (variables <code>TACET_TASK_MAX_RUNS_PER_DAY</code> et <code>TACET_TASK_MAX_TOKENS_PER_DAY</code>, 0 désactive).</p>
             </section>
             <section class="panel" aria-labelledby="activity-title">
               <div class="panel-head">
@@ -167,6 +181,14 @@
               <p class="muted small">Derniers événements SSE reçus (bornés à 100). Aucun contenu n'est interprété comme du HTML.</p>
               <ol id="activity-list" class="event-list" aria-live="polite"></ol>
             </section>
+            <section class="panel" aria-labelledby="audit-title">
+              <div class="panel-head">
+                <h2 id="audit-title">Journal d'audit</h2>
+                <button id="audit-refresh" type="button" class="secondary small">Actualiser</button>
+              </div>
+              <p class="muted small">Événements récents (50 max, caviardés et bornés côté serveur ; l'ordre est du plus récent au plus ancien via <code>/v1/audit</code>). Aucun contenu n'est interprété comme du HTML.</p>
+              <ol id="audit-list" class="event-list" aria-live="polite"></ol>
+            </section>
           </div>
         </section>
       </main>
@@ -175,7 +197,7 @@
     <dialog id="token-dialog" aria-labelledby="token-dialog-title">
       <form id="token-form" class="stack" novalidate>
         <h2 id="token-dialog-title">Jeton d'API local</h2>
-        <p class="muted small">Requis uniquement pour les écritures (créer une session, envoyer, arrêter, lancer une tâche). Le jeton reste dans <code>sessionStorage</code> pour cet onglet et n'est envoyé que dans l'en-tête <code>Authorization: Bearer</code>. Il n'est jamais placé dans une URL ni dans le HTML.</p>
+        <p class="muted small">Requis uniquement pour les écritures (créer une session, envoyer, arrêter, lancer une tâche, déclencher ou réinitialiser l'arrêt d'urgence). Le jeton reste dans <code>sessionStorage</code> pour cet onglet et n'est envoyé que dans l'en-tête <code>Authorization: Bearer</code>. Il n'est jamais placé dans une URL ni dans le HTML.</p>
         <p class="muted small">Source : variable <code>TACET_DAEMON_API_TOKEN</code> ou fichier local <code>.tacet/api-token</code> (lisible par vous seul).</p>
         <label for="token-input">Jeton</label>
         <input id="token-input" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Coller le jeton local" />

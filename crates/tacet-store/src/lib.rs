@@ -20,20 +20,26 @@ use serde_json::Value;
 
 pub use error::StoreError;
 pub use models::{
-    ArchivedTurn, CompletedTurn, DailySessionUsage, Message, MessageRole, MessageStats,
-    SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionSummary,
-    StoredTurnMetrics, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    ArchivedTurn, AuditEvent, AuditEventInput, CompletedTurn, DailySessionUsage, DailyTaskUsage,
+    Message, MessageRole, MessageStats, SchedulerJobState, SchedulerRun, SchedulerRunUpdate,
+    Session, SessionSummary, StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting,
+    TurnMetricsRecord, MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_OUTCOME_CHARS,
+    MAX_AUDIT_SUMMARY_CHARS,
 };
 pub use retention::{
     RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
-    DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_SCHEDULER_RUNS,
-    DEFAULT_MAX_SCHEDULER_RUN_BYTES, DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_AUDIT_BYTES, DEFAULT_MAX_AUDIT_EVENTS,
+    DEFAULT_MAX_SCHEDULER_RUNS, DEFAULT_MAX_SCHEDULER_RUN_BYTES, DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION, DEFAULT_MAX_TURN_METRICS_PER_SESSION,
 };
 pub use schema::SCHEMA_VERSION;
 
 /// Relative default database path, already covered by `.gitignore` (`.tacet/`, `*.sqlite`).
 pub const DEFAULT_DATABASE_PATH: &str = ".tacet/tacet.sqlite";
+/// Default maximum `tacet task` runs per UTC day (`0` disables the cap).
+pub const DEFAULT_TASK_MAX_RUNS_PER_DAY: u64 = 50;
+/// Default maximum `tacet task` tokens per UTC day (`0` disables the cap).
+pub const DEFAULT_TASK_MAX_TOKENS_PER_DAY: u64 = 2_000_000;
 
 /// Returns the default local database path (`.tacet/tacet.sqlite`).
 pub fn default_path() -> PathBuf {
@@ -178,6 +184,94 @@ fn stored_u64(value: i64, label: &str) -> Result<u64, StoreError> {
 
 fn limit_to_i64_saturating(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
+fn i64_from_u64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn audit_word_looks_secret(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let trimmed = lower.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            ',' | ';' | ':' | ')' | ']' | '}' | '"' | '\'' | '.' | '(' | '[' | '{'
+        )
+    });
+    if [
+        "api_key=",
+        "apikey=",
+        "token=",
+        "secret=",
+        "password=",
+        "authorization:",
+        "authorization=",
+        "bearer ",
+        "x-api-key:",
+        "x-api-key=",
+    ]
+    .iter()
+    .any(|marker| trimmed.contains(marker))
+    {
+        return true;
+    }
+    if ["sk-", "ghp_", "gho_", "github_pat_", "xai-", "aiza"]
+        .iter()
+        .any(|prefix| {
+            trimmed.starts_with(prefix) || word.trim_start_matches('"').starts_with(prefix)
+        })
+    {
+        return true;
+    }
+    // Long opaque values (API keys, bearer tokens, hex secrets) are redacted
+    // even when they are not attached to a recognizable key name.
+    trimmed.len() >= 32
+        && trimmed.chars().any(|ch| ch.is_ascii_digit())
+        && trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Removes control characters, redacts secret-like words and truncates a free
+/// text audit field to `max_chars` Unicode scalar values.
+fn sanitize_audit_field(raw: &str, max_chars: usize) -> String {
+    let mut sanitized = String::new();
+    let mut redact_next = false;
+    for word in raw.split_whitespace() {
+        let lowered = word
+            .trim_matches(|ch: char| matches!(ch, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+            .to_ascii_lowercase();
+        let marker = matches!(
+            lowered.as_str(),
+            "bearer" | "authorization" | "authorization:" | "token" | "secret"
+        );
+        if redact_next || audit_word_looks_secret(word) {
+            sanitized.push_str("[redacted]");
+            redact_next = false;
+        } else {
+            let cleaned: String = word
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            sanitized.push_str(&cleaned);
+            redact_next = marker;
+        }
+        sanitized.push(' ');
+    }
+    let trimmed = sanitized.trim_end();
+    trimmed.chars().take(max_chars).collect()
+}
+
+/// Cleans an audit identifier (session or task id) without redacting it: ids
+/// are opaque links, not secrets, and long UUIDs must stay readable.
+fn sanitize_audit_id(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
 }
 
 fn apply_scheduler_update(
@@ -1308,6 +1402,228 @@ impl Store {
         Ok(orphaned.len())
     }
 
+    /// Appends one redacted, bounded audit event and enforces FIFO retention.
+    pub fn append_audit_event(
+        &mut self,
+        input: &AuditEventInput<'_>,
+    ) -> Result<AuditEvent, StoreError> {
+        let actor = sanitize_audit_field(input.actor, MAX_AUDIT_ACTOR_CHARS);
+        let action = sanitize_audit_field(input.action, MAX_AUDIT_ACTION_CHARS);
+        let outcome = sanitize_audit_field(input.outcome, MAX_AUDIT_OUTCOME_CHARS);
+        let summary = sanitize_audit_field(input.summary, MAX_AUDIT_SUMMARY_CHARS);
+        if actor.is_empty() || action.is_empty() || outcome.is_empty() {
+            return Err(StoreError::InvalidStoredValue(
+                "audit actor, action and outcome must be non-empty".to_string(),
+            ));
+        }
+        let session_id = input
+            .session_id
+            .map(|value| sanitize_audit_id(value, 128))
+            .filter(|value| !value.is_empty());
+        let task_id = input
+            .task_id
+            .map(|value| sanitize_audit_id(value, 128))
+            .filter(|value| !value.is_empty());
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO audit_events (timestamp, actor, action, session_id, task_id, outcome, summary) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                input.timestamp,
+                actor,
+                action,
+                session_id,
+                task_id,
+                outcome,
+                summary
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        retention::evict_excess_audit_events(
+            &tx,
+            id,
+            self.retention.max_audit_events,
+            self.retention.max_audit_bytes,
+        )?;
+        tx.commit()?;
+        Ok(AuditEvent {
+            id,
+            timestamp: input.timestamp,
+            actor,
+            action,
+            session_id,
+            task_id,
+            outcome,
+            summary,
+        })
+    }
+
+    /// Lists audit events newest first, optionally older than `before_id`.
+    pub fn list_audit_events(
+        &self,
+        limit: usize,
+        before_id: Option<i64>,
+    ) -> Result<Vec<AuditEvent>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, actor, action, session_id, task_id, outcome, summary \
+             FROM audit_events WHERE (?2 IS NULL OR id < ?2) \
+             ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit, before_id], |row| {
+            Ok(AuditEvent {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                actor: row.get(2)?,
+                action: row.get(3)?,
+                session_id: row.get(4)?,
+                task_id: row.get(5)?,
+                outcome: row.get(6)?,
+                summary: row.get(7)?,
+            })
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    /// Loads persisted UTC-day task usage, or `None` when untouched.
+    pub fn load_task_daily_usage(&self, day: &str) -> Result<Option<DailyTaskUsage>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT runs, tokens, updated_at FROM daily_task_usage WHERE day = ?1",
+                params![day],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((runs, tokens, updated_at)) => Ok(Some(DailyTaskUsage {
+                day: day.to_string(),
+                runs: stored_u64(runs, "daily task run count")?,
+                tokens: stored_u64(tokens, "daily task token count")?,
+                updated_at,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically checks the UTC-day task caps and reserves one run. Returns
+    /// the hit cap without incrementing when a limit is already reached.
+    pub fn reserve_task_run(
+        &mut self,
+        day: &str,
+        max_runs: u64,
+        max_tokens: u64,
+    ) -> Result<Option<TaskBudgetKind>, StoreError> {
+        if day.trim().is_empty() || day.len() > 32 {
+            return Err(StoreError::InvalidStoredValue(
+                "task usage day must be non-empty and bounded".to_string(),
+            ));
+        }
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        let (runs, tokens): (i64, i64) = tx
+            .query_row(
+                "SELECT runs, tokens FROM daily_task_usage WHERE day = ?1",
+                params![day],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let runs = stored_u64(runs, "daily task run count")?;
+        let tokens = stored_u64(tokens, "daily task token count")?;
+        if max_runs != 0 && runs >= max_runs {
+            tx.commit()?;
+            return Ok(Some(TaskBudgetKind::Runs));
+        }
+        if max_tokens != 0 && tokens >= max_tokens {
+            tx.commit()?;
+            return Ok(Some(TaskBudgetKind::Tokens));
+        }
+        let next_runs = runs.saturating_add(1);
+        tx.execute(
+            "INSERT INTO daily_task_usage (day, runs, tokens, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(day) DO UPDATE SET runs = excluded.runs, updated_at = excluded.updated_at",
+            params![day, i64_from_u64(next_runs), i64_from_u64(tokens), now],
+        )?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    /// Adds consumed task tokens to the UTC-day counter and reports whether the
+    /// daily token cap is now exceeded.
+    pub fn add_task_tokens(
+        &mut self,
+        day: &str,
+        tokens_used: u64,
+        max_tokens: u64,
+    ) -> Result<Option<TaskBudgetKind>, StoreError> {
+        if day.trim().is_empty() || day.len() > 32 {
+            return Err(StoreError::InvalidStoredValue(
+                "task usage day must be non-empty and bounded".to_string(),
+            ));
+        }
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        let (runs, tokens): (i64, i64) = tx
+            .query_row(
+                "SELECT runs, tokens FROM daily_task_usage WHERE day = ?1",
+                params![day],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let runs = stored_u64(runs, "daily task run count")?;
+        let tokens = stored_u64(tokens, "daily task token count")?;
+        let next_tokens = tokens.saturating_add(tokens_used);
+        tx.execute(
+            "INSERT INTO daily_task_usage (day, runs, tokens, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(day) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at",
+            params![day, i64_from_u64(runs), i64_from_u64(next_tokens), now],
+        )?;
+        tx.commit()?;
+        if max_tokens != 0 && next_tokens > max_tokens {
+            Ok(Some(TaskBudgetKind::Tokens))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Persists the emergency-stop flag and timestamp in the settings table so
+    /// it survives daemon and CLI restarts.
+    pub fn set_emergency_stop(&mut self, stopped: bool, timestamp: i64) -> Result<(), StoreError> {
+        if stopped {
+            self.set_setting("emergency_stop", "stopped")?;
+            self.set_setting("emergency_stopped_at", &timestamp.to_string())
+        } else {
+            self.set_setting("emergency_stop", "clear")?;
+            self.set_setting("emergency_stopped_at", "")
+        }
+    }
+
+    /// Returns the timestamp of the active emergency stop, if any.
+    pub fn emergency_stopped_at(&self) -> Result<Option<i64>, StoreError> {
+        let active = self.get_setting("emergency_stop")?;
+        if active.as_deref() != Some("stopped") {
+            return Ok(None);
+        }
+        self.get_setting("emergency_stopped_at")?
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .map(Some)
+            .ok_or_else(|| {
+                StoreError::InvalidStoredValue("emergency stop timestamp is invalid".to_string())
+            })
+    }
+
     /// Deletes a session, its optional title setting, and cascades its messages
     /// and archived turns.
     pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
@@ -1383,7 +1699,9 @@ mod tests {
             tables,
             vec![
                 "archived_turns",
+                "audit_events",
                 "daily_session_usage",
+                "daily_task_usage",
                 "messages",
                 "scheduler_jobs",
                 "scheduler_runs",
@@ -3142,5 +3460,243 @@ mod tests {
         assert!(store
             .save_task_run("task-1", "session-1", "", &initial)
             .is_err());
+    }
+
+    #[test]
+    fn audit_events_redact_truncate_paginate_and_evict_fifo() {
+        let policy = RetentionPolicy {
+            max_audit_events: 3,
+            ..RetentionPolicy::default()
+        };
+        let mut store = Store::open_in_memory_with_retention(policy).unwrap();
+        let secret_summary =
+            "token=verysecretvalue api_key=sk-synthetic-1234567890abcdef Bearer abcdef0123456789";
+        let first = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 10,
+                actor: "api",
+                action: "emergency_stop",
+                session_id: Some("session-1"),
+                task_id: None,
+                outcome: "success",
+                summary: secret_summary,
+            })
+            .unwrap();
+        assert!(!first.summary.contains("verysecretvalue"));
+        assert!(!first.summary.contains("sk-synthetic"));
+        assert!(!first.summary.contains("abcdef0123456789"));
+        assert!(first.summary.contains("[redacted]"));
+        assert_eq!(first.session_id.as_deref(), Some("session-1"));
+        assert_eq!(first.task_id, None);
+
+        let long_summary = format!("word {} end", "x".repeat(400));
+        let second = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 20,
+                actor: "cli",
+                action: "config_update",
+                session_id: None,
+                task_id: Some("task-1"),
+                outcome: "success",
+                summary: &long_summary,
+            })
+            .unwrap();
+        assert!(second.summary.chars().count() <= MAX_AUDIT_SUMMARY_CHARS);
+        assert!(!second.summary.contains('\n'));
+
+        store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 30,
+                actor: "scheduler",
+                action: "turn_finish",
+                session_id: Some("session-2"),
+                task_id: None,
+                outcome: "success",
+                summary: "tokens=12",
+            })
+            .unwrap();
+        store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 40,
+                actor: "ui",
+                action: "emergency_stop_reset",
+                session_id: None,
+                task_id: None,
+                outcome: "success",
+                summary: "reset",
+            })
+            .unwrap();
+
+        let all = store.list_audit_events(10, None).unwrap();
+        assert_eq!(all.len(), 3, "oldest audit event must be evicted");
+        assert_eq!(all[0].timestamp, 40);
+        assert_eq!(all[2].timestamp, 20);
+        let page = store.list_audit_events(2, None).unwrap();
+        assert_eq!(page.len(), 2);
+        let older = store.list_audit_events(10, Some(page[1].id)).unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].timestamp, 20);
+
+        // Append-only table plus byte cap: newest event always survives.
+        let tight = RetentionPolicy {
+            max_audit_events: 100,
+            max_audit_bytes: 120,
+            ..RetentionPolicy::default()
+        };
+        let mut tight_store = Store::open_in_memory_with_retention(tight).unwrap();
+        let payload = "y".repeat(MAX_AUDIT_SUMMARY_CHARS);
+        for index in 0..4 {
+            tight_store
+                .append_audit_event(&AuditEventInput {
+                    timestamp: index as i64,
+                    actor: "api",
+                    action: "turn_submit",
+                    session_id: None,
+                    task_id: None,
+                    outcome: "success",
+                    summary: &payload,
+                })
+                .unwrap();
+        }
+        let kept = tight_store.list_audit_events(100, None).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].timestamp, 3);
+    }
+
+    #[test]
+    fn audit_ids_are_cleaned_and_truncated_without_redaction() {
+        let mut store = Store::open_in_memory().unwrap();
+        let session_id = "550e8400-e29b-41d4-a716-446655440000";
+        let task_id = "task-1765842012345-12345-0-7f3a9c2e4b6d8a1f";
+        let event = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 10,
+                actor: "api",
+                action: "turn_submit",
+                session_id: Some(session_id),
+                task_id: Some(task_id),
+                outcome: "success",
+                summary: "ok",
+            })
+            .unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(session_id));
+        assert_eq!(event.task_id.as_deref(), Some(task_id));
+
+        let noisy = format!("\n  {}\t{}  ", "a".repeat(200), "b".repeat(20));
+        let truncated = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 20,
+                actor: "cli",
+                action: "task_launch",
+                session_id: Some(&noisy),
+                task_id: Some("   "),
+                outcome: "success",
+                summary: "ok",
+            })
+            .unwrap();
+        let stored_session = truncated.session_id.as_deref().unwrap();
+        assert_eq!(stored_session.chars().count(), 128);
+        assert!(!stored_session.contains('\n'));
+        assert!(!stored_session.contains('\t'));
+        assert!(!stored_session.contains("[redacted]"));
+        assert_eq!(truncated.task_id, None);
+
+        let secret_like = "sk-synthetic-1234567890abcdef1234567890abcdef";
+        let event = store
+            .append_audit_event(&AuditEventInput {
+                timestamp: 30,
+                actor: "api",
+                action: "turn_submit",
+                session_id: Some(secret_like),
+                task_id: None,
+                outcome: "success",
+                summary: "ok",
+            })
+            .unwrap();
+        assert_eq!(event.session_id.as_deref(), Some(secret_like));
+    }
+
+    #[test]
+    fn audit_events_survive_restart() {
+        let path = temp_db_path("audit-restart");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .append_audit_event(&AuditEventInput {
+                    timestamp: 123,
+                    actor: "api",
+                    action: "session_create",
+                    session_id: Some("s1"),
+                    task_id: None,
+                    outcome: "success",
+                    summary: "created",
+                })
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let rows = store.list_audit_events(10, None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "session_create");
+        assert_eq!(rows[0].session_id.as_deref(), Some("s1"));
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn task_daily_budget_reserves_and_accumulates_across_restarts() {
+        let path = temp_db_path("task-budget");
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(store.load_task_daily_usage("2026-01-01").unwrap(), None);
+            assert_eq!(store.reserve_task_run("2026-01-01", 2, 100).unwrap(), None);
+            assert_eq!(store.reserve_task_run("2026-01-01", 2, 100).unwrap(), None);
+            assert_eq!(
+                store.reserve_task_run("2026-01-01", 2, 100).unwrap(),
+                Some(TaskBudgetKind::Runs)
+            );
+            assert_eq!(store.add_task_tokens("2026-01-01", 60, 100).unwrap(), None);
+            assert_eq!(
+                store.add_task_tokens("2026-01-01", 50, 100).unwrap(),
+                Some(TaskBudgetKind::Tokens)
+            );
+            // Zero disables both caps.
+            assert_eq!(store.reserve_task_run("2026-01-01", 0, 0).unwrap(), None);
+            // A new UTC day starts from zero.
+            assert_eq!(store.reserve_task_run("2026-01-02", 2, 100).unwrap(), None);
+        }
+        let mut store = Store::open(&path).unwrap();
+        let usage = store.load_task_daily_usage("2026-01-01").unwrap().unwrap();
+        assert_eq!(usage.runs, 3);
+        assert_eq!(usage.tokens, 110);
+        assert_eq!(
+            store.reserve_task_run("2026-01-01", 3, 1000).unwrap(),
+            Some(TaskBudgetKind::Runs)
+        );
+        assert_eq!(store.reserve_task_run("2026-01-01", 4, 1000).unwrap(), None);
+        let usage = store.load_task_daily_usage("2026-01-01").unwrap().unwrap();
+        assert_eq!(usage.runs, 4);
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn emergency_stop_state_persists_across_restarts() {
+        let path = temp_db_path("emergency-stop");
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(store.emergency_stopped_at().unwrap(), None);
+            store.set_emergency_stop(true, 777).unwrap();
+            assert_eq!(store.emergency_stopped_at().unwrap(), Some(777));
+        }
+        {
+            let mut store = Store::open(&path).unwrap();
+            assert_eq!(store.emergency_stopped_at().unwrap(), Some(777));
+            store.set_emergency_stop(false, 888).unwrap();
+            assert_eq!(store.emergency_stopped_at().unwrap(), None);
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.emergency_stopped_at().unwrap(), None);
+        drop(store);
+        let _ = fs::remove_file(&path);
     }
 }

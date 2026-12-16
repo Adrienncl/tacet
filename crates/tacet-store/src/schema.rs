@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -126,11 +126,34 @@ impl Migration {
     }
 }
 
+const SCHEMA_V5: &str = r#"
+CREATE TABLE audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    session_id TEXT,
+    task_id TEXT,
+    outcome TEXT NOT NULL,
+    summary TEXT NOT NULL
+);
+
+CREATE INDEX idx_audit_events_recent ON audit_events(timestamp DESC, id DESC);
+
+CREATE TABLE daily_task_usage (
+    day TEXT PRIMARY KEY,
+    runs INTEGER NOT NULL,
+    tokens INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, SCHEMA_V1),
     Migration::sql(2, SCHEMA_V2),
     Migration::sql(3, SCHEMA_V3),
     Migration::sql(4, SCHEMA_V4),
+    Migration::sql(5, SCHEMA_V5),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -289,14 +312,67 @@ mod tests {
     }
 
     #[test]
+    fn schema_v4_database_upgrades_to_v5_without_losing_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_with_migrations(
+            &mut conn,
+            &[
+                Migration::sql(1, SCHEMA_V1),
+                Migration::sql(2, SCHEMA_V2),
+                Migration::sql(3, SCHEMA_V3),
+                Migration::sql(4, SCHEMA_V4),
+            ],
+            4,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('old', 1, 2);
+             INSERT INTO task_runs (task_id, session_id, status, payload, created_at, updated_at)
+             VALUES ('task-old', 'old', 'success', '{}', 1, 2);",
+        )
+        .unwrap();
+        configure_and_initialize(&mut conn).unwrap();
+        assert_eq!(pragma_i64(&conn, "user_version"), 5);
+        assert!(table_exists(&conn, "audit_events"));
+        assert!(table_exists(&conn, "daily_task_usage"));
+        let sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tasks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_runs WHERE task_id = 'task-old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((sessions, tasks), (1, 1));
+    }
+
+    #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 4);
-        assert_eq!(MIGRATIONS.len(), 4);
+        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(MIGRATIONS.len(), 5);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
         assert_eq!(MIGRATIONS[3].target_version, 4);
+        assert_eq!(MIGRATIONS[4].target_version, 5);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
+        let conn = fresh_connection();
+        assert!(table_exists(&conn, "audit_events"));
+        assert!(table_exists(&conn, "daily_task_usage"));
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_audit_events_recent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
     }
 
     #[test]

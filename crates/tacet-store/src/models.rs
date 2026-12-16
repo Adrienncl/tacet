@@ -184,3 +184,54 @@ pub struct TurnAccounting<'a> {
     pub tokens: u64,
     pub scheduler: Option<SchedulerRunUpdate<'a>>,
 }
+
+/// Bounded audit summary size in Unicode scalar values.
+pub const MAX_AUDIT_SUMMARY_CHARS: usize = 200;
+/// Maximum length of an audit actor (`cli`, `api`, `ui`, `scheduler`).
+pub const MAX_AUDIT_ACTOR_CHARS: usize = 32;
+/// Maximum length of an audit action name.
+pub const MAX_AUDIT_ACTION_CHARS: usize = 64;
+/// Maximum length of an audit outcome label.
+pub const MAX_AUDIT_OUTCOME_CHARS: usize = 32;
+
+/// One append-only, redacted audit-trail row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub id: i64,
+    pub timestamp: i64,
+    pub actor: String,
+    pub action: String,
+    pub session_id: Option<String>,
+    pub task_id: Option<String>,
+    pub outcome: String,
+    pub summary: String,
+}
+
+/// Input used to append one audit event; summaries are redacted and truncated
+/// by the store before persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditEventInput<'a> {
+    pub timestamp: i64,
+    pub actor: &'a str,
+    pub action: &'a str,
+    pub session_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub outcome: &'a str,
+    pub summary: &'a str,
+}
+
+/// Persisted UTC-day usage counters for non-interactive task runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyTaskUsage {
+    pub day: String,
+    pub runs: u64,
+    pub tokens: u64,
+    pub updated_at: i64,
+}
+
+/// Which daily task cap was reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskBudgetKind {
+    Runs,
+    Tokens,
+}

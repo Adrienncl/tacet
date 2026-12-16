@@ -8,7 +8,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,8 +25,8 @@ use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, 
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::tool::ToolSpec;
 use tacet_store::{
-    CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError, TaskRunState,
-    TurnAccounting, TurnMetricsRecord,
+    AuditEventInput, CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError,
+    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
@@ -36,7 +36,9 @@ use crate::config::{
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
 };
 use crate::error::DaemonError;
-use crate::health::{now_unix, HealthManager, HealthState, SchedulerHealth};
+use crate::health::{
+    now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
+};
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
 
@@ -51,6 +53,8 @@ const PENDING_TASK_SESSION_ID: &str = "pending";
 pub(crate) enum TaskLaunchError {
     TooMany { max: usize },
     ShuttingDown,
+    EmergencyStopped,
+    Budget(TaskBudgetKind),
     Store,
     Spawn(String),
 }
@@ -116,6 +120,40 @@ impl ActiveTurns {
             }
             None => false,
         }
+    }
+
+    fn interrupt_all(&self) -> Vec<String> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cancelled = Vec::with_capacity(entries.len());
+        for (session_id, sender) in entries.iter() {
+            let _ = sender.send(true);
+            cancelled.push(session_id.clone());
+        }
+        cancelled
+    }
+
+    fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+struct ActiveTaskGuard {
+    tasks: Arc<StdMutex<HashMap<String, watch::Sender<String>>>>,
+    task_id: String,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.task_id);
     }
 }
 
@@ -404,6 +442,38 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                     return Err(err.into());
                 }
             };
+        let emergency_stopped_at = match store.emergency_stopped_at() {
+            Ok(stopped_at) => stopped_at,
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(err.into());
+            }
+        };
+        let initial_task_budget = {
+            let day = utc_day_string(clock_now);
+            let usage = match store.load_task_daily_usage(&day) {
+                Ok(usage) => usage,
+                Err(err) => {
+                    remove_socket(&config.socket_path);
+                    return Err(err.into());
+                }
+            };
+            TaskBudgetHealth {
+                day,
+                runs_used: usage.as_ref().map_or(0, |usage| usage.runs),
+                runs_limit: config.task_limits.max_runs_per_day,
+                tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
+                tokens_limit: config.task_limits.max_tokens_per_day,
+            }
+        };
+        {
+            let mut guard = lock_health(&health);
+            guard.set_task_budget(initial_task_budget);
+            guard.set_emergency_stop(EmergencyStopHealth {
+                active: emergency_stopped_at.is_some(),
+                stopped_at: emergency_stopped_at,
+            });
+        }
         if let Err(err) = initialize_health(&health, initial_scheduler_health) {
             remove_socket(&config.socket_path);
             return Err(err);
@@ -415,17 +485,22 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.api_event_queue_capacity,
             Arc::clone(&clock),
         ));
+        let active_tasks = Arc::new(StdMutex::new(HashMap::new()));
         let state = Arc::new(State {
             config: config.clone(),
             provider,
             store: AsyncMutex::new(store),
             health: Arc::clone(&health),
             shutting_down: AtomicBool::new(false),
+            emergency_stopped: AtomicBool::new(emergency_stopped_at.is_some()),
+            emergency_stopped_at: AtomicI64::new(emergency_stopped_at.unwrap_or(0)),
             clock: Arc::clone(&clock),
             events: Arc::clone(&events),
             active_turns: Arc::new(ActiveTurns::new()),
             task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
             task_handles: StdMutex::new(Vec::new()),
+            active_tasks,
+            launch_gate: AsyncMutex::new(()),
         });
         let api_state = ApiState::new(
             Arc::new(StdMutex::new(api_store)),
@@ -588,11 +663,204 @@ pub(crate) struct State<P: LlmProvider> {
     pub(crate) store: AsyncMutex<Store>,
     pub(crate) health: Arc<StdMutex<HealthManager>>,
     pub(crate) shutting_down: AtomicBool,
+    emergency_stopped: AtomicBool,
+    emergency_stopped_at: AtomicI64,
     pub(crate) clock: Clock,
     pub(crate) events: Arc<EventHub>,
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
+    active_tasks: Arc<StdMutex<HashMap<String, watch::Sender<String>>>>,
+    launch_gate: AsyncMutex<()>,
+}
+
+pub(crate) struct EmergencyStopOutcome {
+    pub stopped: bool,
+    pub stopped_at: Option<i64>,
+    pub interrupted_turns: usize,
+    pub interrupted_tasks: usize,
+}
+
+impl<P: LlmProvider + 'static> State<P> {
+    pub(crate) fn emergency_stop_active(&self) -> bool {
+        self.emergency_stopped.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn emergency_stop_timestamp(&self) -> Option<i64> {
+        if !self.emergency_stop_active() {
+            return None;
+        }
+        let timestamp = self.emergency_stopped_at.load(Ordering::SeqCst);
+        (timestamp > 0).then_some(timestamp)
+    }
+
+    async fn audit(
+        &self,
+        actor: &str,
+        action: &str,
+        outcome: &str,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        summary: &str,
+    ) {
+        let mut store = self.store.lock().await;
+        if let Err(err) = store.append_audit_event(&AuditEventInput {
+            timestamp: (self.clock)(),
+            actor,
+            action,
+            session_id,
+            task_id,
+            outcome,
+            summary,
+        }) {
+            log_event(
+                "warn",
+                "audit_write_failed",
+                json!({"action": action, "kind": "store_error"}),
+            );
+            let _ = err;
+        }
+    }
+
+    async fn refresh_health_controls(&self) {
+        let day = utc_day_string((self.clock)());
+        let usage = {
+            let store = self.store.lock().await;
+            store.load_task_daily_usage(&day).unwrap_or_default()
+        };
+        let mut health = lock_health(&self.health);
+        health.set_task_budget(TaskBudgetHealth {
+            day,
+            runs_used: usage.as_ref().map_or(0, |usage| usage.runs),
+            runs_limit: self.config.task_limits.max_runs_per_day,
+            tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
+            tokens_limit: self.config.task_limits.max_tokens_per_day,
+        });
+        health.set_emergency_stop(EmergencyStopHealth {
+            active: self.emergency_stop_active(),
+            stopped_at: self.emergency_stop_timestamp(),
+        });
+        if let Err(err) = health.write_snapshot() {
+            log_event("warn", "health_write_failed", json!({"kind": err.code()}));
+        }
+    }
+
+    pub(crate) async fn trigger_emergency_stop(
+        &self,
+        actor: &str,
+    ) -> Result<EmergencyStopOutcome, StoreError> {
+        let timestamp = (self.clock)();
+        let already_stopped = self.emergency_stop_active();
+        let stopped_at = if already_stopped {
+            self.emergency_stop_timestamp().unwrap_or(timestamp)
+        } else {
+            let mut store = self.store.lock().await;
+            store.set_emergency_stop(true, timestamp)?;
+            drop(store);
+            self.emergency_stopped_at.store(timestamp, Ordering::SeqCst);
+            self.emergency_stopped.store(true, Ordering::SeqCst);
+            timestamp
+        };
+
+        // Wait for any launch that passed its gate check before the flag flipped,
+        // so its task is registered below and receives the stop signal.
+        let interrupted_turns = {
+            let _gate = self.launch_gate.lock().await;
+            let cancelled = self.active_turns.interrupt_all();
+            let tasks = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for sender in tasks.values() {
+                let _ = sender.send(actor.to_string());
+            }
+            cancelled
+        };
+        let interrupted_tasks = {
+            let tasks = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.len()
+        };
+        // Give cancelled turns and task monitors a short bounded window to
+        // persist their interrupted state before the API responds.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining_tasks = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            let remaining_turns = self.active_turns.len();
+            if remaining_tasks == 0 && remaining_turns == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !already_stopped {
+            self.audit(
+                actor,
+                "emergency_stop",
+                "success",
+                None,
+                None,
+                &format!(
+                    "activated; interrupted_turns={} interrupted_tasks={}",
+                    interrupted_turns.len(),
+                    interrupted_tasks
+                ),
+            )
+            .await;
+            self.refresh_health_controls().await;
+            self.events.publish(
+                "system",
+                EventRecord::EmergencyStopChanged {
+                    stopped: true,
+                    stopped_at: Some(stopped_at),
+                    actor: actor.to_string(),
+                },
+            );
+        }
+        Ok(EmergencyStopOutcome {
+            stopped: true,
+            stopped_at: Some(stopped_at),
+            interrupted_turns: interrupted_turns.len(),
+            interrupted_tasks,
+        })
+    }
+
+    pub(crate) async fn reset_emergency_stop(&self, actor: &str) -> Result<(), StoreError> {
+        let timestamp = (self.clock)();
+        {
+            let mut store = self.store.lock().await;
+            store.set_emergency_stop(false, timestamp)?;
+            store.append_audit_event(&AuditEventInput {
+                timestamp,
+                actor,
+                action: "emergency_stop_reset",
+                session_id: None,
+                task_id: None,
+                outcome: "success",
+                summary: "emergency stop cleared; new turns and tasks allowed",
+            })?;
+        }
+        self.emergency_stopped.store(false, Ordering::SeqCst);
+        self.emergency_stopped_at.store(0, Ordering::SeqCst);
+        self.refresh_health_controls().await;
+        self.events.publish(
+            "system",
+            EventRecord::EmergencyStopChanged {
+                stopped: false,
+                stopped_at: None,
+                actor: actor.to_string(),
+            },
+        );
+        Ok(())
+    }
 }
 
 impl<P: LlmProvider + 'static> State<P> {
@@ -617,6 +885,15 @@ impl<P: LlmProvider + 'static> State<P> {
         }
         let session = store.load_session(&session_id)?.unwrap_or(created);
         drop(store);
+        self.audit(
+            "api",
+            "session_create",
+            "success",
+            Some(&session_id),
+            None,
+            "session created",
+        )
+        .await;
         self.events.publish(
             &session_id,
             EventRecord::SessionCreated {
@@ -642,6 +919,18 @@ impl<P: LlmProvider + 'static> State<P> {
         self.active_turns.interrupt(session_id)
     }
 
+    pub(crate) async fn audit_session_interrupt(&self, session_id: &str, interrupted: bool) {
+        self.audit(
+            "api",
+            "session_interrupt",
+            if interrupted { "success" } else { "noop" },
+            Some(session_id),
+            None,
+            &format!("interrupted={interrupted}"),
+        )
+        .await;
+    }
+
     pub(crate) fn abort_tasks(&self) {
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self
@@ -664,13 +953,37 @@ impl<P: LlmProvider + 'static> State<P> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(TaskLaunchError::ShuttingDown);
         }
+        if self.emergency_stop_active() {
+            return Err(TaskLaunchError::EmergencyStopped);
+        }
+        let _gate = self.launch_gate.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(TaskLaunchError::ShuttingDown);
+        }
+        if self.emergency_stop_active() {
+            return Err(TaskLaunchError::EmergencyStopped);
+        }
         let slot = self.task_slots.acquire().ok_or(TaskLaunchError::TooMany {
             max: self.config.api_max_task_processes,
         })?;
         let task_id = generate_task_id();
         let initial_payload = initial_task_payload(&task_id);
+        let day = utc_day_string((self.clock)());
         let state = {
             let mut store = self.store.lock().await;
+            if self.emergency_stop_active() {
+                return Err(TaskLaunchError::EmergencyStopped);
+            }
+            if let Some(kind) = store
+                .reserve_task_run(
+                    &day,
+                    self.config.task_limits.max_runs_per_day,
+                    self.config.task_limits.max_tokens_per_day,
+                )
+                .map_err(|_| TaskLaunchError::Store)?
+            {
+                return Err(TaskLaunchError::Budget(kind));
+            }
             store
                 .save_task_run(
                     &task_id,
@@ -679,6 +992,17 @@ impl<P: LlmProvider + 'static> State<P> {
                     &initial_payload,
                 )
                 .map_err(|_| TaskLaunchError::Store)?;
+            if let Err(err) = store.append_audit_event(&AuditEventInput {
+                timestamp: (self.clock)(),
+                actor: "api",
+                action: "task_launch",
+                session_id: None,
+                task_id: Some(&task_id),
+                outcome: "success",
+                summary: &format!("push={push} pr={pr}"),
+            }) {
+                let _ = err;
+            }
             store
                 .load_task_run(&task_id)
                 .map_err(|_| TaskLaunchError::Store)?
@@ -695,7 +1019,17 @@ impl<P: LlmProvider + 'static> State<P> {
         command.arg("--").arg(input);
         command
             .env("TACET_DB_PATH", &self.config.database_path)
-            .env("TACET_TASK_ID", &task_id);
+            .env("TACET_TASK_ID", &task_id)
+            .env("TACET_TASK_BUDGET_PRE_RESERVED", "1")
+            .env("TACET_TASK_ORIGIN", "daemon")
+            .env(
+                "TACET_TASK_MAX_RUNS_PER_DAY",
+                self.config.task_limits.max_runs_per_day.to_string(),
+            )
+            .env(
+                "TACET_TASK_MAX_TOKENS_PER_DAY",
+                self.config.task_limits.max_tokens_per_day.to_string(),
+            );
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -719,6 +1053,18 @@ impl<P: LlmProvider + 'static> State<P> {
         let group = ProcessGroupGuard::new(child.id());
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let (stop_tx, stop_rx) = watch::channel(String::new());
+        {
+            let mut tasks = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.insert(task_id.clone(), stop_tx);
+        }
+        let task_guard = ActiveTaskGuard {
+            tasks: Arc::clone(&self.active_tasks),
+            task_id: task_id.clone(),
+        };
         self.events.publish(
             &task_id,
             EventRecord::TaskStatusChanged {
@@ -729,6 +1075,7 @@ impl<P: LlmProvider + 'static> State<P> {
         );
         let state_for_task = Arc::clone(self);
         let spawned_task_id = task_id.clone();
+        drop(_gate);
         let handle = tokio::spawn(async move {
             monitor_task(
                 state_for_task,
@@ -738,6 +1085,8 @@ impl<P: LlmProvider + 'static> State<P> {
                 group,
                 stdout,
                 stderr,
+                stop_rx,
+                task_guard,
             )
             .await;
         });
@@ -749,6 +1098,7 @@ impl<P: LlmProvider + 'static> State<P> {
             handles.retain(|handle| !handle.is_finished());
             handles.push(handle);
         }
+        self.refresh_health_controls().await;
         Ok(state)
     }
 
@@ -793,6 +1143,24 @@ impl<P: LlmProvider + 'static> State<P> {
                 })
                 .unwrap_or_else(|| PENDING_TASK_SESSION_ID.to_string());
             store.save_task_run(task_id, &session_id, status, payload)?;
+            if let Err(err) = store.append_audit_event(&AuditEventInput {
+                timestamp: (self.clock)(),
+                actor: "api",
+                action: if status == "success" {
+                    "task_finish"
+                } else {
+                    "task_fail"
+                },
+                session_id: (session_id != PENDING_TASK_SESSION_ID).then_some(session_id.as_str()),
+                task_id: Some(task_id),
+                outcome: status,
+                summary: &format!(
+                    "status={status} error_code={}",
+                    error_code.as_deref().unwrap_or("none")
+                ),
+            }) {
+                let _ = err;
+            }
             session_id
         };
         let envelope_session = if session_id == PENDING_TASK_SESSION_ID {
@@ -834,6 +1202,20 @@ impl<P: LlmProvider + 'static> State<P> {
             object.insert("error".to_string(), json!(message));
         }
         store.save_task_run(task_id, &session_id, "failed", &payload)?;
+        if let Err(err) = store.append_audit_event(&AuditEventInput {
+            timestamp: (self.clock)(),
+            actor: "api",
+            action: "task_fail",
+            session_id: (session_id != PENDING_TASK_SESSION_ID).then_some(session_id.as_str()),
+            task_id: Some(task_id),
+            outcome: "failed",
+            summary: &format!(
+                "step={step} error_code={}",
+                error_code.unwrap_or("task_failed")
+            ),
+        }) {
+            let _ = err;
+        }
         drop(store);
         let envelope_session = if session_id == PENDING_TASK_SESSION_ID {
             task_id
@@ -846,6 +1228,70 @@ impl<P: LlmProvider + 'static> State<P> {
                 task_id: task_id.to_string(),
                 status: "failed".to_string(),
                 error_code: error_code.map(str::to_string),
+            },
+        );
+        Ok(())
+    }
+
+    async fn finalize_task_interrupted(
+        &self,
+        task_id: &str,
+        actor: &str,
+    ) -> Result<(), StoreError> {
+        let mut store = self.store.lock().await;
+        let existing = store.load_task_run(task_id)?;
+        let (session_id, mut payload) = match existing {
+            Some(state) => (state.session_id, state.payload),
+            None => (
+                PENDING_TASK_SESSION_ID.to_string(),
+                initial_task_payload(task_id),
+            ),
+        };
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("task_id".to_string(), json!(task_id));
+            object.insert("status".to_string(), json!("interrupted"));
+            object.insert("error_step".to_string(), json!("emergency_stop"));
+            object.insert(
+                "error".to_string(),
+                json!("task interrupted by emergency stop"),
+            );
+            if let Some(steps) = object.get_mut("steps").and_then(Value::as_array_mut) {
+                for step in steps {
+                    if step.get("status").and_then(Value::as_str) == Some("running") {
+                        step["status"] = json!("failed");
+                        step["detail"] = json!("interrupted by emergency stop");
+                    }
+                }
+            }
+        }
+        store.save_task_run(task_id, &session_id, "interrupted", &payload)?;
+        if let Err(err) = store.append_audit_event(&AuditEventInput {
+            timestamp: (self.clock)(),
+            actor: if actor.trim().is_empty() {
+                "api"
+            } else {
+                actor
+            },
+            action: "task_interrupt",
+            session_id: (session_id != PENDING_TASK_SESSION_ID).then_some(session_id.as_str()),
+            task_id: Some(task_id),
+            outcome: "stopped",
+            summary: "emergency stop cancelled task process group",
+        }) {
+            let _ = err;
+        }
+        drop(store);
+        let envelope_session = if session_id == PENDING_TASK_SESSION_ID {
+            task_id
+        } else {
+            &session_id
+        };
+        self.events.publish(
+            envelope_session,
+            EventRecord::TaskStatusChanged {
+                task_id: task_id.to_string(),
+                status: "interrupted".to_string(),
+                error_code: Some("emergency_stop".to_string()),
             },
         );
         Ok(())
@@ -923,6 +1369,15 @@ impl<P: LlmProvider + 'static> State<P> {
                 Vec::new(),
             );
         }
+        if self.emergency_stop_active() {
+            return (
+                Err(TurnFailure::new(
+                    "emergency_stop_active",
+                    "emergency stop is active; reset it before starting new work",
+                )),
+                Vec::new(),
+            );
+        }
 
         let mut active = match self
             .active_turns
@@ -955,6 +1410,15 @@ impl<P: LlmProvider + 'static> State<P> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return (
                 Err(TurnFailure::new("shutting_down", "daemon is shutting down")),
+                Vec::new(),
+            );
+        }
+        if self.emergency_stop_active() {
+            return (
+                Err(TurnFailure::new(
+                    "emergency_stop_active",
+                    "emergency stop is active; reset it before starting new work",
+                )),
                 Vec::new(),
             );
         }
@@ -1021,6 +1485,20 @@ impl<P: LlmProvider + 'static> State<P> {
             }
         }
 
+        let actor = if scheduled.is_some() {
+            "scheduler"
+        } else {
+            "api"
+        };
+        self.audit(
+            actor,
+            "turn_submit",
+            "success",
+            Some(&request.session_id),
+            None,
+            "turn accepted",
+        )
+        .await;
         log_event(
             "info",
             "turn_started",
@@ -1038,6 +1516,15 @@ impl<P: LlmProvider + 'static> State<P> {
                 let mut fields = turn_log_fields(&request.session_id, scheduled);
                 fields["tokens"] = json!(success.metrics.total_tokens());
                 log_event("info", "turn_completed", fields);
+                self.audit(
+                    actor,
+                    "turn_finish",
+                    "success",
+                    Some(&request.session_id),
+                    None,
+                    &format!("tokens={}", success.metrics.total_tokens()),
+                )
+                .await;
                 (Ok(success), events)
             }
             Err(failure) => {
@@ -1052,6 +1539,19 @@ impl<P: LlmProvider + 'static> State<P> {
                     self.events.publish(&request.session_id, record.clone());
                     events.push(record);
                 }
+                self.audit(
+                    actor,
+                    "turn_fail",
+                    if failure.code == "interrupted" {
+                        "stopped"
+                    } else {
+                        "failed"
+                    },
+                    Some(&request.session_id),
+                    None,
+                    &format!("code={}", failure.code),
+                )
+                .await;
                 (Err(failure), events)
             }
         }
@@ -1307,7 +1807,50 @@ fn initial_task_payload(task_id: &str) -> Value {
     })
 }
 
+async fn wait_task_stop(stop: &mut watch::Receiver<String>) {
+    if !stop.borrow().is_empty() {
+        return;
+    }
+    while stop.changed().await.is_ok() {
+        if !stop.borrow().is_empty() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn monitor_task<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    task_id: String,
+    slot: TaskSlot,
+    child: tokio::process::Child,
+    group: ProcessGroupGuard,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    stop: watch::Receiver<String>,
+    task_guard: ActiveTaskGuard,
+) {
+    monitor_task_inner(
+        Arc::clone(&state),
+        task_id,
+        slot,
+        child,
+        group,
+        stdout,
+        stderr,
+        stop,
+        task_guard,
+    )
+    .await;
+    // Task runs now account tokens per model response and runs at launch, so
+    // refresh the persisted health snapshot and connected sockets once the
+    // process exits, including timeout and emergency-stop paths.
+    state.refresh_health_controls().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn monitor_task_inner<P: LlmProvider + 'static>(
     state: Arc<State<P>>,
     task_id: String,
     _slot: TaskSlot,
@@ -1315,23 +1858,48 @@ async fn monitor_task<P: LlmProvider + 'static>(
     mut group: ProcessGroupGuard,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
+    mut stop: watch::Receiver<String>,
+    _task_guard: ActiveTaskGuard,
 ) {
     let mut stdout_handle = tokio::spawn(read_bounded_output(stdout, MAX_API_TASK_STDOUT_BYTES));
     let mut stderr_handle = tokio::spawn(read_bounded_output(stderr, MAX_API_TASK_STDERR_BYTES));
     enum WaitOutcome {
         Exited(std::io::Result<std::process::ExitStatus>),
         TimedOut,
+        Stopped,
     }
     let timeout_duration = state.config.api_task_timeout;
     let wait_outcome = tokio::select! {
         biased;
+        _ = wait_task_stop(&mut stop) => WaitOutcome::Stopped,
         status = child.wait() => WaitOutcome::Exited(status),
         _ = tokio::time::sleep(timeout_duration) => WaitOutcome::TimedOut,
     };
     let timed_out = matches!(wait_outcome, WaitOutcome::TimedOut);
-    // Kill the whole process group on timeout, abort (via Drop) and after a
-    // normal exit so descendants cannot keep running or hold output pipes open.
+    let stopped = matches!(wait_outcome, WaitOutcome::Stopped);
+    // Kill the whole process group on timeout, emergency stop, abort (via
+    // Drop) and after a normal exit so descendants cannot keep running or hold
+    // output pipes open.
     group.kill();
+    if stopped {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        stdout_handle.abort();
+        stderr_handle.abort();
+        let actor = stop.borrow().clone();
+        if state
+            .finalize_task_interrupted(&task_id, &actor)
+            .await
+            .is_err()
+        {
+            log_event(
+                "error",
+                "task_persist_failed",
+                json!({"task_id": task_id, "kind": "store_error"}),
+            );
+        }
+        return;
+    }
     if timed_out {
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -1391,7 +1959,7 @@ async fn monitor_task<P: LlmProvider + 'static>(
             }
             return;
         }
-        WaitOutcome::TimedOut => unreachable!("timeout handled above"),
+        WaitOutcome::TimedOut | WaitOutcome::Stopped => unreachable!("handled above"),
     };
 
     if stdout_truncated {
@@ -1467,9 +2035,16 @@ async fn monitor_task<P: LlmProvider + 'static>(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     let error_code = payload
-        .get("error_step")
+        .get("error_code")
         .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
         .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("error_step")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .or_else(|| (normalized_status == "failed").then(|| "task_failed".to_string()));
     if state
         .persist_task_result(

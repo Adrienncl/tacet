@@ -44,6 +44,12 @@ const state = {
   taskDetailError: null,
   health: null,
   healthError: null,
+  emergencyStopped: false,
+  emergencyStoppedAt: null,
+  emergencyNotice: null,
+  auditEvents: [],
+  auditLoading: false,
+  auditError: null,
   activity: [],
   eventSource: null,
   sseState: "connecting",
@@ -113,6 +119,13 @@ const els = {
   taskDetail: document.getElementById("task-detail"),
   healthRefresh: document.getElementById("health-refresh"),
   healthContent: document.getElementById("health-content"),
+  emergencyBadge: document.getElementById("emergency-badge"),
+  emergencyStatus: document.getElementById("emergency-status"),
+  emergencyStop: document.getElementById("emergency-stop"),
+  emergencyReset: document.getElementById("emergency-reset"),
+  emergencyNotice: document.getElementById("emergency-notice"),
+  auditRefresh: document.getElementById("audit-refresh"),
+  auditList: document.getElementById("audit-list"),
   activityClear: document.getElementById("activity-clear"),
   activityList: document.getElementById("activity-list"),
 };
@@ -418,6 +431,7 @@ function setView(view) {
     }
   } else if (view === "health") {
     loadHealth();
+    loadAudit();
   }
 }
 
@@ -675,10 +689,14 @@ function setTurnNotice(sessionId, kind, text) {
 function renderTurnControls() {
   const hasSession = Boolean(state.selectedSessionId);
   const turn = activeTurnForSelected();
-  els.promptInput.disabled = !hasSession;
-  els.promptSubmit.disabled = !hasSession || Boolean(turn);
+  const stopped = Boolean(state.emergencyStopped);
+  els.promptInput.disabled = !hasSession || stopped;
+  els.promptSubmit.disabled = !hasSession || Boolean(turn) || stopped;
   els.promptStop.disabled = !hasSession || !turn || Boolean(turn.interrupting);
-  if (!hasSession) {
+  els.taskSubmit.disabled = stopped;
+  if (stopped) {
+    els.turnHint.textContent = "Arrêt d'urgence actif : les nouveaux tours et tâches sont refusés jusqu'à réinitialisation.";
+  } else if (!hasSession) {
     els.turnHint.textContent = "Sélectionnez ou créez une session pour discuter.";
   } else if (!currentToken()) {
     els.turnHint.textContent = "Un jeton d'API est requis pour envoyer un message ou arrêter un tour ; la lecture reste ouverte sans jeton.";
@@ -1400,7 +1418,7 @@ async function launchTask(event) {
     els.taskLaunchError.textContent = "Lancement impossible : " + formatApiError(error);
     setHidden(els.taskLaunchError, false);
   } finally {
-    els.taskSubmit.disabled = false;
+    els.taskSubmit.disabled = Boolean(state.emergencyStopped);
   }
 }
 
@@ -1431,6 +1449,120 @@ async function loadHealth() {
   }
 }
 
+function renderEmergencyControls() {
+  const stopped = Boolean(state.emergencyStopped);
+  els.emergencyBadge.className = "badge " + (stopped ? "status-error" : "status-ok");
+  els.emergencyBadge.textContent = stopped ? "Arrêt d'urgence actif" : "Arrêt d'urgence inactif";
+  if (stopped) {
+    els.emergencyStatus.textContent = "Travail bloqué depuis " + formatTime(state.emergencyStoppedAt) + ". Les nouveaux tours et tâches sont refusés jusqu'à réinitialisation.";
+  } else {
+    els.emergencyStatus.textContent = "Aucun arrêt d'urgence actif : les tours et tâches sont autorisés selon les limites configurées.";
+  }
+  els.emergencyStop.disabled = stopped;
+  els.emergencyReset.disabled = !stopped;
+  if (state.emergencyNotice) {
+    els.emergencyNotice.textContent = state.emergencyNotice.text;
+    els.emergencyNotice.className = "notice" + (state.emergencyNotice.kind === "error" ? " notice-error" : " notice-ok");
+    els.emergencyNotice.hidden = false;
+  } else {
+    els.emergencyNotice.hidden = true;
+    els.emergencyNotice.textContent = "";
+  }
+  renderTurnControls();
+}
+
+async function submitEmergencyStop() {
+  if (!state.emergencyStopped) {
+    const confirmed = window.confirm(
+      "Confirmer l'arrêt d'urgence ? Tous les tours et toutes les tâches actifs seront arrêtés (groupes de processus compris) et aucun nouveau travail ne sera accepté jusqu'à réinitialisation explicite."
+    );
+    if (!confirmed) {
+      return;
+    }
+  }
+  els.emergencyStop.disabled = true;
+  try {
+    const data = await apiPost("/v1/emergency-stop", { source: "ui" });
+    state.emergencyStopped = Boolean(data && data.stopped);
+    state.emergencyStoppedAt = data && typeof data.stopped_at === "number" ? data.stopped_at : null;
+    state.emergencyNotice = {
+      kind: "ok",
+      text: "Arrêt d'urgence actif : " + String(data && data.interrupted_turns !== undefined ? data.interrupted_turns : 0) + " tour(s) et " + String(data && data.interrupted_tasks !== undefined ? data.interrupted_tasks : 0) + " tâche(s) interrompu(s).",
+    };
+    setGlobalStatus("Arrêt d'urgence actif : nouveaux tours et tâches bloqués jusqu'à réinitialisation.", "error");
+    renderEmergencyControls();
+    loadHealth();
+    loadAudit();
+    loadTasks();
+  } catch (error) {
+    state.emergencyNotice = { kind: "error", text: "Arrêt d'urgence impossible : " + formatApiError(error) };
+    renderEmergencyControls();
+  }
+}
+
+async function resetEmergencyStop() {
+  if (!state.emergencyStopped) {
+    return;
+  }
+  const confirmed = window.confirm("Réinitialiser l'arrêt d'urgence ? Les nouveaux tours et tâches seront de nouveau autorisés.");
+  if (!confirmed) {
+    return;
+  }
+  els.emergencyReset.disabled = true;
+  try {
+    await apiPost("/v1/emergency-stop/reset", { source: "ui" });
+    state.emergencyStopped = false;
+    state.emergencyStoppedAt = null;
+    state.emergencyNotice = { kind: "ok", text: "Arrêt d'urgence réinitialisé : les tours et tâches sont de nouveau autorisés." };
+    setGlobalStatus("Arrêt d'urgence réinitialisé.", "ok");
+    renderEmergencyControls();
+    loadHealth();
+    loadAudit();
+  } catch (error) {
+    state.emergencyNotice = { kind: "error", text: "Réinitialisation impossible : " + formatApiError(error) };
+    renderEmergencyControls();
+  }
+}
+
+async function loadAudit() {
+  state.auditLoading = true;
+  try {
+    const data = await apiGet("/v1/audit?limit=50");
+    state.auditEvents = Array.isArray(data.events) ? data.events : [];
+    state.auditError = null;
+  } catch (error) {
+    state.auditError = formatApiError(error);
+    state.auditEvents = [];
+  } finally {
+    state.auditLoading = false;
+    renderAudit();
+  }
+}
+
+function renderAudit() {
+  clear(els.auditList);
+  if (state.auditError) {
+    appendNotice(els.auditList, state.auditError, "error-box");
+    return;
+  }
+  if (state.auditLoading && !state.auditEvents.length) {
+    els.auditList.appendChild(el("li", "muted", "Chargement du journal d'audit…"));
+    return;
+  }
+  if (!state.auditEvents.length) {
+    els.auditList.appendChild(el("li", "muted", "Aucun événement d'audit enregistré."));
+    return;
+  }
+  for (const event of state.auditEvents) {
+    const line = formatTime(event.timestamp) + " · " + String(event.actor || "?") + " · " + String(event.action || "?") +
+      " → " + String(event.outcome || "?") +
+      (event.session_id ? " · session " + String(event.session_id) : "") +
+      (event.task_id ? " · tâche " + String(event.task_id) : "") +
+      (event.summary ? " · " + String(event.summary) : "");
+    els.auditList.appendChild(el("li", "", line));
+  }
+}
+
 function renderHealth() {
   clear(els.healthContent);
   if (state.healthError) {
@@ -1441,6 +1573,11 @@ function renderHealth() {
   if (!health || typeof health !== "object") {
     appendNotice(els.healthContent, "Chargement…", "muted");
     return;
+  }
+  if (health.emergency_stop && typeof health.emergency_stop === "object") {
+    state.emergencyStopped = Boolean(health.emergency_stop.active);
+    state.emergencyStoppedAt = typeof health.emergency_stop.stopped_at === "number" ? health.emergency_stop.stopped_at : null;
+    renderEmergencyControls();
   }
   const head = el("div", "form-actions");
   head.appendChild(statusBadge(health.state));
@@ -1455,17 +1592,22 @@ function renderHealth() {
       appendKv(grid, key, value);
     }
   }
-  if (health.scheduler && typeof health.scheduler === "object") {
-    const scheduler = health.scheduler;
-    for (const key of Object.keys(scheduler)) {
-      let value = scheduler[key];
-      if (key.endsWith("_at") && typeof value === "number") {
-        value = formatTime(value);
+  for (const section of ["scheduler", "task_budget", "emergency_stop"]) {
+    if (health[section] && typeof health[section] === "object") {
+      const block = health[section];
+      for (const key of Object.keys(block)) {
+        let value = block[key];
+        if ((key.endsWith("_at")) && typeof value === "number") {
+          value = formatTime(value);
+        }
+        appendKv(grid, section + "." + key, value === null ? "—" : stringifyValue(value));
       }
-      appendKv(grid, "scheduler." + key, value === null ? "—" : stringifyValue(value));
     }
   }
   els.healthContent.appendChild(grid);
+  if (state.auditLoading && !state.auditEvents.length) {
+    // Audit loads independently in this view.
+  }
 }
 
 function renderActivity() {
@@ -1492,6 +1634,8 @@ function renderActivity() {
       line += " · job " + String(event.job_id || "?") + " → " + String(event.outcome || "?");
     } else if (event.type === "session_created") {
       line += " · session créée" + (event.title ? " : " + truncate(event.title, 120) : "");
+    } else if (event.type === "emergency_stop_changed") {
+      line += " · " + (event.stopped ? "arrêt d'urgence ACTIVÉ" : "arrêt d'urgence réinitialisé") + " par " + String(event.actor || "?");
     }
     els.activityList.appendChild(el("li", "", line));
   }
@@ -1521,6 +1665,13 @@ function handleStreamEvent(event) {
   if (event.type === "session_created") {
     loadSessions(false, true);
   } else if (event.type === "task_status_changed") {
+    scheduleTaskRefresh();
+  } else if (event.type === "emergency_stop_changed") {
+    state.emergencyStopped = Boolean(event.stopped);
+    state.emergencyStoppedAt = typeof event.stopped_at === "number" ? event.stopped_at : null;
+    renderEmergencyControls();
+    loadHealth();
+    loadAudit();
     scheduleTaskRefresh();
   }
 }
@@ -1627,6 +1778,9 @@ function wireEvents() {
     }
   });
   els.healthRefresh.addEventListener("click", loadHealth);
+  els.emergencyStop.addEventListener("click", submitEmergencyStop);
+  els.emergencyReset.addEventListener("click", resetEmergencyStop);
+  els.auditRefresh.addEventListener("click", loadAudit);
   els.activityClear.addEventListener("click", function () {
     state.activity = [];
     renderActivity();
@@ -1686,12 +1840,14 @@ function init() {
   renderTokenBadge();
   renderActivity();
   renderTurnControls();
+  renderEmergencyControls();
   wireEvents();
   setView("chat");
   setSessionTab("messages");
   loadSessions(true, false);
   loadTasks();
   loadHealth();
+  loadAudit();
   connectEvents();
   setGlobalStatus("Panneau prêt. Les vues de lecture fonctionnent sans jeton ; les écritures demandent le jeton local.", "ok");
   window.setInterval(function () {

@@ -16,12 +16,12 @@ use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolC
 use tacet_core::memory::{SessionHistory, TurnScratchpad};
 use tacet_core::tool::ToolSpec;
 use tacet_daemon::{
-    parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError,
-    API_SCHEMA_VERSION, DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES,
-    MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT, MAX_ARCHIVE_PAYLOAD_BYTES,
-    MAX_ARCHIVE_RESPONSE_BYTES, MAX_EVENT_TEXT_BYTES, MAX_METRICS_RESPONSE_BYTES,
-    MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
-    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+    parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError, TaskLimits,
+    API_SCHEMA_VERSION, DEFAULT_AUDIT_LIMIT, DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES,
+    MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT,
+    MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
+    MAX_METRICS_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
+    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
 };
 use tacet_store::{MessageRole, RetentionPolicy, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -689,7 +689,21 @@ async fn http_api_serves_read_only_endpoints_and_pins_json_contract() {
             "turns_completed",
             "turns_failed",
             "last_turn_at",
-            "scheduler"
+            "scheduler",
+            "task_budget",
+            "emergency_stop"
+        ])
+    );
+    assert_eq!(health_body["emergency_stop"]["active"], false);
+    assert!(health_body["task_budget"]["day"].is_string());
+    assert_eq!(
+        keys(&health_body["task_budget"]),
+        expected_keys(&[
+            "day",
+            "runs_used",
+            "runs_limit",
+            "tokens_used",
+            "tokens_limit"
         ])
     );
     assert_eq!(health_body["state"], "ready");
@@ -3279,4 +3293,392 @@ fn binary_env_token_authenticates_writes_and_is_never_logged() {
     }
     assert!(!stderr.contains(token), "token leaked to stderr: {stderr}");
     assert!(!stderr.contains("Authorization"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_audit_and_emergency_stop_lifecycle_survive_restart() {
+    let tmp = TempDir::new("safety_lifecycle");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_task_timeout = Duration::from_secs(10);
+    let pid_path = tmp.path().join("descendant.pid");
+    let release_path = tmp.path().join("release-task");
+    let script = write_test_script(
+        tmp.path(),
+        "slow-group.sh",
+        &format!(
+            "#!/bin/sh\nsleep 30 & echo $! > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+            pid_path.display(),
+            release_path.display()
+        ),
+    );
+    config.task_cli_path = Some(script);
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(config.clone(), StubProvider::slow(started_tx, release));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    // Emergency endpoints always require the bearer token.
+    for path in ["/v1/emergency-stop", "/v1/emergency-stop/reset"] {
+        let unauth = http_post_json(addr, path, None, &json!({"source": "ui"})).await;
+        assert_eq!(unauth.status, 401, "{path}");
+        assert_eq!(unauth.json()["error"]["code"], "unauthorized");
+        let wrong = http_post_json(addr, path, Some("wrong-token"), &json!({})).await;
+        assert_eq!(wrong.status, 401, "{path}");
+    }
+
+    // Normal session creation and turn are audited.
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Audited"}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let idle_interrupt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(idle_interrupt.status, 200);
+    assert_eq!(idle_interrupt.json()["interrupted"], false);
+
+    // Active slow turn.
+    let turn_addr = addr;
+    let turn_handle = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            "/v1/sessions/slow-session/turns",
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow secret prompt text that must not be audited"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Active task with a descendant process in its group.
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "slow task secret prompt must not be audited"}),
+    )
+    .await;
+    assert_eq!(launched.status, 202);
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pid = wait_for_pid_file(&pid_path).await;
+
+    let stop = http_post_json(
+        addr,
+        "/v1/emergency-stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(stop.status, 200, "{}", String::from_utf8_lossy(&stop.body));
+    let stop_body = stop.json();
+    assert_eq!(stop_body["ok"], true);
+    assert_eq!(stop_body["stopped"], true);
+    assert!(stop_body["stopped_at"].as_i64().is_some());
+    assert!(stop_body["interrupted_turns"].as_u64().unwrap() >= 1);
+    assert!(stop_body["interrupted_tasks"].as_u64().unwrap() >= 1);
+
+    let turn_response = turn_handle.await.unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+
+    let interrupted = wait_for_task_status(addr, &task_id, "interrupted").await;
+    assert_eq!(interrupted["task"]["report"]["status"], "interrupted");
+    assert_eq!(
+        interrupted["task"]["report"]["error_step"],
+        "emergency_stop"
+    );
+    wait_until_process_gone(pid).await;
+
+    // New turns and tasks are refused while stopped.
+    let blocked_turn = http_post_json(
+        addr,
+        "/v1/sessions/after-stop/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "should be refused"}),
+    )
+    .await;
+    assert_eq!(blocked_turn.status, 409);
+    assert_eq!(
+        blocked_turn.json()["error"]["code"],
+        "emergency_stop_active"
+    );
+    let blocked_task = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "should be refused"}),
+    )
+    .await;
+    assert_eq!(blocked_task.status, 409);
+    assert_eq!(
+        blocked_task.json()["error"]["code"],
+        "emergency_stop_active"
+    );
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "emergency_stop_changed" && event["stopped"] == true)
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "emergency_stop_changed"
+            && event["stopped"] == true
+            && event["actor"] == "ui"
+            && event["session_id"] == "system"
+    }));
+
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["emergency_stop"]["active"], true);
+    assert!(health["emergency_stop"]["stopped_at"].as_i64().is_some());
+    assert_eq!(health["task_budget"]["runs_used"], 1);
+    assert_eq!(health["task_budget"]["day"].as_str().unwrap().len(), 10);
+
+    // Audit trail: bounded, paginated, redacted and free of prompts.
+    let audit = http_get(addr, "/v1/audit").await;
+    assert_eq!(audit.status, 200);
+    let audit_body = audit.json();
+    assert_eq!(audit_body["limit"], DEFAULT_AUDIT_LIMIT);
+    assert!(audit_body["next_before"].is_null());
+    let events = audit_body["events"].as_array().unwrap();
+    let actions: Vec<&str> = events
+        .iter()
+        .map(|event| event["action"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "session_create",
+        "session_interrupt",
+        "turn_submit",
+        "turn_fail",
+        "task_launch",
+        "task_interrupt",
+        "emergency_stop",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}: {actions:?}"
+        );
+    }
+    let raw_audit = String::from_utf8_lossy(&audit.body);
+    assert!(!raw_audit.contains("secret prompt"));
+    assert!(!raw_audit.contains(TEST_API_TOKEN));
+    let stop_event = events
+        .iter()
+        .find(|event| event["action"] == "emergency_stop")
+        .unwrap();
+    assert_eq!(stop_event["actor"], "ui");
+    assert_eq!(stop_event["outcome"], "success");
+    assert!(stop_event["summary"].as_str().unwrap().len() <= 200);
+
+    let page1 = http_get(addr, "/v1/audit?limit=2").await.json();
+    assert_eq!(page1["events"].as_array().unwrap().len(), 2);
+    let cursor = page1["next_before"].as_i64().unwrap();
+    assert!(cursor > 0);
+    let page2 = http_get(addr, &format!("/v1/audit?limit=2&before={cursor}"))
+        .await
+        .json();
+    assert_eq!(page2["events"].as_array().unwrap().len(), 2);
+    assert!(page2["events"][0]["id"].as_i64().unwrap() < cursor);
+    let capped = http_get(addr, "/v1/audit?limit=999").await.json();
+    assert_eq!(capped["limit"], MAX_AUDIT_LIMIT);
+    let bad = http_get(addr, "/v1/audit?before=abc").await;
+    assert_eq!(bad.status, 400);
+    assert_eq!(bad.json()["error"]["code"], "invalid_query");
+
+    // Persisted stop state survives a daemon restart and reset re-enables work.
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["emergency_stop"]["active"], true);
+    let blocked = http_post_json(
+        addr,
+        "/v1/sessions/restart-blocked/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "still stopped"}),
+    )
+    .await;
+    assert_eq!(blocked.status, 409);
+    assert_eq!(blocked.json()["error"]["code"], "emergency_stop_active");
+    let audit_after_restart = http_get(addr, "/v1/audit?limit=50").await.json();
+    assert!(audit_after_restart["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["action"] == "emergency_stop"));
+
+    let mut sse2 = SseConnection::open(addr, "/v1/events").await;
+    sse2.read_handshake().await;
+    let reset = http_post_json(
+        addr,
+        "/v1/emergency-stop/reset",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(reset.status, 200);
+    assert_eq!(reset.json()["stopped"], false);
+    let events = collect_sse_until(&mut sse2, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "emergency_stop_changed" && event["stopped"] == false)
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "emergency_stop_changed"
+            && event["stopped"] == false
+            && event["actor"] == "ui"
+    }));
+    let allowed = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "works after reset"}),
+    )
+    .await;
+    assert_eq!(allowed.status, 200);
+    let audit = http_get(addr, "/v1/audit?limit=50").await.json();
+    let actions: Vec<&str> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap())
+        .collect();
+    assert!(actions.contains(&"emergency_stop_reset"));
+    assert!(actions.contains(&"turn_finish"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_task_daily_budget_is_shared_and_survives_restart() {
+    let tmp = TempDir::new("task_budget_api");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.task_limits = TaskLimits {
+        max_runs_per_day: 2,
+        max_tokens_per_day: 100,
+    };
+    let script = write_test_script(
+        tmp.path(),
+        "budget-task.sh",
+        "#!/bin/sh\nprintf '{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}\\n' \"$TACET_TASK_ID\"\n",
+    );
+    config.task_cli_path = Some(script);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    for _ in 0..2 {
+        let launched = http_post_json(
+            addr,
+            "/v1/tasks",
+            Some(TEST_API_TOKEN),
+            &json!({"input": "budget run"}),
+        )
+        .await;
+        assert_eq!(launched.status, 202);
+        let task_id = launched.json()["task"]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_for_task_status(addr, &task_id, "success").await;
+    }
+    let limited = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "third run"}),
+    )
+    .await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.json()["error"]["code"], "task_budget_exceeded");
+    assert!(limited.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("run limit"));
+
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["task_budget"]["runs_used"], 2);
+    assert_eq!(health["task_budget"]["runs_limit"], 2);
+    assert_eq!(health["task_budget"]["tokens_used"], 0);
+    assert_eq!(health["task_budget"]["tokens_limit"], 100);
+    let day = health["task_budget"]["day"].as_str().unwrap().to_string();
+
+    // Simulate CLI-side token usage in the same SQLite counter.
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        assert_eq!(
+            store.add_task_tokens(&day, 150, 100).unwrap(),
+            Some(tacet_store::TaskBudgetKind::Tokens)
+        );
+    }
+    let token_limited = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "over token budget"}),
+    )
+    .await;
+    assert_eq!(token_limited.status, 429);
+    assert_eq!(
+        token_limited.json()["error"]["code"],
+        "task_budget_exceeded"
+    );
+
+    // Run cap persists across daemon restart.
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    let mut restart_config = config.clone();
+    restart_config.task_limits = TaskLimits {
+        max_runs_per_day: 2,
+        max_tokens_per_day: 1000,
+    };
+    let daemon = Daemon::new(
+        restart_config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(restart_config, daemon).await;
+    let still_limited = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "after restart"}),
+    )
+    .await;
+    assert_eq!(still_limited.status, 429);
+    assert_eq!(
+        still_limited.json()["error"]["code"],
+        "task_budget_exceeded"
+    );
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["task_budget"]["runs_used"], 2);
+    assert_eq!(health["task_budget"]["tokens_used"], 150);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
 }

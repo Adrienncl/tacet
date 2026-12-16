@@ -12,7 +12,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
@@ -805,6 +805,38 @@ fn local_paths() -> InitPaths {
     }
 }
 
+/// Records local dry-run/config changes in the audit trail when possible.
+/// Audit persistence is best-effort so `tacet init` still bootstraps a fresh
+/// checkout if the store cannot be opened.
+fn record_config_audit(cwd: &Path, dry_run: bool) {
+    let db_path = match env::var_os("TACET_DB_PATH") {
+        Some(path) if !path.is_empty() => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                path
+            } else {
+                cwd.join(path)
+            }
+        }
+        _ => cwd.join(crate::session::database_path()),
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(mut store) = crate::session::open_session_store(&db_path) {
+        let _ = store.append_audit_event(&tacet_store::AuditEventInput {
+            timestamp,
+            actor: "cli",
+            action: "config_update",
+            session_id: None,
+            task_id: None,
+            outcome: "success",
+            summary: &format!("{CONFIG_PATH} updated dry_run={dry_run}"),
+        });
+    }
+}
+
 fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
     let paths = local_paths();
     let mut checks = Vec::new();
@@ -822,6 +854,9 @@ fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
         match write_local_config(cwd, opts, &mut writes) {
             Ok((effective, message)) => {
                 dry_run = effective;
+                if writes.iter().any(|path| path == CONFIG_PATH) {
+                    record_config_audit(cwd, effective);
+                }
                 checks.push(CheckReport::ok("local_config", message));
             }
             Err((message, fix)) => {
