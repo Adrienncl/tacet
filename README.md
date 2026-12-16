@@ -15,7 +15,7 @@ Traditional AI agents append every tool schema, raw stdout, HTML dump, and inter
 flowchart LR
     User["User / Trigger"] --> Engine["TacetEngine (Rust)"]
     Engine --> History["SessionHistory (System / User / Assistant ONLY)"]
-    Engine --> Scratch["TurnScratchpad (Ephemeral, folded & purged after turn)"]
+    Engine --> Scratch["TurnScratchpad (Ephemeral, collapsed & purged after turn)"]
     Engine --> Tools["Native Rust Tools (0-5 ms)"]
     Tools --> Budget["Output Budget Filter"]
     Budget -->|Capped preview| Scratch
@@ -25,15 +25,15 @@ flowchart LR
 
 - **Zero Tool Pollution**: `ConversationRole` only allows `System | User | Assistant`. `TurnScratchpad` is consumed by value (`purge_into_archive(self)`) at the end of every turn.
 - **Native Rust Speed & Filtering**: `list_files`, `read_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), `run_shell` (timeout + safety guard), `git` (bounded worktree, commit, status; never on `main`), and `github` (bounded `gh` issue/PR/comment actions, repository allowlisted).
-- **KV-Cache Friendly Folding & Head+Tail Vault**: `read_vault` stays statically declared so the tool prefix never mutates mid-turn; older tool results fold in batches only above a budget threshold, and oversized outputs keep both head (45%) and tail (55%) with line/tail pagination.
-- **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its budget, so a 24/7 session never overflows the model context window.
+- **Token-Budgeted Working Context**: one deterministic local budget (`TACET_CONTEXT_TOKEN_BUDGET`, 8,192 tokens by default, ~4 chars/token, no network or tokenizer call) is split between the system prompt (10%), compacted history (45%), current-turn working context (35%) and answer headroom (10%). A tool result is sent in full to the step that consumes it, then collapses to a compact reference (tool, call id, size, vault entry) on every later step; the full text is vaulted before collapsing and stays readable through `read_vault`. Oversized outputs keep head (45%) + tail (55%) under a hard per-result safety cap, and `read_vault` stays statically declared so the tool prefix never mutates mid-turn.
+- **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its share of the context budget (or `TACET_HISTORY_MAX_CHARS`, whichever is smaller), so a 24/7 session never overflows the model context window.
 - **Headless Event Bus**: `tacet-core` emits `EngineEvent`s consumed today by `tacet-cli`, `tacet-daemon` (with its scheduler and Telegram/Discord gateways), and the read-only Tauri desktop dashboard.
 
 ---
 
 ## Long Sessions (History Compaction)
 
-A 24/7 harness must not grow its prompt forever. `SessionHistory` therefore has a character budget, `TACET_HISTORY_MAX_CHARS` (40,000 by default, ~10k tokens):
+A 24/7 harness must not grow its prompt forever. `SessionHistory` therefore has a character cap, `TACET_HISTORY_MAX_CHARS` (40,000 by default), and is also bounded by the 45% history share of `TACET_CONTEXT_TOKEN_BUDGET` (~14,744 characters at the default 8,192-token budget):
 
 - **Between turns only**: compaction runs once a turn's final answer is written, never in the middle of a turn, so the prompt prefix stays stable.
 - **Deterministic summary**: the oldest contiguous block of `User`/`Assistant` messages is replaced by a single `Assistant` summary built in Rust from short excerpts of those messages. No extra LLM call is billed.
@@ -62,7 +62,7 @@ Since v0.4 the harness announces, enforces and asserts the *route*, not only the
 
 The bound applies to **both** arms: the raw baseline is asserted but never capped, so the two are compared on the same criterion. `R07` is capped at 3 calls, the raw arm's observed maximum over 9 passes. At 2, a correct raw answer was failed (`3 appels > budget 2`) and a Tacet turn was forced to synthesise at the cap: raw read 35/36. At 3, the raw arm reads 36/36 in two independent k=9 runs. The Tacet arm still loses one pass in nine to a forced-synthesis defect (the provider returns tool-call markup with no tools offered), tracked separately; the harness now reports it as an error instead of accepting it. A bound has to be calibrated on the route the model actually takes, not on the shortest one observed once.
 
-Five `context_loss` tasks (`R16`–`R20`) make quality loss observable rather than only cost: two audit checkpoints at 25 % and 75 % of a 45 KB log (both only reachable through `read_vault`), a two-turn follow-up whose detail is absent from turn 1's answer, a 34 KB JSON whose middle rows change the aggregate, a manifest seal absent from the preview, and a long-horizon session over the default 40,000-character `SessionHistory` budget that must recover an early claim reference from the compacted summary alongside a recent anomaly. They are run and reported with the route (`read_vault` calls, history compactions and compacted characters) next to `pass@1`, `pass^k`, tokens per success and p95 latency: `--filter context_loss`.
+Five `context_loss` tasks (`R16`–`R20`) make quality loss observable rather than only cost: two audit checkpoints at 25 % and 75 % of a 45 KB log (both only reachable through `read_vault`), a two-turn follow-up whose detail is absent from turn 1's answer, a 34 KB JSON whose middle rows change the aggregate, a manifest seal absent from the preview, and a long-horizon session over the default `SessionHistory` history share that must recover an early claim reference from the compacted summary alongside a recent anomaly. They are run and reported with the route (`read_vault` calls, history compactions and compacted characters) next to `pass@1`, `pass^k`, tokens per success and p95 latency: `--filter context_loss`.
 
 `R21_repeat_read_dedup` is a compact 3-file read-heavy turn where each small file is read twice in the same turn, used to compare repeated calls and tokens (`--filter read_dedup`).
 
@@ -92,7 +92,7 @@ cp .env.example .env
 TACET_API_BASE_URL=https://opencode.ai/zen/go/v1
 TACET_API_KEY=your_api_key_here
 TACET_MODEL=deepseek-v4.1-flash
-TACET_TOOL_MAX_CHARS=4096
+TACET_CONTEXT_TOKEN_BUDGET=8192
 TACET_HISTORY_MAX_CHARS=40000
 TACET_HISTORY_KEEP_RECENT_TURNS=2
 TACET_DB_PATH=.tacet/tacet.sqlite
@@ -104,7 +104,9 @@ TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 
 `TACET_DB_PATH` is optional and defaults to `.tacet/tacet.sqlite`. Interactive chat, `tacet resume` and the daemon open the session database.
 
-`TACET_TOOL_MAX_CHARS` defaults to 4096 characters (~1k tokens) returned per tool call. Rendered results up to that budget (line prefixes included) are returned in full without vaulting; larger outputs keep the strict cap and their full text stays out of context in the `OutputVault`. The trade-off: files around 3.1 KB stay whole in context, at about 274 extra tokens per truncated call, and a one-pass eval measured a +4.3% prompt-token regression, documented as a known risk.
+`TACET_CONTEXT_TOKEN_BUDGET` defaults to 8,192 estimated tokens. The estimator is local and deterministic (~4 characters per token, partial tokens rounded up; no network call or tokenizer). The budget is split into four shares: system prompt 10% (~819 tokens), compacted `SessionHistory` 45% (~3,686 tokens), current-turn working context 35% (~2,867 tokens) and answer headroom 10% (~819 tokens). The current user input is counted in the working share.
+
+Within a turn, a tool result is sent in full to the step that consumes it, then replaced in the model-facing scratchpad by a compact reference naming the tool, call id, size and vault entry; the archived turn keeps the full entries. Before collapsing, an unvaulted result is stored in the `OutputVault`, so `read_vault` remains the only way to fetch the full text again. A hard per-result safety cap applies `enforce_output_budget` within the result's share of the working context: larger outputs keep head (45%) + tail (55%) and are vaulted, never nested. `TACET_HISTORY_MAX_CHARS` (40,000 by default) remains a secondary character cap on history compaction alongside the 45% token share (~14,744 characters at the default budget).
 
 ### 2. Build & Run
 

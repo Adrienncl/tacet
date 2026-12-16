@@ -31,7 +31,10 @@ async fn main() {
     };
 
     let default_cfg = EngineConfig::default();
-    let tool_max_chars = env_usize("TACET_TOOL_MAX_CHARS", default_cfg.tool_max_chars);
+    let context_token_budget = env_usize(
+        "TACET_CONTEXT_TOKEN_BUDGET",
+        default_cfg.context_token_budget,
+    );
     let max_steps = env_usize("TACET_MAX_STEPS", default_cfg.max_steps);
     let max_tool_calls = env::var("TACET_MAX_TOOL_CALLS")
         .ok()
@@ -44,7 +47,7 @@ async fn main() {
     let engine_config = EngineConfig {
         max_steps,
         max_tool_calls,
-        tool_max_chars,
+        context_token_budget,
         history_max_chars,
         history_keep_recent_turns,
         ..default_cfg

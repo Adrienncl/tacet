@@ -30,10 +30,11 @@ async fn main() {
         env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
     let model = env::var("TACET_MODEL").unwrap_or_else(|_| "deepseek-v4.1-flash".into());
     let default_cfg = EngineConfig::default();
-    let tool_max_chars: usize = env::var("TACET_TOOL_MAX_CHARS")
+    let context_token_budget: usize = env::var("TACET_CONTEXT_TOKEN_BUDGET")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(default_cfg.tool_max_chars);
+        .filter(|&n| n > 0)
+        .unwrap_or(default_cfg.context_token_budget);
     let max_steps: usize = env::var("TACET_MAX_STEPS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -55,7 +56,7 @@ async fn main() {
     let engine_config = EngineConfig {
         max_steps,
         max_tool_calls,
-        tool_max_chars,
+        context_token_budget,
         history_max_chars,
         history_keep_recent_turns,
         ..default_cfg
@@ -267,8 +268,8 @@ fn print_chat_header(model: &str, config: &EngineConfig, session_id: &str, resum
         println!("Session : {session_id} (reprendre : tacet resume {session_id})");
     }
     println!(
-        "Modèle : {} | Plafond outil Rust : {} chars | Max étapes : {}",
-        model, config.tool_max_chars, config.max_steps
+        "Modèle : {} | Budget contexte : {} tokens (estimés) | Max étapes : {}",
+        model, config.context_token_budget, config.max_steps
     );
     println!("Commandes : tape ta demande, ou 'exit' pour quitter.\n");
 }

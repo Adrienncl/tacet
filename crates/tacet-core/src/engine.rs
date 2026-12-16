@@ -15,6 +15,9 @@ use std::time::Instant;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::context::{
+    estimate_tokens, tokens_to_chars, ContextBudget, DEFAULT_CONTEXT_TOKEN_BUDGET,
+};
 use crate::events::EngineEvent;
 use crate::llm::{contains_tool_call_markup, LlmProvider, LlmTurnOutput};
 use crate::memory::{
@@ -28,15 +31,6 @@ use crate::tool::{enforce_output_budget, Tool, ToolSpec};
 pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
 /// Default heap budget (bytes) of the out-of-context archive of finished turns.
 pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
-/// Default maximum tool output preview in characters per tool call.
-///
-/// 4,096 characters keeps typical small source files (such as a 3.1 KB file)
-/// intact without vaulting, while larger outputs stay strictly bounded and are
-/// vaulted out of context. The trade-off is about 274 extra tokens per
-/// truncated call; a one-pass eval measured a +4.3% prompt-token regression,
-/// documented as a known risk.
-pub const DEFAULT_TOOL_MAX_CHARS: usize = 4096;
-
 /// Prepended to a `read_vault` answer that had to be clamped to the preview budget.
 /// The text is constant so its length can be reserved before rendering the slice.
 const READ_VAULT_CLAMP_NOTICE: &str =
@@ -424,10 +418,10 @@ pub struct EngineConfig {
     /// Hard cap on tool calls per turn (parallel calls within one step each count).
     /// `None`: only `max_steps` bounds the turn.
     pub max_tool_calls: Option<usize>,
-    pub tool_max_chars: usize,
-    pub fold_trigger_chars: usize,
-    pub fold_min_savings_chars: usize,
-    pub fold_keep_recent: usize,
+    /// Total context budget in estimated tokens (deterministic local estimate,
+    /// ~4 chars/token). Split into system, history, working-context and answer
+    /// shares by `crate::context::ContextBudget`.
+    pub context_token_budget: usize,
     /// `OutputVault` retention: oldest entries are evicted first (FIFO).
     pub max_vault_entries: usize,
     pub max_vault_bytes: usize,
@@ -441,15 +435,21 @@ pub struct EngineConfig {
     pub history_keep_recent_turns: usize,
 }
 
+impl EngineConfig {
+    /// Default context split for this configuration, assuming the system prompt
+    /// fits its reserved share. `TacetEngine::context_budget` uses the actual
+    /// system prompt size.
+    pub fn context_budget(&self) -> ContextBudget {
+        ContextBudget::new(self.context_token_budget, 0)
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             max_steps: 25,
             max_tool_calls: None,
-            tool_max_chars: DEFAULT_TOOL_MAX_CHARS,
-            fold_trigger_chars: 8000,
-            fold_min_savings_chars: 2500,
-            fold_keep_recent: 2,
+            context_token_budget: DEFAULT_CONTEXT_TOKEN_BUDGET,
             max_vault_entries: crate::memory::DEFAULT_MAX_VAULT_ENTRIES,
             max_vault_bytes: crate::memory::DEFAULT_MAX_VAULT_BYTES,
             max_archived_turns: DEFAULT_MAX_ARCHIVED_TURNS,
@@ -552,22 +552,27 @@ impl<P: LlmProvider> TacetEngine<P> {
             user_input: user_input.to_string(),
         });
 
+        let context_budget = self.context_budget();
+        let working_token_budget = context_budget.working_tokens;
         let mut scratchpad = TurnScratchpad::new();
-        let mut metrics = TurnMetrics::default();
-        let mut last_step_tool_count = 0usize;
+        let mut metrics = TurnMetrics {
+            context_token_budget: self.config.context_token_budget,
+            ..TurnMetrics::default()
+        };
+        // A restored or older history may exceed the token-derived history share;
+        // compact it before the first prompt so the whole prompt fits the budget.
+        self.compact_history(&mut metrics, &mut on_event);
         let mut budget_stop: Option<BudgetStop> = None;
         // Ephemeral per-turn read dedup state: dropped when this turn returns.
         let read_state = Mutex::new(ReadTurnState::default());
 
         for step_index in 0..self.config.max_steps {
-            // Threshold-based folding: preserves the KV-cache while the scratchpad stays under the threshold
-            scratchpad.fold_if_over_budget(
-                self.config.fold_trigger_chars,
-                self.config.fold_min_savings_chars,
-                self.config.fold_keep_recent.max(last_step_tool_count),
-                160,
-                &mut self.vault,
-            );
+            // Single token-budgeted working context: older results are already
+            // compact references, the latest step's results stay full.
+            scratchpad.fit_working_budget(working_token_budget, user_input, None, &mut self.vault);
+            metrics.peak_working_context_tokens = metrics
+                .peak_working_context_tokens
+                .max(scratchpad.estimate_model_tokens(user_input, None));
 
             // Tool array stable from step 0 so the KV-cache prefix is never invalidated
             let specs = self.active_tool_specs();
@@ -593,6 +598,10 @@ impl<P: LlmProvider> TacetEngine<P> {
                     ));
                 }
                 LlmTurnOutput::ToolCalls(calls) => {
+                    // The step that just answered consumed every result currently
+                    // in the scratchpad: collapse them to compact references while
+                    // keeping the archive and vault data intact.
+                    scratchpad.collapse_consumed_results(&mut self.vault);
                     // Call budget: one step may request several tools in parallel, so bounding
                     // steps does not bound calls. The request is truncated to what remains, and the
                     // turn is closed with a synthesis as soon as the budget is spent.
@@ -618,36 +627,39 @@ impl<P: LlmProvider> TacetEngine<P> {
                         .max_tool_calls
                         .is_some_and(|cap| metrics.tool_calls_count as usize + calls.len() >= cap);
 
-                    last_step_tool_count = calls.len();
                     // Records every tool request of this step first
                     for call in &calls {
                         scratchpad.record_request(&call.id, &call.name, &call.arguments_json);
                     }
 
-                    // Budget footers are computed before execution so each tool result
-                    // can reserve their room within the existing preview budget. Older
-                    // scratchpad entries are never rewritten, keeping the prefix stable.
+                    // Split the working-context share left after existing entries
+                    // across this step's calls, so each result fits its share and
+                    // the rendered prompt stays inside the token budget.
+                    let fixed_tokens = scratchpad.estimate_model_tokens(user_input, None);
+                    let available_tokens = working_token_budget.saturating_sub(fixed_tokens);
+                    let per_call_share_tokens = available_tokens / calls.len().max(1);
                     let calls_before_step = metrics.tool_calls_count as usize;
                     let steps_remaining = self.config.max_steps.saturating_sub(step_index + 1);
                     let footers_and_budgets: Vec<(String, usize)> = calls
                         .iter()
                         .enumerate()
-                        .map(|(offset, _)| {
+                        .map(|(offset, call)| {
                             let calls_after = calls_before_step + offset + 1;
                             let calls_remaining = self
                                 .config
                                 .max_tool_calls
                                 .map(|cap| cap.saturating_sub(calls_after));
                             let footer = budget_footer(steps_remaining, calls_remaining);
-                            let footer = if footer.chars().count() < self.config.tool_max_chars {
+                            let result_tokens =
+                                per_call_share_tokens.saturating_sub(estimate_tokens(&call.id));
+                            let result_chars = tokens_to_chars(result_tokens);
+                            let footer = if footer.chars().count() <= result_chars {
                                 footer
                             } else {
                                 String::new()
                             };
-                            let content_budget = self
-                                .config
-                                .tool_max_chars
-                                .saturating_sub(footer.chars().count());
+                            let content_budget =
+                                result_chars.saturating_sub(footer.chars().count());
                             (footer, content_budget)
                         })
                         .collect();
@@ -782,6 +794,15 @@ impl<P: LlmProvider> TacetEngine<P> {
         let budget_label = budget_stop.describe();
 
         let forced_nudge = budget_stop.forced_synthesis_instruction();
+        scratchpad.fit_working_budget(
+            working_token_budget,
+            user_input,
+            Some(&forced_nudge),
+            &mut self.vault,
+        );
+        metrics.peak_working_context_tokens = metrics
+            .peak_working_context_tokens
+            .max(scratchpad.estimate_model_tokens(user_input, Some(&forced_nudge)));
         let llm_start = Instant::now();
         let forced = self
             .provider
@@ -804,6 +825,19 @@ impl<P: LlmProvider> TacetEngine<P> {
                 // tool-less synthesis. Retry exactly once with an explicit plain-text
                 // instruction, tools still withdrawn; a second offense is a real contract
                 // violation and must not be turned into a fake answer.
+                scratchpad.fit_working_budget(
+                    working_token_budget,
+                    user_input,
+                    Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
+                    &mut self.vault,
+                );
+                metrics.peak_working_context_tokens =
+                    metrics
+                        .peak_working_context_tokens
+                        .max(scratchpad.estimate_model_tokens(
+                            user_input,
+                            Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
+                        ));
                 let retry_start = Instant::now();
                 let retried = self
                     .provider
@@ -888,10 +922,15 @@ impl<P: LlmProvider> TacetEngine<P> {
     where
         F: FnMut(EngineEvent),
     {
-        let Some(report) = self.history.compact_to_budget(
-            self.config.history_max_chars,
-            self.config.history_keep_recent_turns,
-        ) else {
+        let context_budget = self.context_budget();
+        let history_max_chars = self
+            .config
+            .history_max_chars
+            .min(context_budget.history_max_chars());
+        let Some(report) = self
+            .history
+            .compact_to_budget(history_max_chars, self.config.history_keep_recent_turns)
+        else {
             return;
         };
 
@@ -919,6 +958,15 @@ impl<P: LlmProvider> TacetEngine<P> {
                 break;
             }
         }
+    }
+
+    /// Token shares derived from the configured total budget and the current
+    /// system prompt size.
+    pub fn context_budget(&self) -> ContextBudget {
+        ContextBudget::new(
+            self.config.context_token_budget,
+            self.history.system_prompt_tokens(),
+        )
     }
 
     fn active_tool_specs(&self) -> Vec<ToolSpec> {

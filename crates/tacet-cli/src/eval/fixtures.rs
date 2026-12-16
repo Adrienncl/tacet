@@ -618,7 +618,7 @@ fn build_invoices_csv() -> String {
 
 /// Builds the seven long user turns pasted during the R20 working session.
 /// Each extract is deterministic and about 6 KB, so the seven turns alone push
-/// the permanent `SessionHistory` past the default 40,000-char budget.
+/// the permanent `SessionHistory` past its default token-budget history share.
 pub fn compaction_batch_turns() -> Vec<String> {
     (1..=COMPACTION_BATCH_TURNS)
         .map(build_compaction_batch_turn)
@@ -666,7 +666,7 @@ fn build_compaction_batch_turn(batch: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tacet_core::engine::DEFAULT_TOOL_MAX_CHARS;
+    use tacet_core::context::{ContextBudget, DEFAULT_CONTEXT_TOKEN_BUDGET};
 
     #[test]
     fn workspace_creates_expected_files_and_cleans_up() {
@@ -706,6 +706,10 @@ mod tests {
         (head, tail)
     }
 
+    fn default_preview_chars() -> usize {
+        ContextBudget::new(DEFAULT_CONTEXT_TOKEN_BUDGET, 4).working_max_chars()
+    }
+
     #[test]
     fn audit_trail_evidence_is_outside_the_budget_preview() {
         let log = build_audit_trail_log();
@@ -718,7 +722,7 @@ mod tests {
             assert!(log.contains(needle), "full log must contain {needle}");
         }
 
-        let (head, tail) = preview_slices(&log, DEFAULT_TOOL_MAX_CHARS);
+        let (head, tail) = preview_slices(&log, default_preview_chars());
         for hidden in [
             AUDIT_INGEST_HALF_TOKEN,
             AUDIT_EGRESS_HALF_TOKEN,
@@ -754,8 +758,9 @@ mod tests {
 
         // Simulate a head+tail-only read: the sum of the fully visible lines is
         // plausible but wrong, so the exact-value assertion is real.
-        let head_budget = DEFAULT_TOOL_MAX_CHARS * 45 / 100;
-        let tail_start = json.chars().count() - (DEFAULT_TOOL_MAX_CHARS - head_budget);
+        let default_chars = default_preview_chars();
+        let head_budget = default_chars * 45 / 100;
+        let tail_start = json.chars().count() - (default_chars - head_budget);
         let mut visible_captured = 0usize;
         let mut visible_sum = 0u64;
         let mut offset = 0usize;
@@ -784,7 +789,7 @@ mod tests {
         let total: usize = turns.iter().map(|t| t.chars().count()).sum();
         assert!(
             total > 42_000,
-            "seven batch turns must exceed the 40,000-char history budget: {total}"
+            "seven batch turns must exceed the default history budget: {total}"
         );
         let first_excerpt: String = turns[0].chars().take(160).collect();
         assert!(

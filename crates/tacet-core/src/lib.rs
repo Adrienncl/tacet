@@ -1,5 +1,6 @@
 //! `tacet-core` — core of the Tacet autonomous agent harness.
 
+pub mod context;
 pub mod engine;
 pub mod events;
 pub mod llm;
@@ -14,9 +15,8 @@ mod tests {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
-    use crate::engine::{
-        EngineConfig, TacetEngine, DEFAULT_TOOL_MAX_CHARS, FORCED_SYNTHESIS_RETRY_INSTRUCTION,
-    };
+    use crate::context::{estimate_tokens, ContextBudget, DEFAULT_CONTEXT_TOKEN_BUDGET};
+    use crate::engine::{EngineConfig, TacetEngine, FORCED_SYNTHESIS_RETRY_INSTRUCTION};
     use crate::llm::{
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
     };
@@ -78,6 +78,8 @@ mod tests {
             llm_ms: 620,
             history_compactions: 1,
             history_compacted_chars: 8_000,
+            context_token_budget: 16_384,
+            peak_working_context_tokens: 512,
         };
 
         assert_eq!(metrics.total_tokens(), 225);
@@ -194,8 +196,11 @@ mod tests {
 
     #[tokio::test]
     async fn default_preview_budget_returns_small_read_file_in_full() {
-        assert_eq!(EngineConfig::default().tool_max_chars, 4096);
-        assert_eq!(DEFAULT_TOOL_MAX_CHARS, 4096);
+        assert_eq!(
+            EngineConfig::default().context_token_budget,
+            DEFAULT_CONTEXT_TOKEN_BUDGET
+        );
+        assert_eq!(DEFAULT_CONTEXT_TOKEN_BUDGET, 8_192);
 
         let raw = format!("DÉBUT\n{}\nFIN", "é".repeat(3_092));
         assert_eq!(raw.chars().count(), 3_102);
@@ -226,8 +231,8 @@ mod tests {
 
     #[tokio::test]
     async fn default_preview_budget_vaults_outputs_above_the_limit() {
-        let raw = "x".repeat(DEFAULT_TOOL_MAX_CHARS + 404);
-        assert_eq!(raw.chars().count(), 4_500);
+        let default_working_chars = EngineConfig::default().context_budget().working_max_chars();
+        let raw = "x".repeat(default_working_chars + 404);
 
         let mut engine = TacetEngine::new(
             OneReadFileThenAnswerProvider {
@@ -246,8 +251,8 @@ mod tests {
         assert!(preview.contains("[truncated "));
         assert!(preview.contains("middle chars"));
         assert!(!preview.contains(&raw));
-        assert_eq!(metrics.raw_tool_chars, 4_500);
-        assert!(metrics.sent_tool_chars < 4_500);
+        assert_eq!(metrics.raw_tool_chars, raw.chars().count());
+        assert!(metrics.sent_tool_chars < raw.chars().count());
         assert_eq!(engine.vault_entries_count(), 1);
     }
 
@@ -314,7 +319,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 4,
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -344,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn scratchpad_folding_compresses_old_results_and_keeps_latest_intact() {
+    fn scratchpad_collapse_compresses_old_results_and_keeps_latest_intact() {
         let mut scratchpad = TurnScratchpad::new();
         scratchpad.record_request("c1", "read_file", r#"{"path":"a.txt"}"#);
         scratchpad.record_result(
@@ -361,27 +366,25 @@ mod tests {
             Some(crate::memory::VaultId(2)),
         );
 
-        let folded = scratchpad.fold_older_results(1, 160, &mut OutputVault::new());
-        assert_eq!(folded, 1);
+        let collapsed = scratchpad.collapse_older_results(1, &mut OutputVault::new());
+        assert_eq!(collapsed, 1);
 
-        // Result #1 is compressed to 1 line, result #2 stays intact
-        if let crate::memory::ScratchpadEntry::BoundedToolResult {
+        // Result #1 becomes a compact model-facing reference; its archived
+        // preview stays intact. Result #2 stays full for the consuming step.
+        let first = &scratchpad.entries()[1];
+        let first_model = first.model_content().expect("result projection");
+        assert!(first_model.starts_with("[result ref: read_file c1, 1000 chars, vault#1"));
+        assert!(first_model.chars().count() < 150);
+        if let ScratchpadEntry::BoundedToolResult {
             preview_for_llm, ..
-        } = &scratchpad.entries()[1]
+        } = first
         {
-            assert!(preview_for_llm.starts_with("[déjà lu:"));
-            assert!(preview_for_llm.len() < 200);
-        } else {
-            panic!("attendu BoundedToolResult à l'index 1");
+            assert_eq!(preview_for_llm.chars().count(), 1_000);
         }
-        if let crate::memory::ScratchpadEntry::BoundedToolResult {
-            preview_for_llm, ..
-        } = &scratchpad.entries()[3]
-        {
-            assert_eq!(preview_for_llm.len(), 1_000);
-        } else {
-            panic!("attendu BoundedToolResult à l'index 3");
-        }
+        let second_model = scratchpad.entries()[3]
+            .model_content()
+            .expect("result projection");
+        assert_eq!(second_model.chars().count(), 1_000);
     }
 
     /// Provider that never stops on its own: it asks for a tool at every step and only answers
@@ -453,7 +456,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 2,
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -491,7 +494,7 @@ mod tests {
             EngineConfig {
                 max_steps: 10,
                 max_tool_calls: Some(3),
-                tool_max_chars: 300,
+                context_token_budget: 1200,
                 ..EngineConfig::default()
             },
         );
@@ -574,7 +577,7 @@ mod tests {
             EngineConfig {
                 max_steps: 10,
                 max_tool_calls: Some(3),
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -1027,7 +1030,7 @@ mod tests {
             vec![Box::new(TestReadFileTool), Box::new(OverwriteTestFileTool)],
             EngineConfig {
                 max_steps: 8,
-                tool_max_chars: 400,
+                context_token_budget: 1200,
                 ..EngineConfig::default()
             },
         );
@@ -1059,14 +1062,22 @@ mod tests {
             !results[3].contains("unchanged since"),
             "a different range must not be deduplicated"
         );
+        let working_max = engine.context_budget().working_max_chars();
         for result in &results {
-            assert!(result.chars().count() <= 400);
+            assert!(result.chars().count() <= working_max);
+            assert!(
+                !result.contains("[truncated"),
+                "this test's file results must not be truncated: {result}"
+            );
         }
         assert!(
             turn1_metrics.sent_tool_chars < turn1_metrics.raw_tool_chars,
             "suppressed repeats must show a real sent-vs-raw saving"
         );
-        assert_eq!(engine.vault_entries_count(), 0);
+        assert!(
+            engine.vault_entries_count() > 0,
+            "collapsing older results vaults them before removing them from the model context"
+        );
         // Only clean user/assistant messages enter the permanent history.
         assert_eq!(engine.history().messages().len(), 3);
 
@@ -1123,7 +1134,7 @@ mod tests {
             vec![Box::new(MultiLineLogTool)],
             EngineConfig {
                 max_steps: 8,
-                tool_max_chars: DEFAULT_TOOL_MAX_CHARS,
+                context_token_budget: DEFAULT_CONTEXT_TOKEN_BUDGET,
                 ..EngineConfig::default()
             },
         );
@@ -1157,10 +1168,18 @@ mod tests {
         assert!(results[3].contains("request new"));
         assert!(results[3].contains("496:LOG_LINE 496 "));
         assert!(results[3].contains("500:LOG_LINE 500 "));
+        let working_max = engine.context_budget().working_max_chars();
         for result in &results {
-            assert!(result.chars().count() <= DEFAULT_TOOL_MAX_CHARS);
+            assert!(result.chars().count() <= working_max);
+            assert!(
+                !result.contains("[truncated"),
+                "read_vault must never be truncated into a nested vault: {result}"
+            );
         }
-        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+        assert!(
+            engine.vault_entries_count() >= 1,
+            "the source output and collapsed read results stay retrievable"
+        );
         assert_eq!(engine.history().messages().len(), 3);
     }
 
@@ -1201,7 +1220,7 @@ mod tests {
             })],
             EngineConfig {
                 max_steps: 10,
-                tool_max_chars: 400,
+                context_token_budget: 1200,
                 ..EngineConfig::default()
             },
         );
@@ -1245,7 +1264,12 @@ mod tests {
         assert!(!results[3].contains("000;"));
 
         // Remaining chars complete the vault coverage.
-        assert!(results[4].contains("call served chars 264-399"));
+        assert!(
+            results[4].contains("call served chars 264-")
+                && results[4].contains("all content served; do not read again"),
+            "unexpected fifth result: {}",
+            results[4]
+        );
         assert!(results[4].contains("all content served; do not read again"));
         assert!(results[4].contains("066;"));
         assert!(results[4].contains("099;"));
@@ -1255,14 +1279,22 @@ mod tests {
         assert!(results[5].contains("all content served; do not read again"));
         assert!(!results[5].contains("000;"));
 
+        let working_max = engine.context_budget().working_max_chars();
         for result in &results {
             assert!(
-                result.chars().count() <= 400,
+                result.chars().count() <= working_max,
                 "read_vault result over budget: {} chars: {result}",
                 result.chars().count()
             );
+            assert!(
+                !result.contains("[truncated"),
+                "read_vault must never be truncated into a nested vault: {result}"
+            );
         }
-        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+        assert!(
+            engine.vault_entries_count() >= 1,
+            "collapsed read results stay retrievable"
+        );
     }
 
     #[tokio::test]
@@ -1284,7 +1316,7 @@ mod tests {
             })],
             EngineConfig {
                 max_steps: 10,
-                tool_max_chars: 400,
+                context_token_budget: 1200,
                 ..EngineConfig::default()
             },
         );
@@ -1304,7 +1336,17 @@ mod tests {
             metrics.tool_calls_count, 6,
             "deduplicated repeats must still consume the global tool budget"
         );
-        assert_eq!(engine.vault_entries_count(), 1);
+        assert!(engine.vault_entries_count() >= 1);
+        let mut ids: Vec<u64> = Vec::new();
+        for i in 1..=engine.vault_entries_count() as u64 {
+            ids.push(i);
+        }
+        for result in &results {
+            assert!(
+                !result.contains("[truncated"),
+                "read_vault must never be truncated into a nested vault: {result}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1326,7 +1368,7 @@ mod tests {
             })],
             EngineConfig {
                 max_steps: 6,
-                tool_max_chars: 400,
+                context_token_budget: 300,
                 ..EngineConfig::default()
             },
         );
@@ -1355,7 +1397,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 4,
-                tool_max_chars: 300,
+                context_token_budget: 1000,
                 ..EngineConfig::default()
             },
         );
@@ -1364,9 +1406,10 @@ mod tests {
 
         let preview = last_tool_result(&engine, "read_vault");
         let len = preview.chars().count();
+        let working_max = engine.context_budget().working_max_chars();
         assert!(
-            len <= 300,
-            "read_vault returned {len} chars for a 300-char budget"
+            len <= working_max,
+            "read_vault returned {len} chars for a {working_max}-char working budget"
         );
         assert!(
             preview.contains("clamped"),
@@ -1384,23 +1427,24 @@ mod tests {
         let mut engine = TacetEngine::new(
             VaultReadScenarioProvider {
                 step: Mutex::new(0),
-                tool_name: "huge_log",
+                tool_name: "multi_line_log",
                 tool_calls: 1,
                 read_args: r#"{"vault_id":1,"max_chars":100000}"#,
             },
             "Tu es Tacet.",
-            vec![Box::new(HugeLogTool)],
+            vec![Box::new(MultiLineLogTool)],
             EngineConfig::default(),
         );
 
         engine.run_turn("Lis le log complet", |_| {}).await.unwrap();
 
         let preview = last_tool_result(&engine, "read_vault");
+        let default_working_chars = EngineConfig::default().context_budget().working_max_chars();
         assert!(
-            preview.chars().count() <= DEFAULT_TOOL_MAX_CHARS,
-            "read_vault returned {} chars for a {}-char default budget",
+            preview.chars().count() <= default_working_chars,
+            "read_vault returned {} chars for a {}-char default working share",
             preview.chars().count(),
-            DEFAULT_TOOL_MAX_CHARS
+            default_working_chars
         );
         assert!(
             preview.contains("request clamped to the preview budget"),
@@ -1426,7 +1470,7 @@ mod tests {
             vec![Box::new(MultiLineLogTool)],
             EngineConfig {
                 max_steps: 4,
-                tool_max_chars: 300,
+                context_token_budget: 1000,
                 ..EngineConfig::default()
             },
         );
@@ -1438,9 +1482,10 @@ mod tests {
 
         let preview = last_tool_result(&engine, "read_vault");
         let len = preview.chars().count();
+        let working_max = engine.context_budget().working_max_chars();
         assert!(
-            len <= 300,
-            "read_vault returned {len} chars for a 300-char budget"
+            len <= working_max,
+            "read_vault returned {len} chars for a {working_max}-char working budget"
         );
         assert!(
             preview.contains("clamped"),
@@ -1466,7 +1511,7 @@ mod tests {
             vec![Box::new(MultiLineLogTool)],
             EngineConfig {
                 max_steps: 4,
-                tool_max_chars: 300,
+                context_token_budget: 1000,
                 ..EngineConfig::default()
             },
         );
@@ -1475,9 +1520,10 @@ mod tests {
 
         let preview = last_tool_result(&engine, "read_vault");
         let len = preview.chars().count();
+        let working_max = engine.context_budget().working_max_chars();
         assert!(
-            len <= 300,
-            "read_vault returned {len} chars for a 300-char budget"
+            len <= working_max,
+            "read_vault returned {len} chars for a {working_max}-char working budget"
         );
         assert!(
             preview.contains("clamped"),
@@ -1535,7 +1581,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 5,
-                tool_max_chars: 300,
+                context_token_budget: 1000,
                 max_vault_entries: 1,
                 ..EngineConfig::default()
             },
@@ -1604,7 +1650,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 2,
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 max_archived_turns: 2,
                 ..EngineConfig::default()
             },
@@ -1642,7 +1688,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 2,
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 max_archived_bytes: 1,
                 ..EngineConfig::default()
             },
@@ -1656,6 +1702,7 @@ mod tests {
     async fn long_session_keeps_vault_and_archive_bounded() {
         let config = EngineConfig {
             max_steps: 2,
+            context_token_budget: 1024,
             ..EngineConfig::default()
         };
         let (max_vault_entries, max_vault_bytes) =
@@ -1688,7 +1735,7 @@ mod tests {
     }
 
     #[test]
-    fn fold_if_over_budget_stays_append_only_under_threshold() {
+    fn collapse_only_rewrites_the_model_projection_not_the_archive() {
         let mut vault = OutputVault::new();
         let mut scratchpad = TurnScratchpad::new();
         for i in 1..=3 {
@@ -1696,42 +1743,80 @@ mod tests {
             scratchpad.record_result(format!("c{i}"), "read_file", "X".repeat(1_000), None);
         }
 
-        // Total = 3 x 1,000 chars = 3,000 < 8,000 trigger -> no folding (KV-cache prefix intact)
+        let collapsed = scratchpad.collapse_older_results(1, &mut vault);
         assert_eq!(
-            scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault),
-            0
+            collapsed, 2,
+            "all results older than the latest step collapse"
         );
-
-        // Adds large results to cross the threshold
-        for i in 4..=6 {
-            scratchpad.record_request(format!("c{i}"), "read_file", r#"{"path":"b.txt"}"#);
-            scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(2_000), None);
+        assert_eq!(
+            scratchpad.collapse_older_results(1, &mut vault),
+            0,
+            "collapsing is idempotent"
+        );
+        for idx in [1usize, 3] {
+            let entry = &scratchpad.entries()[idx];
+            assert!(entry
+                .model_content()
+                .unwrap()
+                .starts_with("[result ref: read_file"));
+            if let ScratchpadEntry::BoundedToolResult {
+                preview_for_llm,
+                model_reference,
+                ..
+            } = entry
+            {
+                assert_eq!(preview_for_llm.chars().count(), 1_000);
+                assert!(model_reference.is_some());
+            }
         }
-
-        // Total = 9,000 >= 8,000, 4 eligible entries (before the last 2) -> folded in one batch
-        let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault);
-        assert_eq!(folded, 4);
-        // A second immediate call folds nothing
         assert_eq!(
-            scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault),
-            0
+            scratchpad.entries()[5]
+                .model_content()
+                .unwrap()
+                .chars()
+                .count(),
+            1_000,
+            "the newest result stays full"
         );
+        assert_eq!(vault.total_entries(), 2);
+
+        // The serialized audit archive keeps full previews and never carries the
+        // ephemeral model projection.
+        let archived = scratchpad.purge_into_archive();
+        let json = serde_json::to_string(&archived).expect("archive serializes");
+        assert!(!json.contains("model_reference"));
+        assert!(!json.contains("[result ref:"));
+        assert!(json.contains(&"X".repeat(1_000)));
     }
 
-    fn folded_result<'a>(
-        scratchpad: &'a TurnScratchpad,
-        call_id: &str,
-    ) -> (&'a str, Option<crate::memory::VaultId>) {
+    fn result_model_content<'a>(scratchpad: &'a TurnScratchpad, call_id: &str) -> &'a str {
         for entry in scratchpad.entries() {
-            if let crate::memory::ScratchpadEntry::BoundedToolResult {
+            if let ScratchpadEntry::BoundedToolResult {
                 call_id: entry_call_id,
-                preview_for_llm,
+                ..
+            } = entry
+            {
+                if entry_call_id == call_id {
+                    return entry.model_content().expect("result projection");
+                }
+            }
+        }
+        panic!("BoundedToolResult {call_id} introuvable");
+    }
+
+    fn result_vault_id(
+        scratchpad: &TurnScratchpad,
+        call_id: &str,
+    ) -> Option<crate::memory::VaultId> {
+        for entry in scratchpad.entries() {
+            if let ScratchpadEntry::BoundedToolResult {
+                call_id: entry_call_id,
                 vault_id,
                 ..
             } = entry
             {
                 if entry_call_id == call_id {
-                    return (preview_for_llm, *vault_id);
+                    return *vault_id;
                 }
             }
         }
@@ -1739,11 +1824,11 @@ mod tests {
     }
 
     #[test]
-    fn folding_never_destroys_unvaulted_results() {
+    fn collapsing_never_destroys_unvaulted_results() {
         let mut vault = OutputVault::new();
         let mut scratchpad = TurnScratchpad::new();
 
-        // 2,000 chars: below `tool_max_chars`, so `enforce_output_budget` left it unvaulted.
+        // 2,000 chars: below the working share, so `enforce_output_budget` left it unvaulted.
         let payload = format!("CONFIG_START\n{}\nCONFIG_END", "k".repeat(2_000));
         scratchpad.record_result("c1", "read_file", payload.clone(), None);
         for i in 2..=5 {
@@ -1751,20 +1836,21 @@ mod tests {
             scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(2_000), None);
         }
 
-        let folded = scratchpad.fold_if_over_budget(8_000, 2_500, 1, 160, &mut vault);
-        assert!(folded >= 1, "folding must still happen over budget");
+        let collapsed = scratchpad.collapse_older_results(1, &mut vault);
+        assert!(collapsed >= 4, "older results must collapse to references");
 
-        let (preview, vault_id) = folded_result(&scratchpad, "c1");
-        assert!(preview.starts_with("[déjà lu:"));
-        let id = vault_id.expect("a folded result must carry a vault id");
+        let preview = result_model_content(&scratchpad, "c1");
+        assert!(preview.starts_with("[result ref: read_file c1, "));
+        let id =
+            result_vault_id(&scratchpad, "c1").expect("collapsed result must carry a vault id");
         let recovered = vault
             .read_slice(id, 0, payload.chars().count())
-            .expect("folded result must be readable from the vault");
+            .expect("collapsed result must be readable from the vault");
         assert_eq!(recovered, payload);
     }
 
     #[test]
-    fn folding_keeps_vaulted_result_readable_byte_for_byte() {
+    fn collapsing_keeps_vaulted_result_readable_byte_for_byte() {
         let mut vault = OutputVault::new();
         let raw = format!("IMPORTANT_HEAD\n{}", "z".repeat(3_990));
         let bounded = enforce_output_budget("read_file", raw.clone(), 400, &mut vault);
@@ -1777,10 +1863,10 @@ mod tests {
             scratchpad.record_result(format!("c{i}"), "read_file", "Y".repeat(1_000), None);
         }
 
-        let folded = scratchpad.fold_older_results(2, 160, &mut vault);
-        assert_eq!(folded, 1);
+        let collapsed = scratchpad.collapse_older_results(1, &mut vault);
+        assert_eq!(collapsed, 2);
 
-        let (_, folded_id) = folded_result(&scratchpad, "c1");
+        let folded_id = result_vault_id(&scratchpad, "c1");
         assert_eq!(folded_id, Some(id));
         let recovered = vault
             .read_slice(id, 0, raw.chars().count())
@@ -2010,7 +2096,7 @@ mod tests {
             EngineConfig {
                 max_steps: 4,
                 max_tool_calls: Some(3),
-                tool_max_chars: 300,
+                context_token_budget: 1200,
                 ..EngineConfig::default()
             },
         );
@@ -2034,7 +2120,8 @@ mod tests {
             snapshots[3][2],
             "OK\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]"
         );
-        // Every later completion sees the earlier tool results byte-for-byte unchanged.
+        // Every later completion sees the archived earlier entries byte-for-byte
+        // unchanged; the model-facing projection collapses separately.
         for pair in snapshots.windows(2) {
             let (earlier, later) = (&pair[0], &pair[1]);
             assert!(later.len() >= earlier.len());
@@ -2089,7 +2176,7 @@ mod tests {
             EngineConfig {
                 max_steps: 5,
                 max_tool_calls: Some(4),
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -2178,7 +2265,7 @@ mod tests {
             EngineConfig {
                 max_steps: 10,
                 max_tool_calls: Some(3),
-                tool_max_chars: 300,
+                context_token_budget: 1200,
                 ..EngineConfig::default()
             },
         );
@@ -2266,7 +2353,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 1,
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -2354,7 +2441,7 @@ mod tests {
             EngineConfig {
                 max_steps: 2,
                 max_tool_calls: Some(1),
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -2438,7 +2525,7 @@ mod tests {
             EngineConfig {
                 max_steps: 5,
                 max_tool_calls: Some(1),
-                tool_max_chars: 300,
+                context_token_budget: 240,
                 ..EngineConfig::default()
             },
         );
@@ -2470,6 +2557,437 @@ mod tests {
         assert!(!contains_tool_call_markup(
             "Appelle simplement read_file sur invoices_q3.csv, puis réponds."
         ));
+    }
+
+    struct StaticOutputTool {
+        name: &'static str,
+        payload: String,
+    }
+
+    impl Tool for StaticOutputTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name,
+                short_description: "Deterministic test tool output.",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let payload = self.payload.clone();
+            Box::pin(async move { Ok(payload) })
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SeenResult {
+        call_id: String,
+        model_content: String,
+    }
+
+    type SeenSnapshots = Arc<Mutex<Vec<Vec<SeenResult>>>>;
+    type PromptEstimates = Arc<Mutex<Vec<usize>>>;
+
+    /// Provider that scripts one tool call per step, records the model-facing
+    /// scratchpad projection and asserts the rendered prompt estimate stays
+    /// inside the configured total token budget on every call.
+    struct BudgetRecorderProvider {
+        script: Vec<(String, String)>,
+        total_budget_tokens: usize,
+        step: Mutex<usize>,
+        snapshots: SeenSnapshots,
+        prompt_estimates: PromptEstimates,
+    }
+
+    impl BudgetRecorderProvider {
+        fn new(
+            script: Vec<(&str, &str)>,
+            total_budget_tokens: usize,
+        ) -> (Self, SeenSnapshots, PromptEstimates) {
+            let snapshots = Arc::new(Mutex::new(Vec::new()));
+            let prompt_estimates = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    script: script
+                        .into_iter()
+                        .map(|(name, args)| (name.to_string(), args.to_string()))
+                        .collect(),
+                    total_budget_tokens,
+                    step: Mutex::new(0),
+                    snapshots: Arc::clone(&snapshots),
+                    prompt_estimates: Arc::clone(&prompt_estimates),
+                },
+                snapshots,
+                prompt_estimates,
+            )
+        }
+    }
+
+    impl LlmProvider for BudgetRecorderProvider {
+        fn complete<'a>(
+            &'a self,
+            history: &'a SessionHistory,
+            current_user_input: &'a str,
+            scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let prompt_estimate: usize = history
+                .messages()
+                .iter()
+                .map(|message| estimate_tokens(&message.content))
+                .sum::<usize>()
+                + scratchpad.estimate_model_tokens(current_user_input, nudge);
+            assert!(
+                prompt_estimate <= self.total_budget_tokens,
+                "prompt estimate {prompt_estimate} exceeded the configured budget {}",
+                self.total_budget_tokens
+            );
+            self.prompt_estimates.lock().unwrap().push(prompt_estimate);
+            let seen = scratchpad
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    ScratchpadEntry::BoundedToolResult { call_id, .. } => Some(SeenResult {
+                        call_id: call_id.clone(),
+                        model_content: entry.model_content().unwrap_or_default().to_string(),
+                    }),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.snapshots.lock().unwrap().push(seen);
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            let call = self.script.get(step).cloned();
+            Box::pin(async move {
+                match call {
+                    Some((name, arguments_json)) => Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{step}"),
+                            name,
+                            arguments_json,
+                        }]),
+                        usage: TokenUsage::default(),
+                    }),
+                    None => Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    }),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn result_is_full_for_its_consuming_step_then_a_reference_with_same_call_id() {
+        let alpha_payload = format!("ALPHA_FULL_CONTENT_{}", "a".repeat(120));
+        let beta_payload = format!("BETA_FULL_CONTENT_{}", "b".repeat(120));
+        let (provider, snapshots, _) =
+            BudgetRecorderProvider::new(vec![("tool_alpha", "{}"), ("tool_beta", "{}")], 8192);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(StaticOutputTool {
+                    name: "tool_alpha",
+                    payload: alpha_payload.clone(),
+                }),
+                Box::new(StaticOutputTool {
+                    name: "tool_beta",
+                    payload: beta_payload.clone(),
+                }),
+            ],
+            EngineConfig::default(),
+        );
+
+        let (_, metrics) = engine
+            .run_turn("Lance les deux outils", |_| {})
+            .await
+            .unwrap();
+
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 3, "two tool steps then the final answer");
+        assert!(snapshots[0].is_empty());
+        assert_eq!(snapshots[1].len(), 1);
+        assert_eq!(snapshots[1][0].call_id, "call_0");
+        assert!(snapshots[1][0].model_content.contains(&alpha_payload));
+
+        // In the later step, the consumed result is a compact reference keeping
+        // its original tool_call_id, while the latest result stays full.
+        assert_eq!(snapshots[2].len(), 2);
+        assert_eq!(snapshots[2][0].call_id, "call_0");
+        assert!(
+            snapshots[2][0]
+                .model_content
+                .starts_with("[result ref: tool_alpha call_0,"),
+            "expected compact reference, got: {}",
+            snapshots[2][0].model_content
+        );
+        assert!(snapshots[2][0].model_content.chars().count() < 140);
+        assert!(!snapshots[2][0].model_content.contains("ALPHA_FULL_CONTENT"));
+        assert_eq!(snapshots[2][1].call_id, "call_1");
+        assert!(snapshots[2][1].model_content.contains(&beta_payload));
+
+        // The archive keeps the full entries for audit/UI.
+        let archived = &engine.archived_turns()[0];
+        let archived_previews: Vec<(&str, &str)> = archived
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult {
+                    call_id,
+                    preview_for_llm,
+                    ..
+                } => Some((call_id.as_str(), preview_for_llm.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(archived_previews.len(), 2);
+        assert!(archived_previews[0].1.contains(&alpha_payload));
+        assert!(archived_previews[1].1.contains(&beta_payload));
+        assert_eq!(metrics.context_token_budget, 8192);
+        assert!(metrics.peak_working_context_tokens > 0);
+        assert!(
+            metrics.peak_working_context_tokens <= engine.context_budget().working_tokens,
+            "working-context metric must stay inside its share"
+        );
+        // Golden Rule #1: only clean System/User/Assistant history remains.
+        assert_eq!(engine.history().messages().len(), 3);
+        assert!(engine.history().messages().iter().all(|message| matches!(
+            message.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+    }
+
+    #[tokio::test]
+    async fn token_budget_bounds_mixed_large_outputs_and_overflow_stays_in_vault() {
+        let read_payload = format!("READ_START\n{}\nEND_READ_MARKER", "r".repeat(20_000));
+        let shell_payload = format!("SHELL_START\n{}\nEND_SHELL_MARKER", "s".repeat(15_000));
+        let budget_tokens = 900;
+        let (provider, snapshots, prompt_estimates) = BudgetRecorderProvider::new(
+            vec![
+                ("read_file", r#"{"path":"big.txt"}"#),
+                ("run_shell", r#"{"command":"emit-log"}"#),
+                ("read_vault", r#"{"vault_id":1,"tail_lines":1}"#),
+            ],
+            budget_tokens,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(StaticOutputTool {
+                    name: "read_file",
+                    payload: read_payload.clone(),
+                }),
+                Box::new(StaticOutputTool {
+                    name: "run_shell",
+                    payload: shell_payload.clone(),
+                }),
+            ],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 6,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine
+            .run_turn("Inspecte le fichier et le log", |_| {})
+            .await
+            .unwrap();
+
+        let estimates = prompt_estimates.lock().unwrap();
+        assert_eq!(estimates.len(), 4);
+        assert!(estimates.iter().all(|&estimate| estimate <= budget_tokens));
+        assert_eq!(metrics.context_token_budget, budget_tokens);
+        let working_tokens = ContextBudget::new(budget_tokens, 0).working_tokens;
+        assert!(metrics.peak_working_context_tokens <= working_tokens);
+
+        let snapshots = snapshots.lock().unwrap();
+        // Step 3 consumes the read_file and run_shell results: both are references
+        // in the model context while the read_vault result is the latest full step.
+        assert_eq!(snapshots[3].len(), 3);
+        assert!(snapshots[3][0]
+            .model_content
+            .starts_with("[result ref: read_file call_0,"));
+        assert!(snapshots[3][1]
+            .model_content
+            .starts_with("[result ref: run_shell call_1,"));
+        assert!(
+            snapshots[3][2].model_content.contains("END_READ_MARKER"),
+            "overflow must stay retrievable through read_vault: {}",
+            snapshots[3][2].model_content
+        );
+        assert!(
+            !snapshots[3][2].model_content.contains("[truncated"),
+            "read_vault must not create a nested vault: {}",
+            snapshots[3][2].model_content
+        );
+
+        let results = tool_results_for(&engine, "read_file");
+        assert!(results[0].contains("READ_START"));
+        assert!(results[0].contains("[truncated "));
+        assert!(results[0].contains("in vault#1"));
+        let results = tool_results_for(&engine, "run_shell");
+        assert!(results[0].contains("SHELL_START"));
+        assert!(results[0].contains("[truncated "));
+        assert!(results[0].contains("in vault#2"));
+        let vault_results = tool_results_for(&engine, "read_vault");
+        assert!(vault_results[0].contains("END_READ_MARKER"));
+        assert!(!vault_results[0].contains("[truncated"));
+        assert_eq!(
+            engine.vault_entries_count(),
+            2,
+            "one vault entry per oversized tool output; read_vault never adds another"
+        );
+    }
+
+    #[tokio::test]
+    async fn small_budget_collapses_older_results_first_and_preserves_the_latest_step() {
+        let old_payload = format!("OLD_LARGE_{}\nOLD_TAIL_MARKER", "o".repeat(1_900));
+        let new_payload = format!("NEW_LATEST_{}", "n".repeat(120));
+        let budget_tokens = 500;
+        let (provider, snapshots, prompt_estimates) = BudgetRecorderProvider::new(
+            vec![
+                ("tool_old", "{}"),
+                ("tool_new", "{}"),
+                (
+                    "read_vault",
+                    r#"{"vault_id":1,"offset_chars":1911,"max_chars":15}"#,
+                ),
+            ],
+            budget_tokens,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(StaticOutputTool {
+                    name: "tool_old",
+                    payload: old_payload,
+                }),
+                Box::new(StaticOutputTool {
+                    name: "tool_new",
+                    payload: new_payload.clone(),
+                }),
+            ],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 6,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine
+            .run_turn("Deux outils puis le vault", |_| {})
+            .await
+            .unwrap();
+
+        let estimates = prompt_estimates.lock().unwrap();
+        assert!(estimates.iter().all(|&estimate| estimate <= budget_tokens));
+        let snapshots = snapshots.lock().unwrap();
+        // Step 1 consumes the first (truncated and vaulted) result in full preview form.
+        assert_eq!(snapshots[1].len(), 1);
+        assert!(snapshots[1][0].model_content.contains("OLD_LARGE_"));
+        assert!(!snapshots[1][0].model_content.starts_with("[result ref:"));
+        // Step 2: older result is now a short reference; latest result stays intact.
+        assert_eq!(snapshots[2].len(), 2);
+        assert!(snapshots[2][0]
+            .model_content
+            .starts_with("[result ref: tool_old call_0,"));
+        assert!(!snapshots[2][0].model_content.contains("OLD_LARGE_"));
+        assert!(snapshots[2][1].model_content.contains(&new_payload));
+        // Step 3: overflow retrieved from read_vault, while older tool results are refs.
+        assert_eq!(snapshots[3].len(), 3);
+        assert!(snapshots[3][0]
+            .model_content
+            .starts_with("[result ref: tool_old call_0,"));
+        assert!(snapshots[3][1]
+            .model_content
+            .starts_with("[result ref: tool_new call_1,"));
+        assert!(
+            snapshots[3][2].model_content.contains("OLD_TAIL_MARKER"),
+            "overflow slice must be retrievable from the vault: {}",
+            snapshots[3][2].model_content
+        );
+        assert!(!snapshots[3][2].model_content.contains("[truncated"));
+        assert!(metrics.peak_working_context_tokens > 0);
+        assert!(
+            metrics.peak_working_context_tokens
+                <= ContextBudget::new(budget_tokens, 0).working_tokens
+        );
+        assert_eq!(
+            engine.vault_entries_count(),
+            2,
+            "one entry for the truncated tool output and one for the collapsed latest result"
+        );
+        assert!(
+            !snapshots[3][2].model_content.contains("[truncated"),
+            "read_vault must not create a nested vault"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_budget_also_bounds_history_compaction() {
+        struct EchoProvider;
+        impl LlmProvider for EchoProvider {
+            fn complete<'a>(
+                &'a self,
+                _history: &'a SessionHistory,
+                _current_user_input: &'a str,
+                _scratchpad: &'a TurnScratchpad,
+                _tools: &'a [ToolSpec],
+                _nudge: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>>
+            {
+                Box::pin(async {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("ok".into()),
+                        usage: TokenUsage::default(),
+                    })
+                })
+            }
+        }
+        let mut engine = TacetEngine::new(
+            EchoProvider,
+            "Tu es Tacet.",
+            Vec::new(),
+            EngineConfig {
+                context_token_budget: 1024,
+                history_max_chars: 40_000,
+                ..EngineConfig::default()
+            },
+        );
+        let mut compactions = 0;
+        for turn in 0..8 {
+            let input = format!("tour {turn} {}", "mot ".repeat(80));
+            let (_, metrics) = engine
+                .run_turn(&input, |event| {
+                    if matches!(event, crate::events::EngineEvent::HistoryCompacted { .. }) {
+                        compactions += 1;
+                    }
+                })
+                .await
+                .unwrap();
+            assert!(
+                engine.history().total_chars() <= engine.context_budget().history_max_chars(),
+                "history must fit its token-budget share"
+            );
+            let _ = metrics;
+        }
+        assert!(
+            compactions > 0,
+            "token budget must trigger history compaction"
+        );
+        assert!(engine.history().total_chars() < 40_000);
     }
 
     fn seeded_history(turns: usize, filler: usize) -> SessionHistory {
@@ -2706,7 +3224,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 2,
-                tool_max_chars: 100,
+                context_token_budget: 200,
                 history_max_chars: 400,
                 ..EngineConfig::default()
             },
@@ -2810,7 +3328,7 @@ mod tests {
             vec![Box::new(HugeLogTool)],
             EngineConfig {
                 max_steps: 2,
-                tool_max_chars: 100,
+                context_token_budget: 200,
                 history_max_chars: 400,
                 ..EngineConfig::default()
             },
