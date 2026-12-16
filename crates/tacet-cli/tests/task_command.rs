@@ -541,10 +541,86 @@ fn task_refuses_main_with_json_preflight_report() {
 }
 
 #[test]
+fn task_dry_run_refuses_push_and_pr_until_explicit_opt_out() {
+    let dir = unique_dir("dry_run_refusal");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    fs::create_dir_all(repo.join(".tacet")).unwrap();
+    fs::write(
+        repo.join(".tacet/config.json"),
+        "{\"schema_version\":1,\"dry_run\":true}\n",
+    )
+    .unwrap();
+    let stub = StubLlm::start(vec![final_response("unused")]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    for flag in ["--push", "--pr"] {
+        let output = run_task(
+            &repo,
+            &db_path,
+            &stub.base_url(),
+            &target_dir,
+            &["task", "--json", flag, "Update", "answer"],
+            &[],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let report: Value = serde_json::from_str(&stdout).unwrap_or_else(|err| {
+            panic!("stdout must be valid JSON: {err}\nstdout: {stdout}");
+        });
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["error_step"], "preflight");
+        let message = report["error"].as_str().unwrap();
+        assert!(message.contains("dry-run"), "error: {message}");
+        assert!(message.contains(flag), "error: {message}");
+        assert!(report["commit"].is_null());
+        assert!(
+            !db_path.exists(),
+            "dry-run refusal must happen before opening the session store"
+        );
+        let log = git_ok(&repo, &["log", "--oneline"]);
+        assert_eq!(log.lines().count(), 1, "dry-run refusal must not commit");
+    }
+
+    // Explicit one-shot --no-dry-run bypasses the refusal and reaches the agent
+    // step (which fails fast on the unreachable synthetic provider URL).
+    let output = Command::new(env!("CARGO_BIN_EXE_tacet"))
+        .args([
+            "task",
+            "--json",
+            "--no-dry-run",
+            "--push",
+            "Update",
+            "answer",
+        ])
+        .current_dir(&repo)
+        .env("TACET_API_KEY", "synthetic-placeholder")
+        .env("TACET_API_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("TACET_DB_PATH", &db_path)
+        .env("TACET_MAX_STEPS", "1")
+        .env("NO_PROXY", "*")
+        .env_remove("TACET_GITHUB_REPO")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_ne!(report["error_step"], "preflight");
+    assert!(!report["error"].as_str().unwrap_or("").contains("dry-run"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn task_pr_pushes_branch_and_opens_pr_through_gh() {
     let dir = unique_dir("pr_push");
     let repo = dir.join("repo");
     init_repo(&repo);
+    // Explicit persistent opt-out: dry_run is enabled by default for tasks.
+    fs::create_dir_all(repo.join(".tacet")).unwrap();
+    fs::write(
+        repo.join(".tacet/config.json"),
+        "{\"schema_version\":1,\"dry_run\":false}\n",
+    )
+    .unwrap();
     let remote = dir.join("remote.git");
     fs::create_dir_all(&remote).unwrap();
     git_ok(&remote, &["init", "--bare"]);

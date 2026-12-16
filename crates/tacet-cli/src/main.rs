@@ -1,4 +1,5 @@
 mod eval;
+mod init;
 mod session;
 mod task;
 
@@ -61,6 +62,18 @@ async fn main() {
 
     let args: Vec<String> = env::args().skip(1).collect();
 
+    if args.first().map(|s| s.as_str()) == Some("init") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            init::print_help();
+            return;
+        }
+        let code = init::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     if args.first().map(|s| s.as_str()) == Some("eval") {
         if args.iter().any(|a| a == "--help" || a == "-h") {
             print_eval_help();
@@ -97,6 +110,12 @@ async fn main() {
                 eprintln!("Erreur : {err}");
                 eprintln!("{}", task::usage());
                 std::process::exit(1);
+            }
+        }
+        if let Some(options) = task_options.as_ref() {
+            if let Err(err) = task::dry_run_preflight(options) {
+                let code = task::report_preflight_failure(options.json, &err);
+                std::process::exit(code);
             }
         }
     }
