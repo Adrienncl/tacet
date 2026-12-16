@@ -7,6 +7,7 @@ pub mod llm;
 pub mod memory;
 pub mod metrics;
 pub mod openai;
+pub mod startup;
 pub mod tool;
 
 #[cfg(test)]
@@ -2598,6 +2599,56 @@ mod tests {
             .expect("forced instruction");
         assert!(forced.contains("Budget de 3 appels d'outil épuisé"));
         assert_eq!(engine.history().messages().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn budget_footer_omits_calls_without_call_cap_and_reports_last_step() {
+        let forced_flags = Arc::new(Mutex::new(Vec::new()));
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            NudgeRecorderProvider {
+                calls: Mutex::new(0),
+                forced_flags: Arc::clone(&forced_flags),
+                nudges: Arc::clone(&nudges),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(SmallOutputTool {
+                payload: "OK".to_string(),
+            })],
+            EngineConfig {
+                max_steps: 2,
+                max_tool_calls: None,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Analyse", |_| {}).await.unwrap();
+        let previews: Vec<String> = engine
+            .archived_turns()
+            .iter()
+            .flat_map(|turn| turn.entries.iter())
+            .filter_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult {
+                    preview_for_llm, ..
+                } => Some(preview_for_llm.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews.len(), 2);
+        assert!(
+            previews[0].contains("1 step left")
+                && !previews[0].contains("tool call")
+                && !previews[0].contains("last "),
+            "without a call cap only the remaining steps are shown: {}",
+            previews[0]
+        );
+        assert!(
+            previews[1].contains("last step - no tools remain")
+                && !previews[1].contains("last call")
+                && !previews[1].contains("tool call"),
+            "the final step without a call cap is reported as a last step: {}",
+            previews[1]
+        );
     }
 
     #[tokio::test]

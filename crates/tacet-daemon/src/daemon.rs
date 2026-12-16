@@ -510,6 +510,16 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.api_sse_keepalive,
         );
         let enabled_jobs = schedules.iter().filter(|job| job.enabled).count();
+        if let Some(summary) = config.effective_config_summary.as_deref() {
+            log_event(
+                "info",
+                "effective_config",
+                json!({
+                    "summary": summary,
+                    "env_file_overrides": config.effective_config_env_file_overrides,
+                }),
+            );
+        }
         log_event(
             "info",
             "daemon_ready",

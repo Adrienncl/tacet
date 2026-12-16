@@ -147,8 +147,11 @@ impl BudgetStop {
 /// Short deterministic footer appended to each newly produced tool result so the
 /// model sees the remaining budget without rewriting older scratchpad entries.
 fn budget_footer(steps_remaining: usize, calls_remaining: Option<usize>) -> String {
-    if steps_remaining == 0 || calls_remaining == Some(0) {
+    if calls_remaining == Some(0) {
         return "\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]".to_string();
+    }
+    if steps_remaining == 0 {
+        return "\n[tool budget: last step - no tools remain after this result; answer now with what you gathered]".to_string();
     }
     let step_word = if steps_remaining == 1 {
         "step"
