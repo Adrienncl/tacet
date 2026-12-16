@@ -14,6 +14,12 @@ pub struct TurnMetrics {
     pub history_compactions: u32,
     /// Prompt characters removed from `SessionHistory` by those passes.
     pub history_compacted_chars: usize,
+    /// Total context token budget configured for this turn (local estimate).
+    pub context_token_budget: usize,
+    /// Peak estimated tokens used by the current-turn working context on any
+    /// prompt of this turn (user input, tool requests and model-facing results
+    /// or references). `0` for the raw eval baseline.
+    pub peak_working_context_tokens: usize,
 }
 
 impl TurnMetrics {

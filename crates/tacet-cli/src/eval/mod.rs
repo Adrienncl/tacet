@@ -676,14 +676,14 @@ pub async fn run_eval_suite(
         .unwrap_or_else(|| "default".to_string());
     println!("=== TACET EVAL v0.3 ===");
     println!(
-        "Model: {} | Suite: {} ({} tasks) | Mode: {:?} | Runs: {} | Temp: {} | Max chars: {} | Max steps: {}\n",
+        "Model: {} | Suite: {} ({} tasks) | Mode: {:?} | Runs: {} | Temp: {} | Context budget: {} tokens | Max steps: {}\n",
         client.model(),
         opts.suite.label(),
         selected.len(),
         opts.mode,
         opts.runs,
         temp_str,
-        config.tool_max_chars,
+        config.context_token_budget,
         config.max_steps
     );
 
@@ -716,7 +716,7 @@ pub async fn run_eval_suite(
                 mode: kind.label(),
                 runs: opts.runs,
                 temperature: opts.temperature,
-                tool_max_chars: config.tool_max_chars,
+                context_token_budget: config.context_token_budget,
                 max_steps: config.max_steps,
             },
             &all_passes,
@@ -1778,8 +1778,8 @@ async fn run_t7_long_multi_turn(
     let turns = [
         "Inspecte `crates/tacet-core/src/metrics.rs` et cite les méthodes publiques de `TurnMetrics`.",
         "Regarde `crates/tacet-core/src/tool.rs` et explique en une phrase ce que fait `enforce_output_budget` quand une sortie dépasse la limite.",
-        "Dans `crates/tacet-core/src/engine.rs`, quelle est la valeur par défaut de `tool_max_chars` et quelle méthode exécute `read_vault` ?",
-        "En combinant tes 3 réponses précédentes sans relire inutilement, donne en une ligne : le nom de la struct de métriques, la valeur par défaut de `tool_max_chars`, et le nom du coffre où part le surplus.",
+        "Dans `crates/tacet-core/src/engine.rs`, quelle est la valeur par défaut de `context_token_budget` et quelle méthode exécute `read_vault` ?",
+        "En combinant tes 3 réponses précédentes sans relire inutilement, donne en une ligne : le nom de la struct de métriques, la valeur par défaut de `context_token_budget`, et le nom du coffre où part le surplus.",
     ];
 
     let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
@@ -1809,10 +1809,10 @@ async fn run_t7_long_multi_turn(
 
     let low = last_answer.to_lowercase();
     let ok_struct = low.contains("turnmetrics");
-    let ok_limit = low.contains("4096")
-        || low.contains("4 096")
-        || low.contains("4_096")
-        || low.contains("4,096");
+    let ok_limit = low.contains("8192")
+        || low.contains("8 192")
+        || low.contains("8_192")
+        || low.contains("8,192");
     let ok_vault = low.contains("outputvault");
     let history_clean = session.tacet_history_len().map(|n| n == 9).unwrap_or(true);
     let passed = ok_struct && ok_limit && ok_vault && history_clean;
@@ -1978,7 +1978,7 @@ fn append_history_log(report: &EvalReport) {
             report.mode,
             report.runs,
             report.model,
-            report.tool_max_chars,
+            report.context_token_budget,
             s.pass_at_1,
             s.pass_pow_k,
             s.median_total_tokens,

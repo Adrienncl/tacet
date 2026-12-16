@@ -162,6 +162,43 @@ impl SessionHistory {
         &self.messages
     }
 
+    /// Deterministic token estimate of the leading system prompt, if any.
+    pub fn system_prompt_tokens(&self) -> usize {
+        self.messages
+            .first()
+            .filter(|message| message.role == ConversationRole::System)
+            .map(|message| crate::context::estimate_tokens(&message.content))
+            .unwrap_or(0)
+    }
+
+    /// Character count of the leading system prompt, if any.
+    pub fn system_prompt_chars(&self) -> usize {
+        self.messages
+            .first()
+            .filter(|message| message.role == ConversationRole::System)
+            .map(|message| message.content.chars().count())
+            .unwrap_or(0)
+    }
+
+    /// Deterministic token estimate of the permanent history after the leading
+    /// system prompt (the part bounded by the history share of the budget).
+    pub fn non_system_tokens(&self) -> usize {
+        self.messages
+            .iter()
+            .skip_while(|message| message.role == ConversationRole::System)
+            .map(|message| crate::context::estimate_tokens(&message.content))
+            .sum()
+    }
+
+    /// Characters held by the permanent history after the leading system prompt.
+    pub fn non_system_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .skip_while(|message| message.role == ConversationRole::System)
+            .map(|message| message.content.chars().count())
+            .sum()
+    }
+
     /// Total prompt characters held by the permanent history.
     pub fn total_chars(&self) -> usize {
         self.messages
@@ -676,25 +713,75 @@ fn truncate_to_chars(text: String, max_chars: usize) -> String {
 }
 
 /// Intermediate step stored only in the draft of the active turn.
+///
+/// `ToolRequest::arguments_json` and `BoundedToolResult::preview_for_llm` are
+/// the complete archive data. `BoundedToolResult::model_reference` is the
+/// model-facing projection once a later step has consumed the full result: the
+/// archive still keeps the full preview, while the LLM sees only this compact
+/// reference (the full text stays retrievable through `read_vault`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ScratchpadEntry {
     ToolRequest {
         call_id: String,
         tool_name: String,
         arguments_json: String,
+        /// Omitted from the model projection to keep the working context within
+        /// its token budget. Never serialized into the audit archive.
+        #[serde(skip)]
+        model_hidden: bool,
     },
     BoundedToolResult {
         call_id: String,
         tool_name: String,
         preview_for_llm: String,
         vault_id: Option<VaultId>,
+        /// Compact reference shown to the LLM after the consuming step. Never
+        /// serialized into the audit archive, which keeps full entries.
+        #[serde(skip)]
+        model_reference: Option<String>,
+        /// Omitted from the model projection together with its request pair.
+        #[serde(skip)]
+        model_hidden: bool,
     },
+}
+
+impl ScratchpadEntry {
+    /// Model-facing result projection: the compact reference once collapsed,
+    /// otherwise the full bounded preview. `None` for tool requests and for
+    /// entries omitted from the model projection to respect the budget.
+    pub fn model_content(&self) -> Option<&str> {
+        match self {
+            Self::ToolRequest { .. } => None,
+            Self::BoundedToolResult {
+                preview_for_llm,
+                model_reference,
+                model_hidden,
+                ..
+            } if !*model_hidden => Some(model_reference.as_deref().unwrap_or(preview_for_llm)),
+            Self::BoundedToolResult { .. } => None,
+        }
+    }
 }
 
 /// Out-of-context archive of a finished draft (used later for SQLite logs and Tauri).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchivedTurn {
     pub entries: Vec<ScratchpadEntry>,
+}
+
+/// Compact model-facing reference for a collapsed tool result. It names the
+/// tool, call id, original size and vault entry so the model can fetch the full
+/// text through `read_vault` if it really needs it.
+pub fn collapsed_result_reference(
+    tool_name: &str,
+    call_id: &str,
+    original_chars: usize,
+    vault_id: VaultId,
+) -> String {
+    format!(
+        "[result ref: {tool_name} {call_id}, {original_chars} chars, {vault_id}; read_vault(vault_id={})]",
+        vault_id.0
+    )
 }
 
 /// Throwaway draft: lives only for the duration of a task.
@@ -718,6 +805,7 @@ impl TurnScratchpad {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
             arguments_json: arguments_json.into(),
+            model_hidden: false,
         });
     }
 
@@ -733,6 +821,8 @@ impl TurnScratchpad {
             tool_name: tool_name.into(),
             preview_for_llm: preview_for_llm.into(),
             vault_id,
+            model_reference: None,
+            model_hidden: false,
         });
     }
 
@@ -740,17 +830,20 @@ impl TurnScratchpad {
         &self.entries
     }
 
-    /// Opti #3 (intra-turn Scratchpad Folding):
-    /// Compresses the tool results of *previous* steps (already read by the LLM)
-    /// while keeping the last `keep_recent_results` results intact.
-    ///
-    /// Folding is always reversible: a result is vaulted before its preview is
-    /// replaced by a stub, so `read_vault` can still return the original text
-    /// byte-for-byte even when the result stayed below the `OutputVault` cap.
-    pub fn fold_older_results(
+    /// Collapses all results already consumed by the step that just answered
+    /// (every result currently in the scratchpad).
+    pub fn collapse_consumed_results(&mut self, vault: &mut OutputVault) -> usize {
+        self.collapse_older_results(0, vault)
+    }
+
+    /// Replaces all but the last `keep_recent_results` results with a compact
+    /// reference line. Collapsing is reversible: a result is vaulted before its
+    /// model projection becomes a reference, so `read_vault` can still return
+    /// the original text byte-for-byte even when the result fit in context whole.
+    /// The archived full preview is never modified.
+    pub fn collapse_older_results(
         &mut self,
         keep_recent_results: usize,
-        max_folded_chars: usize,
         vault: &mut OutputVault,
     ) -> usize {
         let result_indices: Vec<usize> = self
@@ -767,97 +860,191 @@ impl TurnScratchpad {
         }
 
         let cutoff = result_indices.len() - keep_recent_results;
-        let mut folded_count = 0;
+        let mut collapsed_count = 0;
 
         for &idx in &result_indices[..cutoff] {
             if let ScratchpadEntry::BoundedToolResult {
+                call_id,
                 tool_name,
                 preview_for_llm,
                 vault_id,
-                ..
+                model_reference,
+                model_hidden,
             } = &mut self.entries[idx]
             {
-                let orig_chars = preview_for_llm.chars().count();
-                if orig_chars > max_folded_chars {
-                    // Golden Rule #2: never destroy a result that the vault cannot
-                    // return. A result under `tool_max_chars` has no `vault_id` yet,
-                    // so store its full preview now, before folding shrinks it.
+                if *model_hidden || model_reference.is_some() {
+                    continue;
+                }
+                let preview_chars = preview_for_llm.chars().count();
+                // Golden Rule #2: never destroy a result that the vault cannot
+                // return. A normal result under the output budget has no
+                // `vault_id` yet, so store its full preview now before the model
+                // only sees a ref. A `read_vault` result already points at its
+                // source vault: it must never be vaulted again (no nested vault).
+                let orig_chars;
+                let id = if tool_name == "read_vault" {
+                    match *vault_id {
+                        Some(source_id) => {
+                            orig_chars = preview_chars;
+                            source_id
+                        }
+                        None => {
+                            *model_reference = Some(format!(
+                                "[result ref: {tool_name} {call_id}, {preview_chars} chars]"
+                            ));
+                            collapsed_count += 1;
+                            continue;
+                        }
+                    }
+                } else {
                     let id = *vault_id.get_or_insert_with(|| {
                         vault.store(tool_name.clone(), preview_for_llm.clone())
                     });
-                    let snippet: String = preview_for_llm
-                        .replace('\n', " ")
-                        .chars()
-                        .take(max_folded_chars.saturating_sub(50))
-                        .collect();
-                    *preview_for_llm =
-                        format!("[déjà lu: {snippet}... ({orig_chars} chars -> {id})]");
-                    folded_count += 1;
-                }
+                    orig_chars = vault
+                        .raw_output(id)
+                        .map(|raw| raw.chars().count())
+                        .unwrap_or(preview_chars);
+                    id
+                };
+                *model_reference = Some(collapsed_result_reference(
+                    tool_name, call_id, orig_chars, id,
+                ));
+                collapsed_count += 1;
             }
         }
 
-        folded_count
+        collapsed_count
     }
 
-    /// Threshold-based folding (KV-cache friendly):
-    /// Touches no entry while the total scratchpad volume stays under `trigger_chars`
-    /// or while the potential gain is below `min_savings_chars`, so the prefix stays
-    /// strictly append-only for as long as possible.
-    pub fn fold_if_over_budget(
+    /// Local deterministic token estimate of everything the current-turn
+    /// working context contributes to the prompt: user input, optional forced
+    /// nudge, visible tool requests and model-facing (full or reference) tool
+    /// results.
+    pub fn estimate_model_tokens(&self, user_input: &str, nudge: Option<&str>) -> usize {
+        let mut total = crate::context::estimate_tokens(user_input);
+        if let Some(nudge) = nudge {
+            total = total.saturating_add(crate::context::estimate_tokens(nudge));
+        }
+        for entry in &self.entries {
+            match entry {
+                ScratchpadEntry::ToolRequest {
+                    call_id,
+                    tool_name,
+                    arguments_json,
+                    model_hidden,
+                } if !*model_hidden => {
+                    total = total
+                        .saturating_add(crate::context::estimate_tokens(arguments_json))
+                        .saturating_add(crate::context::estimate_tokens(tool_name))
+                        .saturating_add(crate::context::estimate_tokens(call_id));
+                }
+                ScratchpadEntry::BoundedToolResult {
+                    call_id,
+                    preview_for_llm,
+                    model_reference,
+                    model_hidden,
+                    ..
+                } if !*model_hidden => {
+                    let content = model_reference.as_deref().unwrap_or(preview_for_llm);
+                    total = total
+                        .saturating_add(crate::context::estimate_tokens(call_id))
+                        .saturating_add(crate::context::estimate_tokens(content));
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    /// Fits the model-facing working context into `working_token_budget`.
+    /// Older references are dropped whole first (request and result pair), so a
+    /// kept reference is never truncated and always keeps its `read_vault` link;
+    /// the latest step's full results stay intact as long as the budget allows.
+    /// When needed, remaining full results are collapsed and whole oldest pairs
+    /// are omitted from the model projection (the archive keeps them) until the
+    /// projected context fits or only the fixed user input/nudge remains.
+    pub fn fit_working_budget(
         &mut self,
-        trigger_chars: usize,
-        min_savings_chars: usize,
-        keep_recent_results: usize,
-        max_folded_chars: usize,
+        working_token_budget: usize,
+        user_input: &str,
+        nudge: Option<&str>,
         vault: &mut OutputVault,
-    ) -> usize {
-        let result_indices: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, e)| {
-                matches!(e, ScratchpadEntry::BoundedToolResult { .. }).then_some(idx)
-            })
-            .collect();
-
-        if result_indices.len() <= keep_recent_results {
-            return 0;
+    ) {
+        let mut used = self.estimate_model_tokens(user_input, nudge);
+        if used <= working_token_budget {
+            return;
         }
 
-        let total_chars: usize = result_indices
-            .iter()
-            .map(|&idx| match &self.entries[idx] {
-                ScratchpadEntry::BoundedToolResult {
-                    preview_for_llm, ..
-                } => preview_for_llm.chars().count(),
-                _ => 0,
-            })
-            .sum();
-
-        if total_chars < trigger_chars {
-            return 0;
+        // Drop already-collapsed older pairs whole instead of slicing their
+        // reference line, which would lose the vault link.
+        while used > working_token_budget {
+            let Some(call_id) = self.oldest_visible_collapsed_pair() else {
+                break;
+            };
+            self.hide_pair(&call_id);
+            used = self.estimate_model_tokens(user_input, nudge);
+        }
+        if used <= working_token_budget {
+            return;
         }
 
-        let cutoff = result_indices.len() - keep_recent_results;
-        let potential_savings: usize = result_indices[..cutoff]
-            .iter()
-            .map(|&idx| match &self.entries[idx] {
-                ScratchpadEntry::BoundedToolResult {
-                    preview_for_llm, ..
-                } => preview_for_llm
-                    .chars()
-                    .count()
-                    .saturating_sub(max_folded_chars),
-                _ => 0,
-            })
-            .sum();
-
-        if potential_savings < min_savings_chars {
-            return 0;
+        // References alone cannot absorb the excess: collapse any remaining
+        // full result, then omit whole oldest pairs oldest first if still over.
+        self.collapse_older_results(0, vault);
+        used = self.estimate_model_tokens(user_input, nudge);
+        while used > working_token_budget {
+            let Some(call_id) = self.oldest_visible_pair() else {
+                break;
+            };
+            self.hide_pair(&call_id);
+            used = self.estimate_model_tokens(user_input, nudge);
         }
+    }
 
-        self.fold_older_results(keep_recent_results, max_folded_chars, vault)
+    fn oldest_visible_collapsed_pair(&self) -> Option<String> {
+        self.entries.iter().find_map(|entry| match entry {
+            ScratchpadEntry::BoundedToolResult {
+                call_id,
+                model_reference: Some(_),
+                model_hidden: false,
+                ..
+            } => Some(call_id.clone()),
+            _ => None,
+        })
+    }
+
+    fn oldest_visible_pair(&self) -> Option<String> {
+        self.entries.iter().find_map(|entry| match entry {
+            ScratchpadEntry::ToolRequest {
+                call_id,
+                model_hidden: false,
+                ..
+            }
+            | ScratchpadEntry::BoundedToolResult {
+                call_id,
+                model_hidden: false,
+                ..
+            } => Some(call_id.clone()),
+            _ => None,
+        })
+    }
+
+    fn hide_pair(&mut self, call_id: &str) {
+        for entry in &mut self.entries {
+            match entry {
+                ScratchpadEntry::ToolRequest {
+                    call_id: id,
+                    model_hidden,
+                    ..
+                }
+                | ScratchpadEntry::BoundedToolResult {
+                    call_id: id,
+                    model_hidden,
+                    ..
+                } if id == call_id => *model_hidden = true,
+                _ => {}
+            }
+        }
     }
 
     /// Consumes (`self` by value) the draft at the end of the turn:

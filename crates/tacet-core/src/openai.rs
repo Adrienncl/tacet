@@ -109,49 +109,69 @@ impl OpenAiCompatibleClient {
             "content": current_user_input,
         }));
 
-        // Groups consecutive ToolRequests into a single assistant `tool_calls` message
+        // Groups consecutive visible ToolRequests into a single assistant
+        // `tool_calls` message. Pairs omitted to respect the token budget are
+        // skipped on both sides so every tool result still answers a call.
         let entries = scratchpad.entries();
         let mut i = 0;
         while i < entries.len() {
             match &entries[i] {
-                ScratchpadEntry::ToolRequest { .. } => {
+                ScratchpadEntry::ToolRequest {
+                    model_hidden: false,
+                    ..
+                } => {
                     let mut tool_calls = Vec::new();
                     while i < entries.len() {
-                        if let ScratchpadEntry::ToolRequest {
-                            call_id,
-                            tool_name,
-                            arguments_json,
-                        } = &entries[i]
-                        {
-                            tool_calls.push(json!({
-                                "id": call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": tool_name,
-                                    "arguments": arguments_json,
-                                }
-                            }));
-                            i += 1;
-                        } else {
-                            break;
+                        match &entries[i] {
+                            ScratchpadEntry::ToolRequest {
+                                call_id,
+                                tool_name,
+                                arguments_json,
+                                model_hidden: false,
+                            } => {
+                                tool_calls.push(json!({
+                                    "id": call_id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tool_name,
+                                        "arguments": arguments_json,
+                                    }
+                                }));
+                                i += 1;
+                            }
+                            ScratchpadEntry::ToolRequest {
+                                model_hidden: true, ..
+                            } => i += 1,
+                            _ => break,
                         }
                     }
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": Value::Null,
-                        "tool_calls": tool_calls,
-                    }));
+                    if !tool_calls.is_empty() {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": Value::Null,
+                            "tool_calls": tool_calls,
+                        }));
+                    }
                 }
+                ScratchpadEntry::ToolRequest { .. } => i += 1,
                 ScratchpadEntry::BoundedToolResult {
                     call_id,
                     preview_for_llm,
+                    model_reference,
+                    model_hidden,
                     ..
                 } => {
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "content": preview_for_llm,
-                    }));
+                    if !*model_hidden {
+                        // Collapsed results keep the same tool_call_id pairing
+                        // and only send the compact reference; the full preview
+                        // stays archived and retrievable through read_vault.
+                        let content = model_reference.as_deref().unwrap_or(preview_for_llm);
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": content,
+                        }));
+                    }
                     i += 1;
                 }
             }
@@ -362,35 +382,69 @@ mod tests {
     use super::OpenAiCompatibleClient;
     use crate::memory::{SessionHistory, TurnScratchpad};
 
-    /// The provider caches on an exact prefix match: any rewrite of an already-sent message
-    /// repays the whole suffix at full price. This test pins the append-only property of the
-    /// prompt between two steps of the same turn (it is what the old per-step folding broke).
+    /// The working context now intentionally rewrites a consumed result into a
+    /// compact reference on a later step. The assistant `tool_calls` / tool
+    /// pairing and the matching `tool_call_id` must stay valid, and only the
+    /// reference is sent for collapsed results while the latest result stays full.
     #[test]
-    fn messages_stay_append_only_between_steps() {
+    fn collapsed_results_render_as_short_tool_messages_with_matching_call_ids() {
         let history = SessionHistory::with_system_prompt("You are Tacet.");
         let user_input = "Find MAX_BACKOFF_MS.";
 
         let mut scratchpad = TurnScratchpad::new();
-        scratchpad.record_request("c1", "search_text", r#"{"pattern":"MAX_BACKOFF_MS"}"#);
-        scratchpad.record_result("c1", "search_text", "config.rs:12: MAX_BACKOFF_MS", None);
+        scratchpad.record_request("c1", "read_file", r#"{"path":"a.rs"}"#);
+        scratchpad.record_result(
+            "c1",
+            "read_file",
+            "FULL_FIRST_RESULT_CONTENT",
+            Some(crate::memory::VaultId(1)),
+        );
+        scratchpad.record_request("c2", "search_text", r#"{"pattern":"MAX_BACKOFF_MS"}"#);
+        scratchpad.record_result("c2", "search_text", "config.rs:12: MAX_BACKOFF_MS", None);
+
+        // Step 1: both results are still full for their consuming step.
         let step_one =
             OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad, None);
+        let step_one_tools: Vec<_> = step_one
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(step_one_tools.len(), 2);
+        assert_eq!(step_one_tools[0]["tool_call_id"], "c1");
+        assert_eq!(step_one_tools[0]["content"], "FULL_FIRST_RESULT_CONTENT");
 
-        scratchpad.record_request("c2", "read_file", r#"{"path":"config.rs","start_line":8}"#);
-        scratchpad.record_result("c2", "read_file", "const MAX_BACKOFF_MS: u64 = 300;", None);
+        // Step 2: the consumed first result collapses to a compact reference while
+        // keeping its tool_call_id; the latest result remains full.
+        let mut vault = crate::memory::OutputVault::new();
+        scratchpad.collapse_older_results(1, &mut vault);
         let step_two =
             OpenAiCompatibleClient::build_messages(&history, user_input, &scratchpad, None);
+        let step_two_tools: Vec<_> = step_two
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect();
+        assert_eq!(step_two_tools.len(), 2);
+        assert_eq!(step_two_tools[0]["tool_call_id"], "c1");
+        let first_content = step_two_tools[0]["content"].as_str().unwrap();
+        assert!(first_content.starts_with("[result ref: read_file c1,"));
+        assert!(first_content.chars().count() < 150);
+        assert!(!first_content.contains("FULL_FIRST_RESULT_CONTENT"));
+        assert_eq!(step_two_tools[1]["tool_call_id"], "c2");
+        assert_eq!(step_two_tools[1]["content"], "config.rs:12: MAX_BACKOFF_MS");
 
-        assert!(
-            step_two.len() > step_one.len(),
-            "a step appends the new tool exchange after the previous one"
-        );
-        assert_eq!(
-            &step_two[..step_one.len()],
-            &step_one[..],
-            "the prompt prefix must not change between steps: rewriting an earlier message \
-             invalidates the provider cache and repays everything after it"
-        );
+        // Assistant tool_calls keep both original call ids and function names.
+        let assistant_tool_calls: Vec<_> = step_two
+            .iter()
+            .filter(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
+            .flat_map(|message| message["tool_calls"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(assistant_tool_calls.len(), 2);
+        assert_eq!(assistant_tool_calls[0]["id"], "c1");
+        assert_eq!(assistant_tool_calls[0]["function"]["name"], "read_file");
+        assert_eq!(assistant_tool_calls[1]["id"], "c2");
+        assert_eq!(assistant_tool_calls[1]["function"]["name"], "search_text");
+        // The collapsed message is shorter, so the prompt prefix changed only there.
+        assert_ne!(&step_two[..step_one.len()], &step_one[..]);
     }
 
     #[test]

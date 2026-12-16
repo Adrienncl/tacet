@@ -35,7 +35,8 @@ pub struct EvalReport {
     pub mode: String,
     pub runs: usize,
     pub temperature: Option<f32>,
-    pub tool_max_chars: usize,
+    #[serde(alias = "tool_max_chars")]
+    pub context_token_budget: usize,
     pub max_steps: usize,
     pub summary: SuiteStats,
     pub tasks: Vec<TaskAggregate>,
@@ -152,7 +153,7 @@ pub struct ReportMetadata<'a> {
     pub mode: &'a str,
     pub runs: usize,
     pub temperature: Option<f32>,
-    pub tool_max_chars: usize,
+    pub context_token_budget: usize,
     pub max_steps: usize,
 }
 
@@ -367,7 +368,7 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         mode: meta.mode.to_string(),
         runs: meta.runs,
         temperature: meta.temperature,
-        tool_max_chars: meta.tool_max_chars,
+        context_token_budget: meta.context_token_budget,
         max_steps: meta.max_steps,
         summary,
         tasks,
@@ -556,6 +557,10 @@ pub fn add_metrics(a: &TurnMetrics, b: &TurnMetrics) -> TurnMetrics {
         llm_ms: a.llm_ms + b.llm_ms,
         history_compactions: a.history_compactions + b.history_compactions,
         history_compacted_chars: a.history_compacted_chars + b.history_compacted_chars,
+        context_token_budget: a.context_token_budget.max(b.context_token_budget),
+        peak_working_context_tokens: a
+            .peak_working_context_tokens
+            .max(b.peak_working_context_tokens),
     }
 }
 
@@ -629,6 +634,8 @@ mod tests {
                 llm_ms,
                 history_compactions: 0,
                 history_compacted_chars: 0,
+                context_token_budget: 0,
+                peak_working_context_tokens: 0,
             },
         }
     }
@@ -660,7 +667,7 @@ mod tests {
                 mode: "tacet",
                 runs: 3,
                 temperature: Some(0.0),
-                tool_max_chars: 4096,
+                context_token_budget: 16_384,
                 max_steps: 10,
             },
             &passes,
@@ -693,7 +700,7 @@ mod tests {
                 mode: "tacet",
                 runs: 2,
                 temperature: Some(0.0),
-                tool_max_chars: 4096,
+                context_token_budget: 16_384,
                 max_steps: 10,
             },
             &[vec![pass_obs], vec![fail_obs]],
@@ -731,7 +738,7 @@ mod tests {
             mode: "tacet",
             runs: 1,
             temperature: Some(0.0),
-            tool_max_chars: 4096,
+            context_token_budget: 16_384,
             max_steps: 10,
         };
 
@@ -762,7 +769,7 @@ mod tests {
                 mode: "tacet",
                 runs: 2,
                 temperature: Some(0.0),
-                tool_max_chars: 4096,
+                context_token_budget: 16_384,
                 max_steps: 10,
             },
             &[vec![compacted], vec![noop]],
@@ -785,7 +792,7 @@ mod tests {
                 mode: "tacet",
                 runs: 1,
                 temperature: Some(0.0),
-                tool_max_chars: 4096,
+                context_token_budget: 16_384,
                 max_steps: 8,
             },
             &passes,

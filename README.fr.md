@@ -15,7 +15,7 @@ Les agents IA classiques empilent chaque schéma d'outil, sortie terminal brute 
 flowchart LR
     User["Utilisateur / Trigger"] --> Engine["TacetEngine (Rust)"]
     Engine --> History["SessionHistory (System / User / Assistant UNIQUEMENT)"]
-    Engine --> Scratch["TurnScratchpad (Jetable, compressé & purgé après le tour)"]
+    Engine --> Scratch["TurnScratchpad (Jetable, replié en références & purgé après le tour)"]
     Engine --> Tools["Outils Rust Natifs (0-5 ms)"]
     Tools --> Budget["Filtre Budget Tokens"]
     Budget -->|Aperçu plafonné| Scratch
@@ -25,15 +25,15 @@ flowchart LR
 
 - **Zéro pollution par les outils** : `ConversationRole` n'autorise que `System | User | Assistant`. Le `TurnScratchpad` est consommé par valeur (`purge_into_archive(self)`) à la fin de chaque tâche.
 - **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust), `run_shell` (timeout + garde-fou), `git` (worktree, commit, status bornés ; jamais sur `main`) et `github` (actions `gh` bornées issue/PR/commentaire, dépôt sur allowlist).
-- **Folding respectueux du KV-Cache & Vault Head+Tail** : `read_vault` reste déclaré statiquement pour ne jamais casser le préfixe cache ; le pliage ne se déclenche qu'au-delà d'un seuil de budget, et les grosses sorties conservent début (45 %) + fin (55 %) avec pagination par lignes/tail.
-- **Historique borné** : entre deux tours, les plus anciens messages `User`/`Assistant` se replient dans un résumé déterministe dès que l'historique dépasse son budget, pour qu'une session 24h/24 ne déborde jamais de la fenêtre de contexte du modèle.
+- **Contexte de travail budgété en tokens** : un budget local déterministe (`TACET_CONTEXT_TOKEN_BUDGET`, 8 192 tokens par défaut, ~4 caractères/token, sans réseau ni tokenizer) est réparti entre le prompt système (10 %), l'historique compacté (45 %), le contexte de travail du tour (35 %) et la marge de réponse (10 %). Un résultat d'outil est envoyé en entier à l'étape qui le consomme, puis devient une référence compacte (outil, call id, taille, vault) à toutes les étapes suivantes ; son texte complet est vaulté avant repli et reste lisible via `read_vault`. Les références ne sont jamais tronquées : si la part de travail est dépassée, les paires requête/résultat les plus anciennes sortent entières de la projection modèle tandis que l'archive garde toutes les entrées, et un résultat `read_vault` replié continue de pointer vers son vault d'origine sans créer de vault imbriqué. Les grosses sorties gardent début (45 %) + fin (55 %) sous un plafond de sécurité par résultat, et `read_vault` reste déclaré statiquement pour ne jamais casser le préfixe cache.
+- **Historique borné** : entre deux tours, les plus anciens messages `User`/`Assistant` se replient dans un résumé déterministe dès que l'historique dépasse sa part du budget de contexte (ou `TACET_HISTORY_MAX_CHARS`, le plus petit des deux), pour qu'une session 24h/24 ne déborde jamais de la fenêtre de contexte du modèle.
 - **Moteur Headless par événements** : `tacet-core` émet des `EngineEvent` consommés aujourd'hui par `tacet-cli`, `tacet-daemon` (avec son planificateur et ses passerelles Telegram/Discord) et le dashboard desktop Tauri en lecture seule.
 
 ---
 
 ## Sessions longues (compaction de l'historique)
 
-Un harnais 24h/24 ne doit pas faire grossir son prompt sans fin. `SessionHistory` a donc un budget en caractères, `TACET_HISTORY_MAX_CHARS` (40 000 par défaut, ~10k tokens) :
+Un harnais 24h/24 ne doit pas faire grossir son prompt sans fin. `SessionHistory` a donc un plafond en caractères, `TACET_HISTORY_MAX_CHARS` (40 000 par défaut), et reste borné par la part historique de 45 % de `TACET_CONTEXT_TOKEN_BUDGET` (~14 744 caractères au budget par défaut de 8 192 tokens) :
 
 - **Entre deux tours uniquement** : la compaction tourne une fois la réponse finale du tour écrite, jamais au milieu d'un tour, pour que le préfixe du prompt reste stable.
 - **Résumé déterministe** : le plus ancien bloc contigu de messages `User`/`Assistant` est remplacé par un seul message `Assistant`, construit en Rust à partir de courts extraits de ces messages. Aucun appel LLM supplémentaire n'est facturé.
@@ -62,7 +62,7 @@ Depuis la v0.4, le harnais annonce, impose et asserte la **route** et plus seule
 
 La borne s'applique aux **deux** bras : la baseline raw est assertée mais jamais plafonnée, les deux sont donc comparées sur le même critère. `R07` est plafonnée à 3 appels, le maximum observé du bras raw sur 9 passes. À 2, une réponse raw correcte était mise en échec (`3 appels > budget 2`) et un tour Tacet était forcé de synthétiser au plafond : raw affichait 35/36. À 3, le bras raw affiche 36/36 sur deux runs k=9 indépendants. Le bras Tacet perd encore une passe sur neuf à cause d'un défaut de synthèse forcée (le fournisseur renvoie du markup d'appel d'outil alors qu'aucun outil n'est proposé), suivi séparément ; le harnais le signale désormais comme une erreur au lieu de l'accepter. Une borne se calibre sur la route que le modèle prend réellement, pas sur la plus courte observée une fois.
 
-Cinq tâches `context_loss` (`R16`–`R20`) rendent la perte de qualité observable, et plus seulement le coût : deux checkpoints d'audit à 25 % et 75 % d'un log de 45 Ko (tous deux uniquement accessibles via `read_vault`), un suivi en deux tours dont le détail est absent de la réponse du tour 1, un JSON de 34 Ko dont les lignes du milieu changent l'agrégat, un sceau de manifeste absent du preview, et une session longue qui dépasse le budget par défaut de 40 000 caractères de `SessionHistory` et doit retrouver une référence de sinistre précoce dans le résumé compacté en plus d'une anomalie récente. Elles sont exécutées et rapportées avec la route (appels `read_vault`, compactions d'historique et caractères compactés) à côté de `pass@1`, `pass^k`, des tokens par succès et de la latence p95 : `--filter context_loss`.
+Cinq tâches `context_loss` (`R16`–`R20`) rendent la perte de qualité observable, et plus seulement le coût : deux checkpoints d'audit à 25 % et 75 % d'un log de 45 Ko (tous deux uniquement accessibles via `read_vault`), un suivi en deux tours dont le détail est absent de la réponse du tour 1, un JSON de 34 Ko dont les lignes du milieu changent l'agrégat, un sceau de manifeste absent du preview, et une session longue qui dépasse la part historique par défaut de `SessionHistory` et doit retrouver une référence de sinistre précoce dans le résumé compacté en plus d'une anomalie récente. Elles sont exécutées et rapportées avec la route (appels `read_vault`, compactions d'historique et caractères compactés) à côté de `pass@1`, `pass^k`, des tokens par succès et de la latence p95 : `--filter context_loss`.
 
 `R21_repeat_read_dedup` est un tour compact à forte lecture de 3 fichiers, chacun lu deux fois dans le même tour, pour comparer les appels répétés et les tokens (`--filter read_dedup`).
 
@@ -92,7 +92,7 @@ cp .env.example .env
 TACET_API_BASE_URL=https://opencode.ai/zen/go/v1
 TACET_API_KEY=ta_cle_api_ici
 TACET_MODEL=deepseek-v4.1-flash
-TACET_TOOL_MAX_CHARS=4096
+TACET_CONTEXT_TOKEN_BUDGET=8192
 TACET_HISTORY_MAX_CHARS=40000
 TACET_HISTORY_KEEP_RECENT_TURNS=2
 TACET_DB_PATH=.tacet/tacet.sqlite
@@ -104,7 +104,9 @@ TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 
 `TACET_DB_PATH` est optionnel et vaut par défaut `.tacet/tacet.sqlite`. Le chat interactif, `tacet resume` et le daemon ouvrent la base des sessions.
 
-`TACET_TOOL_MAX_CHARS` vaut 4096 caractères (~1k tokens) renvoyés par appel d'outil par défaut. Les résultats rendus tenant dans ce budget (préfixes de lignes inclus) sont renvoyés en entier sans vault ; les sorties plus grosses gardent le plafond strict et leur texte complet reste hors-contexte dans l'`OutputVault`. Le compromis : les fichiers d'environ 3,1 Ko restent entiers en contexte, au prix d'environ 274 tokens de plus par appel tronqué, et un eval en une passe a mesuré une régression de +4,3 % des tokens d'invite, documentée comme risque connu.
+`TACET_CONTEXT_TOKEN_BUDGET` vaut 8 192 tokens estimés par défaut. L'estimateur est local et déterministe (~4 caractères par token, tokens partiels arrondis au supérieur ; aucun appel réseau ni tokenizer). Le budget est réparti en quatre parts : prompt système 10 % (~819 tokens), `SessionHistory` compacté 45 % (~3 686 tokens), contexte de travail du tour 35 % (~2 867 tokens) et marge de réponse 10 % (~819 tokens). La saisie utilisateur en cours est comptée dans la part de travail.
+
+Pendant un tour, un résultat d'outil est envoyé en entier à l'étape qui le consomme, puis remplacé dans le scratchpad exposé au modèle par une référence compacte donnant l'outil, le call id, la taille et l'entrée de vault ; le tour archivé garde les entrées complètes. Avant repli, un résultat non vaulté est stocké dans l'`OutputVault`, si bien que `read_vault` reste le seul moyen de récupérer le texte complet. Les références ne sont jamais tronquées : si la part de travail est dépassée, les paires requête/résultat les plus anciennes sortent entières de la projection modèle tandis que l'archive garde toutes les entrées, et un résultat `read_vault` replié continue de pointer vers son vault d'origine sans créer de vault imbriqué. Un plafond de sécurité par résultat s'applique via `enforce_output_budget` dans la part de contexte de travail : les sorties plus grosses gardent début (45 %) + fin (55 %) et sont vaultées, sans vault imbriqué. `TACET_HISTORY_MAX_CHARS` (40 000 par défaut) reste un plafond secondaire en caractères pour la compaction de l'historique, en plus de la part de 45 % en tokens (~14 744 caractères au budget par défaut).
 
 ### 2. Compiler & Lancer
 
