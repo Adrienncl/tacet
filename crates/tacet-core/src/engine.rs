@@ -287,13 +287,17 @@ fn truncate_chars(text: String, max_chars: usize) -> String {
     truncated
 }
 
-fn sha256_prefix(text: &str) -> String {
-    let digest = Sha256::digest(text.as_bytes());
+fn sha256_prefix_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         hex.push_str(&format!("{byte:02x}"));
     }
     hex.chars().take(12).collect()
+}
+
+fn sha256_prefix(text: &str) -> String {
+    sha256_prefix_bytes(text.as_bytes())
 }
 
 /// Splits the raw vault payload into one character span per `.lines()` line,
@@ -309,19 +313,6 @@ fn line_char_spans(raw: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Identity of a `read_file` call inside one turn: canonical path + parsed range.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct FileReadKey {
-    path: String,
-    range: String,
-}
-
-#[derive(Debug, Clone)]
-struct FileReadRecord {
-    hash: String,
-    call_number: usize,
-}
-
 /// Per-vault coverage accumulated during the active turn only.
 #[derive(Debug, Default, Clone)]
 struct VaultTurnState {
@@ -330,62 +321,166 @@ struct VaultTurnState {
     repeat_notices: usize,
 }
 
-/// Per-turn read deduplication state. Created inside `run_turn`, so it is dropped
-/// with the turn and never leaks into `SessionHistory` or a later turn.
+/// Stable key of one observation inside a turn. File observations are keyed by
+/// normalized path + file content hash + served range; every other output is
+/// keyed by tool name + normalized arguments + digest of the served output.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ObservationKey {
+    File {
+        path: String,
+        content_hash: String,
+        range: String,
+    },
+    Output {
+        tool_name: String,
+        normalized_arguments: String,
+        digest: String,
+    },
+}
+
+/// Short reference label attached to a recorded observation.
+#[derive(Debug, Clone)]
+struct ObservationRecord {
+    id: usize,
+    call_number: usize,
+    digest: String,
+}
+
+/// Turn-scoped observation registry. Lives in `ReadTurnState` inside `run_turn`
+/// (dropped with the turn, never persisted or reused across turns).
+#[derive(Debug, Default)]
+struct ObservationRegistry {
+    records: HashMap<ObservationKey, ObservationRecord>,
+    next_id: usize,
+    hits: u32,
+    misses: u32,
+}
+
+impl ObservationRegistry {
+    fn lookup(&self, key: &ObservationKey) -> Option<ObservationRecord> {
+        self.records.get(key).cloned()
+    }
+
+    fn note_hit(&mut self) {
+        self.hits += 1;
+    }
+
+    fn note_miss(&mut self) {
+        self.misses += 1;
+    }
+
+    fn record(
+        &mut self,
+        key: ObservationKey,
+        call_number: usize,
+        digest: String,
+    ) -> ObservationRecord {
+        self.next_id += 1;
+        let record = ObservationRecord {
+            id: self.next_id,
+            call_number,
+            digest,
+        };
+        self.records.insert(key, record.clone());
+        record
+    }
+
+    /// A successful write of `path` invalidates every file observation of its
+    /// previous version, so the next read is served in full.
+    fn invalidate_path(&mut self, path: &str) {
+        self.records
+            .retain(|key, _| !matches!(key, ObservationKey::File { path: p, .. } if p == path));
+    }
+}
+
+/// Per-turn deduplication state: observation registry plus `read_vault` range
+/// coverage. Created inside `run_turn`, so it is dropped with the turn and never
+/// leaks into `SessionHistory` or a later turn.
 #[derive(Debug, Default)]
 struct ReadTurnState {
-    file_reads: HashMap<FileReadKey, FileReadRecord>,
+    observations: ObservationRegistry,
     vaults: HashMap<VaultId, VaultTurnState>,
 }
 
-fn file_read_key(arguments_json: &str) -> Option<FileReadKey> {
+fn normalize_path(raw_path: &str) -> String {
+    std::fs::canonicalize(raw_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw_path.to_string())
+}
+
+fn path_from_arguments(arguments_json: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(arguments_json).ok()?;
     let raw_path = parsed.get("path")?.as_str()?;
-    let path = std::fs::canonicalize(raw_path)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| raw_path.to_string());
-    let range = if let Some(tail) = parsed.get("tail_lines").and_then(|v| v.as_u64()) {
+    Some(normalize_path(raw_path))
+}
+
+fn file_content_hash(path: &str) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| sha256_prefix_bytes(&bytes))
+}
+
+fn normalize_arguments(arguments_json: &str) -> String {
+    serde_json::from_str::<Value>(arguments_json)
+        .ok()
+        .and_then(|value| serde_json::to_string(&value).ok())
+        .unwrap_or_else(|| arguments_json.trim().to_string())
+}
+
+fn line_range_key(parsed: &Value) -> String {
+    if let Some(tail) = parsed.get("tail_lines").and_then(Value::as_u64) {
         format!("tail:{tail}")
     } else {
         let start = parsed
             .get("start_line")
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
             .unwrap_or(1)
             .max(1);
-        match parsed.get("max_lines").and_then(|v| v.as_u64()) {
+        match parsed.get("max_lines").and_then(Value::as_u64) {
             Some(max) => format!("start:{start}:max:{max}"),
             None => format!("start:{start}:all"),
         }
-    };
-    Some(FileReadKey { path, range })
+    }
 }
 
-/// Returns the short unchanged notice when a successful `read_file` repeats the
-/// exact same path/range with identical content in this turn; otherwise records
-/// the new content hash and lets the normal result through.
-fn dedup_file_read(
-    state: &mut ReadTurnState,
-    arguments_json: &str,
-    raw_output: &str,
-    call_number: usize,
-) -> Option<String> {
-    if raw_output.starts_with("ERREUR") {
-        return None;
+fn read_file_range_key(arguments_json: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(arguments_json).ok()?;
+    Some(line_range_key(&parsed))
+}
+
+fn vault_range_key(arguments_json: &str, preview_budget: usize) -> Option<String> {
+    let parsed: Value = serde_json::from_str(arguments_json).ok()?;
+    if parsed.get("tail_lines").is_some()
+        || parsed.get("start_line").is_some()
+        || parsed.get("max_lines").is_some()
+    {
+        Some(line_range_key(&parsed))
+    } else {
+        let offset = parsed
+            .get("offset_chars")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let max = parsed
+            .get("max_chars")
+            .and_then(Value::as_u64)
+            .unwrap_or(preview_budget as u64);
+        Some(format!("chars:{offset}:max:{max}"))
     }
-    let key = file_read_key(arguments_json)?;
-    let hash = sha256_prefix(raw_output);
-    if let Some(record) = state.file_reads.get(&key) {
-        if record.hash == hash {
-            return Some(format!(
-                "[read_file: unchanged since call {} (sha256 {}); content already in context]",
-                record.call_number, hash
-            ));
-        }
-    }
-    state
-        .file_reads
-        .insert(key, FileReadRecord { hash, call_number });
-    None
+}
+
+fn observation_hit_notice(tool_name: &str, record: &ObservationRecord) -> String {
+    format!(
+        "[{tool_name}: unchanged since observation {} (call {}, sha256 {}); already in context]",
+        record.id, record.call_number, record.digest
+    )
+}
+
+fn sync_observation_metrics(read_state: &Mutex<ReadTurnState>, metrics: &mut TurnMetrics) {
+    let state = read_state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    metrics.observation_hits = state.observations.hits;
+    metrics.observation_misses = state.observations.misses;
 }
 
 /// Applies served ranges to a copy of the vault state (for building metadata
@@ -669,6 +764,7 @@ impl<P: LlmProvider> TacetEngine<P> {
 
             match response.output {
                 LlmTurnOutput::FinalAnswer(answer) => {
+                    sync_observation_metrics(&read_state, &mut metrics);
                     return Ok(self.finish_turn(
                         user_input,
                         answer,
@@ -772,6 +868,7 @@ impl<P: LlmProvider> TacetEngine<P> {
                                 &c.arguments_json,
                                 footers_and_budgets[0].1,
                                 &read_state,
+                                calls_before_step + 1,
                             )
                             .await;
                         vec![(out, t0.elapsed().as_millis() as u64)]
@@ -785,10 +882,17 @@ impl<P: LlmProvider> TacetEngine<P> {
                                 let name = c.name.as_str();
                                 let args = c.arguments_json.as_str();
                                 let content_budget = footers_and_budgets[offset].1;
+                                let call_number = calls_before_step + offset + 1;
                                 Box::pin(async move {
                                     let t0 = Instant::now();
                                     let out = engine_ref
-                                        .execute_tool(name, args, content_budget, read_state_ref)
+                                        .execute_tool(
+                                            name,
+                                            args,
+                                            content_budget,
+                                            read_state_ref,
+                                            call_number,
+                                        )
                                         .await;
                                     (out, t0.elapsed().as_millis() as u64)
                                 })
@@ -808,8 +912,10 @@ impl<P: LlmProvider> TacetEngine<P> {
                         // Right after a write-like tool finishes, replace its
                         // model-facing arguments with a compact valid JSON summary
                         // (success or bounded error). Full arguments stay archived.
-                        if is_write_like_tool(&call.name) {
-                            let projection = if tool_output_is_error(&raw_output) {
+                        let write_like = is_write_like_tool(&call.name);
+                        let write_failed = write_like && tool_output_is_error(&raw_output);
+                        if write_like {
+                            let projection = if write_failed {
                                 write_failure_projection(&call.arguments_json, &raw_output)
                             } else {
                                 write_success_projection(&call.arguments_json)
@@ -817,28 +923,83 @@ impl<P: LlmProvider> TacetEngine<P> {
                             scratchpad.set_model_arguments(&call.id, projection);
                         }
 
-                        // Both read tools still produce a bounded result through the
-                        // regular budget path; duplicates only replace the payload with a
-                        // short notice, so no new vault entry is created for a repeat.
-                        let (raw_output, suppressed_raw_chars) = if call.name == "read_file" {
-                            let original_chars = raw_output.chars().count();
+                        // Turn-scoped observation registry: a successful write
+                        // invalidates that path's old observations; every other
+                        // non-error call is keyed by content and, on a hit, the
+                        // content is replaced by a short reference before any
+                        // vaulting can happen. `read_vault` keeps its dedicated
+                        // range-coverage path below (with file-page keys inside).
+                        let mut read_file_source: Option<(String, String)> = None;
+                        let mut observation_notice: Option<String> = None;
+                        {
                             let mut state = read_state
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            match dedup_file_read(
-                                &mut state,
-                                &call.arguments_json,
-                                &raw_output,
-                                call_number,
-                            ) {
-                                Some(notice) => {
-                                    (truncate_chars(notice, content_budget), Some(original_chars))
+                            if write_like {
+                                if !write_failed {
+                                    if let Some(path) = path_from_arguments(&call.arguments_json) {
+                                        state.observations.invalidate_path(&path);
+                                    }
                                 }
-                                None => (raw_output, None),
+                            } else if call.name != READ_VAULT_SPEC.name
+                                && !raw_output.starts_with("ERREUR")
+                            {
+                                let observation_key = if call.name == "read_file" {
+                                    match (
+                                        path_from_arguments(&call.arguments_json),
+                                        read_file_range_key(&call.arguments_json),
+                                    ) {
+                                        (Some(path), Some(range)) => {
+                                            let content_hash = file_content_hash(&path)
+                                                .unwrap_or_else(|| sha256_prefix(&raw_output));
+                                            read_file_source =
+                                                Some((path.clone(), content_hash.clone()));
+                                            Some((
+                                                ObservationKey::File {
+                                                    path,
+                                                    content_hash: content_hash.clone(),
+                                                    range,
+                                                },
+                                                content_hash,
+                                            ))
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    let digest = sha256_prefix(&raw_output);
+                                    Some((
+                                        ObservationKey::Output {
+                                            tool_name: call.name.clone(),
+                                            normalized_arguments: normalize_arguments(
+                                                &call.arguments_json,
+                                            ),
+                                            digest: digest.clone(),
+                                        },
+                                        digest,
+                                    ))
+                                };
+                                if let Some((key, digest)) = observation_key {
+                                    if let Some(record) = state.observations.lookup(&key) {
+                                        state.observations.note_hit();
+                                        observation_notice = Some(truncate_chars(
+                                            observation_hit_notice(&call.name, &record),
+                                            content_budget,
+                                        ));
+                                    } else {
+                                        state.observations.note_miss();
+                                        state.observations.record(key, call_number, digest);
+                                    }
+                                }
                             }
-                        } else {
-                            (raw_output, None)
-                        };
+                        }
+                        let (raw_output, suppressed_raw_chars) =
+                            if let Some(notice) = observation_notice {
+                                read_file_source = None;
+                                let original_chars = raw_output.chars().count();
+                                (notice, Some(original_chars))
+                            } else {
+                                (raw_output, None)
+                            };
 
                         let mut bounded = if call.name == READ_VAULT_SPEC.name {
                             // `read_vault` output is already clamped to the
@@ -872,6 +1033,12 @@ impl<P: LlmProvider> TacetEngine<P> {
                         metrics.raw_tool_chars += bounded.raw_chars;
                         metrics.sent_tool_chars += bounded.sent_chars;
 
+                        if let (Some((path, hash)), Some(vault_id)) =
+                            (&read_file_source, bounded.vault_id)
+                        {
+                            self.vault.set_source(vault_id, path.clone(), hash.clone());
+                        }
+
                         // A collapsed `read_vault` result keeps pointing at its
                         // source vault instead of creating a nested entry.
                         let result_vault_id = if call.name == READ_VAULT_SPEC.name {
@@ -880,11 +1047,14 @@ impl<P: LlmProvider> TacetEngine<P> {
                             bounded.vault_id
                         };
                         scratchpad.record_result(
-                            call.id,
+                            call.id.clone(),
                             call.name.clone(),
                             bounded.preview_for_llm,
                             result_vault_id,
                         );
+                        if let Some((path, hash)) = read_file_source {
+                            scratchpad.set_result_source(&call.id, path, hash);
+                        }
 
                         on_event(EngineEvent::ToolCompleted {
                             tool_name: call.name,
@@ -905,6 +1075,7 @@ impl<P: LlmProvider> TacetEngine<P> {
             }
         }
 
+        sync_observation_metrics(&read_state, &mut metrics);
         // Budget exhausted: the turn does not die with an error. Tools are withdrawn and the
         // engine forces a synthesis of what was gathered — a run that holds evidence must be able
         // to answer, and without tools the KV-cache prefix stays stable.
@@ -1119,12 +1290,18 @@ impl<P: LlmProvider> TacetEngine<P> {
         arguments_json: &str,
         preview_budget: usize,
         read_state: &Mutex<ReadTurnState>,
+        call_number: usize,
     ) -> String {
         if name == READ_VAULT_SPEC.name {
             let mut state = read_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            return self.execute_read_vault(arguments_json, preview_budget, &mut state);
+            return self.execute_read_vault(
+                arguments_json,
+                preview_budget,
+                &mut state,
+                call_number,
+            );
         }
 
         match self.tools.iter().find(|t| t.spec().name == name) {
@@ -1141,6 +1318,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         arguments_json: &str,
         preview_budget: usize,
         read_state: &mut ReadTurnState,
+        call_number: usize,
     ) -> String {
         let parsed: Value = match serde_json::from_str(arguments_json) {
             Ok(v) => v,
@@ -1215,6 +1393,26 @@ impl<P: LlmProvider> TacetEngine<P> {
             req_end = offset.saturating_add(max_chars).min(total_chars);
         }
 
+        let source = self
+            .vault
+            .source_of(id)
+            .map(|(path, hash)| (path.to_string(), hash.to_string()));
+        if let (Some((path, content_hash)), Some(range)) =
+            (&source, vault_range_key(arguments_json, preview_budget))
+        {
+            let key = ObservationKey::File {
+                path: path.clone(),
+                content_hash: content_hash.clone(),
+                range,
+            };
+            if let Some(record) = read_state.observations.lookup(&key) {
+                read_state.observations.note_hit();
+                return truncate_chars(
+                    observation_hit_notice("read_vault", &record),
+                    preview_budget,
+                );
+            }
+        }
         let state = read_state.vaults.entry(id).or_default();
 
         // Once every line and character of the vault were served, no request for
@@ -1222,6 +1420,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         if state.served_lines.is_complete(total_lines)
             && state.served_chars.is_complete(total_chars)
         {
+            read_state.observations.note_hit();
             state.repeat_notices += 1;
             let notice = if state.repeat_notices > MAX_VAULT_REPEAT_NOTICES {
                 format!("[read_vault: {id} already served; repeat cap reached - do not read again]")
@@ -1237,6 +1436,7 @@ impl<P: LlmProvider> TacetEngine<P> {
             state.served_chars.covers(req_start, req_end)
         };
         if already_covered {
+            read_state.observations.note_hit();
             state.repeat_notices += 1;
             let terse = state.repeat_notices > MAX_VAULT_REPEAT_NOTICES;
             let notice = already_served_notice(id, is_line_mode, state, terse);
@@ -1325,6 +1525,34 @@ impl<P: LlmProvider> TacetEngine<P> {
             )
         });
         commit_served(state, is_line_mode, &chosen_served, &line_spans);
+        let covered_after = if is_line_mode {
+            state.served_lines.covers(req_start, req_end)
+        } else {
+            state.served_chars.covers(req_start, req_end)
+        };
+        read_state.observations.note_miss();
+        if let Some((path, content_hash)) = source {
+            if covered_after {
+                if let Some(range) = vault_range_key(arguments_json, preview_budget) {
+                    let key = ObservationKey::File {
+                        path,
+                        content_hash: content_hash.clone(),
+                        range,
+                    };
+                    read_state
+                        .observations
+                        .record(key, call_number, content_hash);
+                }
+            }
+        } else {
+            let digest = sha256_prefix(&result);
+            let key = ObservationKey::Output {
+                tool_name: "read_vault".to_string(),
+                normalized_arguments: normalize_arguments(arguments_json),
+                digest: digest.clone(),
+            };
+            read_state.observations.record(key, call_number, digest);
+        }
         result
     }
 

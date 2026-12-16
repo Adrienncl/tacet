@@ -442,6 +442,11 @@ pub struct VaultEntry {
     pub id: VaultId,
     pub tool_name: String,
     pub raw_output: String,
+    /// Normalized source path when the vaulted output came from a file read.
+    pub source_path: Option<String>,
+    /// Content hash of that source file at read time, used to key vault pages
+    /// as file observations without re-hashing every page.
+    pub source_hash: Option<String>,
 }
 
 /// Default number of entries kept by an `OutputVault` before FIFO eviction.
@@ -488,17 +493,49 @@ impl OutputVault {
     }
 
     pub fn store(&mut self, tool_name: impl Into<String>, raw_output: String) -> VaultId {
+        self.store_with_source(tool_name, raw_output, None, None)
+    }
+
+    fn store_with_source(
+        &mut self,
+        tool_name: impl Into<String>,
+        raw_output: String,
+        source_path: Option<String>,
+        source_hash: Option<String>,
+    ) -> VaultId {
         self.next_id += 1;
         let id = VaultId(self.next_id);
         let entry = VaultEntry {
             id,
             tool_name: tool_name.into(),
             raw_output,
+            source_path,
+            source_hash,
         };
         self.total_bytes += vault_entry_bytes(&entry);
         self.entries.insert(id, entry);
         self.evict_to_fit(id);
         id
+    }
+
+    /// Tags a vaulted entry as coming from a specific file version so later
+    /// `read_vault` pages can be keyed as file observations.
+    pub(crate) fn set_source(&mut self, id: VaultId, source_path: String, source_hash: String) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let old_bytes = vault_entry_bytes(entry);
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            entry.source_path = Some(source_path);
+            entry.source_hash = Some(source_hash);
+            let new_bytes = vault_entry_bytes(entry);
+            self.total_bytes += new_bytes;
+        }
+        self.evict_to_fit(id);
+    }
+
+    /// Normalized source path and content hash for a file-backed vault entry.
+    pub(crate) fn source_of(&self, id: VaultId) -> Option<(&str, &str)> {
+        let entry = self.entries.get(&id)?;
+        Some((entry.source_path.as_deref()?, entry.source_hash.as_deref()?))
     }
 
     /// FIFO eviction: the lowest ids (stored first) leave first. The fresh entry
@@ -699,7 +736,10 @@ impl OutputVault {
 }
 
 fn vault_entry_bytes(entry: &VaultEntry) -> usize {
-    entry.tool_name.len() + entry.raw_output.len()
+    entry.tool_name.len()
+        + entry.raw_output.len()
+        + entry.source_path.as_deref().map_or(0, str::len)
+        + entry.source_hash.as_deref().map_or(0, str::len)
 }
 
 /// Last-resort guard: no rendered read may exceed the preview budget in characters.
@@ -748,6 +788,12 @@ pub enum ScratchpadEntry {
         /// Omitted from the model projection together with its request pair.
         #[serde(skip)]
         model_hidden: bool,
+        /// Normalized file source metadata for a vaulted/collapsed `read_file`
+        /// result; never serialized into the audit archive.
+        #[serde(skip)]
+        source_path: Option<String>,
+        #[serde(skip)]
+        source_hash: Option<String>,
     },
 }
 
@@ -864,7 +910,37 @@ impl TurnScratchpad {
             vault_id,
             model_reference: None,
             model_hidden: false,
+            source_path: None,
+            source_hash: None,
         });
+    }
+
+    /// Associates a `read_file` result with its normalized source path and file
+    /// content hash so an unvaulted result keeps that metadata when collapsed.
+    pub fn set_result_source(
+        &mut self,
+        call_id: &str,
+        source_path: impl Into<String>,
+        source_hash: impl Into<String>,
+    ) -> bool {
+        let source_path = source_path.into();
+        let source_hash = source_hash.into();
+        for entry in &mut self.entries {
+            if let ScratchpadEntry::BoundedToolResult {
+                call_id: entry_call_id,
+                source_path: entry_path,
+                source_hash: entry_hash,
+                ..
+            } = entry
+            {
+                if entry_call_id == call_id {
+                    *entry_path = Some(source_path);
+                    *entry_hash = Some(source_hash);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn entries(&self) -> &[ScratchpadEntry] {
@@ -911,6 +987,8 @@ impl TurnScratchpad {
                 vault_id,
                 model_reference,
                 model_hidden,
+                source_path,
+                source_hash,
             } = &mut self.entries[idx]
             {
                 if *model_hidden || model_reference.is_some() {
@@ -939,7 +1017,12 @@ impl TurnScratchpad {
                     }
                 } else {
                     let id = *vault_id.get_or_insert_with(|| {
-                        vault.store(tool_name.clone(), preview_for_llm.clone())
+                        vault.store_with_source(
+                            tool_name.clone(),
+                            preview_for_llm.clone(),
+                            source_path.clone(),
+                            source_hash.clone(),
+                        )
                     });
                     orig_chars = vault
                         .raw_output(id)
