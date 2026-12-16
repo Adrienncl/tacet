@@ -123,6 +123,12 @@ cargo run -p tacet-cli -- resume <session-id>
 # Question rapide (one-shot)
 cargo run -p tacet-cli -- ask "Liste les crates du projet et résume ARCHITECTURE.md"
 
+# Vérification de l'environnement et configuration locale (.tacet/config.json + .gitignore, hors-ligne)
+cargo run -p tacet-cli -- init
+
+# Contrôle en lecture seule pour CI/agents (n'écrit rien), ou rapport JSON
+cargo run -p tacet-cli -- init --check --json
+
 # Tâche non interactive dans une branche/worktree isolé (sans push ni PR par défaut)
 cargo run -p tacet-cli -- task "Corrige le test du parseur"
 
@@ -144,11 +150,24 @@ cargo run -p tacet-cli -- eval --list --suite all
 
 Les chats interactifs persistent uniquement les messages propres `system`/`user`/`assistant` dans `messages`, et stockent séparément les archives d'outils terminées dans `archived_turns` avec une rétention FIFO bornée. Les messages d'un tour et son archive éventuelle sont écrits dans une seule transaction ; une erreur de persistance arrête la session plutôt que de continuer avec un historique désynchronisé. La reprise recharge uniquement les messages stockés dans `SessionHistory`, réapplique le budget de compaction configuré avant le premier prompt et ne transmet jamais les traces d'outils archivées au LLM. L'`OutputVault` en mémoire n'est pas persisté : les sorties brutes archivées ne survivent pas à un redémarrage du processus.
 
+### Vérification de l'environnement (`tacet init`)
+
+`tacet init` est un contrôle de disponibilité hors-ligne et une initialisation de la configuration locale. Il n'appelle jamais le fournisseur LLM, n'affiche jamais de secret ni de valeur d'environnement complète et n'écrit que dans `.tacet/` et `.gitignore` :
+
+- **Configuration LLM** : indique si `TACET_API_KEY` est présente (chargement `.env` inclus) et affiche l'URL de base et le modèle configurés sans imprimer la clé ; une clé absente ou factice est un échec.
+- **GitHub CLI** : lance `gh auth status` si `gh` est disponible ; un `gh` absent ou non authentifié est un avertissement, pas un échec bloquant, car les tâches locales n'ont pas besoin de GitHub.
+- **Configuration locale** : crée `.tacet/` et `.tacet/config.json` (`{"schema_version":1,"dry_run":true}` par défaut) et s'assure que `.gitignore` couvre `.tacet/` (y compris le fichier de jeton local `.tacet/api-token`) et `.env`. Les entrées existantes de `.gitignore` et les valeurs existantes de la config sont préservées et les mises à jour sont idempotentes ; une config non vide invalide n'est jamais écrasée sans `--force`.
+- **Dépôt et chemins** : indique si le dossier courant est dans un dépôt git (avertissement sinon) et affiche les chemins résolus de la base locale sessions/tâches, de la config, du jeton, de la socket et de la santé.
+
+Chaque contrôle affiche `OK`, `WARNING` ou `FAILURE` avec une correction actionnable en une ligne ; la commande sort avec un code non nul si un contrôle requis (comme la clé LLM) échoue. Options : `--check` lance les contrôles sans écrire aucun fichier ; `--json` affiche un rapport JSON stable (`schema_version`, `status`, `check_only`, `dry_run`, `writes`, `checks`, `paths`) sans aucune valeur secrète ; `--dry-run` / `--no-dry-run` persistent le réglage dry-run ; `--force` réinitialise explicitement une config existante non vide.
+
+Le dry-run est activé par défaut (y compris si `.tacet/config.json` est absent, vide ou contient `dry_run: true`). Tant qu'il est actif, `tacet task --push` et `tacet task --pr` sont refusés au préflight avec un message clair avant tout appel LLM ou écriture dans la base de sessions. Désactivez-le explicitement avec `tacet init --no-dry-run` (persistant) ou `--no-dry-run` sur un appel `tacet task`. Un `.tacet/config.json` mal formé échoue par sécurité.
+
 ### Tâche non interactive (`tacet task`)
 
 Exécute une tâche de code autonome sans prompt interactif depuis une branche ou un worktree isolé (la commande refuse `main` et un HEAD détaché). L'entrée peut être un prompt libre, `#<issue>` ou une URL d'issue GitHub (lecture seule via `gh`). L'agent utilise les outils bornés existants et les budgets `EngineConfig` (`TACET_MAX_STEPS`, `TACET_MAX_TOOL_CALLS`), puis la commande lance `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` et `cargo test --workspace`. Ce n'est que si toutes les vérifications passent qu'elle crée un commit local contenant uniquement les fichiers modifiés pendant le tour ; `.env`, `.tacet/` et tout contenu ressemblant à un secret sont refusés, et les changements préexistants non liés restent intacts.
 
-Par défaut, rien ne touche au dépôt distant. `--push` pousse la branche vers `origin` ; `--pr` ouvre en plus une PR vers `main` (implique `--push`) et ne fusionne jamais. `--json` n'affiche que le rapport JSON stable avec statut, étapes, tokens, durée, fichiers modifiés et résumé du diff, résultats des vérifications, références de commit/PR et l'étape/erreur en échec le cas échéant. Toute étape en échec sort avec un code non nul. L'état de la tâche (id de session, statut, étapes et vérifications) est stocké dans la table `task_runs` de la base SQLite des sessions ; `tacet resume <session-id>` permet de reprendre la conversation persistée.
+Par défaut, rien ne touche au dépôt distant. Tant que le réglage dry-run de `.tacet/config.json` est actif (le défaut, voir [`tacet init`](#vérification-de-lenvironnement-tacet-init)), `--push` et `--pr` sont refusés avec une erreur de préflight claire ; désactivez-le avec `tacet init --no-dry-run` ou le drapeau ponctuel `--no-dry-run`. `--push` pousse la branche vers `origin` ; `--pr` ouvre en plus une PR vers `main` (implique `--push`) et ne fusionne jamais. `--json` n'affiche que le rapport JSON stable avec statut, étapes, tokens, durée, fichiers modifiés et résumé du diff, résultats des vérifications, références de commit/PR et l'étape/erreur en échec le cas échéant. Toute étape en échec sort avec un code non nul. L'état de la tâche (id de session, statut, étapes et vérifications) est stocké dans la table `task_runs` de la base SQLite des sessions ; `tacet resume <session-id>` permet de reprendre la conversation persistée.
 
 ### Daemon headless (socket Unix)
 
@@ -214,7 +233,7 @@ Les routes d'écriture (`POST`) exigent le jeton local `Authorization: Bearer <t
 | `GET /v1/tasks?limit=` | Tâches persistées triées par `updated_at` décroissant avec `task_id`, `session_id`, `status`, horodatages et `report` ; survivent aux redémarrages du daemon. Les lignes `running` orphelines d'un redémarrage sont marquées en échec au démarrage. | défaut 50, max 200 |
 | `GET /v1/tasks/{id}` | Statut et rapport persistés d'une tâche ; `404 task_not_found` si inconnue. | |
 
-Les limites d'écriture se règlent avec `TACET_DAEMON_API_MAX_ACTIVE_TURNS` (défaut `4`), `TACET_DAEMON_API_MAX_TASK_PROCESSES` (défaut `2`) et `TACET_DAEMON_TASK_TIMEOUT_SECS` (défaut `900`) ; `TACET_CLI_BIN` peut pointer vers le binaire `tacet` utilisé pour les tâches (défaut : `tacet` voisin de `tacet-daemon`, puis `PATH`). Les limites de tours actifs, les plafonds quotidiens de session, les budgets d'étapes/d'outils et les bornes de sortie/délai des tâches rejettent les excès par des erreurs structurées (`429` pour concurrence/quotas quotidiens, `413` pour payloads trop grands) et ne contournent jamais les transactions du store existant.
+Les limites d'écriture se règlent avec `TACET_DAEMON_API_MAX_ACTIVE_TURNS` (défaut `4`), `TACET_DAEMON_API_MAX_TASK_PROCESSES` (défaut `2`) et `TACET_DAEMON_TASK_TIMEOUT_SECS` (défaut `900`) ; `TACET_CLI_BIN` peut pointer vers le binaire `tacet` utilisé pour les tâches (défaut : `tacet` voisin de `tacet-daemon`, puis `PATH`). Les limites de tours actifs, les plafonds quotidiens de session, les budgets d'étapes/d'outils et les bornes de sortie/délai des tâches rejettent les excès par des erreurs structurées (`429` pour concurrence/quotas quotidiens, `413` pour payloads trop grands) et ne contournent jamais les transactions du store existant. Les tâches lancées par l'API héritent du dossier de travail du daemon : leurs demandes `--push`/`--pr` sont donc aussi refusées tant que le réglage dry-run de `.tacet/config.json` dans ce dossier est actif (le défaut) ; désactivez-le explicitement avec `tacet init --no-dry-run` dans le dossier de travail du daemon avant d'autoriser des mutations distantes.
 
 Un `limit` au-dessus du maximum est plafonné (`limit` dans la réponse est la valeur appliquée) ; zéro, une valeur non numérique ou un encodage pourcent mal formé renvoient une erreur structurée `400`. Les réponses JSON portent `Cache-Control: no-store`, les flux SSE portent `Cache-Control: no-cache`, et les erreurs ont la forme `{"error":{"code":"...","message":"..."}}`. Les flux SSE ouverts se ferment proprement sur `SIGTERM`/`SIGINT` dans le délai de grâce.
 
@@ -321,7 +340,7 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
 - `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`).
-- `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises, lanceur de tâches non interactif `tacet task` et lanceur de benchmark `tacet eval`.
+- `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises, contrôle d'environnement `tacet init` et config dry-run, lanceur de tâches non interactif `tacet task` et lanceur de benchmark `tacet eval`.
 - `crates/tacet-daemon` — Daemon local headless sur socket Unix et API HTTP/SSE locale avec routes de lecture et écritures authentifiées bornées, sessions et tâches durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
 - `crates/tacet-telegram` — Passerelle Telegram en long polling pour les chats autorisés via la socket Unix du daemon, avec offset atomique et arrêt propre.
 - `crates/tacet-discord` — Passerelle Discord Gateway v10 WebSocket pour les utilisateurs autorisés via la socket Unix du daemon, avec réponses REST, état atomique des messages traités et arrêt propre.

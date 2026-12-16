@@ -123,6 +123,12 @@ cargo run -p tacet-cli -- resume <session-id>
 # One-shot prompt
 cargo run -p tacet-cli -- ask "List the project crates and summarize ARCHITECTURE.md"
 
+# Environment check and local config (.tacet/config.json + .gitignore, offline)
+cargo run -p tacet-cli -- init
+
+# Read-only check for CI/agents (writes nothing), or JSON report
+cargo run -p tacet-cli -- init --check --json
+
 # Non-interactive task in an isolated branch/worktree (no push or PR by default)
 cargo run -p tacet-cli -- task "Fix the failing parser test"
 
@@ -144,11 +150,24 @@ cargo run -p tacet-cli -- eval --list --suite all
 
 Interactive chats persist only the clean `system`/`user`/`assistant` messages in `messages`, and store finished tool archives separately in `archived_turns` with bounded FIFO retention. Each turn's messages and optional archive are committed in one transaction; a persistence error stops the session instead of continuing out of sync. Resuming loads only stored messages into `SessionHistory`, reapplies the configured history compaction budget before the first prompt, and never feeds archived tool traces to the LLM. The in-memory `OutputVault` is not persisted, so raw vaulted outputs do not survive a process restart.
 
+### Environment check (`tacet init`)
+
+`tacet init` is an offline readiness check and local configuration bootstrap. It never calls the LLM provider, never prints secrets or full environment values, and only writes inside `.tacet/` and `.gitignore`:
+
+- **LLM configuration**: reports whether `TACET_API_KEY` is present (including `.env` loading) and shows the configured base URL and model without printing the key; missing or placeholder keys are a failure.
+- **GitHub CLI**: runs `gh auth status` when `gh` is available; absent or unauthenticated `gh` is a warning, not a hard failure, because local tasks do not need GitHub.
+- **Local config**: creates `.tacet/` and `.tacet/config.json` (`{"schema_version":1,"dry_run":true}` by default) and ensures `.gitignore` covers `.tacet/` (including the local API token file `.tacet/api-token`) and `.env`. Existing `.gitignore` entries and existing config values are preserved and updates are idempotent; a non-empty invalid config is never overwritten without `--force`.
+- **Repository and paths**: reports whether the current directory is in a git repository (warning outside git) and prints the resolved local store/task database, config, token, socket and health paths.
+
+Every check reports `OK`, `WARNING` or `FAILURE` with an actionable one-line fix; the command exits non-zero when a required check (such as the LLM key) fails. Options: `--check` runs the checks without writing any file; `--json` prints a stable JSON report (`schema_version`, `status`, `check_only`, `dry_run`, `writes`, `checks`, `paths`) with no secret values; `--dry-run` / `--no-dry-run` persist the dry-run setting; `--force` explicitly resets an existing non-empty config.
+
+Dry-run is enabled by default (including when `.tacet/config.json` is missing, empty or has `dry_run: true`). While active, `tacet task --push` and `tacet task --pr` are refused during preflight with a clear message before any LLM call or session store write. Opt out explicitly with `tacet init --no-dry-run` (persisted) or `--no-dry-run` on one `tacet task` invocation. A malformed `.tacet/config.json` fails closed.
+
 ### Non-interactive task (`tacet task`)
 
 Run one autonomous code task without an interactive prompt from an isolated branch or worktree (the command refuses `main` and detached HEAD). The input can be a free-form prompt, `#<issue>` or a GitHub issue URL (read-only via `gh`). The agent uses the existing bounded tools and `EngineConfig` budgets (`TACET_MAX_STEPS`, `TACET_MAX_TOOL_CALLS`), then the command runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Only when all checks pass does it create a local commit containing only the files changed during the turn; `.env`, `.tacet/` and secret-like content are refused, and pre-existing unrelated changes are left untouched.
 
-By default nothing touches the remote. `--push` pushes the branch to `origin`; `--pr` also opens a PR to `main` (implies `--push`) and never merges. `--json` prints only a stable JSON report with status, steps, tokens, duration, changed files and diff summary, check results, commit/PR references and the failing step/error on failure. Any failed step exits non-zero. Task state (session id, status, steps and checks) is stored in the `task_runs` table of the session SQLite database; `tacet resume <session-id>` continues the persisted conversation.
+By default nothing touches the remote. While the `.tacet/config.json` dry-run setting is active (the default, see [`tacet init`](#environment-check-tacet-init)), `--push` and `--pr` are refused with a clear preflight error; opt out with `tacet init --no-dry-run` or the one-shot `--no-dry-run` flag. `--push` pushes the branch to `origin`; `--pr` also opens a PR to `main` (implies `--push`) and never merges. `--json` prints only a stable JSON report with status, steps, tokens, duration, changed files and diff summary, check results, commit/PR references and the failing step/error on failure. Any failed step exits non-zero. Task state (session id, status, steps and checks) is stored in the `task_runs` table of the session SQLite database; `tacet resume <session-id>` continues the persisted conversation.
 
 ### Headless daemon (Unix socket)
 
@@ -214,7 +233,7 @@ Write routes (`POST`) require the local bearer token in `Authorization: Bearer <
 | `GET /v1/tasks?limit=` | Persisted task runs newest `updated_at` first with `task_id`, `session_id`, `status`, timestamps and `report`; survives daemon restarts. Running rows orphaned by a restart are marked failed on startup. | default 50, max 200 |
 | `GET /v1/tasks/{id}` | One persisted task run status and report; `404 task_not_found` if unknown. | |
 
-Write limits are configurable with `TACET_DAEMON_API_MAX_ACTIVE_TURNS` (default `4`), `TACET_DAEMON_API_MAX_TASK_PROCESSES` (default `2`) and `TACET_DAEMON_TASK_TIMEOUT_SECS` (default `900`); `TACET_CLI_BIN` can point to the `tacet` binary used for task runs (default: sibling `tacet` next to `tacet-daemon`, then `PATH`). Active turn limits, daily session caps, step/tool budgets and task output/timeout bounds reject excess with structured errors (`429` for concurrency/daily limits, `413` for oversized payloads) and never bypass the existing store transactions.
+Write limits are configurable with `TACET_DAEMON_API_MAX_ACTIVE_TURNS` (default `4`), `TACET_DAEMON_API_MAX_TASK_PROCESSES` (default `2`) and `TACET_DAEMON_TASK_TIMEOUT_SECS` (default `900`); `TACET_CLI_BIN` can point to the `tacet` binary used for task runs (default: sibling `tacet` next to `tacet-daemon`, then `PATH`). Active turn limits, daily session caps, step/tool budgets and task output/timeout bounds reject excess with structured errors (`429` for concurrency/daily limits, `413` for oversized payloads) and never bypass the existing store transactions. API-launched tasks inherit the daemon's working directory, so their `--push`/`--pr` requests are also refused while the dry-run setting in that directory's `.tacet/config.json` is active (the default); disable it explicitly with `tacet init --no-dry-run` in the daemon's working directory before allowing remote mutations.
 
 Limits above the maximum are capped (`limit` in the response is the applied value); zero or non-numeric limits and malformed percent-encoding return structured `400` errors. JSON responses use `Cache-Control: no-store`, SSE streams use `Cache-Control: no-cache`, and errors have the shape `{"error":{"code":"...","message":"..."}}`. Open SSE streams close cleanly on `SIGTERM`/`SIGINT` within the shutdown grace period.
 
@@ -321,7 +340,7 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 
 - `crates/tacet-core` — Engine loop, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, OpenAI-compatible client.
 - `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`).
-- `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions, non-interactive `tacet task` runner and `tacet eval` benchmark runner.
+- `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions, `tacet init` environment check and dry-run config, non-interactive `tacet task` runner and `tacet eval` benchmark runner.
 - `crates/tacet-daemon` — Headless local daemon over a Unix socket and loopback HTTP/SSE API with read-only routes and authenticated bounded writes, durable sessions and task runs, atomic health snapshots and SIGTERM/SIGINT graceful shutdown.
 - `crates/tacet-telegram` — Telegram long-polling gateway for allowlisted chats over the daemon Unix socket, with atomic update offset and graceful shutdown.
 - `crates/tacet-discord` — Discord Gateway v10 WebSocket gateway for allowlisted users over the daemon Unix socket, with REST replies, atomic handled-message state and graceful shutdown.

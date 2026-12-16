@@ -237,6 +237,7 @@ pub(crate) struct TaskOptions {
     pub json: bool,
     pub push: bool,
     pub pr: bool,
+    pub no_dry_run: bool,
 }
 
 pub(crate) fn usage() -> &'static str {
@@ -248,6 +249,7 @@ pub(crate) fn print_help() {
     println!("  --json    Print only the stable JSON report on stdout");
     println!("  --push    Push the isolated branch to origin after checks and commit");
     println!("  --pr      Push and open a PR to main (implies --push; never merges)");
+    println!("  --no-dry-run  Explicitly bypass the dry-run refusal of --push/--pr for this run");
     println!("  -h, --help  Show this help");
     println!();
     println!(
@@ -259,6 +261,7 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     let mut json = false;
     let mut push = false;
     let mut pr = false;
+    let mut no_dry_run = false;
     let mut literal = false;
     let mut positional = Vec::new();
 
@@ -279,6 +282,10 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                 }
                 "--pr" => {
                     pr = true;
+                    continue;
+                }
+                "--no-dry-run" => {
+                    no_dry_run = true;
                     continue;
                 }
                 value if value.starts_with('-') => {
@@ -303,7 +310,29 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
         json,
         push,
         pr,
+        no_dry_run,
     })
+}
+
+/// Refuses `--push`/`--pr` while `.tacet/config.json` keeps `dry_run` active.
+/// An explicit `--no-dry-run` flag on this invocation is the only bypass.
+pub(crate) fn dry_run_preflight(options: &TaskOptions) -> Result<(), String> {
+    if !(options.push || options.pr) || options.no_dry_run {
+        return Ok(());
+    }
+    let cwd = env::current_dir()
+        .map_err(|err| format!("impossible de lire le dossier courant : {err}"))?;
+    let dry_run = crate::init::dry_run_enabled(&cwd).map_err(|err| {
+        format!(
+            "configuration dry-run invalide ({err}); corrigez .tacet/config.json ou relancez `tacet init`"
+        )
+    })?;
+    if dry_run {
+        return Err(
+            "dry-run is enabled in .tacet/config.json: refusing --push/--pr. Run `tacet init --no-dry-run` or pass `--no-dry-run` for this run to opt out explicitly.".to_string(),
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_task_input(text: &str) -> Result<TaskInput, String> {
@@ -1665,9 +1694,14 @@ mod tests {
         assert!(!plain.json);
         assert!(!plain.push);
         assert!(!plain.pr);
+        assert!(!plain.no_dry_run);
         let pr = parse_task_options(&args(&["--pr", "do the thing"])).unwrap();
         assert!(pr.push);
         assert!(pr.pr);
+        let opted_out =
+            parse_task_options(&args(&["--no-dry-run", "--push", "do the thing"])).unwrap();
+        assert!(opted_out.no_dry_run);
+        assert!(opted_out.push);
     }
 
     #[test]
