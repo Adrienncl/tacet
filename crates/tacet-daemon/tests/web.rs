@@ -1,0 +1,1133 @@
+use std::fs;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use tacet_core::engine::EngineConfig;
+use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
+use tacet_core::memory::{SessionHistory, TurnScratchpad};
+use tacet_core::tool::ToolSpec;
+use tacet_daemon::{ApiToken, Daemon, DaemonConfig, DaemonError};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, Notify};
+
+const TEST_TOKEN: &str = "synthetic-web-panel-token-for-tests";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "tacet_web_{label}_{}_{ts}_{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base_config(dir: &TempDir) -> DaemonConfig {
+    let mut config = DaemonConfig::new(
+        dir.path().join("daemon.sock"),
+        dir.path().join("daemon-health.json"),
+        dir.path().join("sessions.sqlite"),
+    );
+    config.engine_config = EngineConfig::default();
+    config.shutdown_grace = Duration::from_secs(2);
+    config.schedules_path = dir.path().join("schedules.json");
+    config.api_bind = "127.0.0.1:0".parse().unwrap();
+    config.api_token = Some(ApiToken::new(TEST_TOKEN).unwrap());
+    config
+}
+
+struct StubProvider {
+    started: Option<mpsc::UnboundedSender<String>>,
+    release: Option<Arc<Notify>>,
+}
+
+impl StubProvider {
+    fn simple() -> Self {
+        Self {
+            started: None,
+            release: None,
+        }
+    }
+
+    fn slow(started: mpsc::UnboundedSender<String>, release: Arc<Notify>) -> Self {
+        Self {
+            started: Some(started),
+            release: Some(release),
+        }
+    }
+}
+
+impl LlmProvider for StubProvider {
+    fn complete<'a>(
+        &'a self,
+        _history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        _tools: &'a [ToolSpec],
+        _nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        if current_user_input.starts_with("slow") {
+            let started = self.started.clone();
+            let release = self.release.clone();
+            return Box::pin(async move {
+                if let Some(started) = started {
+                    let _ = started.send("started".to_string());
+                }
+                if let Some(release) = release {
+                    release.notified().await;
+                }
+                Ok(final_response("slow answer"))
+            });
+        }
+        if current_user_input.starts_with("use-tool") && scratchpad.entries().is_empty() {
+            return Box::pin(async {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "list_files".to_string(),
+                        arguments_json: r#"{"path":"."}"#.to_string(),
+                    }]),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 2,
+                        cached_tokens: 1,
+                    },
+                })
+            });
+        }
+        if current_user_input.starts_with("fail-provider") {
+            return Box::pin(async { Err("simulated provider failure".to_string()) });
+        }
+        let answer = if current_user_input.starts_with("xss")
+            || current_user_input.starts_with("use-tool")
+        {
+            "answer <script>alert('xss')</script> <img src=x onerror=alert(2)>".to_string()
+        } else {
+            format!("answer for {} chars", current_user_input.chars().count())
+        };
+        Box::pin(async move { Ok(final_response(&answer)) })
+    }
+}
+
+fn final_response(answer: &str) -> LlmResponse {
+    LlmResponse {
+        output: LlmTurnOutput::FinalAnswer(answer.to_string()),
+        usage: TokenUsage {
+            prompt_tokens: 12,
+            completion_tokens: 4,
+            cached_tokens: 2,
+        },
+    }
+}
+
+async fn wait_for_health(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(content) = fs::read_to_string(path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&content) {
+                if value["state"] == "ready" {
+                    return;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for daemon health"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn start_api_daemon(
+    config: DaemonConfig,
+    daemon: Daemon<StubProvider>,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), DaemonError>>,
+) {
+    let slot = Arc::new(OnceLock::new());
+    let daemon = daemon.with_api_addr_slot(Arc::clone(&slot));
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let health_path = config.health_path.clone();
+    let handle = tokio::spawn(async move {
+        daemon
+            .run_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    wait_for_health(&health_path).await;
+    let addr = *slot.get().expect("API bind address must be published");
+    assert!(addr.ip().is_loopback());
+    (addr, shutdown_tx, handle)
+}
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|err| {
+            panic!(
+                "invalid JSON body ({err}): {}",
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+async fn read_http_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let read = reader.read_until(b'\n', &mut buf).await?;
+    if read == 0 && buf.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF while reading HTTP line",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_http_head(
+    reader: &mut BufReader<TcpStream>,
+) -> std::io::Result<(u16, Vec<(String, String)>)> {
+    let status_line = read_http_line(reader).await?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bad HTTP status line: {status_line:?}"),
+            )
+        })?;
+    let mut headers = Vec::new();
+    loop {
+        let line = read_http_line(reader).await?;
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.trim_end().split_once(':') {
+            headers.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    Ok((status, headers))
+}
+
+async fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect(addr).await?;
+    stream.write_all(raw).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let (status, headers) = read_http_head(&mut reader).await?;
+    let chunked = headers.iter().any(|(key, value)| {
+        key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+    });
+    let content_length = headers
+        .iter()
+        .find(|(key, _)| key == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok());
+    let body = if chunked {
+        let mut body = Vec::new();
+        loop {
+            let size_line = read_http_line(&mut reader).await?;
+            let size_text = size_line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bad chunk size: {size_line:?}"),
+                )
+            })?;
+            if size == 0 {
+                loop {
+                    let trailer = read_http_line(&mut reader).await?;
+                    if trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut chunk = vec![0u8; size];
+            reader.read_exact(&mut chunk).await?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await?;
+            body.extend_from_slice(&chunk);
+        }
+        body
+    } else if let Some(length) = content_length {
+        let mut body = vec![0u8; length];
+        reader.read_exact(&mut body).await?;
+        body
+    } else {
+        let mut body = Vec::new();
+        reader.read_to_end(&mut body).await?;
+        body
+    };
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> HttpResponse {
+    let raw = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    send_raw_http(addr, raw.as_bytes()).await.unwrap()
+}
+
+async fn http_get_with_host(addr: SocketAddr, path: &str, host: &str) -> HttpResponse {
+    let raw = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    send_raw_http(addr, raw.as_bytes()).await.unwrap()
+}
+
+async fn http_post_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(origin) = origin {
+        raw.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
+async fn http_patch_or_other(addr: SocketAddr, method: &str, path: &str) -> HttpResponse {
+    let raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    send_raw_http(addr, raw.as_bytes()).await.unwrap()
+}
+
+struct SseConnection {
+    reader: BufReader<TcpStream>,
+    chunked: bool,
+    buffer: Vec<u8>,
+    eof: bool,
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl SseConnection {
+    async fn open(addr: SocketAddr, path: &str) -> Self {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, headers) = read_http_head(&mut reader).await.unwrap();
+        let chunked = headers.iter().any(|(key, value)| {
+            key == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+        });
+        Self {
+            reader,
+            chunked,
+            buffer: Vec::new(),
+            eof: false,
+            status,
+            headers,
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    async fn read_more(&mut self) -> std::io::Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        if self.chunked {
+            let line = read_http_line(&mut self.reader).await?;
+            let size_text = line.trim().split(';').next().unwrap_or("");
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bad chunk size: {line:?}"),
+                )
+            })?;
+            if size == 0 {
+                loop {
+                    let trailer = read_http_line(&mut self.reader).await?;
+                    if trailer.trim().is_empty() {
+                        break;
+                    }
+                }
+                self.eof = true;
+                return Ok(false);
+            }
+            let mut chunk = vec![0u8; size];
+            self.reader.read_exact(&mut chunk).await?;
+            let mut crlf = [0u8; 2];
+            self.reader.read_exact(&mut crlf).await?;
+            self.buffer.extend_from_slice(&chunk);
+            Ok(true)
+        } else {
+            let mut temp = [0u8; 1024];
+            let read = self.reader.read(&mut temp).await?;
+            if read == 0 {
+                self.eof = true;
+                return Ok(false);
+            }
+            self.buffer.extend_from_slice(&temp[..read]);
+            Ok(true)
+        }
+    }
+
+    async fn next_frame(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            if let Some(pos) = self.buffer.windows(2).position(|window| window == b"\n\n") {
+                let frame = String::from_utf8_lossy(&self.buffer[..pos]).into_owned();
+                self.buffer.drain(..pos + 2);
+                return Ok(Some(frame));
+            }
+            if !self.read_more().await? {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                let frame = String::from_utf8_lossy(&self.buffer).into_owned();
+                self.buffer.clear();
+                return Ok(Some(frame));
+            }
+        }
+    }
+
+    async fn next_data(&mut self) -> std::io::Result<Option<Value>> {
+        loop {
+            let Some(frame) = self.next_frame().await? else {
+                return Ok(None);
+            };
+            for line in frame.lines() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    let value: Value = serde_json::from_str(data.trim()).map_err(|err| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("invalid SSE JSON ({err}): {data}"),
+                        )
+                    })?;
+                    if value.get("error").is_some() {
+                        return Err(std::io::Error::other(format!(
+                            "unexpected SSE error frame: {value}"
+                        )));
+                    }
+                    return Ok(Some(value));
+                }
+            }
+        }
+    }
+
+    async fn read_handshake(&mut self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let frame = tokio::time::timeout_at(deadline, self.next_frame())
+                .await
+                .expect("timed out waiting for SSE handshake")
+                .unwrap()
+                .expect("SSE stream closed before handshake");
+            if frame.contains("connected") {
+                return;
+            }
+        }
+    }
+}
+
+async fn collect_sse_until(
+    sse: &mut SseConnection,
+    predicate: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let next = tokio::time::timeout_at(deadline, sse.next_data())
+            .await
+            .expect("timed out waiting for SSE event");
+        match next.unwrap() {
+            Some(event) => {
+                events.push(event);
+                if predicate(&events) {
+                    return events;
+                }
+            }
+            None => panic!("SSE stream ended before the expected event"),
+        }
+    }
+}
+
+async fn wait_for_task_status(addr: SocketAddr, task_id: &str, expected: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = http_get(addr, &format!("/v1/tasks/{task_id}")).await;
+        if response.status == 200 {
+            let value = response.json();
+            if value["task"]["status"] == expected {
+                return value;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for task {task_id} status {expected}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn write_test_script(dir: &Path, name: &str, content: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, content).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_serves_static_assets_and_refuses_traversal() {
+    let tmp = TempDir::new("static");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let index = http_get(addr, "/").await;
+    assert_eq!(index.status, 200);
+    assert_eq!(
+        index.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(index.header("cache-control"), Some("no-store"));
+    assert_eq!(index.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(index.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(index.header("x-frame-options"), Some("DENY"));
+    let csp = index.header("content-security-policy").unwrap();
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("script-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(csp.contains("form-action 'none'"));
+    let html = index.text();
+    assert!(html.contains("<title>Tacet"));
+    assert!(html.contains("/app/styles.css"));
+    assert!(html.contains("/app/app.js"));
+    assert!(!html.contains(TEST_TOKEN));
+    assert!(!html.contains("http://"));
+    assert!(!html.contains("https://"));
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("onerror="));
+    assert!(!html.contains("style="));
+
+    for path in ["/app", "/app/", "/app/index.html"] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 200, "GET {path}");
+        assert_eq!(
+            response.header("content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(response.text(), html);
+    }
+
+    let css = http_get(addr, "/app/styles.css").await;
+    assert_eq!(css.status, 200);
+    assert_eq!(css.header("content-type"), Some("text/css; charset=utf-8"));
+    assert_eq!(css.header("cache-control"), Some("no-cache"));
+    let css_text = css.text();
+    assert!(css_text.contains(":focus-visible"));
+    assert!(!css_text.contains("@import"));
+    assert!(!css_text.contains("url("));
+    assert!(!css_text.contains("http://"));
+    assert!(!css_text.contains("https://"));
+    assert!(!css_text.contains(TEST_TOKEN));
+
+    let js = http_get(addr, "/app/app.js").await;
+    assert_eq!(js.status, 200);
+    assert_eq!(
+        js.header("content-type"),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(js.header("cache-control"), Some("no-cache"));
+    let js_text = js.text();
+    assert!(!js_text.contains(TEST_TOKEN));
+    assert!(!js_text.contains("http://"));
+    assert!(!js_text.contains("https://"));
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        "URLSearchParams",
+        "onclick=",
+    ] {
+        assert!(!js_text.contains(sink), "unexpected JS sink: {sink}");
+    }
+    for expected in [
+        "textContent",
+        "sessionStorage",
+        "Authorization",
+        "Bearer",
+        "EventSource",
+        "/v1/events",
+        "/v1/sessions",
+        "/v1/tasks",
+        "requestSubmit",
+    ] {
+        assert!(
+            js_text.contains(expected),
+            "missing JS behavior: {expected}"
+        );
+    }
+
+    for path in ["/app/missing.js", "/app/nested/app.js", "/app/"] {
+        if path == "/app/" {
+            assert_eq!(http_get(addr, path).await.status, 200);
+            continue;
+        }
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 404, "GET {path}");
+        assert_eq!(response.header("content-type"), Some("application/json"));
+        assert_eq!(response.json()["error"]["code"], "not_found", "GET {path}");
+    }
+    for path in [
+        "/app/../Cargo.toml",
+        "/app/..%2fCargo.toml",
+        "/app/%2e%2e/Cargo.toml",
+        "/app/%2e%2e%2fCargo.toml",
+        "/app/styles%5c.css",
+        "/app/%ZZ",
+    ] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 400, "GET {path}");
+        assert_eq!(response.header("content-type"), Some("application/json"));
+        assert_eq!(
+            response.json()["error"]["code"],
+            "invalid_path",
+            "GET {path}"
+        );
+    }
+
+    for path in ["/", "/app/app.js", "/app/styles.css"] {
+        let response = http_patch_or_other(addr, "POST", path).await;
+        assert_eq!(response.status, 405, "POST {path}");
+        assert_eq!(response.header("allow"), Some("GET"));
+        assert_eq!(response.json()["error"]["code"], "method_not_allowed");
+        let response = http_patch_or_other(addr, "PUT", path).await;
+        assert_eq!(response.status, 405, "PUT {path}");
+    }
+
+    let bad_host = http_get_with_host(addr, "/", "evil.example").await;
+    assert_eq!(bad_host.status, 403);
+    assert_eq!(bad_host.json()["error"]["code"], "forbidden_host");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_read_views_need_no_token_but_writes_require_loopback_bearer() {
+    let tmp = TempDir::new("auth");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let origin = format!("http://{addr}");
+
+    let no_token = http_post_json(addr, "/v1/sessions", None, Some(&origin), &json!({})).await;
+    assert_eq!(no_token.status, 401);
+    assert_eq!(no_token.json()["error"]["code"], "unauthorized");
+    let wrong_token = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some("wrong-token"),
+        Some(&origin),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(wrong_token.status, 401);
+    assert_eq!(wrong_token.json()["error"]["code"], "unauthorized");
+    let foreign_origin = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some("https://evil.example"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(foreign_origin.status, 403);
+    assert_eq!(foreign_origin.json()["error"]["code"], "forbidden_origin");
+
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"title": "Browser flow"}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let turn = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"prompt": "hello without token on reads"}),
+    )
+    .await;
+    assert_eq!(turn.status, 200);
+
+    for path in [
+        "/".to_string(),
+        "/app/app.js".to_string(),
+        "/v1/health".to_string(),
+        "/v1/sessions".to_string(),
+        format!("/v1/sessions/{session_id}"),
+        format!("/v1/sessions/{session_id}/archive"),
+        format!("/v1/sessions/{session_id}/metrics"),
+        "/v1/tasks".to_string(),
+    ] {
+        let response = http_get(addr, &path).await;
+        assert_eq!(response.status, 200, "GET {path} without token");
+        assert!(
+            response.header("authorization").is_none(),
+            "server never echoes auth headers"
+        );
+    }
+
+    let query_token = http_post_json(
+        addr,
+        "/v1/sessions?token=leak",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(query_token.status, 400);
+    assert_eq!(query_token.json()["error"]["code"], "query_not_allowed");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_chat_flow_streams_sse_interrupts_and_keeps_xss_out_of_html() {
+    let tmp = TempDir::new("chat");
+    let config = base_config(&tmp);
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let origin = format!("http://{addr}");
+
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+    assert_eq!(sse.status, 200);
+    assert_eq!(sse.header("content-type"), Some("text/event-stream"));
+
+    let malicious_title = r#"<img src=x onerror="alert('title')"> <script>alert(1)</script>"#;
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"title": malicious_title}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(created.json()["session"]["title"], malicious_title);
+
+    // Create session event is streamed to the UI.
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "session_created" && event["session_id"] == session_id.as_str()
+        })
+    })
+    .await;
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "session_created" && event["title"] == malicious_title));
+
+    // Start a slow turn, confirm SSE turn_started, then interrupt via the Stop route.
+    let turn_addr = addr;
+    let turn_session = session_id.clone();
+    let turn_origin = origin.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{turn_session}/turns"),
+            Some(TEST_TOKEN),
+            Some(&turn_origin),
+            &json!({"prompt": "slow turn"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("timed out waiting for slow turn")
+        .unwrap();
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "turn_started" && event["session_id"] == session_id.as_str()
+        })
+    })
+    .await;
+    assert!(events.iter().any(|event| event["type"] == "turn_started"));
+
+    let interrupt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(interrupt.status, 200);
+    assert_eq!(interrupt.json()["interrupted"], true);
+    let turn_response = tokio::time::timeout(Duration::from_secs(2), turn_task)
+        .await
+        .expect("interrupted turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "turn_interrupted" && event["session_id"] == session_id.as_str()
+        })
+    })
+    .await;
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "turn_interrupted"));
+
+    // Idle interrupt is a no-op reported as interrupted:false.
+    let idle = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(idle.status, 200);
+    assert_eq!(idle.json()["interrupted"], false);
+
+    // Send a turn that uses a tool and returns malicious markup in its answer.
+    let turn = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"prompt": "use-tool xss"}),
+    )
+    .await;
+    assert_eq!(turn.status, 200);
+    let turn_json = turn.json();
+    assert!(turn_json["answer"]
+        .as_str()
+        .unwrap()
+        .contains("<script>alert('xss')</script>"));
+    assert_eq!(turn_json["events"][0]["type"], "turn_started");
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "turn_completed" && event["session_id"] == session_id.as_str()
+        })
+    })
+    .await;
+    assert!(events.iter().any(|event| event["type"] == "tool_started"));
+    assert!(events.iter().any(|event| event["type"] == "tool_completed"));
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "turn_completed")
+        .unwrap();
+    assert!(completed["final_answer"]
+        .as_str()
+        .unwrap()
+        .contains("<img src=x onerror=alert(2)>"));
+    assert!(events.last().unwrap()["cursor"].as_u64().is_some());
+
+    // Read views return untrusted content only as JSON, never as HTML.
+    let detail = http_get(addr, &format!("/v1/sessions/{session_id}")).await;
+    assert_eq!(detail.status, 200);
+    assert_eq!(detail.header("content-type"), Some("application/json"));
+    assert_eq!(detail.header("x-content-type-options"), None);
+    let detail_json = detail.json();
+    assert_eq!(detail_json["session"]["title"], malicious_title);
+    assert!(detail_json["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<script>alert('xss')</script>")));
+
+    let archive = http_get(addr, &format!("/v1/sessions/{session_id}/archive")).await;
+    assert_eq!(archive.status, 200);
+    assert_eq!(archive.header("content-type"), Some("application/json"));
+    assert!(!archive.json()["archived_turns"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let metrics = http_get(addr, &format!("/v1/sessions/{session_id}/metrics")).await;
+    assert_eq!(metrics.status, 200);
+    assert_eq!(metrics.header("content-type"), Some("application/json"));
+    let metric_rows = metrics.json()["metrics"].as_array().unwrap().clone();
+    assert_eq!(metric_rows.len(), 1);
+    assert_eq!(metric_rows[0]["summary"]["prompt_tokens"], 22);
+    assert_eq!(metric_rows[0]["summary"]["completion_tokens"], 6);
+    assert_eq!(metric_rows[0]["summary"]["total_tokens"], 28);
+    assert_eq!(metric_rows[0]["summary"]["cached_tokens"], 3);
+
+    // Provider failure is surfaced as a structured error and not hidden.
+    let failed = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"prompt": "fail-provider"}),
+    )
+    .await;
+    assert_eq!(failed.status, 502);
+    assert_eq!(failed.json()["error"]["code"], "provider_error");
+    assert!(failed.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("simulated provider failure"));
+
+    // Served UI assets still contain no token and no untrusted payload sink.
+    for path in ["/", "/app/app.js", "/app/styles.css"] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 200);
+        let body = response.text();
+        assert!(!body.contains(TEST_TOKEN));
+        assert!(!body.contains("innerHTML"));
+        assert!(!body.contains("<script>alert('xss')</script>"));
+    }
+
+    release.notify_waiters();
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_tasks_launch_follow_checks_failures_and_limits() {
+    let tmp = TempDir::new("tasks");
+    let mut config = base_config(&tmp);
+    config.api_max_task_processes = 1;
+    let script = write_test_script(
+        tmp.path(),
+        "fake-tacet.sh",
+        r##"#!/bin/sh
+input=""
+for arg in "$@"; do input="$arg"; done
+case "$input" in
+  "#slow")
+    sleep 5
+    ;;
+  "#fail")
+    printf '%s\n' '{"schema_version":1,"task_id":"ignored","session_id":"task-session-fail","status":"failed","steps":[{"name":"agent","status":"success","detail":"ok"},{"name":"checks","status":"failed","detail":"cargo test"}],"tokens":{"prompt":3,"completion":1,"cached":0,"total":4},"duration_ms":42,"changed_files":["crates/demo.rs"],"diff_summary":{"files_changed":1,"insertions":2,"deletions":1},"checks":[{"name":"cargo test","command":"cargo test --workspace","status":"failed","exit_code":101,"duration_ms":42,"output":"<script>alert(\"check\")</script> failed"}],"commit":null,"pr":null,"error_step":"checks","error":"cargo test failed in checks"}'
+    exit 1
+    ;;
+  *)
+    printf '%s\n' '{"schema_version":1,"task_id":"ignored","session_id":"task-session-web","status":"success","steps":[{"name":"agent","status":"success","detail":"implemented"},{"name":"checks","status":"success","detail":"all green"},{"name":"commit","status":"success","detail":"committed"},{"name":"push","status":"skipped","detail":null},{"name":"pr","status":"skipped","detail":null}],"tokens":{"prompt":10,"completion":5,"cached":2,"total":15},"duration_ms":123,"changed_files":["crates/tacet-daemon/src/web.rs"],"diff_summary":{"files_changed":1,"insertions":200,"deletions":0},"checks":[{"name":"cargo test","command":"cargo test --workspace","status":"success","exit_code":0,"duration_ms":100,"output":"all tests passed"}],"commit":{"sha":"abc123","branch":"feat/issue-77","message":"feat: web panel"},"pr":{"url":"https://example.com/pr/77"},"error_step":null,"error":null}'
+    ;;
+esac
+"##,
+    );
+    config.task_cli_path = Some(script);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let origin = format!("http://{addr}");
+
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let unauthenticated = http_post_json(
+        addr,
+        "/v1/tasks",
+        None,
+        Some(&origin),
+        &json!({"input": "#77"}),
+    )
+    .await;
+    assert_eq!(unauthenticated.status, 401);
+
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"input": "#77", "push": false, "pr": false}),
+    )
+    .await;
+    assert_eq!(
+        launched.status,
+        202,
+        "launch body: {}",
+        String::from_utf8_lossy(&launched.body)
+    );
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(launched.json()["task"]["status"], "running");
+    let detail = wait_for_task_status(addr, &task_id, "success").await;
+    assert_eq!(detail["task"]["session_id"], "task-session-web");
+    assert_eq!(detail["task"]["report"]["status"], "success");
+    assert_eq!(
+        detail["task"]["report"]["steps"].as_array().unwrap().len(),
+        5
+    );
+    assert_eq!(detail["task"]["report"]["checks"][0]["name"], "cargo test");
+    assert_eq!(detail["task"]["report"]["checks"][0]["status"], "success");
+    assert_eq!(
+        detail["task"]["report"]["pr"]["url"],
+        "https://example.com/pr/77"
+    );
+    assert!(detail.get("error").is_none());
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "task_status_changed"
+                && event["task_id"] == task_id.as_str()
+                && event["status"] == "success"
+        })
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "task_status_changed"
+            && event["task_id"] == task_id.as_str()
+            && event["status"] == "running"
+    }));
+
+    let list = http_get(addr, "/v1/tasks?limit=50").await.json();
+    assert!(list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|task| task["task_id"] == task_id.as_str()));
+
+    // Failure report exposes error step and error message (with untrusted markup as JSON).
+    let failed_launch = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"input": "#fail", "push": false, "pr": false}),
+    )
+    .await;
+    assert_eq!(failed_launch.status, 202);
+    let failed_id = failed_launch.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let failed = wait_for_task_status(addr, &failed_id, "failed").await;
+    assert_eq!(failed["task"]["report"]["error_step"], "checks");
+    assert_eq!(
+        failed["task"]["report"]["error"],
+        "cargo test failed in checks"
+    );
+    assert!(failed["task"]["report"]["checks"][0]["output"]
+        .as_str()
+        .unwrap()
+        .contains("<script>alert(\"check\")</script>"));
+    assert_eq!(failed["task"]["report"]["checks"][0]["exit_code"], 101);
+
+    // Concurrency limit is enforced and surfaced with structured 429 details.
+    let slow_launch = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"input": "#slow", "push": false, "pr": false}),
+    )
+    .await;
+    assert_eq!(slow_launch.status, 202);
+    let limited = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"input": "#77", "push": false, "pr": false}),
+    )
+    .await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.json()["error"]["code"], "too_many_task_runs");
+    assert!(limited.json()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("at most 1"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

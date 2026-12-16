@@ -12,6 +12,7 @@ mod error;
 mod health;
 mod protocol;
 mod scheduler;
+mod web;
 
 pub use api::{
     StreamEvent, API_SCHEMA_VERSION, DEFAULT_ARCHIVE_LIMIT, DEFAULT_METRICS_LIMIT,
