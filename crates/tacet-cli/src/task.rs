@@ -29,6 +29,7 @@ use tokio::time::timeout;
 pub(crate) const TASK_SCHEMA_VERSION: u32 = 1;
 pub(crate) const TASK_SYSTEM_PROMPT: &str = "You are Tacet in non-interactive task mode. Complete the user's coding task in the current repository worktree by editing only the files the task needs. \
 Use read_file and search_text to inspect, write_file to modify, and git status when useful. \
+Inspect only what is needed, then use write_file as soon as the change is clear; keep budget for editing and verification instead of re-reading. \
 Do not run git commit, git push, gh pr create/comment or any other remote mutation: the harness runs checks, creates the local commit only after checks pass, and pushes or opens a PR only when the corresponding opt-in flag is set. \
 Never modify .env, .tacet/ or secrets. Stay on the current isolated branch and never commit on main. \
 Finish with a concise summary of the changes made.";
@@ -2292,5 +2293,12 @@ mod tests {
         assert!(git
             .policy_violation(r#"{"action":"status","path":"."}"#)
             .is_none());
+    }
+
+    #[test]
+    fn task_system_prompt_steers_early_write_and_budget_reservation() {
+        assert!(super::TASK_SYSTEM_PROMPT.contains("write_file"));
+        assert!(super::TASK_SYSTEM_PROMPT.contains("as soon as the change is clear"));
+        assert!(super::TASK_SYSTEM_PROMPT.contains("instead of re-reading"));
     }
 }

@@ -1100,6 +1100,431 @@ mod tests {
         assert_eq!(recovered, raw);
     }
 
+    /// Small tool used by the budget-visibility tests.
+    struct SmallOutputTool {
+        payload: String,
+    }
+
+    impl Tool for SmallOutputTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "small_output",
+                short_description: "Retourne une petite sortie de test.",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let payload = self.payload.clone();
+            Box::pin(async move { Ok(payload) })
+        }
+    }
+
+    /// Records the optional nudge and whether tools were offered on every completion.
+    struct NudgeRecorderProvider {
+        calls: Mutex<usize>,
+        forced_flags: Arc<Mutex<Vec<bool>>>,
+        nudges: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl LlmProvider for NudgeRecorderProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let forced = tools.is_empty();
+            self.forced_flags.lock().unwrap().push(forced);
+            self.nudges.lock().unwrap().push(nudge.map(str::to_owned));
+            let call_number = {
+                let mut guard = self.calls.lock().unwrap();
+                *guard += 1;
+                *guard
+            };
+            Box::pin(async move {
+                if forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Synthèse finale.".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{call_number}"),
+                            name: "small_output".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    fn assert_clean_history_without_nudge(engine: &TacetEngine<NudgeRecorderProvider>) {
+        let messages = engine.history().messages();
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|m| matches!(
+            m.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+        assert!(!messages[2].content.contains("Budget de"));
+        assert!(!messages[2].content.contains("aucun outil"));
+        assert!(!messages[2].content.contains("déjà recueillis"));
+    }
+
+    #[tokio::test]
+    async fn forced_synthesis_nudge_reports_step_budget_and_withdraws_tools() {
+        let forced_flags = Arc::new(Mutex::new(Vec::new()));
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            NudgeRecorderProvider {
+                calls: Mutex::new(0),
+                forced_flags: Arc::clone(&forced_flags),
+                nudges: Arc::clone(&nudges),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(SmallOutputTool {
+                payload: "OK".to_string(),
+            })],
+            EngineConfig {
+                max_steps: 2,
+                max_tool_calls: None,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (answer, metrics) = engine.run_turn("Analyse", |_| {}).await.unwrap();
+
+        assert_eq!(answer, "Synthèse finale.");
+        assert_eq!(metrics.tool_calls_count, 2);
+        assert_eq!(*forced_flags.lock().unwrap(), vec![false, false, true]);
+        let nudges = nudges.lock().unwrap();
+        assert_eq!(nudges[0], None);
+        assert_eq!(nudges[1], None);
+        let forced = nudges[2].as_deref().expect("forced synthesis instruction");
+        assert!(forced.contains("Budget de 2 étapes épuisé"));
+        assert!(forced.contains("aucun outil n'est plus disponible"));
+        assert!(forced.contains("déjà recueillis"));
+        assert_clean_history_without_nudge(&engine);
+    }
+
+    #[tokio::test]
+    async fn forced_synthesis_nudge_reports_tool_call_budget_and_withdraws_tools() {
+        let forced_flags = Arc::new(Mutex::new(Vec::new()));
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            NudgeRecorderProvider {
+                calls: Mutex::new(0),
+                forced_flags: Arc::clone(&forced_flags),
+                nudges: Arc::clone(&nudges),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(SmallOutputTool {
+                payload: "OK".to_string(),
+            })],
+            EngineConfig {
+                max_steps: 10,
+                max_tool_calls: Some(2),
+                ..EngineConfig::default()
+            },
+        );
+
+        let (answer, metrics) = engine.run_turn("Analyse", |_| {}).await.unwrap();
+
+        assert_eq!(answer, "Synthèse finale.");
+        assert_eq!(metrics.tool_calls_count, 2);
+        assert_eq!(*forced_flags.lock().unwrap(), vec![false, false, true]);
+        let nudges = nudges.lock().unwrap();
+        assert_eq!(nudges[0], None);
+        assert_eq!(nudges[1], None);
+        let forced = nudges[2].as_deref().expect("forced synthesis instruction");
+        assert!(forced.contains("Budget de 2 appels d'outil épuisé"));
+        assert!(forced.contains("aucun outil n'est plus disponible"));
+        assert!(forced.contains("déjà recueillis"));
+        assert_clean_history_without_nudge(&engine);
+    }
+
+    /// Records the tool-result previews seen by the provider on every completion call.
+    struct BudgetSnapshotProvider {
+        calls: Mutex<usize>,
+        snapshots: Arc<Mutex<Vec<Vec<String>>>>,
+        nudges: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl LlmProvider for BudgetSnapshotProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let previews = scratchpad
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    ScratchpadEntry::BoundedToolResult {
+                        preview_for_llm, ..
+                    } => Some(preview_for_llm.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            self.snapshots.lock().unwrap().push(previews);
+            self.nudges.lock().unwrap().push(nudge.map(str::to_owned));
+            let forced = tools.is_empty();
+            let call_number = {
+                let mut guard = self.calls.lock().unwrap();
+                *guard += 1;
+                *guard
+            };
+            Box::pin(async move {
+                if forced {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Synthèse finale.".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("call_{call_number}"),
+                            name: "small_output".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_results_show_decreasing_budget_without_mutating_earlier_entries() {
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            BudgetSnapshotProvider {
+                calls: Mutex::new(0),
+                snapshots: Arc::clone(&snapshots),
+                nudges: Arc::clone(&nudges),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(SmallOutputTool {
+                payload: "OK".to_string(),
+            })],
+            EngineConfig {
+                max_steps: 4,
+                max_tool_calls: Some(3),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (answer, metrics) = engine.run_turn("Analyse", |_| {}).await.unwrap();
+
+        assert_eq!(answer, "Synthèse finale.");
+        assert_eq!(metrics.tool_calls_count, 3);
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 4, "3 tool steps then the forced synthesis");
+        assert!(snapshots[0].is_empty());
+        assert_eq!(
+            snapshots[1],
+            vec!["OK\n[tool budget: 3 steps left, 2 tool calls left]"]
+        );
+        assert_eq!(
+            snapshots[2][1],
+            "OK\n[tool budget: 2 steps left, 1 tool call left]"
+        );
+        assert_eq!(
+            snapshots[3][2],
+            "OK\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]"
+        );
+        // Every later completion sees the earlier tool results byte-for-byte unchanged.
+        for pair in snapshots.windows(2) {
+            let (earlier, later) = (&pair[0], &pair[1]);
+            assert!(later.len() >= earlier.len());
+            assert_eq!(&later[..earlier.len()], &earlier[..]);
+        }
+        let forced = nudges.lock().unwrap()[3]
+            .clone()
+            .expect("forced instruction");
+        assert!(forced.contains("Budget de 3 appels d'outil épuisé"));
+        assert_eq!(engine.history().messages().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn budget_footer_reserves_room_within_preview_budget() {
+        let payload = "A".repeat(240);
+        struct OneToolThenAnswerProvider;
+        impl LlmProvider for OneToolThenAnswerProvider {
+            fn complete<'a>(
+                &'a self,
+                _history: &'a SessionHistory,
+                _current_user_input: &'a str,
+                scratchpad: &'a TurnScratchpad,
+                _tools: &'a [ToolSpec],
+                _nudge: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>>
+            {
+                let done = !scratchpad.entries().is_empty();
+                Box::pin(async move {
+                    if done {
+                        Ok(LlmResponse {
+                            output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                            usage: TokenUsage::default(),
+                        })
+                    } else {
+                        Ok(LlmResponse {
+                            output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                                id: "call_1".to_string(),
+                                name: "small_output".to_string(),
+                                arguments_json: "{}".to_string(),
+                            }]),
+                            usage: TokenUsage::default(),
+                        })
+                    }
+                })
+            }
+        }
+
+        let mut engine = TacetEngine::new(
+            OneToolThenAnswerProvider,
+            "Tu es Tacet.",
+            vec![Box::new(SmallOutputTool { payload })],
+            EngineConfig {
+                max_steps: 5,
+                max_tool_calls: Some(4),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine.run_turn("Analyse", |_| {}).await.unwrap();
+        let preview = last_tool_result(&engine, "small_output");
+        assert!(preview.ends_with("\n[tool budget: 4 steps left, 3 tool calls left]"));
+        assert!(
+            preview.chars().count() <= 300,
+            "result plus footer exceeded the 300-char budget: {} chars",
+            preview.chars().count()
+        );
+        assert_eq!(
+            engine.vault_entries_count(),
+            0,
+            "small result stays unvaulted"
+        );
+        assert_eq!(metrics.sent_tool_chars, preview.chars().count());
+    }
+
+    /// Three-file read-only-heavy scenario: the model reads every file and never
+    /// writes; the footers warn it on the last call and the forced synthesis states
+    /// the exact exhausted budget so it can answer from the evidence gathered.
+    struct ThreeFileReadOnlyProvider {
+        calls: Mutex<usize>,
+        nudges: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl LlmProvider for ThreeFileReadOnlyProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let forced = tools.is_empty();
+            self.nudges.lock().unwrap().push(nudge.map(str::to_owned));
+            let call_number = {
+                let mut guard = self.calls.lock().unwrap();
+                *guard += 1;
+                *guard
+            };
+            let nudge_owned = nudge.map(str::to_owned);
+            Box::pin(async move {
+                if forced {
+                    let nudge = nudge_owned.unwrap_or_default();
+                    let answer = if nudge.contains("Budget de 3 appels d'outil épuisé")
+                        && nudge.contains("aucun outil n'est plus disponible")
+                    {
+                        "Budget de 3 appels d'outil épuisé : aucun outil disponible ; synthèse des 3 fichiers lus.".to_string()
+                    } else {
+                        "outils indisponibles".to_string()
+                    };
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer(answer),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: format!("read_{call_number}"),
+                            name: "small_output".to_string(),
+                            arguments_json: "{}".to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn three_file_read_only_scenario_reports_budget_reason_in_final_answer() {
+        let nudges = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = TacetEngine::new(
+            ThreeFileReadOnlyProvider {
+                calls: Mutex::new(0),
+                nudges: Arc::clone(&nudges),
+            },
+            "Tu es Tacet. Utilise write_file dès que la modification est claire.",
+            vec![Box::new(SmallOutputTool {
+                payload: "fichier lu".to_string(),
+            })],
+            EngineConfig {
+                max_steps: 10,
+                max_tool_calls: Some(3),
+                tool_max_chars: 300,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (answer, metrics) = engine.run_turn("Corrige le bug", |_| {}).await.unwrap();
+
+        assert_eq!(metrics.tool_calls_count, 3);
+        assert!(answer.contains("Budget de 3 appels d'outil épuisé"));
+        assert!(!answer.contains("outils indisponibles"));
+        let nudges = nudges.lock().unwrap();
+        let forced = nudges.last().unwrap().as_deref().unwrap();
+        assert!(forced.contains("Budget de 3 appels d'outil épuisé"));
+        assert!(forced.contains("aucun outil n'est plus disponible"));
+        // The archived read results show the decreasing budget and the last-call warning.
+        let previews: Vec<String> = engine
+            .archived_turns()
+            .iter()
+            .flat_map(|turn| turn.entries.iter())
+            .filter_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult {
+                    preview_for_llm, ..
+                } => Some(preview_for_llm.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(previews.len(), 3);
+        assert!(previews[0].contains("9 steps left, 2 tool calls left"));
+        assert!(previews[1].contains("8 steps left, 1 tool call left"));
+        assert!(previews[2].contains("last call - no tools remain"));
+        // Only clean user/assistant messages enter the permanent history.
+        assert_eq!(engine.history().messages().len(), 3);
+        assert_eq!(engine.history().messages()[2].content, answer);
+    }
+
     /// A provider that answers the forced synthesis with its tool-call template,
     /// which it can only deliver through the text `content` field.
     struct MarkupOnForcedSynthesisProvider {
@@ -1250,20 +1675,25 @@ mod tests {
 
         assert_eq!(answer, "Le log contient 1 000 lignes LOG_LINE.");
         assert_eq!(metrics.tool_calls_count, 1);
-        // One main-loop call, one forced synthesis, one retry (instruction only on the retry).
+        // One main-loop call, one forced synthesis carrying the budget instruction,
+        // one retry carrying the plain-text instruction.
+        let nudges = nudges.lock().unwrap();
+        assert_eq!(nudges.len(), 3);
+        assert_eq!(nudges[0], None);
+        let budget_nudge = nudges[1].as_deref().expect("budget instruction expected");
+        assert!(budget_nudge.contains("Budget de 1 appels d'outil épuisé"));
+        assert!(budget_nudge.contains("aucun outil n'est plus disponible"));
+        assert!(budget_nudge.contains("déjà recueillis"));
         assert_eq!(
-            *nudges.lock().unwrap(),
-            vec![
-                None,
-                None,
-                Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION.to_string())
-            ]
+            nudges[2],
+            Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION.to_string())
         );
         // Only the clean answer enters history; the retry instruction does not leak.
         assert_eq!(engine.history().messages().len(), 3);
         let last = &engine.history().messages()[2];
         assert_eq!(last.content, answer);
         assert!(!last.content.contains(FORCED_SYNTHESIS_RETRY_INSTRUCTION));
+        assert!(!last.content.contains("Budget de 1 appels d'outil épuisé"));
         assert_eq!(engine.archived_turns().len(), 1);
     }
 
