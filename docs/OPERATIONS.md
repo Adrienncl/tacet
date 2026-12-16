@@ -87,6 +87,14 @@ Write requests also require a loopback `Host` and, when present, a loopback `Ori
 
 API task runs spawn `tacet task --json` without a shell (`--push`/`--pr` only from explicit request booleans) in a dedicated process group, inherit the repository git safety rules, and are bounded by `TACET_DAEMON_TASK_TIMEOUT_SECS` and a 512 KiB stdout cap. The whole process group is killed on timeout, daemon shutdown or task exit, so descendants cannot survive or keep output pipes open. Task metadata is stored in `task_runs` (schema v4); `GET /v1/tasks` and `GET /v1/tasks/{id}` expose the persisted status and report. On startup, any `task_runs` row still marked `running` from a previous process is marked failed with `error_step: "startup"` and log `orphaned_task_runs_failed`, so status survives restarts cleanly. API-launched tasks inherit the daemon's working directory and environment (including `TACET_DB_PATH`, `TACET_API_KEY`/provider settings, and `TACET_TASK_ID` set internally for correlation); ensure the daemon runs from the intended repository/worktree.
 
+#### Local web control panel
+
+The embedded web panel is served on the same loopback listener as the API, by default at `http://127.0.0.1:7878/` (also `/app/`); assets are `/app/styles.css` and `/app/app.js`. Adjust the host/port if `TACET_DAEMON_API_BIND` differs (the panel must still be opened through a loopback `Host`: `localhost`, `127.0.0.0/8` or `[::1]`). No separate static server, Node/npm toolchain, build step or external network access is needed: the files are compiled into `tacet-daemon`. Responses carry a strict same-origin Content Security Policy, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cache-Control` headers and correct MIME types; unknown assets return structured JSON `404`, traversal attempts return `400 invalid_path`, and non-`GET` methods on assets return `405`.
+
+Token setup uses the existing write token: read it from `TACET_DAEMON_API_TOKEN` or from the owner-only token file (`TACET_DAEMON_API_TOKEN_PATH`, default `.tacet/api-token`), then paste it into the panel's “Jeton d'API” dialog. The browser keeps it only in `sessionStorage` for that tab and sends it only as `Authorization: Bearer` on write requests; the token is never embedded in served HTML/JS, never accepted in a URL or query string, and never logged. Read views (health, sessions, messages, archives, metrics, tasks) work without a token. Closing the tab clears the token; a missing or rejected token (`401 unauthorized`) shows a clear message and dialog instead of silently failing.
+
+The panel provides chat and session views (create/resume sessions, send prompts, follow SSE turn/tool/status events, Stop via `POST /v1/sessions/{id}/interrupt`, archives and metrics), task views (launch `tacet task` with explicit push/PR booleans, follow steps/checks/PR links, surface failure step/error and API limits such as `429`), and health plus live activity views. All daemon, LLM, tool and task content is rendered as text nodes, never as HTML. A manual headless Chromium check against a real daemon with a temporary database, synthetic token and fake task CLI verified the read views, session creation, streamed chat and Stop flow, task launch/inspection and inert malicious markup, without external network or Node.
+
 #### Optional gateway variables
 
 Both gateways connect to the running daemon through `TACET_DAEMON_SOCKET` and log structured JSON to stderr. `tacet-telegram` and `tacet-discord` are separate processes from `tacet-daemon`; run the daemon first.
@@ -542,5 +550,6 @@ Symptoms include startup `daemon_failed` with `store_error` or `io_error`, turns
 
 - [README](../README.md) and [README.fr.md](../README.fr.md) for architecture, local HTTP API routes, token setup and gateway behavior
 - [Tacet desktop dashboard](../README.md#tacet-desktop-dashboard) for the read-only loopback Tauri UI, its prerequisites and `TACET_DASHBOARD_API_URL`
+- [Local web control panel](../README.md#local-web-control-panel) for the embedded browser UI served by the daemon, its token setup and views
 - [ARCHITECTURE.md](../ARCHITECTURE.md) for the four Golden Rules
 - [`.env.example`](../.env.example) for the commented variable template

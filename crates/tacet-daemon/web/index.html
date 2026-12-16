@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Tacet — Panneau de contrôle local</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%237a2e1d'/%3E%3Ctext x='16' y='23' font-size='20' text-anchor='middle' fill='%23ffffff' font-family='sans-serif'%3ET%3C/text%3E%3C%2Fsvg%3E" />
+    <link rel="stylesheet" href="/app/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <h1>Tacet</h1>
+          <p class="tagline">Panneau de contrôle local du daemon : chat, sessions, tâches, archives et métriques.</p>
+        </div>
+        <div class="topbar-status">
+          <span id="sse-status" class="badge status-warn" role="status" aria-live="polite">Flux en direct : connexion…</span>
+          <span id="token-badge" class="badge status-warn" role="status" aria-live="polite">Jeton d'API absent</span>
+          <button id="token-open" type="button" class="secondary">Jeton d'API</button>
+        </div>
+      </header>
+
+      <p id="global-status" class="banner" role="status" aria-live="polite">Chargement de l'interface…</p>
+
+      <nav class="view-tabs" role="tablist" aria-label="Vues du panneau">
+        <button id="tab-chat" type="button" role="tab" aria-selected="true" aria-controls="view-chat" data-view="chat">Chat &amp; sessions</button>
+        <button id="tab-tasks" type="button" role="tab" aria-selected="false" aria-controls="view-tasks" data-view="tasks" tabindex="-1">Tâches</button>
+        <button id="tab-health" type="button" role="tab" aria-selected="false" aria-controls="view-health" data-view="health" tabindex="-1">Santé &amp; activité</button>
+      </nav>
+
+      <main>
+        <section id="view-chat" class="view" role="tabpanel" aria-labelledby="tab-chat">
+          <div class="chat-layout">
+            <aside class="panel sessions-panel" aria-labelledby="sessions-title">
+              <div class="panel-head">
+                <h2 id="sessions-title">Sessions</h2>
+                <button id="sessions-refresh" type="button" class="secondary small">Actualiser</button>
+              </div>
+              <form id="new-session-form" class="stack" novalidate>
+                <label for="new-session-title">Nouvelle session (titre optionnel)</label>
+                <input id="new-session-title" name="title" type="text" maxlength="256" autocomplete="off" placeholder="Ex. Débogage du daemon" />
+                <button id="new-session-submit" type="submit">Créer et ouvrir</button>
+              </form>
+              <div id="sessions-list" class="session-list" aria-live="polite">
+                <p class="muted">Chargement…</p>
+              </div>
+              <button id="sessions-more" type="button" class="secondary" hidden>Charger plus de sessions</button>
+            </aside>
+
+            <div class="chat-main">
+              <section class="panel" aria-labelledby="session-detail-title">
+                <div class="panel-head detail-head">
+                  <div>
+                    <h2 id="session-detail-title">Session</h2>
+                    <p id="session-meta" class="muted small">Aucune session sélectionnée</p>
+                  </div>
+                  <div class="tabs" role="tablist" aria-label="Vues de la session">
+                    <button id="session-tab-messages" type="button" role="tab" aria-selected="true" aria-controls="session-panel-messages" data-session-tab="messages">Messages</button>
+                    <button id="session-tab-archive" type="button" role="tab" aria-selected="false" aria-controls="session-panel-archive" data-session-tab="archive" tabindex="-1">Archives</button>
+                    <button id="session-tab-metrics" type="button" role="tab" aria-selected="false" aria-controls="session-panel-metrics" data-session-tab="metrics" tabindex="-1">Métriques</button>
+                  </div>
+                </div>
+
+                <div id="session-panel-messages" class="session-panel" role="tabpanel" aria-labelledby="session-tab-messages">
+                  <div id="session-messages" class="messages" aria-live="polite">
+                    <p class="muted">Sélectionnez une session ou créez-en une nouvelle.</p>
+                  </div>
+
+                  <div id="live-turn" class="live-turn" hidden>
+                    <h3>Tour en cours</h3>
+                    <p id="live-turn-status" class="status-line" role="status" aria-live="polite"></p>
+                    <ol id="live-turn-events" class="event-list"></ol>
+                    <div id="live-turn-answer-wrap" hidden>
+                      <h4>Réponse</h4>
+                      <pre id="live-turn-answer" class="text-block"></pre>
+                    </div>
+                  </div>
+
+                  <p id="turn-notice" class="notice" role="status" aria-live="polite" hidden></p>
+
+                  <form id="prompt-form" class="prompt-form stack" novalidate>
+                    <label for="prompt-input">Message</label>
+                    <textarea id="prompt-input" name="prompt" rows="3" placeholder="Écrire un message à la session sélectionnée…" disabled></textarea>
+                    <div class="form-actions">
+                      <button id="prompt-submit" type="submit" disabled>Envoyer</button>
+                      <button id="prompt-stop" type="button" class="danger" disabled>Arrêter</button>
+                      <span id="turn-hint" class="muted small">Un jeton d'API est requis pour envoyer un message ou arrêter un tour.</span>
+                    </div>
+                  </form>
+                </div>
+
+                <div id="session-panel-archive" class="session-panel" role="tabpanel" aria-labelledby="session-tab-archive" hidden>
+                  <p class="muted small">Tours archivés hors contexte du LLM : données d'audit séparées de l'historique permanent. Le payload brut du vault peut avoir expiré.</p>
+                  <div id="archive-content" class="stack">
+                    <p class="muted">Sélectionnez une session pour lire ses archives.</p>
+                  </div>
+                  <button id="archive-more" type="button" class="secondary" hidden>Charger plus de tours archivés</button>
+                </div>
+
+                <div id="session-panel-metrics" class="session-panel" role="tabpanel" aria-labelledby="session-tab-metrics" hidden>
+                  <div id="metrics-content" class="stack">
+                    <p class="muted">Sélectionnez une session pour lire ses métriques.</p>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-tasks" class="view" role="tabpanel" aria-labelledby="tab-tasks" hidden>
+          <div class="tasks-layout">
+            <section class="panel" aria-labelledby="task-launch-title">
+              <h2 id="task-launch-title">Lancer une tâche</h2>
+              <form id="task-form" class="stack" novalidate>
+                <label for="task-input">Référence d'issue ou prompt</label>
+                <textarea id="task-input" name="input" rows="2" placeholder="Ex. #77 ou une instruction complète"></textarea>
+                <div class="checkbox-row">
+                  <label class="inline-check"><input id="task-push" name="push" type="checkbox" /> Pousser la branche (push)</label>
+                  <label class="inline-check"><input id="task-pr" name="pr" type="checkbox" /> Ouvrir une PR (pr)</label>
+                </div>
+                <div class="form-actions">
+                  <button id="task-submit" type="submit">Lancer la tâche</button>
+                  <button id="tasks-refresh" type="button" class="secondary">Actualiser les tâches</button>
+                </div>
+              </form>
+              <p class="muted small">L'API applique ses limites : entrée ≤ 32 Kio, nombre de processus concurrents borné (erreur 429 affichée), délai global et sortie plafonnés. Push et PR ne sont activés que si vous cochez les cases. Ctrl+Entrée lance la tâche.</p>
+              <p id="task-notice" class="notice" role="status" aria-live="polite" hidden></p>
+              <div id="task-launch-error" class="error-box" role="alert" hidden></div>
+            </section>
+
+            <section class="panel" aria-labelledby="tasks-list-title">
+              <div class="panel-head">
+                <h2 id="tasks-list-title">Tâches persistées</h2>
+              </div>
+              <div id="tasks-list" class="task-list" aria-live="polite">
+                <p class="muted">Chargement…</p>
+              </div>
+            </section>
+
+            <section class="panel task-detail-panel" aria-labelledby="task-detail-title">
+              <h2 id="task-detail-title">Détail de la tâche</h2>
+              <div id="task-detail" class="stack">
+                <p class="muted">Sélectionnez une tâche pour suivre ses étapes, ses tests et sa PR.</p>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <section id="view-health" class="view" role="tabpanel" aria-labelledby="tab-health" hidden>
+          <div class="health-layout">
+            <section class="panel" aria-labelledby="health-title">
+              <div class="panel-head">
+                <h2 id="health-title">Santé du daemon</h2>
+                <button id="health-refresh" type="button" class="secondary small">Actualiser</button>
+              </div>
+              <div id="health-content" class="stack" aria-live="polite">
+                <p class="muted">Chargement…</p>
+              </div>
+            </section>
+            <section class="panel" aria-labelledby="activity-title">
+              <div class="panel-head">
+                <h2 id="activity-title">Activité en direct</h2>
+                <button id="activity-clear" type="button" class="secondary small">Vider</button>
+              </div>
+              <p class="muted small">Derniers événements SSE reçus (bornés à 100). Aucun contenu n'est interprété comme du HTML.</p>
+              <ol id="activity-list" class="event-list" aria-live="polite"></ol>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="token-dialog" aria-labelledby="token-dialog-title">
+      <form id="token-form" class="stack" novalidate>
+        <h2 id="token-dialog-title">Jeton d'API local</h2>
+        <p class="muted small">Requis uniquement pour les écritures (créer une session, envoyer, arrêter, lancer une tâche). Le jeton reste dans <code>sessionStorage</code> pour cet onglet et n'est envoyé que dans l'en-tête <code>Authorization: Bearer</code>. Il n'est jamais placé dans une URL ni dans le HTML.</p>
+        <p class="muted small">Source : variable <code>TACET_DAEMON_API_TOKEN</code> ou fichier local <code>.tacet/api-token</code> (lisible par vous seul).</p>
+        <label for="token-input">Jeton</label>
+        <input id="token-input" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Coller le jeton local" />
+        <p id="token-error" class="error-box" role="alert" hidden></p>
+        <div class="form-actions">
+          <button id="token-save" type="submit">Enregistrer</button>
+          <button id="token-clear" type="button" class="secondary">Effacer le jeton</button>
+          <button id="token-close" type="button" class="secondary">Fermer</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="/app/app.js" defer></script>
+  </body>
+</html>

@@ -40,6 +40,7 @@ use crate::daemon::{
 };
 use crate::health::{HealthManager, HealthSnapshot};
 use crate::protocol::{EventRecord, MetricsSummary};
+use crate::web;
 
 /// Stable schema version carried by every SSE event envelope.
 pub const API_SCHEMA_VERSION: u32 = 1;
@@ -373,7 +374,7 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "tasks"] => return handle_post_task(state, request).await,
             _ => {
-                if !is_known_get_route(&segments) {
+                if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
                     return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
                 }
                 let mut response = error_response(
@@ -406,6 +407,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         Ok(params) => params,
         Err(failure) => return failure_response(failure),
     };
+    if let Some(response) = web::serve_get(&path) {
+        return response;
+    }
     let segments: Vec<&str> = path.split('/').collect();
     let result = match segments.as_slice() {
         ["", "v1", "health"] => handle_health(&state),
