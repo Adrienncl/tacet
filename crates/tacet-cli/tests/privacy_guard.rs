@@ -177,6 +177,32 @@ fn blocks_tracked_runtime_artifacts() {
 }
 
 #[test]
+fn blocks_tracked_sqlite_journal_sidecars() {
+    for name in [
+        "state.db-journal",
+        "state.sqlite-journal",
+        "state.sqlite3-journal",
+    ] {
+        let fixture = Fixture::new("journal");
+        fixture.track(name, "synthetic journal bytes");
+        fixture.assert_blocked(name, "synthetic journal bytes");
+    }
+}
+
+#[test]
+fn blocks_secret_in_path_with_colon_without_leaking_value() {
+    let fixture = Fixture::new("colon_path");
+    let synthetic_token = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+    fixture.track("docs/a:b.md", &format!("token {synthetic_token}\n"));
+    fixture.assert_blocked("docs/a:b.md:1", &synthetic_token);
+
+    let fixture = Fixture::new("colon_path_email");
+    let synthetic_email = format!("{}{}", "someone@", "personal.test");
+    fixture.track("docs/c:d.md", &format!("contact {synthetic_email}\n"));
+    fixture.assert_blocked("docs/c:d.md:1", &synthetic_email);
+}
+
+#[test]
 fn blocks_personal_home_path() {
     let fixture = Fixture::new("home");
     let synthetic_path = format!("/{}/alice/work", "home");

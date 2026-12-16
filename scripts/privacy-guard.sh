@@ -21,7 +21,19 @@ report_matches() {
     label=$1
     pattern=$2
     shift 2
-    matches=$(git grep -n -I -E "$pattern" -- "$@" 2>/dev/null | sed -E 's/^([^:]+):([0-9]+):.*/\1:\2/' || true)
+    # --null gives "path\0line\0content\n"; print only "path:line" so paths
+    # containing ':' cannot shift the fields and leak matched content.
+    matches=$(git grep -n -I -E --null -e "$pattern" -- "$@" 2>/dev/null | awk '
+        BEGIN { RS = "\0"; state = 0 }
+        state == 0 { path = $0; state = 1; next }
+        state == 1 { print path ":" $0; state = 2; next }
+        {
+            # Content is one line ending in newline; a following match path starts after it.
+            nl = index($0, "\n")
+            if (nl == 0 || nl == length($0)) { state = 3; next }
+            path = substr($0, nl + 1)
+            state = 1
+        }' || true)
     if [ -n "$matches" ]; then
         report_failure "$label"
         printf '%s\n' "$matches" >&2
@@ -29,7 +41,7 @@ report_matches() {
 }
 
 # 1. Tracked secret or local runtime files.
-bad_files=$(git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)\.tacet/|\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|sqlite3-wal|sqlite3-shm)$|\.log$' | grep -vE '(^|/)\.env\.example$' || true)
+bad_files=$(git ls-files | grep -E '(^|/)\.env($|\.)|(^|/)\.tacet/|\.(db|db-wal|db-shm|db-journal|sqlite|sqlite3|sqlite-wal|sqlite-shm|sqlite-journal|sqlite3-wal|sqlite3-shm|sqlite3-journal)$|\.log$' | grep -vE '(^|/)\.env\.example$' || true)
 if [ -n "$bad_files" ]; then
     report_failure "Forbidden secret or local runtime file is tracked in Git"
     printf '%s\n' "$bad_files" >&2
@@ -54,24 +66,42 @@ report_matches "Private IPv4 address detected" \
 
 # 5. Email addresses outside documented synthetic/reserved domains.
 # shellcheck disable=SC2086
-bad_emails=$(git grep -n -I -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!Cargo.lock' $PATTERN_FILES 2>/dev/null | awk -F: '
+bad_emails=$(git grep -n -I -E --null -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!Cargo.lock' $PATTERN_FILES 2>/dev/null | awk '
 function allowed(domain) {
     return domain == "example.com" || domain == "example.org" || domain == "example.net" ||
            domain == "example.invalid" || domain == "example.test" || domain == "evil.example" ||
            domain == "users.noreply.github.com" || domain == "tacet.local";
 }
+BEGIN { RS = "\0"; state = 0 }
+state == 0 { path = $0; state = 1; next }
+state == 1 { line = $0; state = 2; next }
 {
-    pathline = $1 ":" $2;
-    rest = substr($0, length($1) + length($2) + 3);
+    raw = $0;
+    nl = index(raw, "\n");
+    if (nl == 0) {
+        content = raw;
+        has_next = 0;
+    } else {
+        content = substr(raw, 1, nl - 1);
+        has_next = nl < length(raw);
+        next_path = substr(raw, nl + 1);
+    }
+    rest = content;
     while (match(rest, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)) {
         email = substr(rest, RSTART, RLENGTH);
         rest = substr(rest, RSTART + RLENGTH);
         domain = email;
         sub(/^.*@/, "", domain);
         if (!allowed(domain)) {
-            print pathline;
-            next;
+            print path ":" line;
+            break;
         }
+    }
+    if (has_next) {
+        path = next_path;
+        state = 1;
+    } else {
+        state = 3;
     }
 }' || true)
 if [ -n "$bad_emails" ]; then
