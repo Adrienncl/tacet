@@ -83,6 +83,8 @@ mod tests {
             history_compacted_chars: 8_000,
             context_token_budget: 16_384,
             peak_working_context_tokens: 512,
+            observation_hits: 2,
+            observation_misses: 3,
         };
 
         assert_eq!(metrics.total_tokens(), 225);
@@ -1043,8 +1045,8 @@ mod tests {
         assert_eq!(results.len(), 4);
         assert!(results[0].contains("alpha"));
         assert!(
-            results[1].contains("unchanged since call 1 (sha256 ")
-                && results[1].contains("content already in context"),
+            results[1].contains("unchanged since observation 1 (call 1, sha256 ")
+                && results[1].contains("already in context"),
             "expected unchanged notice, got: {}",
             results[1]
         );
@@ -1096,8 +1098,8 @@ mod tests {
             results[5]
         );
         assert!(
-            results[6].contains("unchanged since call 3 (sha256 ")
-                && results[6].contains("content already in context"),
+            results[6].contains("unchanged since observation 3 (call 3, sha256 ")
+                && results[6].contains("already in context"),
             "repeat after the change must point at the changed read: {}",
             results[6]
         );
@@ -1109,6 +1111,452 @@ mod tests {
         assert_eq!(results.len(), 8);
         assert!(results[7].contains("changed!"));
         assert!(!results[7].contains("unchanged since"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct TestWriteFileTool;
+
+    impl Tool for TestWriteFileTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "write_file",
+                short_description: "test write_file",
+                parameters_json_schema: r#"{"type":"object"}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let args: serde_json::Value = serde_json::from_str(arguments_json)
+                    .map_err(|e| format!("JSON invalide: {e}"))?;
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Paramètre 'path' manquant".to_string())?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Paramètre 'content' manquant".to_string())?;
+                std::fs::write(path, content).map_err(|e| format!("write {path}: {e}"))?;
+                Ok(format!(
+                    "Écrit: {path} ({} octets, {} lignes)",
+                    content.len(),
+                    content.lines().count()
+                ))
+            })
+        }
+    }
+
+    struct SequencedTool {
+        name: &'static str,
+        outputs: Mutex<Vec<String>>,
+    }
+
+    impl Tool for SequencedTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name,
+                short_description: "test sequenced output tool",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let output = {
+                let mut outputs = self.outputs.lock().unwrap();
+                if outputs.is_empty() {
+                    String::new()
+                } else {
+                    outputs.remove(0)
+                }
+            };
+            Box::pin(async move { Ok(output) })
+        }
+    }
+
+    #[tokio::test]
+    async fn write_file_invalidates_file_observations_even_for_identical_content() {
+        let dir = std::env::temp_dir().join("tacet_test_observation_write_invalidation");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let path = file.to_string_lossy().to_string();
+
+        let read_args = serde_json::json!({"path": path}).to_string();
+        let write_same = serde_json::json!({
+            "path": path,
+            "content": "alpha\nbeta\n",
+        })
+        .to_string();
+        let write_new = serde_json::json!({
+            "path": path,
+            "content": "changed!\ngamma\n",
+        })
+        .to_string();
+
+        let provider = ScriptedTurnProvider::new(vec![vec![
+            ("write_file", write_same.clone()),
+            ("read_file", read_args.clone()),
+            ("write_file", write_same),
+            ("read_file", read_args.clone()),
+            ("write_file", write_new),
+            ("read_file", read_args.clone()),
+            ("read_file", read_args),
+        ]]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(TestWriteFileTool), Box::new(TestReadFileTool)],
+            EngineConfig {
+                max_steps: 10,
+                context_token_budget: 2400,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine
+            .run_turn("Écris puis relis le fichier", |_| {})
+            .await
+            .unwrap();
+        let results = tool_results_for(&engine, "read_file");
+        assert_eq!(results.len(), 4);
+        assert!(results[0].contains("alpha"));
+        assert!(
+            results[1].contains("alpha") && !results[1].contains("unchanged since"),
+            "a write of identical content must still invalidate the old observation: {}",
+            results[1]
+        );
+        assert!(
+            results[2].contains("changed!") && !results[2].contains("unchanged since"),
+            "new content after write must be served in full: {}",
+            results[2]
+        );
+        assert!(
+            results[3].contains("unchanged since observation")
+                && results[3].contains("(call 6, sha256 ")
+                && results[3].contains("already in context")
+                && !results[3].contains("changed!"),
+            "identical repeat after the write points at the new version: {}",
+            results[3]
+        );
+        assert_eq!(metrics.observation_hits, 1);
+        assert_eq!(metrics.observation_misses, 3);
+        assert_eq!(engine.history().messages().len(), 3);
+        assert!(engine.history().messages().iter().all(|message| matches!(
+            message.role,
+            ConversationRole::System | ConversationRole::User | ConversationRole::Assistant
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shell_identical_output_returns_reference_and_changed_output_is_served() {
+        let args = r#"{"command":"echo stable"}"#.to_string();
+        let provider = ScriptedTurnProvider::new(vec![vec![
+            ("run_shell", args.clone()),
+            ("run_shell", args.clone()),
+            ("run_shell", args),
+        ]]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(SequencedTool {
+                name: "run_shell",
+                outputs: Mutex::new(vec![
+                    "stable output\n".to_string(),
+                    "stable output\n".to_string(),
+                    "changed output\n".to_string(),
+                ]),
+            })],
+            EngineConfig {
+                max_steps: 6,
+                context_token_budget: 1200,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine.run_turn("Lance la commande", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "run_shell");
+        assert_eq!(results.len(), 3);
+        assert!(results[0].contains("stable output"));
+        assert!(
+            results[1].contains("unchanged since observation 1 (call 1, sha256 ")
+                && results[1].contains("already in context")
+                && !results[1].contains("stable output"),
+            "identical shell output must become a short reference: {}",
+            results[1]
+        );
+        assert!(
+            results[2].contains("changed output") && !results[2].contains("unchanged since"),
+            "changed shell output must be served, never suppressed: {}",
+            results[2]
+        );
+        assert_eq!(metrics.observation_hits, 1);
+        assert_eq!(metrics.observation_misses, 2);
+    }
+
+    struct ParallelDuplicateShellProvider {
+        step: Mutex<usize>,
+    }
+
+    impl LlmProvider for ParallelDuplicateShellProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            Box::pin(async move {
+                if step == 0 {
+                    let args = r#"{"command":"emit-large"}"#.to_string();
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![
+                            ToolCall {
+                                id: "call_a".to_string(),
+                                name: "run_shell".to_string(),
+                                arguments_json: args.clone(),
+                            },
+                            ToolCall {
+                                id: "call_b".to_string(),
+                                name: "run_shell".to_string(),
+                                arguments_json: args,
+                            },
+                        ]),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_identical_observations_dedupe_without_a_second_vault_entry() {
+        let large = "STABLE_LINE_".repeat(2_500);
+        let mut engine = TacetEngine::new(
+            ParallelDuplicateShellProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(SequencedTool {
+                name: "run_shell",
+                outputs: Mutex::new(vec![large.clone(), large]),
+            })],
+            EngineConfig::default(),
+        );
+
+        let (_, metrics) = engine.run_turn("Lance deux fois", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "run_shell");
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("STABLE_LINE_"));
+        assert!(
+            results[1].contains("unchanged since observation 1 (call 1, sha256 ")
+                && results[1].contains("already in context")
+                && !results[1].contains("STABLE_LINE_"),
+            "the parallel duplicate must reuse the first observation: {}",
+            results[1]
+        );
+        assert_eq!(
+            engine.vault_entries_count(),
+            1,
+            "the deduplicated duplicate must not be vaulted again"
+        );
+        assert_eq!(metrics.observation_hits, 1);
+        assert_eq!(metrics.observation_misses, 1);
+    }
+
+    struct ParallelWriteBeforeReadProvider {
+        step: Mutex<usize>,
+        path: String,
+    }
+
+    impl LlmProvider for ParallelWriteBeforeReadProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            let path = self.path.clone();
+            Box::pin(async move {
+                match step {
+                    0 => {
+                        let write_args = serde_json::json!({
+                            "path": path,
+                            "content": "new content\n",
+                        })
+                        .to_string();
+                        let read_args = serde_json::json!({ "path": path }).to_string();
+                        Ok(LlmResponse {
+                            output: LlmTurnOutput::ToolCalls(vec![
+                                ToolCall {
+                                    id: "call_write".to_string(),
+                                    name: "write_file".to_string(),
+                                    arguments_json: write_args,
+                                },
+                                ToolCall {
+                                    id: "call_read_old".to_string(),
+                                    name: "read_file".to_string(),
+                                    arguments_json: read_args,
+                                },
+                            ]),
+                            usage: TokenUsage::default(),
+                        })
+                    }
+                    1 => Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_read_new".to_string(),
+                            name: "read_file".to_string(),
+                            arguments_json: serde_json::json!({ "path": path }).to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    }),
+                    _ => Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    }),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_write_before_read_never_hides_new_content_behind_old_hash() {
+        let dir = std::env::temp_dir().join("tacet_test_observation_parallel_write_read");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("race.txt");
+        std::fs::write(&file, "old content\n").unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        // Step 0 runs write_file(path, new) and read_file(path) in parallel with
+        // the read returning the old content (as if it ran just before the write).
+        // The later read of the new content must be served, not matched against
+        // the old observation by re-reading the disk after the write.
+        let mut engine = TacetEngine::new(
+            ParallelWriteBeforeReadProvider {
+                step: Mutex::new(0),
+                path,
+            },
+            "Tu es Tacet.",
+            vec![
+                Box::new(TestWriteFileTool),
+                Box::new(SequencedTool {
+                    name: "read_file",
+                    outputs: Mutex::new(vec![
+                        "old content\n".to_string(),
+                        "new content\n".to_string(),
+                    ]),
+                }),
+            ],
+            EngineConfig {
+                max_steps: 6,
+                context_token_budget: 2400,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Écris puis relis", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_file");
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("old content"));
+        assert!(
+            results[1].contains("new content")
+                && !results[1].contains("unchanged since observation"),
+            "the new file version must be served in full after a parallel write: {}",
+            results[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_vault_file_pages_use_file_observation_keys_and_keep_overlap_coverage() {
+        let dir = std::env::temp_dir().join("tacet_test_observation_read_vault_file");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("large.txt");
+        let content: String = (1..=800)
+            .map(|i| format!("LINE {i} {}\n", "x".repeat(40)))
+            .collect();
+        std::fs::write(&file, content).unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        let page = r#"{"vault_id":1,"start_line":1,"max_lines":5}"#.to_string();
+        let overlap = r#"{"vault_id":1,"start_line":3,"max_lines":5}"#.to_string();
+        let provider = ScriptedTurnProvider::new(vec![vec![
+            ("read_file", serde_json::json!({"path": path}).to_string()),
+            ("read_vault", page.clone()),
+            ("read_vault", page),
+            ("read_vault", overlap),
+        ]]);
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![Box::new(TestReadFileTool)],
+            EngineConfig {
+                max_steps: 8,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine.run_turn("Lis les pages", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_vault");
+        assert_eq!(results.len(), 3);
+        assert!(results[0].contains("1:LINE 1 "));
+        assert!(results[0].contains("5:LINE 5 "));
+        assert!(results[0].contains("request new"));
+        assert!(
+            results[1].contains("unchanged since observation 2 (call 2, sha256 ")
+                && results[1].contains("already in context")
+                && !results[1].contains("1:LINE 1 "),
+            "repeating a vaulted file page must reuse its observation key: {}",
+            results[1]
+        );
+        assert!(
+            results[2].contains("overlap")
+                && results[2].contains("already served lines 3-5")
+                && results[2].contains("call served lines 6-7")
+                && results[2].contains("6:LINE 6 ")
+                && !results[2].contains("3:LINE 3 "),
+            "overlapping vault page must only serve the new range: {}",
+            results[2]
+        );
+        let working_max = engine.context_budget().working_max_chars();
+        for result in &results {
+            assert!(result.chars().count() <= working_max);
+            assert!(!result.contains("[truncated"));
+        }
+        assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
+        assert!(metrics.observation_hits >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2120,13 +2568,23 @@ mod tests {
             snapshots[1],
             vec!["OK\n[tool budget: 3 steps left, 2 tool calls left]"]
         );
-        assert_eq!(
-            snapshots[2][1],
-            "OK\n[tool budget: 2 steps left, 1 tool call left]"
+        assert!(
+            snapshots[2][1]
+                .starts_with("[small_output: unchanged since observation 1 (call 1, sha256 ")
+                && snapshots[2][1].ends_with(
+                    "already in context]\n[tool budget: 2 steps left, 1 tool call left]"
+                ),
+            "second identical output must be a short reference with its footer: {}",
+            snapshots[2][1]
         );
-        assert_eq!(
-            snapshots[3][2],
-            "OK\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]"
+        assert!(
+            snapshots[3][2].starts_with(
+                "[small_output: unchanged since observation 1 (call 1, sha256 "
+            ) && snapshots[3][2].ends_with(
+                "already in context]\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]"
+            ),
+            "third identical output must be a short reference with its footer: {}",
+            snapshots[3][2]
         );
         // Every later completion sees the archived earlier entries byte-for-byte
         // unchanged; the model-facing projection collapses separately.

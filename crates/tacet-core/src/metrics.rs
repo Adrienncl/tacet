@@ -20,6 +20,11 @@ pub struct TurnMetrics {
     /// prompt of this turn (user input, tool requests and model-facing results
     /// or references). `0` for the raw eval baseline.
     pub peak_working_context_tokens: usize,
+    /// Tool observations replaced by a short reference to an earlier
+    /// observation of the same content in this turn.
+    pub observation_hits: u32,
+    /// Successful tool observations recorded (content served) this turn.
+    pub observation_misses: u32,
 }
 
 impl TurnMetrics {

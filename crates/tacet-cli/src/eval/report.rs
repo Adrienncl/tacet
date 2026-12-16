@@ -561,6 +561,8 @@ pub fn add_metrics(a: &TurnMetrics, b: &TurnMetrics) -> TurnMetrics {
         peak_working_context_tokens: a
             .peak_working_context_tokens
             .max(b.peak_working_context_tokens),
+        observation_hits: a.observation_hits + b.observation_hits,
+        observation_misses: a.observation_misses + b.observation_misses,
     }
 }
 
@@ -636,6 +638,8 @@ mod tests {
                 history_compacted_chars: 0,
                 context_token_budget: 0,
                 peak_working_context_tokens: 0,
+                observation_hits: 0,
+                observation_misses: 0,
             },
         }
     }
