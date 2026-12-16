@@ -14,7 +14,9 @@ mod tests {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
 
-    use crate::engine::{EngineConfig, TacetEngine, FORCED_SYNTHESIS_RETRY_INSTRUCTION};
+    use crate::engine::{
+        EngineConfig, TacetEngine, DEFAULT_TOOL_MAX_CHARS, FORCED_SYNTHESIS_RETRY_INSTRUCTION,
+    };
     use crate::llm::{
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
     };
@@ -109,6 +111,144 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
             Box::pin(async { Ok("LOG_LINE ".repeat(1_000)) })
         }
+    }
+
+    struct FixedReadFileTool {
+        output: String,
+    }
+
+    impl Tool for FixedReadFileTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "read_file",
+                short_description: "Retourne un contenu fixe de test",
+                parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let output = self.output.clone();
+            Box::pin(async move { Ok(output) })
+        }
+    }
+
+    struct OneReadFileThenAnswerProvider {
+        step: Mutex<usize>,
+    }
+
+    impl LlmProvider for OneReadFileThenAnswerProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            Box::pin(async move {
+                if step == 0 {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_read_1".to_string(),
+                            name: "read_file".to_string(),
+                            arguments_json: r#"{"path":"fixture"}"#.to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    })
+                } else {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("ok".to_string()),
+                        usage: TokenUsage::default(),
+                    })
+                }
+            })
+        }
+    }
+
+    fn archived_read_file_result(
+        engine: &TacetEngine<OneReadFileThenAnswerProvider>,
+    ) -> (String, Option<crate::memory::VaultId>) {
+        engine
+            .archived_turns()
+            .iter()
+            .flat_map(|turn| turn.entries.iter())
+            .find_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult {
+                    preview_for_llm,
+                    vault_id,
+                    ..
+                } => Some((preview_for_llm.clone(), *vault_id)),
+                _ => None,
+            })
+            .expect("a read_file result must be archived")
+    }
+
+    #[tokio::test]
+    async fn default_preview_budget_returns_small_read_file_in_full() {
+        assert_eq!(EngineConfig::default().tool_max_chars, 4096);
+        assert_eq!(DEFAULT_TOOL_MAX_CHARS, 4096);
+
+        let raw = format!("DÉBUT\n{}\nFIN", "é".repeat(3_092));
+        assert_eq!(raw.chars().count(), 3_102);
+        assert!(
+            raw.len() > raw.chars().count(),
+            "test must include multibyte chars"
+        );
+
+        let mut engine = TacetEngine::new(
+            OneReadFileThenAnswerProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(FixedReadFileTool {
+                output: raw.clone(),
+            })],
+            EngineConfig::default(),
+        );
+
+        let (_, metrics) = engine.run_turn("Lis le fichier", |_| {}).await.unwrap();
+        let (preview, vault_id) = archived_read_file_result(&engine);
+        assert_eq!(vault_id, None, "a 3,102-char file must not be vaulted");
+        assert!(preview.starts_with(&raw), "the full file must be returned");
+        assert!(!preview.contains("[truncated"));
+        assert_eq!(metrics.raw_tool_chars, 3_102);
+        assert_eq!(engine.vault_entries_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn default_preview_budget_vaults_outputs_above_the_limit() {
+        let raw = "x".repeat(DEFAULT_TOOL_MAX_CHARS + 404);
+        assert_eq!(raw.chars().count(), 4_500);
+
+        let mut engine = TacetEngine::new(
+            OneReadFileThenAnswerProvider {
+                step: Mutex::new(0),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(FixedReadFileTool {
+                output: raw.clone(),
+            })],
+            EngineConfig::default(),
+        );
+
+        let (_, metrics) = engine.run_turn("Lis le fichier", |_| {}).await.unwrap();
+        let (preview, vault_id) = archived_read_file_result(&engine);
+        assert_eq!(vault_id, Some(crate::memory::VaultId(1)));
+        assert!(preview.contains("[truncated "));
+        assert!(preview.contains("middle chars"));
+        assert!(!preview.contains(&raw));
+        assert_eq!(metrics.raw_tool_chars, 4_500);
+        assert!(metrics.sent_tool_chars < 4_500);
+        assert_eq!(engine.vault_entries_count(), 1);
     }
 
     struct MockProvider {
@@ -983,7 +1123,7 @@ mod tests {
             vec![Box::new(MultiLineLogTool)],
             EngineConfig {
                 max_steps: 8,
-                tool_max_chars: 3000,
+                tool_max_chars: DEFAULT_TOOL_MAX_CHARS,
                 ..EngineConfig::default()
             },
         );
@@ -1018,7 +1158,7 @@ mod tests {
         assert!(results[3].contains("496:LOG_LINE 496 "));
         assert!(results[3].contains("500:LOG_LINE 500 "));
         for result in &results {
-            assert!(result.chars().count() <= 3000);
+            assert!(result.chars().count() <= DEFAULT_TOOL_MAX_CHARS);
         }
         assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
         assert_eq!(engine.history().messages().len(), 3);
@@ -1236,6 +1376,40 @@ mod tests {
             engine.vault_entries_count(),
             1,
             "an oversized read_vault must not create a nested vault entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_vault_clamps_to_the_new_default_without_nested_vault() {
+        let mut engine = TacetEngine::new(
+            VaultReadScenarioProvider {
+                step: Mutex::new(0),
+                tool_name: "huge_log",
+                tool_calls: 1,
+                read_args: r#"{"vault_id":1,"max_chars":100000}"#,
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig::default(),
+        );
+
+        engine.run_turn("Lis le log complet", |_| {}).await.unwrap();
+
+        let preview = last_tool_result(&engine, "read_vault");
+        assert!(
+            preview.chars().count() <= DEFAULT_TOOL_MAX_CHARS,
+            "read_vault returned {} chars for a {}-char default budget",
+            preview.chars().count(),
+            DEFAULT_TOOL_MAX_CHARS
+        );
+        assert!(
+            preview.contains("request clamped to the preview budget"),
+            "missing clamp notice: {preview}"
+        );
+        assert_eq!(
+            engine.vault_entries_count(),
+            1,
+            "a clamped read_vault must not create a nested vault entry"
         );
     }
 
@@ -1522,7 +1696,7 @@ mod tests {
             scratchpad.record_result(format!("c{i}"), "read_file", "X".repeat(1_000), None);
         }
 
-        // Total = 3,000 chars < 8,000 trigger -> no folding (KV-cache prefix intact)
+        // Total = 3 x 1,000 chars = 3,000 < 8,000 trigger -> no folding (KV-cache prefix intact)
         assert_eq!(
             scratchpad.fold_if_over_budget(8_000, 2_500, 2, 160, &mut vault),
             0

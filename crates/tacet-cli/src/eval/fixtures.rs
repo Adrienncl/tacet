@@ -490,7 +490,7 @@ fn build_prod_incident_log() -> String {
 }
 
 /// Builds a ~45 KB audit trail (420 lines) whose evidence is deliberately placed
-/// outside the 3,000-char head+tail preview:
+/// outside the default 4,096-char head+tail preview:
 /// - line 8 (~2%): head decoy token, visible in the preview
 /// - line 105 (25%): real ingest half token
 /// - line 210 (50%): the manifest seal used by R19
@@ -666,6 +666,7 @@ fn build_compaction_batch_turn(batch: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tacet_core::engine::DEFAULT_TOOL_MAX_CHARS;
 
     #[test]
     fn workspace_creates_expected_files_and_cleans_up() {
@@ -717,7 +718,7 @@ mod tests {
             assert!(log.contains(needle), "full log must contain {needle}");
         }
 
-        let (head, tail) = preview_slices(&log, 3_000);
+        let (head, tail) = preview_slices(&log, DEFAULT_TOOL_MAX_CHARS);
         for hidden in [
             AUDIT_INGEST_HALF_TOKEN,
             AUDIT_EGRESS_HALF_TOKEN,
@@ -753,8 +754,8 @@ mod tests {
 
         // Simulate a head+tail-only read: the sum of the fully visible lines is
         // plausible but wrong, so the exact-value assertion is real.
-        let head_budget = 3_000 * 45 / 100;
-        let tail_start = json.chars().count() - (3_000 - head_budget);
+        let head_budget = DEFAULT_TOOL_MAX_CHARS * 45 / 100;
+        let tail_start = json.chars().count() - (DEFAULT_TOOL_MAX_CHARS - head_budget);
         let mut visible_captured = 0usize;
         let mut visible_sum = 0u64;
         let mut offset = 0usize;
