@@ -447,4 +447,21 @@ fn init_hides_base_url_credentials_and_covers_custom_token_and_negations() {
     let gitignore = fs::read_to_string(negated.join(".gitignore")).unwrap();
     assert_eq!(gitignore, ".tacet/\n.env\n!.env\n.env\n");
     let _ = fs::remove_dir_all(&negated);
+
+    // An anchored root pattern must not be mistaken for an unanchored basename.
+    let anchored = unique_dir("anchored");
+    fs::write(anchored.join(".gitignore"), ".env\n/config.json\n").unwrap();
+    let output = run_init(&anchored, &["--check", "--json"], &[("TACET_API_KEY", key)]);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let gitignore = check_by_name(&report, "gitignore");
+    assert_eq!(gitignore["status"], "warning");
+    assert!(gitignore["message"].as_str().unwrap().contains(".tacet/"));
+    let output = run_init(&anchored, &["--json"], &[("TACET_API_KEY", key)]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(anchored.join(".gitignore")).unwrap(),
+        ".env\n/config.json\n.tacet/\n"
+    );
+    let _ = fs::remove_dir_all(&anchored);
 }

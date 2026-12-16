@@ -539,7 +539,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     let (mut p, mut t) = (0, 0);
     let (mut star, mut star_t) = (None, 0);
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
+        if p < pattern.len() && ((pattern[p] == '?' && text[t] != '/') || pattern[p] == text[t]) {
             p += 1;
             t += 1;
         } else if p < pattern.len() && pattern[p] == '*' {
@@ -547,6 +547,10 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             star_t = t;
             p += 1;
         } else if let Some(star_pos) = star {
+            // `*` never matches a path separator.
+            if text[star_t] == '/' {
+                return false;
+            }
             p = star_pos + 1;
             star_t += 1;
             t = star_t;
@@ -564,13 +568,22 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 /// honouring anchored patterns, directory patterns and glob components.
 fn gitignore_pattern_matches(raw_pattern: &str, target: &str) -> bool {
     let dir_only = raw_pattern.ends_with('/');
-    let pattern = raw_pattern.trim_end_matches('/');
-    let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
+    let trimmed = raw_pattern.trim_end_matches('/');
+    // A leading slash anchors the pattern to the root even without another slash.
+    let anchored = trimmed.starts_with('/');
+    let pattern = trimmed.strip_prefix('/').unwrap_or(trimmed);
     if pattern.is_empty() {
         return false;
     }
     let parts: Vec<&str> = target.split('/').collect();
     if !pattern.contains('/') {
+        if anchored {
+            // Root-level pattern only matches the first path component.
+            if dir_only && parts.len() == 1 {
+                return false;
+            }
+            return parts.first().is_some_and(|part| glob_match(pattern, part));
+        }
         let limit = if dir_only {
             parts.len().saturating_sub(1)
         } else {
@@ -613,8 +626,10 @@ fn is_ignored_by_content(content: &str, target: &str) -> bool {
 
 fn missing_gitignore_entries(content: &str, token_path: &str) -> Vec<String> {
     let mut missing = Vec::new();
-    // `.tacet/` covers both local config and the default `.tacet/api-token` file.
-    if !is_ignored_by_content(content, ".tacet/config.json") {
+    // `.tacet/` must cover both local config and the default `.tacet/api-token` file.
+    if !is_ignored_by_content(content, ".tacet/config.json")
+        || !is_ignored_by_content(content, ".tacet/api-token")
+    {
         missing.push(".tacet/".to_string());
     }
     if !is_ignored_by_content(content, ".env") {
@@ -1211,6 +1226,31 @@ mod tests {
             token_ignore(".tacet/api-token"),
             TokenIgnore::Covered
         ));
+
+        // Anchored root patterns must not match nested files.
+        let anchored_base = ".env\n/config.json\n";
+        assert_eq!(
+            missing_gitignore_entries(anchored_base, DEFAULT_API_TOKEN_PATH),
+            vec![".tacet/".to_string()]
+        );
+        assert!(!is_ignored_by_content(anchored_base, ".tacet/config.json"));
+        assert!(is_ignored_by_content(
+            "/.tacet\n.env\n",
+            ".tacet/config.json"
+        ));
+        assert!(!is_ignored_by_content("/token\n.env\n", ".daemon/token"));
+        assert_eq!(
+            missing_gitignore_entries("/token\n.tacet/\n.env\n", ".daemon/token"),
+            vec![".daemon/token".to_string()]
+        );
+        assert!(is_ignored_by_content(
+            "/.daemon/token\n.tacet/\n.env\n",
+            ".daemon/token"
+        ));
+        // `*` does not cross a path separator.
+        assert!(!is_ignored_by_content("foo*/bar\n", "foo/baz/bar"));
+        assert!(is_ignored_by_content("foo*/bar\n", "foo1/bar"));
+        assert!(!glob_match("a*b", "a/b"));
     }
 
     #[test]
