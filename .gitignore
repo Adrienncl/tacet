@@ -6,10 +6,21 @@
 
 # Secrets & Configuration locale (NE JAMAIS COMMITER)
 .env
-.env.local
+.env.*
+!.env.example
 
 # Données locales d'exécution (Vault hors-contexte, SQLite, logs de benchmark)
 .tacet/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.log
