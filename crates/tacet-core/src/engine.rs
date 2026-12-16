@@ -28,6 +28,14 @@ use crate::tool::{enforce_output_budget, Tool, ToolSpec};
 pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
 /// Default heap budget (bytes) of the out-of-context archive of finished turns.
 pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
+/// Default maximum tool output preview in characters per tool call.
+///
+/// 4,096 characters keeps typical small source files (such as a 3.1 KB file)
+/// intact without vaulting, while larger outputs stay strictly bounded and are
+/// vaulted out of context. The trade-off is about 274 extra tokens per
+/// truncated call; a one-pass eval measured a +4.3% prompt-token regression,
+/// documented as a known risk.
+pub const DEFAULT_TOOL_MAX_CHARS: usize = 4096;
 
 /// Prepended to a `read_vault` answer that had to be clamped to the preview budget.
 /// The text is constant so its length can be reserved before rendering the slice.
@@ -438,7 +446,7 @@ impl Default for EngineConfig {
         Self {
             max_steps: 25,
             max_tool_calls: None,
-            tool_max_chars: 3000,
+            tool_max_chars: DEFAULT_TOOL_MAX_CHARS,
             fold_trigger_chars: 8000,
             fold_min_savings_chars: 2500,
             fold_keep_recent: 2,

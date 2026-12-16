@@ -328,7 +328,8 @@ fn requires_vault(id: &str) -> bool {
 
 /// Tasks that are only discriminating when the route actually pages through
 /// `read_vault`: answering from the capped preview must fail even if it looks right.
-/// `R16` needs both evidence points, 226 lines apart; with the 3,000-char budget a
+/// `R16` needs both evidence points, 226 lines apart; with the default 4,096-char
+/// budget a
 /// single `read_vault` call cannot span them.
 fn min_vault_reads(id: &str) -> Option<usize> {
     match id {
@@ -1808,7 +1809,10 @@ async fn run_t7_long_multi_turn(
 
     let low = last_answer.to_lowercase();
     let ok_struct = low.contains("turnmetrics");
-    let ok_limit = low.contains("3000") || low.contains("3 000") || low.contains("3_000");
+    let ok_limit = low.contains("4096")
+        || low.contains("4 096")
+        || low.contains("4_096")
+        || low.contains("4,096");
     let ok_vault = low.contains("outputvault");
     let history_clean = session.tacet_history_len().map(|n| n == 9).unwrap_or(true);
     let passed = ok_struct && ok_limit && ok_vault && history_clean;

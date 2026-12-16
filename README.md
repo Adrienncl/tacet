@@ -92,7 +92,7 @@ cp .env.example .env
 TACET_API_BASE_URL=https://opencode.ai/zen/go/v1
 TACET_API_KEY=your_api_key_here
 TACET_MODEL=deepseek-v4.1-flash
-TACET_TOOL_MAX_CHARS=3000
+TACET_TOOL_MAX_CHARS=4096
 TACET_HISTORY_MAX_CHARS=40000
 TACET_HISTORY_KEEP_RECENT_TURNS=2
 TACET_DB_PATH=.tacet/tacet.sqlite
@@ -103,6 +103,8 @@ TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 ```
 
 `TACET_DB_PATH` is optional and defaults to `.tacet/tacet.sqlite`. Interactive chat, `tacet resume` and the daemon open the session database.
+
+`TACET_TOOL_MAX_CHARS` defaults to 4096 characters (~1k tokens) returned per tool call. Rendered results up to that budget (line prefixes included) are returned in full without vaulting; larger outputs keep the strict cap and their full text stays out of context in the `OutputVault`. The trade-off: files around 3.1 KB stay whole in context, at about 274 extra tokens per truncated call, and a one-pass eval measured a +4.3% prompt-token regression, documented as a known risk.
 
 ### 2. Build & Run
 

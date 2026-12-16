@@ -53,7 +53,7 @@ Replace the placeholder key in `.env` with your real OpenAI-compatible key. Neve
 | `TACET_SESSION_MAX_TOKENS_PER_DAY` | `1000000` | Maximum completed prompt plus completion tokens per session and UTC day. `0` disables the token cap. Invalid values fall back to the default. |
 | `TACET_TASK_MAX_RUNS_PER_DAY` | `50` | Maximum `tacet task` launches per UTC day, shared by direct CLI runs and API-launched runs in SQLite (`daily_task_usage`). `0` disables the cap. |
 | `TACET_TASK_MAX_TOKENS_PER_DAY` | `2000000` | Maximum `tacet task` prompt plus completion tokens per UTC day, shared by CLI and API-launched runs. `0` disables the cap. |
-| `TACET_TOOL_MAX_CHARS` | `3000` | Maximum tool output preview characters sent back to the LLM per tool call; overflow is vaulted and full output stays out of context. |
+| `TACET_TOOL_MAX_CHARS` | `4096` | Maximum tool output preview characters sent back to the LLM per tool call. Rendered results up to 4,096 characters (line prefixes included) are returned in full; larger outputs are vaulted with a bounded preview and the full output stays out of context. Keeping files around 3.1 KB whole costs about 274 extra tokens per truncated call; a one-pass eval measured a +4.3% prompt-token regression, documented as a known risk. |
 | `TACET_MAX_STEPS` | `25` | Maximum LLM round trips per turn. Zero or invalid values fall back to the default. |
 | `TACET_MAX_TOOL_CALLS` | unset | Optional cap on tool calls per turn, counting each call in a parallel batch. Unset means only `TACET_MAX_STEPS` bounds the turn; `0` allows no tool calls. |
 | `TACET_HISTORY_MAX_CHARS` | `40000` | Permanent session history budget in characters. Older turns are compacted between turns above this threshold. |
