@@ -414,12 +414,6 @@ fn path_from_arguments(arguments_json: &str) -> Option<String> {
     Some(normalize_path(raw_path))
 }
 
-fn file_content_hash(path: &str) -> Option<String> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| sha256_prefix_bytes(&bytes))
-}
-
 fn normalize_arguments(arguments_json: &str) -> String {
     serde_json::from_str::<Value>(arguments_json)
         .ok()
@@ -950,8 +944,11 @@ impl<P: LlmProvider> TacetEngine<P> {
                                         read_file_range_key(&call.arguments_json),
                                     ) {
                                         (Some(path), Some(range)) => {
-                                            let content_hash = file_content_hash(&path)
-                                                .unwrap_or_else(|| sha256_prefix(&raw_output));
+                                            // Hash the content actually served by
+                                            // this read, never re-read the disk:
+                                            // a parallel write may already have
+                                            // changed the file after the read.
+                                            let content_hash = sha256_prefix(&raw_output);
                                             read_file_source =
                                                 Some((path.clone(), content_hash.clone()));
                                             Some((

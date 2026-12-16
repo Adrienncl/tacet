@@ -1385,6 +1385,119 @@ mod tests {
         assert_eq!(metrics.observation_misses, 1);
     }
 
+    struct ParallelWriteBeforeReadProvider {
+        step: Mutex<usize>,
+        path: String,
+    }
+
+    impl LlmProvider for ParallelWriteBeforeReadProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = {
+                let mut guard = self.step.lock().unwrap();
+                let current = *guard;
+                *guard += 1;
+                current
+            };
+            let path = self.path.clone();
+            Box::pin(async move {
+                match step {
+                    0 => {
+                        let write_args = serde_json::json!({
+                            "path": path,
+                            "content": "new content\n",
+                        })
+                        .to_string();
+                        let read_args = serde_json::json!({ "path": path }).to_string();
+                        Ok(LlmResponse {
+                            output: LlmTurnOutput::ToolCalls(vec![
+                                ToolCall {
+                                    id: "call_write".to_string(),
+                                    name: "write_file".to_string(),
+                                    arguments_json: write_args,
+                                },
+                                ToolCall {
+                                    id: "call_read_old".to_string(),
+                                    name: "read_file".to_string(),
+                                    arguments_json: read_args,
+                                },
+                            ]),
+                            usage: TokenUsage::default(),
+                        })
+                    }
+                    1 => Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_read_new".to_string(),
+                            name: "read_file".to_string(),
+                            arguments_json: serde_json::json!({ "path": path }).to_string(),
+                        }]),
+                        usage: TokenUsage::default(),
+                    }),
+                    _ => Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("Terminé.".to_string()),
+                        usage: TokenUsage::default(),
+                    }),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_write_before_read_never_hides_new_content_behind_old_hash() {
+        let dir = std::env::temp_dir().join("tacet_test_observation_parallel_write_read");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("race.txt");
+        std::fs::write(&file, "old content\n").unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        // Step 0 runs write_file(path, new) and read_file(path) in parallel with
+        // the read returning the old content (as if it ran just before the write).
+        // The later read of the new content must be served, not matched against
+        // the old observation by re-reading the disk after the write.
+        let mut engine = TacetEngine::new(
+            ParallelWriteBeforeReadProvider {
+                step: Mutex::new(0),
+                path,
+            },
+            "Tu es Tacet.",
+            vec![
+                Box::new(TestWriteFileTool),
+                Box::new(SequencedTool {
+                    name: "read_file",
+                    outputs: Mutex::new(vec![
+                        "old content\n".to_string(),
+                        "new content\n".to_string(),
+                    ]),
+                }),
+            ],
+            EngineConfig {
+                max_steps: 6,
+                context_token_budget: 2400,
+                ..EngineConfig::default()
+            },
+        );
+
+        engine.run_turn("Écris puis relis", |_| {}).await.unwrap();
+        let results = tool_results_for(&engine, "read_file");
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("old content"));
+        assert!(
+            results[1].contains("new content")
+                && !results[1].contains("unchanged since observation"),
+            "the new file version must be served in full after a parallel write: {}",
+            results[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn read_vault_file_pages_use_file_observation_keys_and_keep_overlap_coverage() {
         let dir = std::env::temp_dir().join("tacet_test_observation_read_vault_file");
