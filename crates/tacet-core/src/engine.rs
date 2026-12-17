@@ -345,6 +345,7 @@ enum ObservationKey {
 #[derive(Debug, Clone)]
 struct ObservationRecord {
     id: usize,
+    call_id: String,
     call_number: usize,
     digest: String,
 }
@@ -375,12 +376,14 @@ impl ObservationRegistry {
     fn record(
         &mut self,
         key: ObservationKey,
+        call_id: String,
         call_number: usize,
         digest: String,
     ) -> ObservationRecord {
         self.next_id += 1;
         let record = ObservationRecord {
             id: self.next_id,
+            call_id,
             call_number,
             digest,
         };
@@ -403,6 +406,14 @@ impl ObservationRegistry {
 struct ReadTurnState {
     observations: ObservationRegistry,
     vaults: HashMap<VaultId, VaultTurnState>,
+}
+
+/// Per-call context needed to detect observations and read vault pages.
+struct ToolCallContext<'a> {
+    read_state: &'a Mutex<ReadTurnState>,
+    scratchpad: &'a TurnScratchpad,
+    call_id: &'a str,
+    call_number: usize,
 }
 
 fn normalize_path(raw_path: &str) -> String {
@@ -470,6 +481,67 @@ fn observation_hit_notice(tool_name: &str, record: &ObservationRecord) -> String
         "[{tool_name}: unchanged since observation {} (call {}, sha256 {}); already in context]",
         record.id, record.call_number, record.digest
     )
+}
+
+fn observation_vault_notice(
+    tool_name: &str,
+    record: &ObservationRecord,
+    vault_id: VaultId,
+    budget: usize,
+) -> Option<String> {
+    let hint = format!("read_vault(vault_id={})", vault_id.0);
+    let full = format!(
+        "[{tool_name}: unchanged since observation {} (call {}, sha256 {}); out of context ({vault_id}); {hint}]",
+        record.id, record.call_number, record.digest
+    );
+    let truncated = truncate_chars(full, budget);
+    if truncated.contains(&hint) {
+        return Some(truncated);
+    }
+    let compact = format!("[{tool_name}: {vault_id}; {hint}]");
+    (compact.chars().count() <= budget).then_some(compact)
+}
+
+/// How the observation's original result appears in the model-facing projection.
+enum ObservationProjection {
+    /// The full bounded preview is still visible to the model.
+    InContext,
+    /// The result was collapsed or omitted, but its vault entry is still usable.
+    Vaulted(VaultId),
+    /// The result left the model projection and cannot be retrieved from the vault.
+    Unavailable,
+}
+
+/// Checks whether an observation's original result is still visible in the
+/// projection actually sent to the model. An observation recorded in the same
+/// parallel batch has no result entry yet: its full preview will be visible on
+/// the next model step.
+fn observation_projection(
+    scratchpad: &TurnScratchpad,
+    record: &ObservationRecord,
+    vault: &OutputVault,
+) -> ObservationProjection {
+    for entry in scratchpad.entries() {
+        if let ScratchpadEntry::BoundedToolResult {
+            call_id,
+            vault_id,
+            model_reference,
+            model_hidden,
+            ..
+        } = entry
+        {
+            if call_id == &record.call_id {
+                if !*model_hidden && model_reference.is_none() {
+                    return ObservationProjection::InContext;
+                }
+                return match vault_id.filter(|id| vault.raw_output(*id).is_some()) {
+                    Some(id) => ObservationProjection::Vaulted(id),
+                    None => ObservationProjection::Unavailable,
+                };
+            }
+        }
+    }
+    ObservationProjection::InContext
 }
 
 fn sync_observation_metrics(read_state: &Mutex<ReadTurnState>, metrics: &mut TurnMetrics) {
@@ -864,8 +936,12 @@ impl<P: LlmProvider> TacetEngine<P> {
                                 &c.name,
                                 &c.arguments_json,
                                 footers_and_budgets[0].1,
-                                &read_state,
-                                calls_before_step + 1,
+                                ToolCallContext {
+                                    read_state: &read_state,
+                                    scratchpad: &scratchpad,
+                                    call_id: &c.id,
+                                    call_number: calls_before_step + 1,
+                                },
                             )
                             .await;
                         vec![(out, t0.elapsed().as_millis() as u64)]
@@ -878,8 +954,10 @@ impl<P: LlmProvider> TacetEngine<P> {
                             .map(|(offset, c)| {
                                 let name = c.name.as_str();
                                 let args = c.arguments_json.as_str();
+                                let call_id = c.id.as_str();
                                 let content_budget = footers_and_budgets[offset].1;
                                 let call_number = calls_before_step + offset + 1;
+                                let scratchpad_ref = &scratchpad;
                                 Box::pin(async move {
                                     let t0 = Instant::now();
                                     let out = engine_ref
@@ -887,8 +965,12 @@ impl<P: LlmProvider> TacetEngine<P> {
                                             name,
                                             args,
                                             content_budget,
-                                            read_state_ref,
-                                            call_number,
+                                            ToolCallContext {
+                                                read_state: read_state_ref,
+                                                scratchpad: scratchpad_ref,
+                                                call_id,
+                                                call_number,
+                                            },
                                         )
                                         .await;
                                     (out, t0.elapsed().as_millis() as u64)
@@ -979,15 +1061,43 @@ impl<P: LlmProvider> TacetEngine<P> {
                                     ))
                                 };
                                 if let Some((key, digest)) = observation_key {
+                                    let mut deduplicated = false;
                                     if let Some(record) = state.observations.lookup(&key) {
-                                        state.observations.note_hit();
-                                        observation_notice = Some(truncate_chars(
-                                            observation_hit_notice(&call.name, &record),
-                                            content_budget,
-                                        ));
-                                    } else {
+                                        let notice = match observation_projection(
+                                            &scratchpad,
+                                            &record,
+                                            &self.vault,
+                                        ) {
+                                            ObservationProjection::InContext => {
+                                                Some(truncate_chars(
+                                                    observation_hit_notice(&call.name, &record),
+                                                    content_budget,
+                                                ))
+                                            }
+                                            ObservationProjection::Vaulted(vault_id) => {
+                                                observation_vault_notice(
+                                                    &call.name,
+                                                    &record,
+                                                    vault_id,
+                                                    content_budget,
+                                                )
+                                            }
+                                            ObservationProjection::Unavailable => None,
+                                        };
+                                        if let Some(notice) = notice {
+                                            state.observations.note_hit();
+                                            observation_notice = Some(notice);
+                                            deduplicated = true;
+                                        }
+                                    }
+                                    if !deduplicated {
                                         state.observations.note_miss();
-                                        state.observations.record(key, call_number, digest);
+                                        state.observations.record(
+                                            key,
+                                            call.id.clone(),
+                                            call_number,
+                                            digest,
+                                        );
                                     }
                                 }
                             }
@@ -1289,18 +1399,20 @@ impl<P: LlmProvider> TacetEngine<P> {
         name: &str,
         arguments_json: &str,
         preview_budget: usize,
-        read_state: &Mutex<ReadTurnState>,
-        call_number: usize,
+        context: ToolCallContext<'_>,
     ) -> String {
         if name == READ_VAULT_SPEC.name {
-            let mut state = read_state
+            let mut state = context
+                .read_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             return self.execute_read_vault(
                 arguments_json,
                 preview_budget,
                 &mut state,
-                call_number,
+                context.scratchpad,
+                context.call_id,
+                context.call_number,
             );
         }
 
@@ -1318,6 +1430,8 @@ impl<P: LlmProvider> TacetEngine<P> {
         arguments_json: &str,
         preview_budget: usize,
         read_state: &mut ReadTurnState,
+        scratchpad: &TurnScratchpad,
+        call_id: &str,
         call_number: usize,
     ) -> String {
         let parsed: Value = match serde_json::from_str(arguments_json) {
@@ -1406,11 +1520,20 @@ impl<P: LlmProvider> TacetEngine<P> {
                 range,
             };
             if let Some(record) = read_state.observations.lookup(&key) {
-                read_state.observations.note_hit();
-                return truncate_chars(
-                    observation_hit_notice("read_vault", &record),
-                    preview_budget,
-                );
+                let notice = match observation_projection(scratchpad, &record, &self.vault) {
+                    ObservationProjection::InContext => Some(truncate_chars(
+                        observation_hit_notice("read_vault", &record),
+                        preview_budget,
+                    )),
+                    ObservationProjection::Vaulted(vault_id) => {
+                        observation_vault_notice("read_vault", &record, vault_id, preview_budget)
+                    }
+                    ObservationProjection::Unavailable => None,
+                };
+                if let Some(notice) = notice {
+                    read_state.observations.note_hit();
+                    return notice;
+                }
             }
         }
         let state = read_state.vaults.entry(id).or_default();
@@ -1539,9 +1662,12 @@ impl<P: LlmProvider> TacetEngine<P> {
                         content_hash: content_hash.clone(),
                         range,
                     };
-                    read_state
-                        .observations
-                        .record(key, call_number, content_hash);
+                    read_state.observations.record(
+                        key,
+                        call_id.to_string(),
+                        call_number,
+                        content_hash,
+                    );
                 }
             }
         } else {
@@ -1551,7 +1677,9 @@ impl<P: LlmProvider> TacetEngine<P> {
                 normalized_arguments: normalize_arguments(arguments_json),
                 digest: digest.clone(),
             };
-            read_state.observations.record(key, call_number, digest);
+            read_state
+                .observations
+                .record(key, call_id.to_string(), call_number, digest);
         }
         result
     }
