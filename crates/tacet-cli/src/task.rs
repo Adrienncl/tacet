@@ -42,6 +42,8 @@ const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_CHECK_OUTPUT_CHARS: usize = 2000;
 const MAX_CHECK_OUTPUT_BYTES: usize = MAX_CHECK_OUTPUT_CHARS * 4 + 64;
+const DEFAULT_MAX_RETRIES: u32 = 1;
+const MAX_RETRIES_LIMIT: u32 = 3;
 const MAX_GH_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_ISSUE_BODY_CHARS: usize = 8000;
 const UNTRUSTED_ISSUE_BEGIN_MARKER: &str = "-----BEGIN TACET_UNTRUSTED_GITHUB_ISSUE-----";
@@ -171,13 +173,11 @@ pub(crate) struct TokenReport {
 }
 
 impl TokenReport {
-    fn from_metrics(metrics: &TurnMetrics) -> Self {
-        Self {
-            prompt: metrics.prompt_tokens,
-            completion: metrics.completion_tokens,
-            cached: metrics.cached_tokens,
-            total: metrics.total_tokens(),
-        }
+    fn add_metrics(&mut self, metrics: &TurnMetrics) {
+        self.prompt = self.prompt.saturating_add(metrics.prompt_tokens);
+        self.completion = self.completion.saturating_add(metrics.completion_tokens);
+        self.cached = self.cached.saturating_add(metrics.cached_tokens);
+        self.total = self.total.saturating_add(metrics.total_tokens());
     }
 }
 
@@ -224,6 +224,10 @@ pub(crate) struct TaskReport {
     pub checks: Vec<CheckResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks_skipped_reason: Option<String>,
+    #[serde(default)]
+    pub retries_used: u32,
+    #[serde(default)]
+    pub max_retries: u32,
     pub commit: Option<CommitInfo>,
     pub pr: Option<PrInfo>,
     pub error_step: Option<String>,
@@ -258,6 +262,8 @@ impl TaskReport {
             diff_summary: DiffSummary::default(),
             checks: Vec::new(),
             checks_skipped_reason: None,
+            retries_used: 0,
+            max_retries: DEFAULT_MAX_RETRIES,
             commit: None,
             pr: None,
             error_step: None,
@@ -293,6 +299,7 @@ pub(crate) struct TaskOptions {
     pub push: bool,
     pub pr: bool,
     pub no_dry_run: bool,
+    pub max_retries: u32,
     pub checks: Vec<CheckSpec>,
 }
 
@@ -306,6 +313,9 @@ pub(crate) fn print_help() {
     println!("  --push    Push the isolated branch to origin after checks and commit");
     println!("  --pr      Push and open a PR to main (implies --push; never merges)");
     println!("  --no-dry-run  Explicitly bypass the dry-run refusal of --push/--pr for this run");
+    println!(
+        "  --max-retries <N>  Maximum auto-fix repair turns on check failure (0..=3, default 1)"
+    );
     println!(
         "  --check <JSON> Repeatable configured check for non-Cargo repositories: '{{\"name\":\"lint\",\"program\":\"npm\",\"args\":[\"run\",\"lint\"]}}' (overrides .tacet/config.json checks; direct exec, no shell)"
     );
@@ -321,6 +331,7 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     let mut push = false;
     let mut pr = false;
     let mut no_dry_run = false;
+    let mut max_retries = DEFAULT_MAX_RETRIES;
     let mut literal = false;
     let mut positional = Vec::new();
     let mut checks = Vec::new();
@@ -349,6 +360,26 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                 }
                 "--no-dry-run" => {
                     no_dry_run = true;
+                    continue;
+                }
+                "--max-retries" => {
+                    let raw = args.get(index).ok_or_else(|| {
+                        format!(
+                            "--max-retries expects an integer between 0 and {MAX_RETRIES_LIMIT}"
+                        )
+                    })?;
+                    index += 1;
+                    let parsed = raw.parse::<u32>().map_err(|_| {
+                        format!(
+                            "invalid --max-retries '{raw}': expected an integer between 0 and {MAX_RETRIES_LIMIT}"
+                        )
+                    })?;
+                    if parsed > MAX_RETRIES_LIMIT {
+                        return Err(format!(
+                            "invalid --max-retries '{raw}': expected an integer between 0 and {MAX_RETRIES_LIMIT}"
+                        ));
+                    }
+                    max_retries = parsed;
                     continue;
                 }
                 "--check" => {
@@ -385,6 +416,7 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
         push,
         pr,
         no_dry_run,
+        max_retries,
         checks,
     })
 }
@@ -1032,6 +1064,7 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
     };
     let task_id = generate_task_id();
     let mut report = TaskReport::new(task_id, String::new());
+    report.max_retries = options.max_retries;
     report.set_step(
         "checks",
         StepStatus::Pending,
@@ -1186,7 +1219,7 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
         .clone();
     match turn_result {
         Ok((_answer, metrics)) => {
-            report.tokens = TokenReport::from_metrics(&metrics);
+            report.tokens.add_metrics(&metrics);
             report.set_step("agent", StepStatus::Success, None);
         }
         Err(err) => {
@@ -1255,27 +1288,143 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
     }
 
     if resolved_checks.skip_reason.is_none() {
-        report.checks = run_checks(&context.root, &resolved_checks.commands).await;
-        let failed_check = report
-            .checks
-            .iter()
-            .find(|check| check.status == StepStatus::Failed)
-            .map(|check| check.command.clone());
-        if let Some(command) = failed_check {
-            return finish_failure(
-                report,
-                &mut store,
-                "checks",
-                format!("check failed: {command}"),
-                started,
-                options.json,
+        loop {
+            report.checks = run_checks(&context.root, &resolved_checks.commands).await;
+            let failed_check = report
+                .checks
+                .iter()
+                .find(|check| check.status == StepStatus::Failed)
+                .cloned();
+            let Some(failed) = failed_check else {
+                break;
+            };
+            if report.retries_used >= options.max_retries {
+                return finish_failure(
+                    report,
+                    &mut store,
+                    "checks",
+                    format!("check failed: {}", failed.command),
+                    started,
+                    options.json,
+                );
+            }
+            if let Ok(post_check_entries) = status_entries(&context.root).await {
+                let agent_changed: BTreeSet<&str> =
+                    report.changed_files.iter().map(String::as_str).collect();
+                for entry in post_check_entries {
+                    if !agent_changed.contains(entry.path.as_str()) {
+                        context.baseline.insert(entry.path);
+                    }
+                }
+            }
+            report.retries_used += 1;
+            let repair_prompt =
+                format_repair_prompt(&failed, report.retries_used, options.max_retries);
+            report.set_step(
+                "agent",
+                StepStatus::Running,
+                Some(format!(
+                    "repair attempt {}/{}",
+                    report.retries_used, options.max_retries
+                )),
             );
+            if let Err(err) = persist_report(&mut store, &report) {
+                eprintln!("Erreur persistance état de tâche : {err}");
+                return 1;
+            }
+            let repair_result = crate::session::run_turn_and_persist(
+                &mut engine,
+                &mut store,
+                &session_id,
+                &mut turn_index,
+                &repair_prompt,
+                |_| {},
+            )
+            .await;
+            let tracked_tokens = token_totals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            match repair_result {
+                Ok((_answer, metrics)) => {
+                    report.tokens.add_metrics(&metrics);
+                    report.set_step(
+                        "agent",
+                        StepStatus::Success,
+                        Some(format!(
+                            "completed with {} repair turn(s)",
+                            report.retries_used
+                        )),
+                    );
+                }
+                Err(err) => {
+                    report.tokens = tracked_tokens;
+                    let err_text = err.to_string();
+                    if err_text.contains(BUDGET_ERROR_MARKER) {
+                        let message = err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string();
+                        return finish_failure_with_code(
+                            report,
+                            &mut store,
+                            "agent",
+                            Some("task_budget_exceeded"),
+                            message,
+                            started,
+                            options.json,
+                        );
+                    }
+                    return finish_failure(
+                        report,
+                        &mut store,
+                        "agent",
+                        format!("agent repair turn failed: {err_text}"),
+                        started,
+                        options.json,
+                    );
+                }
+            }
+            let entries = match changed_entries(&context.root, &context.baseline).await {
+                Ok(entries) => entries,
+                Err(err) => {
+                    return finish_failure(
+                        report,
+                        &mut store,
+                        "agent",
+                        format!("cannot inspect changed files: {err}"),
+                        started,
+                        options.json,
+                    );
+                }
+            };
+            report.changed_files = entries.iter().map(|entry| entry.path.clone()).collect();
+            report.diff_summary = match diff_summary(&context.root, &entries).await {
+                Ok(summary) => summary,
+                Err(err) => {
+                    return finish_failure(
+                        report,
+                        &mut store,
+                        "agent",
+                        format!("cannot compute diff summary: {err}"),
+                        started,
+                        options.json,
+                    );
+                }
+            };
+            report.set_step("checks", StepStatus::Running, None);
+            if let Err(err) = persist_report(&mut store, &report) {
+                eprintln!("Erreur persistance état de tâche : {err}");
+                return 1;
+            }
         }
-        report.set_step(
-            "checks",
-            StepStatus::Success,
-            Some(format!("{} checks passed", report.checks.len())),
-        );
+        let checks_detail = if report.retries_used > 0 {
+            format!(
+                "{} checks passed after {} retry(s)",
+                report.checks.len(),
+                report.retries_used
+            )
+        } else {
+            format!("{} checks passed", report.checks.len())
+        };
+        report.set_step("checks", StepStatus::Success, Some(checks_detail));
     }
     if let Err(err) = persist_report(&mut store, &report) {
         eprintln!("Erreur persistance état de tâche : {err}");
@@ -1480,6 +1629,29 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
     0
 }
 
+fn format_repair_prompt(check: &CheckResult, attempt: u32, max_retries: u32) -> String {
+    let exit = check
+        .exit_code
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let output = truncate_chars(check.output.trim(), MAX_CHECK_OUTPUT_CHARS);
+    let output_block = if output.is_empty() {
+        "(no output)".to_string()
+    } else {
+        output
+    };
+    format!(
+        "Verification check failed (repair attempt {attempt}/{max_retries}).\n\
+         Check: {}\n\
+         Command: {}\n\
+         Exit status: {exit}\n\
+         Output:\n\
+         {output_block}\n\n\
+         Fix this failure using edit_file or write_file, then stop with a concise summary.",
+        check.name, check.command
+    )
+}
+
 fn finalize_failure(report: &mut TaskReport, step: &str, message: String, started: Instant) {
     finalize_failure_with_code(report, step, None, message, started);
 }
@@ -1593,6 +1765,11 @@ fn format_text_report(report: &TaskReport) -> String {
     let _ = writeln!(out, "Status: {}", report.status.as_str());
     let _ = writeln!(out, "Session: {}", report.session_id);
     let _ = writeln!(out, "Duration: {} ms", report.duration_ms);
+    let _ = writeln!(
+        out,
+        "Retries: {}/{}",
+        report.retries_used, report.max_retries
+    );
     let _ = writeln!(
         out,
         "Tokens: {} prompt + {} completion = {} total ({} cached)",

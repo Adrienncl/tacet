@@ -1215,3 +1215,157 @@ fn task_non_rust_repo_invalid_checks_rejected_before_agent_turn() {
     assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn task_retry_fixes_check_failure_and_commits() {
+    let dir = unique_dir("retry_fixes");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let failing_source = "pub fn answer() -> i32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        let value = std::hint::black_box(1);\n        assert_eq!(value, 3);\n    }\n}\n";
+    let fixed_source = "pub fn answer() -> i32 {\n    42\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        let value = std::hint::black_box(1);\n        assert_eq!(value, 1);\n    }\n}\n";
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", failing_source),
+        final_response("Initial attempt."),
+        tool_call_response("src/lib.rs", fixed_source),
+        final_response("Fixed the failing test."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Fix", "the", "test"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task should succeed after repair retry\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(report["status"], "success");
+    assert_eq!(report["retries_used"], 1);
+    assert_eq!(report["max_retries"], 1);
+    assert!(report["commit"]["sha"].as_str().is_some());
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 2, "commit must succeed after retry");
+    let shown = git_ok(&repo, &["show", "HEAD:src/lib.rs"]);
+    assert!(shown.contains("42"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_max_retries_zero_fails_immediately_without_repair_turn() {
+    let dir = unique_dir("max_retries_zero");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let failing_source = "pub fn answer() -> i32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        let value = std::hint::black_box(1);\n        assert_eq!(value, 3);\n    }\n}\n";
+    let fixed_source = "pub fn answer() -> i32 {\n    42\n}\n";
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", failing_source),
+        final_response("Initial attempt."),
+        tool_call_response("src/lib.rs", fixed_source),
+        final_response("Should never run."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &[
+            "task",
+            "--json",
+            "--max-retries",
+            "0",
+            "Break",
+            "the",
+            "test",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "checks");
+    assert_eq!(report["retries_used"], 0);
+    assert_eq!(report["max_retries"], 0);
+    assert!(report["commit"].is_null());
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
+    let session_id = report["session_id"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let message_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        message_count, 3,
+        "only system + initial user + initial assistant messages expected"
+    );
+    drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_exhausting_retries_fails_cleanly_without_committing() {
+    let dir = unique_dir("exhaust_retries");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let failing_source = "pub fn answer() -> i32 {\n    0\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        let value = std::hint::black_box(1);\n        assert_eq!(value, 3);\n    }\n}\n";
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/lib.rs", failing_source),
+        final_response("Initial broken attempt."),
+        final_response("Repair attempt 1 did not fix it."),
+        final_response("Repair attempt 2 did not fix it."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &[
+            "task",
+            "--json",
+            "--max-retries",
+            "2",
+            "Break",
+            "the",
+            "test",
+        ],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "checks");
+    assert_eq!(report["retries_used"], 2);
+    assert_eq!(report["max_retries"], 2);
+    assert!(report["commit"].is_null());
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
+    let session_id = report["session_id"].as_str().unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let message_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        message_count, 7,
+        "system + 3 turns (initial + 2 repairs) expected"
+    );
+    drop(conn);
+    let _ = fs::remove_dir_all(&dir);
+}
