@@ -1,5 +1,6 @@
 //! `tacet-core` — core of the Tacet autonomous agent harness.
 
+pub mod cancellation;
 pub mod context;
 pub mod engine;
 pub mod events;
