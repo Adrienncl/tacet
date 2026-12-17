@@ -3,6 +3,7 @@
 pub mod context;
 pub mod engine;
 pub mod events;
+pub mod instructions;
 pub mod llm;
 pub mod memory;
 pub mod metrics;

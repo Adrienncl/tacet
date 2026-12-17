@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
+use tacet_core::instructions::compose_system_prompt;
 use tacet_core::llm::LlmProvider;
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
@@ -148,8 +149,14 @@ async fn main() {
                 std::process::exit(1);
             }
             eprintln!("{startup_summary}");
+            let workspace_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let system_prompt = compose_system_prompt(
+                SYSTEM_PROMPT,
+                &workspace_root,
+                engine_config.context_token_budget,
+            );
             let mut engine =
-                TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
+                TacetEngine::new(client, system_prompt, default_tools(), engine_config);
             run_and_print(&mut engine, &prompt).await;
         }
         Some("resume") => {
@@ -224,7 +231,13 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            let session_id = match session::create_persisted_session(&mut store, SYSTEM_PROMPT) {
+            let workspace_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let system_prompt = compose_system_prompt(
+                SYSTEM_PROMPT,
+                &workspace_root,
+                engine_config.context_token_budget,
+            );
+            let session_id = match session::create_persisted_session(&mut store, &system_prompt) {
                 Ok(id) => id,
                 Err(err) => {
                     eprintln!("Erreur création session : {err}");
@@ -240,7 +253,7 @@ async fn main() {
                 false,
             );
             let mut engine =
-                TacetEngine::new(client, SYSTEM_PROMPT, default_tools(), engine_config);
+                TacetEngine::new(client, system_prompt, default_tools(), engine_config);
             run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
         }
     }
