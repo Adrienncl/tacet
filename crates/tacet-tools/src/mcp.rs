@@ -1,12 +1,19 @@
 //! Lightweight stdio MCP (Model Context Protocol) JSON-RPC 2.0 client.
 
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tacet_core::tool::{Tool, ToolSpec};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
@@ -257,6 +264,143 @@ fn extract_text_content(result: &Value) -> String {
     result.to_string()
 }
 
+/// Root configuration parsed from `.tacet/mcp.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpConfig {
+    #[serde(rename = "mcpServers", default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+}
+
+/// Loads an MCP configuration file if present, returning `Ok(None)` when missing.
+pub fn load_mcp_config(path: &Path) -> Result<Option<McpConfig>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| format!("Failed to parse MCP config '{}': {e}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "Failed to read MCP config '{}': {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Adapts a single tool exposed by an [`McpClient`] to the [`Tool`] trait so
+/// `TacetEngine` executes it through `enforce_output_budget` and `OutputVault`.
+pub struct McpToolAdapter {
+    spec: ToolSpec,
+    remote_name: String,
+    client: Arc<Mutex<McpClient>>,
+}
+
+impl McpToolAdapter {
+    /// Builds a [`Tool`] adapter for a discovered MCP tool.
+    ///
+    /// `ToolSpec` stores `&'static str` fields for zero-copy static dispatch, so
+    /// the dynamically discovered metadata is leaked once when tools are registered
+    /// for the lifetime of the engine.
+    pub fn new(server_name: &str, info: McpToolInfo, client: Arc<Mutex<McpClient>>) -> Self {
+        let qualified_name = if server_name.is_empty() {
+            info.name.clone()
+        } else {
+            format!("mcp__{server_name}__{}", info.name)
+        };
+        let description = if info.description.trim().is_empty() {
+            format!("MCP tool '{}' from server '{}'.", info.name, server_name)
+        } else {
+            info.description.clone()
+        };
+        let schema = if info.input_schema.is_object() {
+            serde_json::to_string(&info.input_schema)
+                .unwrap_or_else(|_| r#"{"type":"object","properties":{}}"#.to_string())
+        } else {
+            r#"{"type":"object","properties":{}}"#.to_string()
+        };
+
+        let spec = ToolSpec {
+            name: Box::leak(qualified_name.into_boxed_str()),
+            short_description: Box::leak(description.into_boxed_str()),
+            parameters_json_schema: Box::leak(schema.into_boxed_str()),
+        };
+
+        Self {
+            spec,
+            remote_name: info.name,
+            client,
+        }
+    }
+}
+
+impl Tool for McpToolAdapter {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let trimmed = arguments_json.trim();
+            let args: Value = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed)
+                    .map_err(|e| format!("Invalid JSON arguments for '{}': {e}", self.spec.name))?
+            };
+            let mut client = self.client.lock().await;
+            client.call_tool(&self.remote_name, args).await
+        })
+    }
+}
+
+/// Loads `.tacet/mcp.json`, connects to each configured server, and returns
+/// ready-to-register [`Tool`] adapters along with any non-fatal warnings.
+pub async fn load_mcp_tools(config_path: &Path) -> (Vec<Box<dyn Tool>>, Vec<String>) {
+    let config = match load_mcp_config(config_path) {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return (Vec::new(), Vec::new()),
+        Err(err) => return (Vec::new(), vec![err]),
+    };
+
+    let mut tools: Vec<Box<dyn Tool>> = Vec::new();
+    let mut warnings = Vec::new();
+
+    for (server_name, server_cfg) in config.mcp_servers {
+        let mut client = match McpClient::connect(server_cfg).await {
+            Ok(client) => client,
+            Err(err) => {
+                warnings.push(format!(
+                    "MCP server '{server_name}' skipped (connect failed): {err}"
+                ));
+                continue;
+            }
+        };
+
+        let discovered = match client.list_tools().await {
+            Ok(list) => list,
+            Err(err) => {
+                warnings.push(format!(
+                    "MCP server '{server_name}' skipped (tools/list failed): {err}"
+                ));
+                let _ = client.shutdown().await;
+                continue;
+            }
+        };
+
+        let shared = Arc::new(Mutex::new(client));
+        for info in discovered {
+            tools.push(Box::new(McpToolAdapter::new(
+                &server_name,
+                info,
+                Arc::clone(&shared),
+            )));
+        }
+    }
+
+    (tools, warnings)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -338,5 +482,114 @@ done
         let err = client.call_tool("slow", json!({})).await.unwrap_err();
         assert!(err.contains("timed out"), "unexpected error: {err}");
         let _ = client.shutdown().await;
+    }
+
+    #[test]
+    fn load_mcp_config_returns_none_when_missing() {
+        let path = std::env::temp_dir().join("tacet_test_missing_mcp_config.json");
+        let _ = std::fs::remove_file(&path);
+        assert!(load_mcp_config(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn load_mcp_config_parses_mcp_servers_map() {
+        let path = std::env::temp_dir().join("tacet_test_parse_mcp_config.json");
+        let raw = r#"{
+            "mcpServers": {
+                "demo": {
+                    "command": "sh",
+                    "args": ["-c", "echo ok"],
+                    "timeout_ms": 2500
+                }
+            }
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load_mcp_config(&path).unwrap().expect("config should load");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(cfg.mcp_servers.len(), 1);
+        let demo = &cfg.mcp_servers["demo"];
+        assert_eq!(demo.command, "sh");
+        assert_eq!(demo.args, vec!["-c", "echo ok"]);
+        assert_eq!(demo.timeout_ms, 2500);
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_adapter_executes_and_passes_through_output_budget_and_vault() {
+        use tacet_core::memory::OutputVault;
+        use tacet_core::tool::enforce_output_budget;
+
+        let big_payload = "x".repeat(600);
+        let script = format!(
+            r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}}}}}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"big","description":"Returns large text","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n'
+      ;;
+    *'"name":"big"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"content":[{{"type":"text","text":"{big_payload}"}}]}}}}\n'
+      ;;
+  esac
+done
+"#
+        );
+
+        let mut client = McpClient::connect(McpServerConfig {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            timeout_ms: 2_000,
+        })
+        .await
+        .unwrap();
+
+        let tools = client.list_tools().await.unwrap();
+        let adapter = McpToolAdapter::new("mock", tools[0].clone(), Arc::new(Mutex::new(client)));
+        assert_eq!(adapter.spec().name, "mcp__mock__big");
+
+        let raw_output = adapter.execute_raw("{}").await.unwrap();
+        assert_eq!(raw_output.len(), 600);
+
+        let mut vault = OutputVault::default();
+        let bounded = enforce_output_budget(adapter.spec().name, raw_output, 200, &mut vault);
+        assert!(bounded.vault_id.is_some());
+        assert!(bounded.sent_chars <= 200);
+        assert_eq!(bounded.raw_chars, 600);
+        let stored = vault.read_slice(bounded.vault_id.unwrap(), 0, 600).unwrap();
+        assert_eq!(stored, big_payload);
+    }
+
+    #[tokio::test]
+    async fn load_mcp_tools_skips_failing_server_and_loads_working_server() {
+        let path = std::env::temp_dir().join("tacet_test_load_mcp_tools.json");
+        let cfg = json!({
+            "mcpServers": {
+                "broken": {
+                    "command": "tacet_nonexistent_mcp_binary_xyz",
+                    "args": [],
+                    "timeout_ms": 500
+                },
+                "working": {
+                    "command": "sh",
+                    "args": ["-c", MOCK_SERVER_SCRIPT],
+                    "timeout_ms": 2000
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let (tools, warnings) = load_mcp_tools(&path).await;
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(warnings.len(), 1, "expected 1 warning: {warnings:?}");
+        assert!(warnings[0].contains("broken"));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].spec().name, "mcp__working__echo");
+
+        let out = tools[0].execute_raw(r#"{"msg":"hi"}"#).await.unwrap();
+        assert_eq!(out, "hello from mock");
     }
 }
