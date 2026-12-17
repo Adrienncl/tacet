@@ -1109,8 +1109,12 @@ pub(crate) async fn run_task<P: LlmProvider>(
             &format!("push={} pr={}", options.push, options.pr),
         );
     }
-    let session_id = match crate::session::create_persisted_session(&mut store, TASK_SYSTEM_PROMPT)
-    {
+    let system_prompt = tacet_core::instructions::compose_system_prompt(
+        TASK_SYSTEM_PROMPT,
+        &context.root,
+        engine_config.context_token_budget,
+    );
+    let session_id = match crate::session::create_persisted_session(&mut store, &system_prompt) {
         Ok(id) => id,
         Err(err) => {
             return preflight_failure(
@@ -1158,12 +1162,7 @@ pub(crate) async fn run_task<P: LlmProvider>(
         max_tokens: max_tokens_per_day,
         totals: Arc::clone(&token_totals),
     };
-    let mut engine = TacetEngine::new(
-        budgeted_client,
-        TASK_SYSTEM_PROMPT,
-        task_tools(),
-        engine_config,
-    );
+    let mut engine = TacetEngine::new(budgeted_client, system_prompt, task_tools(), engine_config);
     let mut turn_index = 0u32;
     let turn_result = crate::session::run_turn_and_persist(
         &mut engine,
