@@ -1047,8 +1047,10 @@ mod tests {
         assert!(results[0].contains("alpha"));
         assert!(
             results[1].contains("unchanged since observation 1 (call 1, sha256 ")
-                && results[1].contains("already in context"),
-            "expected unchanged notice, got: {}",
+                && results[1].contains("out of context (vault#1)")
+                && results[1].contains("read_vault(vault_id=1)")
+                && !results[1].contains("already in context"),
+            "expected vault-backed unchanged notice after collapse, got: {}",
             results[1]
         );
         assert!(!results[1].contains("alpha"));
@@ -1100,7 +1102,8 @@ mod tests {
         );
         assert!(
             results[6].contains("unchanged since observation 3 (call 3, sha256 ")
-                && results[6].contains("already in context"),
+                && results[6].contains("read_vault(vault_id=")
+                && !results[6].contains("already in context"),
             "repeat after the change must point at the changed read: {}",
             results[6]
         );
@@ -1242,7 +1245,8 @@ mod tests {
         assert!(
             results[3].contains("unchanged since observation")
                 && results[3].contains("(call 6, sha256 ")
-                && results[3].contains("already in context")
+                && results[3].contains("read_vault(vault_id=")
+                && !results[3].contains("already in context")
                 && !results[3].contains("changed!"),
             "identical repeat after the write points at the new version: {}",
             results[3]
@@ -1290,9 +1294,10 @@ mod tests {
         assert!(results[0].contains("stable output"));
         assert!(
             results[1].contains("unchanged since observation 1 (call 1, sha256 ")
-                && results[1].contains("already in context")
+                && results[1].contains("read_vault(vault_id=")
+                && !results[1].contains("already in context")
                 && !results[1].contains("stable output"),
-            "identical shell output must become a short reference: {}",
+            "identical shell output must become a vault-backed reference: {}",
             results[1]
         );
         assert!(
@@ -1384,6 +1389,109 @@ mod tests {
         );
         assert_eq!(metrics.observation_hits, 1);
         assert_eq!(metrics.observation_misses, 1);
+    }
+
+    #[tokio::test]
+    async fn repeat_observation_after_collapse_or_omission_points_to_vault_not_context() {
+        let stable = format!("STABLE_PAYLOAD_{}", "s".repeat(200));
+        let other = format!("OTHER_PAYLOAD_{}", "o".repeat(200));
+
+        // Collapsed case: the first result becomes a reference before the repeat.
+        let (provider, snapshots, _) = BudgetRecorderProvider::new(
+            vec![
+                ("tool_stable", "{}"),
+                ("tool_other", "{}"),
+                ("tool_stable", "{}"),
+            ],
+            8192,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(StaticOutputTool {
+                    name: "tool_stable",
+                    payload: stable.clone(),
+                }),
+                Box::new(StaticOutputTool {
+                    name: "tool_other",
+                    payload: other.clone(),
+                }),
+            ],
+            EngineConfig {
+                max_steps: 5,
+                ..EngineConfig::default()
+            },
+        );
+        engine.run_turn("go", |_| {}).await.unwrap();
+        {
+            let snapshots = snapshots.lock().unwrap();
+            assert!(
+                snapshots[2][0]
+                    .model_content
+                    .starts_with("[result ref: tool_stable call_0,"),
+                "precondition: the first result must be collapsed before the repeat: {}",
+                snapshots[2][0].model_content
+            );
+            let notice = &snapshots[3][2].model_content;
+            assert!(notice.contains("unchanged since observation 1"));
+            assert!(
+                notice.contains("out of context (vault#")
+                    && notice.contains("read_vault(vault_id="),
+                "a collapsed original result must expose its vault id: {notice}"
+            );
+            assert!(
+                !notice.contains("already in context") && !notice.contains("STABLE_PAYLOAD_"),
+                "must not claim the collapsed content is already in context: {notice}"
+            );
+        }
+
+        // Omitted case: an oversized request overflows the working budget, which
+        // omits the original pair from the model projection before the repeat.
+        let huge_args = format!("{{\"payload\":\"{}\"}}", "x".repeat(800));
+        let (provider, snapshots, _) = BudgetRecorderProvider::new(
+            vec![
+                ("tool_stable", "{}"),
+                ("tool_other", huge_args.as_str()),
+                ("tool_stable", "{}"),
+            ],
+            300,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(StaticOutputTool {
+                    name: "tool_stable",
+                    payload: stable,
+                }),
+                Box::new(StaticOutputTool {
+                    name: "tool_other",
+                    payload: "OTHER_PAYLOAD".to_string(),
+                }),
+            ],
+            EngineConfig {
+                context_token_budget: 300,
+                max_steps: 5,
+                ..EngineConfig::default()
+            },
+        );
+        engine.run_turn("go", |_| {}).await.unwrap();
+        let snapshots = snapshots.lock().unwrap();
+        assert!(
+            snapshots[2][0].model_content.is_empty(),
+            "precondition: the original pair must be omitted from the model projection"
+        );
+        let notice = &snapshots[3][2].model_content;
+        assert!(notice.contains("unchanged since observation 1"));
+        assert!(
+            notice.contains("out of context (vault#") && notice.contains("read_vault(vault_id="),
+            "an omitted original result must expose its vault id: {notice}"
+        );
+        assert!(
+            !notice.contains("already in context"),
+            "must not claim an omitted result is already in context: {notice}"
+        );
     }
 
     struct ParallelWriteBeforeReadProvider {
@@ -1537,7 +1645,9 @@ mod tests {
         assert!(results[0].contains("request new"));
         assert!(
             results[1].contains("unchanged since observation 2 (call 2, sha256 ")
-                && results[1].contains("already in context")
+                && results[1].contains("out of context (vault#1)")
+                && results[1].contains("read_vault(vault_id=1)")
+                && !results[1].contains("already in context")
                 && !results[1].contains("1:LINE 1 "),
             "repeating a vaulted file page must reuse its observation key: {}",
             results[1]
@@ -2572,19 +2682,23 @@ mod tests {
         assert!(
             snapshots[2][1]
                 .starts_with("[small_output: unchanged since observation 1 (call 1, sha256 ")
+                && snapshots[2][1].contains("read_vault(vault_id=1)")
+                && !snapshots[2][1].contains("already in context")
                 && snapshots[2][1].ends_with(
-                    "already in context]\n[tool budget: 2 steps left, 1 tool call left]"
+                    "read_vault(vault_id=1)]\n[tool budget: 2 steps left, 1 tool call left]"
                 ),
-            "second identical output must be a short reference with its footer: {}",
+            "second identical output must be a vault-backed reference with its footer: {}",
             snapshots[2][1]
         );
         assert!(
             snapshots[3][2].starts_with(
                 "[small_output: unchanged since observation 1 (call 1, sha256 "
-            ) && snapshots[3][2].ends_with(
-                "already in context]\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]"
-            ),
-            "third identical output must be a short reference with its footer: {}",
+            ) && snapshots[3][2].contains("read_vault(vault_id=1)")
+                && !snapshots[3][2].contains("already in context")
+                && snapshots[3][2].ends_with(
+                    "read_vault(vault_id=1)]\n[tool budget: last call - no tools remain after this result; answer now with what you gathered]"
+                ),
+            "third identical output must be a vault-backed reference with its footer: {}",
             snapshots[3][2]
         );
         // Every later completion sees the archived earlier entries byte-for-byte
