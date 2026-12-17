@@ -842,29 +842,53 @@ mod tests {
             .collect()
     }
 
+    /// Captures the model-facing projection of every result in the scratchpad
+    /// (`ScratchpadEntry::model_content`), as the provider receives it.
+    fn capture_result_projection(scratchpad: &TurnScratchpad) -> Vec<SeenResult> {
+        scratchpad
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult { call_id, .. } => Some(SeenResult {
+                    call_id: call_id.clone(),
+                    model_content: entry.model_content().unwrap_or_default().to_string(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Scripted provider: one `Vec<(tool_name, arguments_json)>` per turn. Each
     /// listed call is issued on its own step, then the turn ends with "Terminé.".
+    /// Every completion records the model-facing result projection passed by the
+    /// engine (`ScratchpadEntry::model_content`), not the archived preview.
     struct ScriptedTurnProvider {
         scripts: Vec<Vec<(String, String)>>,
         turn: Mutex<usize>,
         step: Mutex<usize>,
+        snapshots: SeenSnapshots,
     }
 
     impl ScriptedTurnProvider {
-        fn new(scripts: Vec<Vec<(&str, String)>>) -> Self {
-            Self {
-                scripts: scripts
-                    .into_iter()
-                    .map(|calls| {
-                        calls
-                            .into_iter()
-                            .map(|(name, args)| (name.to_string(), args))
-                            .collect()
-                    })
-                    .collect(),
-                turn: Mutex::new(0),
-                step: Mutex::new(0),
-            }
+        fn new_capturing(scripts: Vec<Vec<(&str, String)>>) -> (Self, SeenSnapshots) {
+            let snapshots = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    scripts: scripts
+                        .into_iter()
+                        .map(|calls| {
+                            calls
+                                .into_iter()
+                                .map(|(name, args)| (name.to_string(), args))
+                                .collect()
+                        })
+                        .collect(),
+                    turn: Mutex::new(0),
+                    step: Mutex::new(0),
+                    snapshots: Arc::clone(&snapshots),
+                },
+                snapshots,
+            )
         }
     }
 
@@ -877,6 +901,10 @@ mod tests {
             _tools: &'a [ToolSpec],
             _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            self.snapshots
+                .lock()
+                .unwrap()
+                .push(capture_result_projection(scratchpad));
             let (turn_idx, step_idx) = {
                 let mut turn = self.turn.lock().unwrap();
                 let mut step = self.step.lock().unwrap();
@@ -1015,7 +1043,7 @@ mod tests {
             serde_json::json!({ "path": path, "start_line": 1, "max_lines": 2 }).to_string();
         let args_changed = serde_json::json!({ "path": path, "content": "changed!\n" }).to_string();
 
-        let provider = ScriptedTurnProvider::new(vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![
             vec![
                 ("read_file", args_full.clone()),
                 ("read_file", args_alt),
@@ -1116,6 +1144,66 @@ mod tests {
         assert!(results[7].contains("changed!"));
         assert!(!results[7].contains("unchanged since"));
 
+        // Projection seen by the provider on every completion: the latest result
+        // stays full, older results collapse to references, and repeats are only
+        // short notices in the model-facing scratchpad projection.
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 12, "three turns: 5 + 5 + 2 completions");
+        assert!(snapshots[0].is_empty());
+        assert!(
+            snapshots[5].is_empty(),
+            "turn 2 starts with a clean projection"
+        );
+        assert!(
+            snapshots[10].is_empty(),
+            "turn 3 starts with a clean projection"
+        );
+        assert_eq!(snapshots[1].len(), 1);
+        assert_eq!(snapshots[1][0].call_id, "call_1");
+        assert!(snapshots[1][0].model_content.contains("alpha"));
+        assert_eq!(snapshots[2].len(), 2);
+        assert!(snapshots[2][0]
+            .model_content
+            .starts_with("[result ref: read_file call_1,"));
+        assert!(!snapshots[2][0].model_content.contains("alpha"));
+        assert!(
+            snapshots[2][1]
+                .model_content
+                .contains("unchanged since observation 1 (call 1, sha256 ")
+                && !snapshots[2][1].model_content.contains("alpha"),
+            "repeat projection must be a short notice, got: {}",
+            snapshots[2][1].model_content
+        );
+        assert_eq!(snapshots[3][2].call_id, "call_3");
+        assert!(snapshots[3][2].model_content.contains("alpha"));
+        assert!(!snapshots[3][2].model_content.contains("unchanged since"));
+        assert_eq!(snapshots[4][3].call_id, "call_4");
+        assert!(snapshots[4][3].model_content.contains("alpha"));
+        assert!(!snapshots[4][3].model_content.contains("unchanged since"));
+        assert_eq!(snapshots[6].len(), 1);
+        assert!(snapshots[6][0].model_content.contains("alpha"));
+        assert!(!snapshots[6][0].model_content.contains("unchanged since"));
+        assert_eq!(snapshots[8][2].call_id, "call_3");
+        assert!(snapshots[8][2].model_content.contains("changed!"));
+        assert!(!snapshots[8][2].model_content.contains("unchanged since"));
+        assert_eq!(snapshots[9].len(), 4);
+        assert!(snapshots[9][2]
+            .model_content
+            .starts_with("[result ref: read_file call_3,"));
+        assert!(!snapshots[9][2].model_content.contains("changed!"));
+        assert_eq!(snapshots[9][3].call_id, "call_4");
+        assert!(
+            snapshots[9][3]
+                .model_content
+                .contains("unchanged since observation 3 (call 3, sha256 ")
+                && !snapshots[9][3].model_content.contains("changed!"),
+            "repeat after change must project a short notice, got: {}",
+            snapshots[9][3].model_content
+        );
+        assert_eq!(snapshots[11].len(), 1);
+        assert!(snapshots[11][0].model_content.contains("changed!"));
+        assert!(!snapshots[11][0].model_content.contains("unchanged since"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1205,7 +1293,7 @@ mod tests {
         })
         .to_string();
 
-        let provider = ScriptedTurnProvider::new(vec![vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![vec![
             ("write_file", write_same.clone()),
             ("read_file", read_args.clone()),
             ("write_file", write_same),
@@ -1251,6 +1339,48 @@ mod tests {
             "identical repeat after the write points at the new version: {}",
             results[3]
         );
+        // Projection seen by the provider follows the same invalidation rules.
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 8);
+        assert!(snapshots[0].is_empty());
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(
+            snapshots[2][1].model_content.contains("alpha")
+                && !snapshots[2][1].model_content.contains("unchanged since"),
+            "projection after an identical write must serve the read again: {}",
+            snapshots[2][1].model_content
+        );
+        assert_eq!(snapshots[4][3].call_id, "call_4");
+        assert!(
+            snapshots[4][3].model_content.contains("alpha")
+                && !snapshots[4][3].model_content.contains("unchanged since"),
+            "projection after the second identical write must serve the read again: {}",
+            snapshots[4][3].model_content
+        );
+        assert_eq!(snapshots[6][5].call_id, "call_6");
+        assert!(
+            snapshots[6][5].model_content.contains("changed!")
+                && !snapshots[6][5].model_content.contains("unchanged since"),
+            "projection after a real change must show the new content: {}",
+            snapshots[6][5].model_content
+        );
+        assert_eq!(snapshots[7][5].call_id, "call_6");
+        assert!(
+            snapshots[7][5]
+                .model_content
+                .starts_with("[result ref: read_file call_6,"),
+            "previous read must collapse out of the projection: {}",
+            snapshots[7][5].model_content
+        );
+        assert_eq!(snapshots[7][6].call_id, "call_7");
+        assert!(
+            snapshots[7][6]
+                .model_content
+                .contains("unchanged since observation 3 (call 6, sha256 ")
+                && !snapshots[7][6].model_content.contains("changed!"),
+            "repeat projection must be a short notice, got: {}",
+            snapshots[7][6].model_content
+        );
         assert_eq!(metrics.observation_hits, 1);
         assert_eq!(metrics.observation_misses, 3);
         assert_eq!(engine.history().messages().len(), 3);
@@ -1265,7 +1395,7 @@ mod tests {
     #[tokio::test]
     async fn shell_identical_output_returns_reference_and_changed_output_is_served() {
         let args = r#"{"command":"echo stable"}"#.to_string();
-        let provider = ScriptedTurnProvider::new(vec![vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![vec![
             ("run_shell", args.clone()),
             ("run_shell", args.clone()),
             ("run_shell", args),
@@ -1305,12 +1435,32 @@ mod tests {
             "changed shell output must be served, never suppressed: {}",
             results[2]
         );
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 4);
+        assert!(snapshots[1][0].model_content.contains("stable output"));
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(
+            snapshots[2][1]
+                .model_content
+                .contains("unchanged since observation 1 (call 1, sha256 ")
+                && !snapshots[2][1].model_content.contains("stable output"),
+            "repeat shell output must project as a short notice: {}",
+            snapshots[2][1].model_content
+        );
+        assert_eq!(snapshots[3][2].call_id, "call_3");
+        assert!(
+            snapshots[3][2].model_content.contains("changed output")
+                && !snapshots[3][2].model_content.contains("unchanged since"),
+            "changed shell output must project in full: {}",
+            snapshots[3][2].model_content
+        );
         assert_eq!(metrics.observation_hits, 1);
         assert_eq!(metrics.observation_misses, 2);
     }
 
     struct ParallelDuplicateShellProvider {
         step: Mutex<usize>,
+        snapshots: SeenSnapshots,
     }
 
     impl LlmProvider for ParallelDuplicateShellProvider {
@@ -1318,10 +1468,14 @@ mod tests {
             &'a self,
             _history: &'a SessionHistory,
             _current_user_input: &'a str,
-            _scratchpad: &'a TurnScratchpad,
+            scratchpad: &'a TurnScratchpad,
             _tools: &'a [ToolSpec],
             _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            self.snapshots
+                .lock()
+                .unwrap()
+                .push(capture_result_projection(scratchpad));
             let step = {
                 let mut guard = self.step.lock().unwrap();
                 let current = *guard;
@@ -1359,9 +1513,11 @@ mod tests {
     #[tokio::test]
     async fn parallel_identical_observations_dedupe_without_a_second_vault_entry() {
         let large = "STABLE_LINE_".repeat(2_500);
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
         let mut engine = TacetEngine::new(
             ParallelDuplicateShellProvider {
                 step: Mutex::new(0),
+                snapshots: Arc::clone(&snapshots),
             },
             "Tu es Tacet.",
             vec![Box::new(SequencedTool {
@@ -1381,6 +1537,25 @@ mod tests {
                 && !results[1].contains("STABLE_LINE_"),
             "the parallel duplicate must reuse the first observation: {}",
             results[1]
+        );
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots[0].is_empty());
+        assert_eq!(snapshots[1].len(), 2);
+        assert_eq!(snapshots[1][0].call_id, "call_a");
+        assert!(
+            snapshots[1][0].model_content.contains("STABLE_LINE_"),
+            "the original parallel result stays visible in the projection: {}",
+            snapshots[1][0].model_content
+        );
+        assert_eq!(snapshots[1][1].call_id, "call_b");
+        assert!(
+            snapshots[1][1]
+                .model_content
+                .contains("unchanged since observation 1 (call 1, sha256 ")
+                && !snapshots[1][1].model_content.contains("STABLE_LINE_"),
+            "the duplicate must project as a short notice, got: {}",
+            snapshots[1][1].model_content
         );
         assert_eq!(
             engine.vault_entries_count(),
@@ -1497,6 +1672,7 @@ mod tests {
     struct ParallelWriteBeforeReadProvider {
         step: Mutex<usize>,
         path: String,
+        snapshots: SeenSnapshots,
     }
 
     impl LlmProvider for ParallelWriteBeforeReadProvider {
@@ -1504,10 +1680,14 @@ mod tests {
             &'a self,
             _history: &'a SessionHistory,
             _current_user_input: &'a str,
-            _scratchpad: &'a TurnScratchpad,
+            scratchpad: &'a TurnScratchpad,
             _tools: &'a [ToolSpec],
             _nudge: Option<&'a str>,
         ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            self.snapshots
+                .lock()
+                .unwrap()
+                .push(capture_result_projection(scratchpad));
             let step = {
                 let mut guard = self.step.lock().unwrap();
                 let current = *guard;
@@ -1570,10 +1750,12 @@ mod tests {
         // the read returning the old content (as if it ran just before the write).
         // The later read of the new content must be served, not matched against
         // the old observation by re-reading the disk after the write.
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
         let mut engine = TacetEngine::new(
             ParallelWriteBeforeReadProvider {
                 step: Mutex::new(0),
                 path,
+                snapshots: Arc::clone(&snapshots),
             },
             "Tu es Tacet.",
             vec![
@@ -1603,6 +1785,28 @@ mod tests {
             "the new file version must be served in full after a parallel write: {}",
             results[1]
         );
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 3);
+        assert!(snapshots[0].is_empty());
+        assert_eq!(snapshots[1][1].call_id, "call_read_old");
+        assert!(snapshots[1][1].model_content.contains("old content"));
+        assert_eq!(snapshots[2][1].call_id, "call_read_old");
+        assert!(
+            snapshots[2][1]
+                .model_content
+                .starts_with("[result ref: read_file call_read_old,"),
+            "the old parallel read must collapse out of the projection: {}",
+            snapshots[2][1].model_content
+        );
+        assert_eq!(snapshots[2][2].call_id, "call_read_new");
+        assert!(
+            snapshots[2][2].model_content.contains("new content")
+                && !snapshots[2][2]
+                    .model_content
+                    .contains("unchanged since observation"),
+            "the new version must be visible in the projection: {}",
+            snapshots[2][2].model_content
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1621,7 +1825,7 @@ mod tests {
 
         let page = r#"{"vault_id":1,"start_line":1,"max_lines":5}"#.to_string();
         let overlap = r#"{"vault_id":1,"start_line":3,"max_lines":5}"#.to_string();
-        let provider = ScriptedTurnProvider::new(vec![vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![vec![
             ("read_file", serde_json::json!({"path": path}).to_string()),
             ("read_vault", page.clone()),
             ("read_vault", page),
@@ -1668,13 +1872,50 @@ mod tests {
         }
         assert_eq!(engine.vault_entries_count(), 1, "no nested vault entry");
         assert!(metrics.observation_hits >= 1);
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 5);
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(snapshots[2][1].model_content.contains("1:LINE 1 "));
+        assert!(snapshots[2][1].model_content.contains("request new"));
+        assert_eq!(snapshots[3][1].call_id, "call_2");
+        assert!(
+            snapshots[3][1]
+                .model_content
+                .starts_with("[result ref: read_vault call_2,"),
+            "the consumed page collapses in the projection: {}",
+            snapshots[3][1].model_content
+        );
+        assert_eq!(snapshots[3][2].call_id, "call_3");
+        assert!(
+            snapshots[3][2]
+                .model_content
+                .contains("unchanged since observation 2 (call 2, sha256 ")
+                && !snapshots[3][2].model_content.contains("1:LINE 1 "),
+            "repeat page must project as a short notice: {}",
+            snapshots[3][2].model_content
+        );
+        assert_eq!(snapshots[4][3].call_id, "call_4");
+        assert!(
+            snapshots[4][3].model_content.contains("overlap")
+                && snapshots[4][3]
+                    .model_content
+                    .contains("already served lines 3-5")
+                && snapshots[4][3]
+                    .model_content
+                    .contains("call served lines 6-7")
+                && snapshots[4][3].model_content.contains("6:LINE 6 ")
+                && !snapshots[4][3].model_content.contains("3:LINE 3 ")
+                && !snapshots[4][3].model_content.contains("[truncated"),
+            "overlapping page projection must only show new lines: {}",
+            snapshots[4][3].model_content
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_vault_tracks_line_coverage_and_serves_only_new_ranges() {
-        let provider = ScriptedTurnProvider::new(vec![vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![vec![
             ("multi_line_log", "{}".to_string()),
             (
                 "read_vault",
@@ -1743,11 +1984,47 @@ mod tests {
             "the source output and collapsed read results stay retrievable"
         );
         assert_eq!(engine.history().messages().len(), 3);
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 6);
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(snapshots[2][1].model_content.contains("1:LOG_LINE 1 "));
+        assert!(snapshots[2][1].model_content.contains("10:LOG_LINE 10 "));
+        assert!(snapshots[2][1].model_content.contains("request new"));
+        assert_eq!(snapshots[3][2].call_id, "call_3");
+        assert!(
+            snapshots[3][2].model_content.contains("overlap")
+                && snapshots[3][2]
+                    .model_content
+                    .contains("already served lines 5-10")
+                && snapshots[3][2]
+                    .model_content
+                    .contains("call served lines 11-15")
+                && snapshots[3][2].model_content.contains("11:LOG_LINE 11 ")
+                && !snapshots[3][2].model_content.contains("5:LOG_LINE 5 "),
+            "overlap projection must only show the new lines: {}",
+            snapshots[3][2].model_content
+        );
+        assert_eq!(snapshots[4][3].call_id, "call_4");
+        assert!(
+            snapshots[4][3].model_content.contains("already served")
+                && snapshots[4][3].model_content.contains("do not read again")
+                && !snapshots[4][3].model_content.contains("1:LOG_LINE 1 "),
+            "repeat projection must be a short already-served notice: {}",
+            snapshots[4][3].model_content
+        );
+        assert_eq!(snapshots[5][4].call_id, "call_5");
+        assert!(
+            snapshots[5][4].model_content.contains("request new")
+                && snapshots[5][4].model_content.contains("500:LOG_LINE 500 ")
+                && !snapshots[5][4].model_content.contains("[truncated"),
+            "tail read projection must show the end of the vault: {}",
+            snapshots[5][4].model_content
+        );
     }
 
     #[tokio::test]
     async fn read_vault_trims_char_overlap_exposes_served_ranges_and_all_served() {
-        let provider = ScriptedTurnProvider::new(vec![vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![vec![
             ("fixed_text", "{}".to_string()),
             (
                 "read_vault",
@@ -1857,12 +2134,70 @@ mod tests {
             engine.vault_entries_count() >= 1,
             "collapsed read results stay retrievable"
         );
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 8);
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(snapshots[2][1].model_content.contains("000;"));
+        assert!(snapshots[2][1].model_content.contains("029;"));
+        assert!(!snapshots[2][1].model_content.contains("030;"));
+        assert_eq!(snapshots[3][2].call_id, "call_3");
+        assert!(
+            snapshots[3][2].model_content.contains("overlap")
+                && snapshots[3][2]
+                    .model_content
+                    .contains("already served chars 80-119")
+                && snapshots[3][2]
+                    .model_content
+                    .contains("call served chars 120-143")
+                && snapshots[3][2].model_content.contains("030;")
+                && !snapshots[3][2].model_content.contains("020;"),
+            "overlap projection must only expose new chars: {}",
+            snapshots[3][2].model_content
+        );
+        assert_eq!(snapshots[4][3].call_id, "call_4");
+        assert!(
+            snapshots[4][3].model_content.contains("already served")
+                && snapshots[4][3].model_content.contains("do not read again")
+                && !snapshots[4][3].model_content.contains("000;"),
+            "repeat projection must not resend served chars: {}",
+            snapshots[4][3].model_content
+        );
+        assert_eq!(snapshots[5][4].call_id, "call_5");
+        assert!(
+            snapshots[5][4]
+                .model_content
+                .contains("call served chars 144-263")
+                && snapshots[5][4].model_content.contains("036;")
+                && snapshots[5][4].model_content.contains("065;")
+                && !snapshots[5][4].model_content.contains("000;"),
+            "continuation projection must show only new chars: {}",
+            snapshots[5][4].model_content
+        );
+        assert_eq!(snapshots[6][5].call_id, "call_6");
+        assert!(
+            snapshots[6][5]
+                .model_content
+                .contains("all content served; do not read again")
+                && snapshots[6][5].model_content.contains("099;")
+                && !snapshots[6][5].model_content.contains("000;"),
+            "last range projection must keep the tail and all-served notice: {}",
+            snapshots[6][5].model_content
+        );
+        assert_eq!(snapshots[7][6].call_id, "call_7");
+        assert!(
+            snapshots[7][6]
+                .model_content
+                .contains("all content served; do not read again")
+                && !snapshots[7][6].model_content.contains("000;"),
+            "fully served repeat must only project the notice: {}",
+            snapshots[7][6].model_content
+        );
     }
 
     #[tokio::test]
     async fn read_vault_repeat_cap_is_terse_but_every_call_still_counts() {
         let repeat = r#"{"vault_id":1,"offset_chars":0,"max_chars":60}"#.to_string();
-        let provider = ScriptedTurnProvider::new(vec![vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![vec![
             ("fixed_text", "{}".to_string()),
             ("read_vault", repeat.clone()),
             ("read_vault", repeat.clone()),
@@ -1909,13 +2244,44 @@ mod tests {
                 "read_vault must never be truncated into a nested vault: {result}"
             );
         }
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 7);
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(snapshots[2][1].model_content.contains("000;"));
+        assert_eq!(snapshots[3][2].call_id, "call_3");
+        assert!(
+            snapshots[3][2].model_content.contains("already served")
+                && !snapshots[3][2].model_content.contains("000;"),
+            "first repeat projection must not resend payload: {}",
+            snapshots[3][2].model_content
+        );
+        for (idx, call_id) in [(4usize, "call_4"), (5, "call_5")] {
+            assert_eq!(snapshots[idx][idx - 1].call_id, call_id);
+            assert!(
+                snapshots[idx][idx - 1]
+                    .model_content
+                    .contains("already served")
+                    && !snapshots[idx][idx - 1]
+                        .model_content
+                        .contains("repeat cap reached"),
+                "repeat {call_id} must stay detailed before the cap: {}",
+                snapshots[idx][idx - 1].model_content
+            );
+        }
+        assert_eq!(snapshots[6][5].call_id, "call_6");
+        assert!(
+            snapshots[6][5].model_content.contains("repeat cap reached")
+                && !snapshots[6][5].model_content.contains("000;"),
+            "repeat cap projection must be terse: {}",
+            snapshots[6][5].model_content
+        );
     }
 
     #[tokio::test]
     async fn read_vault_coverage_resets_on_the_next_turn() {
         let read = r#"{"vault_id":1,"offset_chars":0,"max_chars":60}"#.to_string();
         // The vault persists across turns; only the per-turn coverage state resets.
-        let provider = ScriptedTurnProvider::new(vec![
+        let (provider, snapshots) = ScriptedTurnProvider::new_capturing(vec![
             vec![
                 ("fixed_text", "{}".to_string()),
                 ("read_vault", read.clone()),
@@ -1943,6 +2309,21 @@ mod tests {
             !results[1].contains("already served"),
             "read coverage must not persist across turns: {}",
             results[1]
+        );
+        let snapshots = snapshots.lock().unwrap();
+        assert_eq!(snapshots.len(), 5);
+        assert_eq!(snapshots[2][1].call_id, "call_2");
+        assert!(snapshots[2][1].model_content.contains("000;"));
+        assert!(
+            snapshots[3].is_empty(),
+            "turn 2 starts with a clean projection"
+        );
+        assert_eq!(snapshots[4][0].call_id, "call_1");
+        assert!(
+            snapshots[4][0].model_content.contains("000;")
+                && !snapshots[4][0].model_content.contains("already served"),
+            "coverage must reset in the projection on the next turn: {}",
+            snapshots[4][0].model_content
         );
     }
 
