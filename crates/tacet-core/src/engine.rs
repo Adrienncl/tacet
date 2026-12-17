@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -25,6 +25,7 @@ use crate::memory::{
     VaultId,
 };
 use crate::metrics::TurnMetrics;
+use crate::permissions::{AllowAllGate, ToolPermissionDecision, ToolPermissionGate};
 use crate::tool::{enforce_output_budget, BoundedOutput, Tool, ToolSpec};
 
 /// Default number of finished turns kept out of context for audit/UI.
@@ -730,6 +731,7 @@ pub struct TacetEngine<P: LlmProvider> {
     vault: OutputVault,
     tools: Vec<Box<dyn Tool>>,
     config: EngineConfig,
+    permission_gate: Arc<dyn ToolPermissionGate>,
     archived_turns: Vec<ArchivedTurn>,
     archived_bytes: usize,
 }
@@ -776,9 +778,16 @@ impl<P: LlmProvider> TacetEngine<P> {
             vault: OutputVault::with_limits(config.max_vault_entries, config.max_vault_bytes),
             tools,
             config,
+            permission_gate: Arc::new(AllowAllGate),
             archived_turns: Vec::new(),
             archived_bytes: 0,
         }
+    }
+
+    /// Installs a custom headless permission gate checked before every tool call.
+    pub fn with_permission_gate(mut self, gate: Arc<dyn ToolPermissionGate>) -> Self {
+        self.permission_gate = gate;
+        self
     }
 
     pub fn history(&self) -> &SessionHistory {
@@ -950,46 +959,87 @@ impl<P: LlmProvider> TacetEngine<P> {
                         })
                         .collect();
 
-                    // Emits ToolStarted then runs the step's tools in parallel (0 external dependency)
+                    // Check permissions sequentially so interactive gates prompt cleanly,
+                    // then emit ToolStarted for allowed calls and ToolPermissionDenied for blocked ones.
+                    let mut decisions: Vec<ToolPermissionDecision> =
+                        Vec::with_capacity(calls.len());
                     for call in &calls {
-                        on_event(EngineEvent::ToolStarted {
-                            tool_name: call.name.clone(),
-                            arguments_json: call.arguments_json.clone(),
-                        });
+                        let decision = self
+                            .permission_gate
+                            .check(&call.name, &call.arguments_json)
+                            .await;
+                        match &decision {
+                            ToolPermissionDecision::Allow => {
+                                on_event(EngineEvent::ToolStarted {
+                                    tool_name: call.name.clone(),
+                                    arguments_json: call.arguments_json.clone(),
+                                });
+                            }
+                            ToolPermissionDecision::Deny(reason) => {
+                                on_event(EngineEvent::ToolPermissionDenied {
+                                    tool_name: call.name.clone(),
+                                    reason: reason.clone(),
+                                });
+                            }
+                        }
+                        decisions.push(decision);
                     }
 
                     let step_start = Instant::now();
                     let raw_results: Vec<(String, u64)> = if calls.len() == 1 {
                         let c = &calls[0];
-                        let t0 = Instant::now();
-                        let out = self
-                            .execute_tool(
-                                &c.name,
-                                &c.arguments_json,
-                                footers_and_budgets[0].1,
-                                ToolCallContext {
-                                    read_state: &read_state,
-                                    scratchpad: &scratchpad,
-                                    call_id: &c.id,
-                                    call_number: calls_before_step + 1,
-                                },
-                            )
-                            .await;
-                        vec![(out, t0.elapsed().as_millis() as u64)]
+                        let out = match &decisions[0] {
+                            ToolPermissionDecision::Deny(reason) => (
+                                format!(
+                                    "ERREUR: permission denied for tool `{}`: {reason}",
+                                    c.name
+                                ),
+                                0,
+                            ),
+                            ToolPermissionDecision::Allow => {
+                                let t0 = Instant::now();
+                                let res = self
+                                    .execute_tool(
+                                        &c.name,
+                                        &c.arguments_json,
+                                        footers_and_budgets[0].1,
+                                        ToolCallContext {
+                                            read_state: &read_state,
+                                            scratchpad: &scratchpad,
+                                            call_id: &c.id,
+                                            call_number: calls_before_step + 1,
+                                        },
+                                    )
+                                    .await;
+                                (res, t0.elapsed().as_millis() as u64)
+                            }
+                        };
+                        vec![out]
                     } else {
                         let engine_ref: &Self = &*self;
                         let read_state_ref = &read_state;
                         let futs: Vec<_> = calls
                             .iter()
+                            .zip(decisions.iter())
                             .enumerate()
-                            .map(|(offset, c)| {
+                            .map(|(offset, (c, decision))| {
                                 let name = c.name.as_str();
                                 let args = c.arguments_json.as_str();
                                 let call_id = c.id.as_str();
                                 let content_budget = footers_and_budgets[offset].1;
                                 let call_number = calls_before_step + offset + 1;
                                 let scratchpad_ref = &scratchpad;
+                                let denied_reason = match decision {
+                                    ToolPermissionDecision::Deny(r) => Some(r.clone()),
+                                    ToolPermissionDecision::Allow => None,
+                                };
                                 Box::pin(async move {
+                                    if let Some(reason) = denied_reason {
+                                        return (
+                                            format!("ERREUR: permission denied for tool `{name}`: {reason}"),
+                                            0,
+                                        );
+                                    }
                                     let t0 = Instant::now();
                                     let out = engine_ref
                                         .execute_tool(
@@ -1013,8 +1063,12 @@ impl<P: LlmProvider> TacetEngine<P> {
                     };
                     metrics.tool_rust_ms += step_start.elapsed().as_millis() as u64;
 
-                    for ((call, (raw_output, duration_ms)), (footer, content_budget)) in
-                        calls.into_iter().zip(raw_results).zip(footers_and_budgets)
+                    for (((call, decision), (raw_output, duration_ms)), (footer, content_budget)) in
+                        calls
+                            .into_iter()
+                            .zip(decisions)
+                            .zip(raw_results)
+                            .zip(footers_and_budgets)
                     {
                         metrics.tool_calls_count += 1;
                         let call_number = metrics.tool_calls_count as usize;
@@ -1201,13 +1255,15 @@ impl<P: LlmProvider> TacetEngine<P> {
                             scratchpad.set_result_source(&call.id, path, hash);
                         }
 
-                        on_event(EngineEvent::ToolCompleted {
-                            tool_name: call.name,
-                            duration_ms,
-                            raw_chars: bounded.raw_chars,
-                            sent_chars: bounded.sent_chars,
-                            vault_id: bounded.vault_id,
-                        });
+                        if matches!(decision, ToolPermissionDecision::Allow) {
+                            on_event(EngineEvent::ToolCompleted {
+                                tool_name: call.name,
+                                duration_ms,
+                                raw_chars: bounded.raw_chars,
+                                sent_chars: bounded.sent_chars,
+                                vault_id: bounded.vault_id,
+                            });
+                        }
                     }
 
                     if budget_exhausted_after_step {

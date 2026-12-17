@@ -3,8 +3,11 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
+use std::future::Future;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tacet_core::engine::TacetEngine;
@@ -15,7 +18,56 @@ use tacet_core::memory::{
     SessionHistory,
 };
 use tacet_core::metrics::TurnMetrics;
+use tacet_core::permissions::{ToolPermissionDecision, ToolPermissionGate};
 use tacet_store::{MessageRole, RetentionPolicy, Store, StoreError};
+
+/// Mutating or shell tools gated when `--confirm-writes` is enabled.
+const GATED_TOOLS: &[&str] = &["write_file", "edit_file", "run_shell", "git_commit"];
+
+/// Interactive CLI permission gate that prompts `[y/N/a]` before mutating tools.
+pub(crate) struct InteractivePermissionGate {
+    allow_always: AtomicBool,
+}
+
+impl InteractivePermissionGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            allow_always: AtomicBool::new(false),
+        }
+    }
+}
+
+fn requires_confirmation(tool_name: &str) -> bool {
+    GATED_TOOLS.contains(&tool_name)
+}
+
+impl ToolPermissionGate for InteractivePermissionGate {
+    fn check<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
+        Box::pin(async move {
+            if !requires_confirmation(tool_name) || self.allow_always.load(Ordering::Relaxed) {
+                return ToolPermissionDecision::Allow;
+            }
+            eprint!("  [permission] Execute `{tool_name}`({arguments_json})? [y/N/a] ");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+                return ToolPermissionDecision::Deny("user cancelled (EOF)".to_string());
+            }
+            match line.trim().to_ascii_lowercase().as_str() {
+                "y" | "yes" => ToolPermissionDecision::Allow,
+                "a" | "always" => {
+                    self.allow_always.store(true, Ordering::Relaxed);
+                    ToolPermissionDecision::Allow
+                }
+                _ => ToolPermissionDecision::Deny("denied by user".to_string()),
+            }
+        })
+    }
+}
 
 /// Errors raised while loading a stored session or rebuilding its history.
 #[derive(Debug)]

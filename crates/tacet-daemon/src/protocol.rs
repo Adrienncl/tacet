@@ -92,6 +92,10 @@ pub enum EventRecord {
     AnswerDelta {
         delta: String,
     },
+    ToolPermissionDenied {
+        tool_name: String,
+        reason: String,
+    },
     TurnCompleted {
         final_answer: String,
         metrics: MetricsSummary,
@@ -135,6 +139,10 @@ impl EventRecord {
             }
             Self::ToolCompleted { tool_name, .. } => {
                 *tool_name = bound_event_text(tool_name);
+            }
+            Self::ToolPermissionDenied { tool_name, reason } => {
+                *tool_name = bound_event_text(tool_name);
+                *reason = bound_event_text(reason);
             }
             Self::TurnCompleted { final_answer, .. } => {
                 *final_answer = bound_event_text(final_answer);
@@ -193,6 +201,9 @@ impl From<EngineEvent> for EventRecord {
                 tool_name,
                 arguments_json,
             },
+            EngineEvent::ToolPermissionDenied { tool_name, reason } => {
+                Self::ToolPermissionDenied { tool_name, reason }
+            }
             EngineEvent::ToolCompleted {
                 tool_name,
                 duration_ms,
