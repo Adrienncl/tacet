@@ -6,6 +6,7 @@ description = "Outils natifs Rust rapides et bornés en tokens pour le moteur Ta
 
 [dependencies]
 tacet-core = { path = "../tacet-core" }
+serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 tokio.workspace = true

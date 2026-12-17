@@ -2,6 +2,7 @@
 
 pub mod git;
 pub mod github;
+pub mod mcp;
 pub mod process;
 pub mod shell;
 pub mod web;
