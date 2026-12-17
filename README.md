@@ -24,7 +24,7 @@ flowchart LR
 ```
 
 - **Zero Tool Pollution**: `ConversationRole` only allows `System | User | Assistant`. `TurnScratchpad` is consumed by value (`purge_into_archive(self)`) at the end of every turn.
-- **Native Rust Speed & Filtering**: `list_files`, `read_file`, `write_file`, `edit_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), `run_shell` (timeout + safety guard), `git` (bounded worktree, commit, status; never on `main`), and `github` (bounded `gh` issue/PR/comment actions, repository allowlisted).
+- **Native Rust Speed & Filtering**: `list_files`, `read_file`, `write_file`, `edit_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), `run_shell` (timeout + safety guard), `git` (bounded worktree, commit, status; never on `main`), and `github` (bounded `gh` issue/PR/comment actions, repository allowlisted). `run_subagent` delegates a focused sub-task to a bounded, non-recursive child engine with its own purged scratchpad and returns only its final summary; stdio MCP servers declared in `.tacet/mcp.json` expose their tools as `mcp__<server>__<tool>` through the same output budget.
 - **Token-Budgeted Working Context**: one deterministic local budget (`TACET_CONTEXT_TOKEN_BUDGET`, 8,192 tokens by default, ~4 chars/token, no network or tokenizer call) is split between the system prompt (10%), compacted history (45%), current-turn working context (35%) and answer headroom (10%). A tool result is sent in full to the step that consumes it, then collapses to a compact reference (tool, call id, size, vault entry) on every later step; the full text is vaulted before collapsing and stays readable through `read_vault`. References are never sliced: when the working share is exceeded, whole oldest request/result pairs leave the model projection while the archive keeps every full entry, and a collapsed `read_vault` result keeps pointing at its source vault instead of creating a nested one. Oversized outputs keep head (45%) + tail (55%) under a hard per-result safety cap, and `read_vault` stays statically declared so the tool prefix never mutates mid-turn.
 - **Turn Observation Dedup**: within a turn, successful tool observations are keyed by file version (normalized path, content hash, served range) or by tool name + normalized arguments + output digest for other outputs. Repeating an unchanged observation returns a short reference instead of the content and does not vault it again; a successful `write_file` invalidates that path so the new version is served in full. The registry is dropped at turn end and never enters `SessionHistory`.
 - **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its share of the context budget (or `TACET_HISTORY_MAX_CHARS`, whichever is smaller), so a 24/7 session never overflows the model context window.
@@ -115,7 +115,23 @@ TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 
 When starting interactive chat, `tacet ask`, or `tacet task` (from the task worktree root), Tacet automatically loads repository instructions from `AGENTS.md` (falling back to `.tacet/instructions.md` when `AGENTS.md` is absent). Symlinks are rejected, and loaded instructions are deterministically truncated with a `[truncated to system budget]` notice so the composed system prompt stays within the 10% system share of `TACET_CONTEXT_TOKEN_BUDGET`. Workspace skills in `.tacet/skills/*.md` are discovered with their name and one-line summary (from frontmatter or the first heading/paragraph) listed compactly in the system prompt; their full markdown is loaded on demand via `read_skill(name)` and flows through the same `OutputVault` budget cap, and symlinked skill directories or files are ignored.
 
-Interactive chat and `tacet resume` load optional workspace permission rules from `.tacet/permissions.json` when present. Each `allow` or `deny` rule has an exact `tool` name and an optional `prefix` matched against top-level string argument values (for example `{"tool":"run_shell","prefix":"cargo test"}`). `deny` always takes precedence over `allow`; unmatched calls fall through to the active gate (`--confirm-writes` prompt or allow-all). A malformed file fails closed at startup.
+Interactive chat and `tacet resume` load optional workspace permission rules from `.tacet/permissions.json` when present. Each `allow` or `deny` rule has an exact `tool` name and an optional `prefix` matched against top-level string argument values (for example `{"tool":"run_shell","prefix":"cargo test"}`). `deny` always takes precedence over `allow`; unmatched calls fall through to the active gate (`--confirm-writes` prompt or allow-all). Passing `--confirm-writes` to `tacet` or `tacet resume` prompts `[y/N/a]` before `write_file`, `edit_file`, `run_shell` and `git_commit` (`a` allows the rest of the session). A malformed file fails closed at startup.
+
+Interactive chat, `tacet ask` and `tacet resume` also load optional stdio MCP servers from `.tacet/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "example": {
+      "command": "mcp-server-example",
+      "args": [],
+      "timeout_ms": 10000
+    }
+  }
+}
+```
+
+A missing file means no MCP tools. Each server is spawned over stdio with JSON-RPC 2.0 (`initialize`, then `tools/list`) and its tools are registered as `mcp__<server>__<tool>`, with results going through the same `OutputVault` budget. `timeout_ms` defaults to `10000` (`0` uses the default). A config parse error or failed server is reported as a non-fatal `[mcp]` warning on stderr and skipped.
 
 At startup, `tacet` (interactive banner, `ask`, `task`) and `tacet-daemon` (an `effective_config` JSON log line on stderr) show a compact summary of the effective `model`, `context_token_budget`, `history_max_chars`, `history_keep_recent_turns`, `max_steps` and `max_tool_calls` (`unset` when no call cap is configured), each marked `(default)` or with the environment variable name that overrides it. Recognized Tacet overrides loaded from `.env` are also listed by name when they differ from defaults, never values or secrets; `tacet task --json` keeps its JSON report on stdout and writes the summary to stderr. Tool-result budget footers always show remaining steps, add remaining tool calls only when `TACET_MAX_TOOL_CALLS` is set, and use explicit `last step` / `last call` wording when the allowance reaches zero.
 
@@ -170,6 +186,8 @@ cargo run -p tacet-cli -- eval --list --suite all
 cargo run -p tacet-cli -- eval --suite coding --runs 1 --temp 0
 ```
 
+Interactive chat and `tacet ask` print answer tokens live as `EngineEvent::AnswerDelta` events arrive from the provider's SSE stream (falling back to the final answer if no delta arrived). In interactive chat (including `tacet resume`), `Ctrl+C` during a turn requests cancellation via a `CancellationToken`: the turn stops, nothing is persisted for it, and the prompt returns.
+
 Interactive chats persist only the clean `system`/`user`/`assistant` messages in `messages`, and store finished tool archives separately in `archived_turns` with bounded FIFO retention. Each turn's messages and optional archive are committed in one transaction; a persistence error stops the session instead of continuing out of sync. Resuming loads only stored messages into `SessionHistory`, reapplies the configured history compaction budget before the first prompt, and never feeds archived tool traces to the LLM. The in-memory `OutputVault` is not persisted, so raw vaulted outputs do not survive a process restart.
 
 ### Environment check (`tacet init`)
@@ -196,6 +214,8 @@ Run one autonomous code task without an interactive prompt from an isolated bran
 Only when all checks pass (or are explicitly skipped) does it create a local commit containing only the files changed during the turn; `.env`, `.tacet/` and secret-like content are refused, and pre-existing unrelated changes are left untouched. Check order stays strict: after the turn and before the commit; any failing configured check blocks the commit. When a check fails, `tacet task` can run a bounded auto-fix repair turn on the same engine (default `--max-retries 1`, configurable in `0..=3`, with `retries_used` and `max_retries` recorded in the report).
 
 By default nothing touches the remote. While the `.tacet/config.json` dry-run setting is active (the default, see [`tacet init`](#environment-check-tacet-init)), `--push` and `--pr` are refused with a clear preflight error; opt out with `tacet init --no-dry-run` or the one-shot `--no-dry-run` flag. `--push` pushes the branch to `origin`; `--pr` also opens a PR to `main` (implies `--push`) and never merges. `--json` prints only a stable JSON report with status, steps, tokens, duration, changed files and diff summary, check results, commit/PR references and the failing step/error on failure. Any failed step exits non-zero. Task state (session id, status, steps and checks) is stored in the `task_runs` table of the session SQLite database; `tacet resume <session-id>` continues the persisted conversation.
+
+`--json-report <path>` additionally writes a compact telemetry JSON file (pass/fail, attempts, prompt/completion tokens, Rust/LLM durations and raw/sent characters) containing no secrets, environment variables or local paths; never commit generated reports. For dogfooding Tacet on its own repository, `sh scripts/dogfood.sh "<prompt or #issue>"` creates a disposable worktree and branch from `HEAD`, runs `tacet task` with `--max-retries 2`, a `cargo test --workspace` check and `--json-report` (path overridable via `TACET_DOGFOOD_REPORT`), prints the report path, and removes the worktree and branch on exit; see [docs/DOGFOODING.md](docs/DOGFOODING.md).
 
 ### Headless daemon (Unix socket)
 
@@ -375,7 +395,7 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 ## Workspace Layout
 
 - `crates/tacet-core` — Engine loop, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, OpenAI-compatible client.
-- `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`); `read_vault` and `run_subagent` (bounded, non-recursive child delegation with its own purged scratchpad) are declared by `tacet-core`.
+- `crates/tacet-tools` — Async native Rust tools (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) plus the stdio MCP JSON-RPC client; `read_vault` and `run_subagent` (bounded, non-recursive child delegation with its own purged scratchpad) are declared by `tacet-core`.
 - `crates/tacet-cli` — Terminal chat interface with persisted/resumable sessions, `tacet init` environment check and dry-run config, non-interactive `tacet task` runner and `tacet eval` benchmark runner.
 - `crates/tacet-daemon` — Headless local daemon over a Unix socket and loopback HTTP/SSE API with read-only routes and authenticated bounded writes, durable sessions and task runs, atomic health snapshots and SIGTERM/SIGINT graceful shutdown.
 - `crates/tacet-telegram` — Telegram long-polling gateway for allowlisted chats over the daemon Unix socket, with atomic update offset and graceful shutdown.
