@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
@@ -15,6 +16,8 @@ use tacet_core::llm::LlmProvider;
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::startup::EffectiveSettings;
+use tacet_core::subagent::SubagentTool;
+use tacet_core::tool::Tool;
 use tacet_store::Store;
 use tacet_tools::default_tools;
 
@@ -155,8 +158,9 @@ async fn main() {
                 &workspace_root,
                 engine_config.context_token_budget,
             );
-            let mut engine =
-                TacetEngine::new(client, system_prompt, default_tools(), engine_config);
+            let provider: Arc<dyn LlmProvider> = Arc::new(client);
+            let tools = cli_tools(Arc::clone(&provider), &engine_config);
+            let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
             run_and_print(&mut engine, &prompt).await;
         }
         Some("resume") => {
@@ -209,8 +213,10 @@ async fn main() {
                     report.removed, report.kept
                 );
             }
+            let provider: Arc<dyn LlmProvider> = Arc::new(client);
+            let tools = cli_tools(Arc::clone(&provider), &engine_config);
             let mut engine =
-                match TacetEngine::with_history(client, history, default_tools(), engine_config) {
+                match TacetEngine::with_history(provider, history, tools, engine_config) {
                     Ok(engine) => engine,
                     Err(err) => {
                         eprintln!("Erreur : historique stocké invalide : {err}");
@@ -252,11 +258,22 @@ async fn main() {
                 &session_id,
                 false,
             );
-            let mut engine =
-                TacetEngine::new(client, system_prompt, default_tools(), engine_config);
+            let provider: Arc<dyn LlmProvider> = Arc::new(client);
+            let tools = cli_tools(Arc::clone(&provider), &engine_config);
+            let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
             run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
         }
     }
+}
+
+fn cli_tools(provider: Arc<dyn LlmProvider>, engine_config: &EngineConfig) -> Vec<Box<dyn Tool>> {
+    let mut tools = default_tools();
+    tools.push(Box::new(SubagentTool::new(
+        provider,
+        Arc::new(default_tools),
+        engine_config.clone(),
+    )));
+    tools
 }
 
 fn print_chat_header(

@@ -74,3 +74,16 @@ pub trait LlmProvider: Send + Sync {
         nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>>;
 }
+
+impl<P: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<P> {
+    fn complete<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        (**self).complete(history, current_user_input, scratchpad, tools, nudge)
+    }
+}
