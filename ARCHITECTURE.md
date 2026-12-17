@@ -47,6 +47,6 @@ A turn always ends with an answer, never with a budget error:
 
 - [x] **Step 0**: Cargo workspace skeleton + Rust type contracts + Memory isolation unit tests.
 - [x] **Step 1**: OpenAI-compatible / OpenCode Go HTTP client + Native Rust tools + Interactive CLI with live telemetry ticket.
-- [x] **Step 1.5**: Automated benchmark suite (`tacet eval`) + Token optimizations (`-51%`) + Async tools (`http_fetch` with Rust HTML stripper, guarded `run_shell`).
+- [x] **Step 1.5**: Automated benchmark suite (`tacet eval`, measured results in [README](README.md)) + Async tools (`http_fetch` with Rust HTML stripper, guarded `run_shell`).
 - [x] **Step 2**: SQLite persistence + 24/7 daemon mode (Cron/Timers, Telegram/Discord gateways).
 - [x] **Step 3**: Tauri dashboard client connected to the daemon.

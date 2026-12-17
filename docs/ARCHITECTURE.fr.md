@@ -47,6 +47,6 @@ Un tour se termine toujours par une réponse, jamais par une erreur de budget :
 
 - [x] **Étape 0** : Squelette Cargo Workspace + Contrats de types Rust + Tests d'isolation mémoire.
 - [x] **Étape 1** : Client HTTP OpenCode Go (OpenAI-compatible) + Premiers outils Rust + CLI interactif avec ticket de télémétrie.
-- [x] **Étape 1.5** : Banc d'essai (`tacet eval`) + Optimisations tokens (`-51 %`) + Outils async (`http_fetch` HTML->texte, `run_shell` sécurisé).
+- [x] **Étape 1.5** : Banc d'essai (`tacet eval`, résultats mesurés dans le [README](../README.fr.md)) + Outils async (`http_fetch` HTML->texte, `run_shell` sécurisé).
 - [x] **Étape 2** : Persistance SQLite + Daemon 24/7 (Timers/Cron, Messageries).
 - [x] **Étape 3** : Dashboard Tauri connecté en client au daemon.
