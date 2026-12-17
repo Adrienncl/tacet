@@ -159,7 +159,7 @@ async fn main() {
                 engine_config.context_token_budget,
             );
             let provider: Arc<dyn LlmProvider> = Arc::new(client);
-            let tools = cli_tools(Arc::clone(&provider), &engine_config);
+            let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
             let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
             run_and_print(&mut engine, &prompt).await;
         }
@@ -223,7 +223,7 @@ async fn main() {
                 );
             }
             let provider: Arc<dyn LlmProvider> = Arc::new(client);
-            let tools = cli_tools(Arc::clone(&provider), &engine_config);
+            let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
             let mut engine =
                 match TacetEngine::with_history(provider, history, tools, engine_config) {
                     Ok(engine) => engine,
@@ -273,7 +273,7 @@ async fn main() {
                 false,
             );
             let provider: Arc<dyn LlmProvider> = Arc::new(client);
-            let tools = cli_tools(Arc::clone(&provider), &engine_config);
+            let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
             let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
             if confirm_writes {
                 engine = engine
@@ -284,13 +284,22 @@ async fn main() {
     }
 }
 
-fn cli_tools(provider: Arc<dyn LlmProvider>, engine_config: &EngineConfig) -> Vec<Box<dyn Tool>> {
+async fn cli_tools(
+    provider: Arc<dyn LlmProvider>,
+    engine_config: &EngineConfig,
+) -> Vec<Box<dyn Tool>> {
     let mut tools = default_tools();
     tools.push(Box::new(SubagentTool::new(
         provider,
         Arc::new(default_tools),
         engine_config.clone(),
     )));
+    let (mcp_tools, mcp_warnings) =
+        tacet_tools::load_mcp_tools(std::path::Path::new(".tacet/mcp.json")).await;
+    for warning in mcp_warnings {
+        eprintln!("[mcp] {warning}");
+    }
+    tools.extend(mcp_tools);
     tools
 }
 

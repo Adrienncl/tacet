@@ -14,6 +14,10 @@ use std::pin::Pin;
 
 pub use git::GitTool;
 pub use github::GithubTool;
+pub use mcp::{
+    load_mcp_config, load_mcp_tools, McpClient, McpConfig, McpServerConfig, McpToolAdapter,
+    McpToolInfo,
+};
 use serde_json::Value;
 pub use shell::RunShellTool;
 pub use tacet_core::tool::{BoundedOutput, Tool, ToolSpec};
