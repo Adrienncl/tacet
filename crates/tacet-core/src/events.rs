@@ -13,6 +13,10 @@ pub enum EngineEvent {
         tool_name: String,
         arguments_json: String,
     },
+    ToolPermissionDenied {
+        tool_name: String,
+        reason: String,
+    },
     ToolCompleted {
         tool_name: String,
         duration_ms: u64,

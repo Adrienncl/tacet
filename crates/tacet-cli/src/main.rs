@@ -164,8 +164,17 @@ async fn main() {
             run_and_print(&mut engine, &prompt).await;
         }
         Some("resume") => {
-            let Some(session_id) = args.get(1).filter(|id| !id.trim().is_empty()) else {
-                eprintln!("Usage : tacet resume <session-id>");
+            let mut confirm_writes = false;
+            let mut session_id_arg: Option<&str> = None;
+            for arg in &args[1..] {
+                if arg == "--confirm-writes" {
+                    confirm_writes = true;
+                } else if session_id_arg.is_none() && !arg.trim().is_empty() {
+                    session_id_arg = Some(arg.as_str());
+                }
+            }
+            let Some(session_id) = session_id_arg else {
+                eprintln!("Usage : tacet resume <session-id> [--confirm-writes]");
                 std::process::exit(1);
             };
             let path = session::database_path();
@@ -223,9 +232,14 @@ async fn main() {
                         std::process::exit(1);
                     }
                 };
+            if confirm_writes {
+                engine = engine
+                    .with_permission_gate(Arc::new(session::InteractivePermissionGate::new()));
+            }
             run_interactive_loop(&mut engine, &mut store, session_id, &mut next_turn_index).await;
         }
         _ => {
+            let confirm_writes = args.iter().any(|arg| arg == "--confirm-writes");
             let path = session::database_path();
             let mut store = match session::open_session_store(&path) {
                 Ok(store) => store,
@@ -261,6 +275,10 @@ async fn main() {
             let provider: Arc<dyn LlmProvider> = Arc::new(client);
             let tools = cli_tools(Arc::clone(&provider), &engine_config);
             let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
+            if confirm_writes {
+                engine = engine
+                    .with_permission_gate(Arc::new(session::InteractivePermissionGate::new()));
+            }
             run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
         }
     }
@@ -368,6 +386,9 @@ fn print_engine_event(event: EngineEvent, streamed: &mut bool) {
             arguments_json,
         } => {
             println!("  [outil] `{tool_name}`({arguments_json})...");
+        }
+        EngineEvent::ToolPermissionDenied { tool_name, reason } => {
+            println!("  [permission] `{tool_name}` refusé : {reason}");
         }
         EngineEvent::ToolCompleted {
             tool_name,
