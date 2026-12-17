@@ -24,6 +24,7 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
         Box::new(ListFilesTool),
         Box::new(ReadFileTool),
         Box::new(WriteFileTool),
+        Box::new(EditFileTool),
         Box::new(SearchTextTool),
         Box::new(HttpFetchTool::default()),
         Box::new(RunShellTool),
@@ -244,7 +245,74 @@ impl Tool for WriteFileTool {
     }
 }
 
-/// 4. Fast native Rust keyword search in a file or directory (with context lines).
+/// 4. Performs a targeted exact-substring replacement in an existing text file.
+pub struct EditFileTool;
+
+impl Tool for EditFileTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "edit_file",
+            short_description: "Replace an exact unique substring in an existing text file.",
+            parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}"#,
+        }
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let args: Value =
+                serde_json::from_str(arguments_json).map_err(|e| format!("JSON invalide: {e}"))?;
+            let path_str = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Paramètre 'path' manquant".to_string())?;
+            let old_text = args
+                .get("old_text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Paramètre 'old_text' manquant".to_string())?;
+            let new_text = args
+                .get("new_text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Paramètre 'new_text' manquant".to_string())?;
+
+            let path = Path::new(path_str);
+            validate_write_path(path_str, path)?;
+
+            if old_text.is_empty() {
+                return Err("Paramètre 'old_text' vide interdit".to_string());
+            }
+
+            let content = fs::read_to_string(path)
+                .map_err(|e| format!("Impossible de lire '{path_str}': {e}"))?;
+
+            let match_count = content.matches(old_text).count();
+            if match_count == 0 {
+                return Err(format!(
+                    "Aucune occurrence exacte de 'old_text' dans '{path_str}'"
+                ));
+            }
+            if match_count > 1 {
+                return Err(format!(
+                    "{match_count} occurrences de 'old_text' trouvées dans '{path_str}'; ajoute plus de contexte autour pour rendre la correspondance unique"
+                ));
+            }
+
+            let updated = content.replacen(old_text, new_text, 1);
+            fs::write(path, &updated)
+                .map_err(|e| format!("Impossible d'écrire '{path_str}': {e}"))?;
+
+            let byte_delta = updated.len() as isize - content.len() as isize;
+            let line_delta = updated.lines().count() as isize - content.lines().count() as isize;
+            Ok(format!(
+                "Modifié: {path_str} ({byte_delta:+} octets, {line_delta:+} lignes)"
+            ))
+        })
+    }
+}
+
+/// 5. Fast native Rust keyword search in a file or directory (with context lines).
 pub struct SearchTextTool;
 
 /// Files above this size are not read by the search: scanning them costs more than the answer is
@@ -442,7 +510,7 @@ fn search_recursive(
 mod tests {
     use std::fs;
 
-    use super::{search_file, ReadFileTool, SearchTextTool, Tool, WriteFileTool};
+    use super::{search_file, EditFileTool, ReadFileTool, SearchTextTool, Tool, WriteFileTool};
 
     /// Builds a text file just above the search size cap, with a marker at the end.
     fn write_oversize_log(path: &std::path::Path) -> u64 {
@@ -771,5 +839,135 @@ mod tests {
         assert!(output.contains("4:line_four"));
         // Separate non-overlapping match separated by ---
         assert!(output.contains("---\n7:match_far\n8:line_eight"));
+    }
+
+    #[tokio::test]
+    async fn edit_file_replaces_unique_match_and_reports_delta() {
+        let dir = std::env::temp_dir().join("tacet_test_edit_unique");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": file.to_string_lossy(),
+            "old_text": "beta",
+            "new_text": "beta_one\nbeta_two"
+        })
+        .to_string();
+        let out = EditFileTool.execute_raw(&args).await.unwrap();
+        assert!(
+            out.contains(&file.to_string_lossy().to_string()),
+            "out: {out}"
+        );
+        assert!(out.contains("+13 octets"), "out: {out}");
+        assert!(out.contains("+1 lignes"), "out: {out}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "alpha\nbeta_one\nbeta_two\ngamma\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_when_old_text_not_found() {
+        let dir = std::env::temp_dir().join("tacet_test_edit_zero");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, "alpha\nbeta\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": file.to_string_lossy(),
+            "old_text": "missing",
+            "new_text": "replacement"
+        })
+        .to_string();
+        let err = EditFileTool.execute_raw(&args).await.unwrap_err();
+        assert!(err.contains("Aucune occurrence"), "err: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "alpha\nbeta\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edit_file_errors_when_old_text_matches_multiple_times() {
+        let dir = std::env::temp_dir().join("tacet_test_edit_multi");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, "dup\nmiddle\ndup\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": file.to_string_lossy(),
+            "old_text": "dup",
+            "new_text": "unique"
+        })
+        .to_string();
+        let err = EditFileTool.execute_raw(&args).await.unwrap_err();
+        assert!(err.contains("2 occurrences"), "err: {err}");
+        assert!(err.contains("contexte"), "err: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "dup\nmiddle\ndup\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edit_file_rejects_empty_old_text() {
+        let dir = std::env::temp_dir().join("tacet_test_edit_empty");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        fs::write(&file, "alpha\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": file.to_string_lossy(),
+            "old_text": "",
+            "new_text": "beta"
+        })
+        .to_string();
+        let err = EditFileTool.execute_raw(&args).await.unwrap_err();
+        assert!(err.contains("old_text"), "err: {err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "alpha\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edit_file_refuses_forbidden_paths_and_symlinks() {
+        for forbidden in ["../escape.txt", ".git/config", ".tacet/state.db"] {
+            let args = serde_json::json!({
+                "path": forbidden,
+                "old_text": "a",
+                "new_text": "b"
+            })
+            .to_string();
+            let err = EditFileTool.execute_raw(&args).await.unwrap_err();
+            assert!(err.contains("Chemin refusé"), "path={forbidden}, err={err}");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dir = std::env::temp_dir().join("tacet_test_edit_symlink");
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let real = dir.join("real.txt");
+            fs::write(&real, "original\n").unwrap();
+            let link = dir.join("link.txt");
+            symlink(&real, &link).unwrap();
+
+            let args = serde_json::json!({
+                "path": link.to_string_lossy(),
+                "old_text": "original",
+                "new_text": "edited"
+            })
+            .to_string();
+            let err = EditFileTool.execute_raw(&args).await.unwrap_err();
+            assert!(
+                err.contains("symlink") || err.contains("symbolique"),
+                "err: {err}"
+            );
+            assert_eq!(fs::read_to_string(&real).unwrap(), "original\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
