@@ -9,8 +9,9 @@ cd "$ROOT"
 
 status=0
 
-# Never scan the guard itself or CI workflow definitions: they contain the patterns.
-PATTERN_FILES=":!.github/workflows/ci.yml :!scripts/privacy-guard.sh"
+# Never scan the guard itself: it contains the patterns. CI workflow definitions
+# are tracked files and must be scanned like any other file.
+PATTERN_FILES=":!scripts/privacy-guard.sh"
 
 report_failure() {
     printf 'ERROR: %s\n' "$1" >&2

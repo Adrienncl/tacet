@@ -8,7 +8,7 @@ pub mod web;
 
 use std::fs;
 use std::future::Future;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 
 pub use git::GitTool;
@@ -142,6 +142,58 @@ impl Tool for ReadFileTool {
     }
 }
 
+/// Refuses forbidden path components (`.git`, `.tacet`, `..`) and any existing
+/// symlink component, including parents and a symlink at the target itself.
+/// Checking every prefix before `create_dir_all` prevents writing through a
+/// symlinked directory or creating nested directories inside one.
+fn validate_write_path(path_str: &str, path: &Path) -> Result<(), String> {
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(format!(
+                    "Chemin refusé '{path_str}': composant '..' interdit"
+                ));
+            }
+            Component::Normal(part) => {
+                let name = part.to_string_lossy();
+                if name.eq_ignore_ascii_case(".git") {
+                    return Err(format!(
+                        "Chemin refusé '{path_str}': composant '.git' interdit"
+                    ));
+                }
+                if name.eq_ignore_ascii_case(".tacet") {
+                    return Err(format!(
+                        "Chemin refusé '{path_str}': composant '.tacet' interdit"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "Chemin refusé '{path_str}': lien symbolique (symlink) interdit sur '{}'",
+                    prefix.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "Chemin refusé '{path_str}': impossible d'inspecter '{}': {err}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 3. Creates or overwrites a text file (creates parent directories as needed).
 pub struct WriteFileTool;
 
@@ -171,21 +223,7 @@ impl Tool for WriteFileTool {
                 .ok_or_else(|| "Paramètre 'content' manquant".to_string())?;
 
             let path = Path::new(path_str);
-            for component in path.components() {
-                match component {
-                    Component::ParentDir => {
-                        return Err(format!(
-                            "Chemin refusé '{path_str}': composant '..' interdit"
-                        ));
-                    }
-                    Component::Normal(part) if part == ".git" => {
-                        return Err(format!(
-                            "Chemin refusé '{path_str}': composant '.git' interdit"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+            validate_write_path(path_str, path)?;
 
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -589,6 +627,125 @@ mod tests {
         let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
 
         assert!(err.contains(".git"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn write_file_refuses_tacet_component_and_descendants() {
+        let dir = std::env::temp_dir().join("tacet_test_write_refuse_tacet");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for relative in [
+            ".tacet",
+            ".tacet/config.json",
+            "nested/.tacet/state.json",
+            ".TACET/config.json",
+        ] {
+            let path = dir.join(relative);
+            let args = serde_json::json!({
+                "path": path.to_string_lossy(),
+                "content": "nope"
+            })
+            .to_string();
+            let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
+            assert!(err.contains(".tacet"), "unexpected error: {err}");
+            assert!(
+                !path.exists(),
+                "refused path must not be created: {relative}"
+            );
+        }
+        assert!(
+            !dir.join(".tacet").exists() && !dir.join("nested").join(".tacet").exists(),
+            "no .tacet directory may be created"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_refuses_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join("tacet_test_write_refuse_symlink_target");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        let link = dir.join("link.txt");
+        fs::write(&victim, "original").unwrap();
+        symlink(&victim, &link).unwrap();
+
+        let args = serde_json::json!({
+            "path": link.to_string_lossy(),
+            "content": "overwritten"
+        })
+        .to_string();
+        let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("symbolique"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_refuses_symlink_parent_without_creating_directories() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join("tacet_test_write_refuse_symlink_parent");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+
+        let path = link.join("new").join("nested").join("file.txt");
+        let args = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "content": "nope"
+        })
+        .to_string();
+        let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("symbolique"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !real.join("new").exists(),
+            "no directory may be created through a symlinked parent"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_refuses_dangling_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join("tacet_test_write_refuse_dangling_symlink");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.txt");
+        let link = dir.join("link.txt");
+        symlink(&missing, &link).unwrap();
+
+        let args = serde_json::json!({
+            "path": link.to_string_lossy(),
+            "content": "nope"
+        })
+        .to_string();
+        let err = WriteFileTool.execute_raw(&args).await.unwrap_err();
+        assert!(
+            err.contains("symlink") || err.contains("symbolique"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !missing.exists(),
+            "dangling symlink target must not be created"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

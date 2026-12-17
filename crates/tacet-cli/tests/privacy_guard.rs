@@ -241,3 +241,14 @@ fn blocks_personal_email_address() {
     fixture.track("docs/leak.md", &format!("contact {synthetic_email}\n"));
     fixture.assert_blocked("docs/leak.md:1", &synthetic_email);
 }
+
+#[test]
+fn scans_github_workflow_ci_definition() {
+    let fixture = Fixture::new("ci_workflow");
+    let synthetic_token = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+    fixture.track(
+        ".github/workflows/ci.yml",
+        &format!("name: CI\nenv:\n  SYNTHETIC_TOKEN: {synthetic_token}\n"),
+    );
+    fixture.assert_blocked(".github/workflows/ci.yml:3", &synthetic_token);
+}
