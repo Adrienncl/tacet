@@ -10,6 +10,7 @@ pub mod memory;
 pub mod metrics;
 pub mod openai;
 pub mod permissions;
+pub mod skills;
 pub mod startup;
 pub mod subagent;
 pub mod tool;
