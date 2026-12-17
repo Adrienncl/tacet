@@ -5,6 +5,7 @@ pub mod github;
 pub mod mcp;
 pub mod process;
 pub mod shell;
+pub mod skills;
 pub mod web;
 
 use std::fs;
@@ -16,6 +17,7 @@ pub use git::GitTool;
 pub use github::GithubTool;
 use serde_json::Value;
 pub use shell::RunShellTool;
+pub use skills::ReadSkillTool;
 pub use tacet_core::tool::{BoundedOutput, Tool, ToolSpec};
 pub use web::HttpFetchTool;
 
@@ -31,6 +33,7 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
         Box::new(RunShellTool),
         Box::new(GitTool),
         Box::new(GithubTool::default()),
+        Box::new(ReadSkillTool::default()),
     ]
 }
 

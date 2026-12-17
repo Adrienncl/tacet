@@ -9,6 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::context::{tokens_to_chars, ContextBudget};
+use crate::skills::discover_skills;
 
 /// Primary repository instructions file name at the workspace root.
 pub const AGENTS_MD_FILE: &str = "AGENTS.md";
@@ -16,6 +17,9 @@ pub const AGENTS_MD_FILE: &str = "AGENTS.md";
 pub const FALLBACK_INSTRUCTIONS_PATH: &str = ".tacet/instructions.md";
 /// Notice appended when repository instructions are truncated to fit the budget.
 pub const TRUNCATED_NOTICE: &str = "[truncated to system budget]";
+/// Header prefixed to the compact on-demand skill catalog.
+pub const SKILLS_CATALOG_HEADER: &str =
+    "\n\nAvailable skills (.tacet/skills/*.md; use read_skill(name) for full content):\n";
 
 /// Returns the reserved system-prompt character budget for a total context token budget.
 pub fn system_prompt_char_budget(context_token_budget: usize) -> usize {
@@ -50,7 +54,7 @@ pub fn compose_system_prompt_with_char_budget(
     max_chars: usize,
 ) -> String {
     let Some((source_label, content)) = load_repo_instructions(workspace_root) else {
-        return base_prompt.to_string();
+        return append_skills_catalog(base_prompt.to_string(), workspace_root, max_chars);
     };
 
     let header = format!("\n\nRepository instructions ({source_label}):\n");
@@ -58,18 +62,53 @@ pub fn compose_system_prompt_with_char_budget(
     let content_chars = content.chars().count();
 
     if prefix_chars.saturating_add(content_chars) <= max_chars {
-        return format!("{base_prompt}{header}{content}");
+        return append_skills_catalog(
+            format!("{base_prompt}{header}{content}"),
+            workspace_root,
+            max_chars,
+        );
     }
 
     let notice_suffix = format!("\n{TRUNCATED_NOTICE}");
     let notice_chars = notice_suffix.chars().count();
     let Some(available_chars) = max_chars.checked_sub(prefix_chars.saturating_add(notice_chars))
     else {
-        return base_prompt.to_string();
+        return append_skills_catalog(base_prompt.to_string(), workspace_root, max_chars);
     };
 
     let truncated = truncate_chars(&content, available_chars).trim_end();
-    format!("{base_prompt}{header}{truncated}{notice_suffix}")
+    append_skills_catalog(
+        format!("{base_prompt}{header}{truncated}{notice_suffix}"),
+        workspace_root,
+        max_chars,
+    )
+}
+
+/// Appends only compact skill names + one-line summaries that fit in budget.
+fn append_skills_catalog(mut prompt: String, workspace_root: &Path, max_chars: usize) -> String {
+    let skills = discover_skills(workspace_root);
+    let used = prompt
+        .chars()
+        .count()
+        .saturating_add(SKILLS_CATALOG_HEADER.chars().count());
+    let Some(mut remaining) = max_chars.checked_sub(used) else {
+        return prompt;
+    };
+    let mut added = false;
+    for skill in skills {
+        let line = format!("- {}: {}\n", skill.name, skill.summary);
+        let line_chars = line.chars().count();
+        if line_chars > remaining {
+            break;
+        }
+        if !added {
+            prompt.push_str(SKILLS_CATALOG_HEADER);
+            added = true;
+        }
+        prompt.push_str(&line);
+        remaining -= line_chars;
+    }
+    prompt
 }
 
 fn load_repo_instructions(workspace_root: &Path) -> Option<(&'static str, String)> {
@@ -184,6 +223,26 @@ mod tests {
         let dir = TempDir::new("missing");
         let composed = compose_system_prompt("Base prompt.", &dir.path, 8_192);
         assert_eq!(composed, "Base prompt.");
+    }
+
+    #[test]
+    fn appends_only_compact_skill_catalog_within_budget() {
+        let dir = TempDir::new("skills-catalog");
+        let skills_dir = dir.path.join(".tacet/skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::write(
+            skills_dir.join("deploy.md"),
+            "---\nname: deploy\ndescription: Ship the release safely\n---\n# Deploy Playbook\nSECRET_FULL_BODY\n",
+        )
+        .unwrap();
+
+        let composed = compose_system_prompt("Base prompt.", &dir.path, 8_192);
+        assert!(composed.contains(SKILLS_CATALOG_HEADER));
+        assert!(composed.contains("- deploy: Ship the release safely"));
+        assert!(!composed.contains("SECRET_FULL_BODY"));
+
+        let tiny = compose_system_prompt_with_char_budget("Base.", &dir.path, 30);
+        assert_eq!(tiny, "Base.");
     }
 
     #[test]
