@@ -28,7 +28,7 @@ use tacet_core::permissions::{
 use tacet_store::{MessageRole, RetentionPolicy, Store, StoreError};
 
 /// Mutating or shell tools gated when `--confirm-writes` is enabled.
-const GATED_TOOLS: &[&str] = &["write_file", "edit_file", "run_shell", "git_commit"];
+pub(crate) const GATED_TOOLS: &[&str] = &["write_file", "edit_file", "run_shell", "git_commit"];
 
 /// Workspace permission rules file relative to the current directory.
 pub(crate) const WORKSPACE_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
@@ -237,6 +237,17 @@ pub(crate) fn create_persisted_session(
         return Err(err);
     }
     Ok(session_id)
+}
+
+pub(crate) fn reset_persisted_session(
+    store: &mut Store,
+    session_id: &str,
+    system_prompt: &str,
+) -> Result<(), StoreError> {
+    store.delete_session(session_id)?;
+    store.create_session(session_id)?;
+    store.append_message(session_id, MessageRole::System, system_prompt)?;
+    Ok(())
 }
 
 /// Loads only permanent messages for an existing session, validates the
