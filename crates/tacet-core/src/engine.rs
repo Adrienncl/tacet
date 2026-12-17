@@ -810,7 +810,7 @@ impl<P: LlmProvider> TacetEngine<P> {
         mut on_event: F,
     ) -> Result<(String, TurnMetrics), String>
     where
-        F: FnMut(EngineEvent),
+        F: FnMut(EngineEvent) + Send,
     {
         on_event(EngineEvent::TurnStarted {
             user_input: user_input.to_string(),
@@ -841,9 +841,21 @@ impl<P: LlmProvider> TacetEngine<P> {
             let specs = self.active_tool_specs();
 
             let llm_start = Instant::now();
+            let mut delta_cb = |delta: &str| {
+                on_event(EngineEvent::AnswerDelta {
+                    delta: delta.to_string(),
+                });
+            };
             let response = self
                 .provider
-                .complete(&self.history, user_input, &scratchpad, &specs, None)
+                .complete_streaming(
+                    &self.history,
+                    user_input,
+                    &scratchpad,
+                    &specs,
+                    None,
+                    Some(&mut delta_cb),
+                )
                 .await?;
             metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
             metrics.prompt_tokens += response.usage.prompt_tokens;
@@ -1961,5 +1973,71 @@ fn join_all_ordered<F: Future + ?Sized>(futs: Vec<Pin<Box<F>>>) -> JoinAllOrdere
     JoinAllOrdered {
         futs: futs.into_iter().map(Some).collect(),
         results: (0..len).map(|_| None).collect(),
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use crate::llm::{LlmResponse, TokenUsage};
+
+    struct StreamingMockProvider;
+
+    impl LlmProvider for StreamingMockProvider {
+        fn complete<'a>(
+            &'a self,
+            _: &'a SessionHistory,
+            _: &'a str,
+            _: &'a TurnScratchpad,
+            _: &'a [ToolSpec],
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            Box::pin(async { Err("unexpected non-streaming call".to_string()) })
+        }
+
+        fn complete_streaming<'a>(
+            &'a self,
+            _: &'a SessionHistory,
+            _: &'a str,
+            _: &'a TurnScratchpad,
+            _: &'a [ToolSpec],
+            _: Option<&'a str>,
+            mut on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            Box::pin(async move {
+                if let Some(cb) = on_delta.as_deref_mut() {
+                    cb("Hello ");
+                    cb("streaming!");
+                }
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::FinalAnswer("Hello streaming!".to_string()),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_emits_answer_deltas_before_turn_completed() {
+        let mut engine = TacetEngine::new(
+            StreamingMockProvider,
+            "sys",
+            vec![],
+            EngineConfig::default(),
+        );
+        let mut events = Vec::new();
+        let (answer, _) = engine.run_turn("hi", |ev| events.push(ev)).await.unwrap();
+        assert_eq!(answer, "Hello streaming!");
+        let done = events
+            .iter()
+            .position(|e| matches!(e, EngineEvent::TurnCompleted { .. }))
+            .unwrap();
+        assert_eq!(
+            events[..done]
+                .iter()
+                .filter(|e| matches!(e, EngineEvent::AnswerDelta { .. }))
+                .count(),
+            2
+        );
     }
 }

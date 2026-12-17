@@ -216,7 +216,7 @@ pub(crate) async fn run_turn_and_persist<P, F>(
 ) -> Result<(String, TurnMetrics), TurnError>
 where
     P: LlmProvider,
-    F: FnMut(EngineEvent),
+    F: FnMut(EngineEvent) + Send,
 {
     let (answer, metrics) = engine
         .run_turn(prompt, on_event)

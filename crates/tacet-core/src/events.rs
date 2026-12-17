@@ -34,6 +34,10 @@ pub enum EngineEvent {
     ToolBudgetExhausted {
         calls_used: usize,
     },
+    /// Incremental text chunk streamed from the LLM for the current answer.
+    AnswerDelta {
+        delta: String,
+    },
     TurnCompleted {
         final_answer: String,
         metrics: TurnMetrics,

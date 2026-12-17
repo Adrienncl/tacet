@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -312,6 +313,65 @@ impl OpenAiCompatibleClient {
             usage,
         })
     }
+
+    /// Streams an OpenAI SSE chat completion, forwarding text deltas to `on_delta`.
+    async fn complete_raw_messages_streaming(
+        &self,
+        messages: &[Value],
+        tools: &[ToolSpec],
+        mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> Result<LlmResponse, String> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut payload = json!({
+            "model": self.model, "messages": messages,
+            "stream": true, "stream_options": { "include_usage": true },
+        });
+        if let Some(temp) = self.temperature {
+            payload["temperature"] = json!(temp);
+        }
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(Self::build_tools(tools));
+            payload["tool_choice"] = json!("auto");
+        }
+        let mut req = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .json(&payload);
+        if self.base_url.contains("opencode.ai") {
+            req = req.header("x-opencode-session", &self.session_id);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Erreur réseau POST {url}: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| format!("Erreur lecture réponse LLM: {e}"))?;
+            return Err(format!("API LLM {status}: {body}"));
+        }
+        let (mut stream, mut buf, mut acc) = (
+            resp.bytes_stream(),
+            Vec::new(),
+            SseStreamAccumulator::default(),
+        );
+        while let Some(chunk) = stream.next().await {
+            buf.extend_from_slice(&chunk.map_err(|e| format!("Erreur lecture flux SSE LLM: {e}"))?);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                if acc.feed_line(&String::from_utf8_lossy(&line), &mut on_delta)? {
+                    return acc.into_response();
+                }
+            }
+        }
+        if !buf.is_empty() {
+            acc.feed_line(&String::from_utf8_lossy(&buf), &mut on_delta)?;
+        }
+        acc.into_response()
+    }
 }
 
 impl LlmProvider for OpenAiCompatibleClient {
@@ -326,6 +386,120 @@ impl LlmProvider for OpenAiCompatibleClient {
         Box::pin(async move {
             let messages = Self::build_messages(history, current_user_input, scratchpad, nudge);
             self.complete_raw_messages(&messages, tools).await
+        })
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+        on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let messages = Self::build_messages(history, current_user_input, scratchpad, nudge);
+            self.complete_raw_messages_streaming(&messages, tools, on_delta)
+                .await
+        })
+    }
+}
+
+/// Incremental parser and accumulator for OpenAI-compatible SSE `data:` lines.
+#[derive(Default)]
+struct SseStreamAccumulator {
+    content: String,
+    tool_calls: Vec<ToolCall>,
+    usage: TokenUsage,
+    saw_choice: bool,
+}
+
+impl SseStreamAccumulator {
+    fn feed_line(
+        &mut self,
+        raw_line: &str,
+        on_delta: &mut Option<&mut (dyn FnMut(&str) + Send)>,
+    ) -> Result<bool, String> {
+        let Some(data) = raw_line.trim().strip_prefix("data:").map(str::trim) else {
+            return Ok(false);
+        };
+        if data.is_empty() || data == "[DONE]" {
+            return Ok(data == "[DONE]");
+        }
+        let chunk: Value = serde_json::from_str(data)
+            .map_err(|e| format!("Chunk SSE LLM invalide: {e}\nBrut: {data}"))?;
+        if let Some(u) = chunk
+            .get("usage")
+            .and_then(|v| serde_json::from_value::<ApiUsage>(v.clone()).ok())
+        {
+            self.usage = TokenUsage {
+                prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                completion_tokens: u.completion_tokens.unwrap_or(0),
+                cached_tokens: u
+                    .prompt_tokens_details
+                    .and_then(|d| d.cached_tokens)
+                    .or(u.prompt_cache_hit_tokens)
+                    .unwrap_or(0),
+            };
+        }
+
+        if let Some(delta) = chunk.pointer("/choices/0/delta") {
+            self.saw_choice = true;
+            if let Some(tc_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tc_deltas {
+                    let idx = tc
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(self.tool_calls.len());
+                    if idx >= self.tool_calls.len() {
+                        self.tool_calls.resize_with(idx + 1, || ToolCall {
+                            id: String::new(),
+                            name: String::new(),
+                            arguments_json: String::new(),
+                        });
+                    }
+                    let slot = &mut self.tool_calls[idx];
+                    if let Some(s) = tc.get("id").and_then(Value::as_str) {
+                        slot.id.push_str(s);
+                    }
+                    if let Some(s) = tc.pointer("/function/name").and_then(Value::as_str) {
+                        slot.name.push_str(s);
+                    }
+                    if let Some(s) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                        slot.arguments_json.push_str(s);
+                    }
+                }
+            }
+            if let Some(text) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.content.push_str(text);
+                if self.tool_calls.is_empty() {
+                    if let Some(cb) = on_delta.as_deref_mut() {
+                        cb(text);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn into_response(self) -> Result<LlmResponse, String> {
+        if !self.saw_choice && self.content.is_empty() {
+            return Err("Réponse LLM vide (0 choice)".into());
+        }
+        let output = if !self.tool_calls.is_empty() {
+            LlmTurnOutput::ToolCalls(self.tool_calls)
+        } else {
+            LlmTurnOutput::FinalAnswer(self.content)
+        };
+        Ok(LlmResponse {
+            output,
+            usage: self.usage,
         })
     }
 }
@@ -532,5 +706,62 @@ mod tests {
             .or(u2.prompt_cache_hit_tokens)
             .unwrap_or(0);
         assert_eq!(cached2, 64);
+    }
+
+    fn run_sse(lines: &[&str]) -> (crate::llm::LlmResponse, Vec<String>, bool) {
+        let (mut acc, mut streamed, mut done) =
+            (super::SseStreamAccumulator::default(), Vec::new(), false);
+        for line in lines {
+            let mut cb = |d: &str| streamed.push(d.to_string());
+            if acc
+                .feed_line(line, &mut Some(&mut cb as &mut (dyn FnMut(&str) + Send)))
+                .unwrap()
+            {
+                done = true;
+                break;
+            }
+        }
+        (acc.into_response().unwrap(), streamed, done)
+    }
+
+    #[test]
+    fn sse_accumulator_handles_text_deltas_usage_done_and_tool_calls() {
+        let (resp, streamed, done) = run_sse(&[
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":"Hello "}}]}"#,
+            "",
+            r#"data: {"choices":[{"delta":{"content":"world!"}}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":6}}}"#,
+            "data: [DONE]",
+        ]);
+        assert!(done);
+        assert_eq!(streamed, vec!["Hello ", "world!"]);
+        assert_eq!(
+            resp.output,
+            crate::llm::LlmTurnOutput::FinalAnswer("Hello world!".into())
+        );
+        assert_eq!(
+            (
+                resp.usage.prompt_tokens,
+                resp.usage.completion_tokens,
+                resp.usage.cached_tokens
+            ),
+            (12, 4, 6)
+        );
+
+        let (resp, streamed, done) = run_sse(&[
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"ignored while tool call active"}}]}"#,
+            "data: [DONE]",
+        ]);
+        assert!(done && streamed.is_empty());
+        assert_eq!(
+            resp.output,
+            crate::llm::LlmTurnOutput::ToolCalls(vec![crate::llm::ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments_json: r#"{"path":"a.rs"}"#.into(),
+            }])
+        );
     }
 }

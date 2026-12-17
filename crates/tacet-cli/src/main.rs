@@ -320,18 +320,23 @@ async fn run_interactive_loop<P: LlmProvider>(
             break;
         }
 
+        let mut streamed = false;
         match session::run_turn_and_persist(
             engine,
             store,
             session_id,
             next_turn_index,
             trimmed,
-            print_engine_event,
+            |ev| print_engine_event(ev, &mut streamed),
         )
         .await
         {
             Ok((answer, metrics)) => {
-                print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
+                if streamed {
+                    print_ticket(&metrics, engine.history().messages().len());
+                } else {
+                    print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
+                }
             }
             Err(session::TurnError::Engine(err)) => {
                 eprintln!("\n[erreur moteur] {err}");
@@ -348,8 +353,16 @@ async fn run_interactive_loop<P: LlmProvider>(
     }
 }
 
-fn print_engine_event(event: EngineEvent) {
+fn print_engine_event(event: EngineEvent, streamed: &mut bool) {
     match event {
+        EngineEvent::AnswerDelta { delta } => {
+            if !*streamed {
+                print!("\ntacet > ");
+                *streamed = true;
+            }
+            print!("{delta}");
+            let _ = io::stdout().flush();
+        }
         EngineEvent::ToolStarted {
             tool_name,
             arguments_json,
@@ -385,16 +398,28 @@ fn print_engine_event(event: EngineEvent) {
                 "  [mémoire] Historique compacté entre deux tours ({removed} messages résumés, {kept} conservés)"
             );
         }
-        EngineEvent::TurnStarted { .. } | EngineEvent::TurnCompleted { .. } => {}
+        EngineEvent::TurnCompleted { .. } => {
+            if *streamed {
+                println!("\n");
+            }
+        }
+        EngineEvent::TurnStarted { .. } => {}
     }
 }
 
 async fn run_and_print<P: LlmProvider>(engine: &mut TacetEngine<P>, prompt: &str) {
-    let result = engine.run_turn(prompt, print_engine_event).await;
+    let mut streamed = false;
+    let result = engine
+        .run_turn(prompt, |ev| print_engine_event(ev, &mut streamed))
+        .await;
 
     match result {
         Ok((answer, metrics)) => {
-            print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
+            if streamed {
+                print_ticket(&metrics, engine.history().messages().len());
+            } else {
+                print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
+            }
         }
         Err(err) => {
             eprintln!("\n[erreur moteur] {err}");

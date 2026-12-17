@@ -73,6 +73,19 @@ pub trait LlmProvider: Send + Sync {
         // forced-synthesis retry. Never written to `SessionHistory`.
         nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>>;
+
+    /// Streaming variant of `complete`; defaults to `complete` without streaming.
+    fn complete_streaming<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+        _on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        self.complete(history, current_user_input, scratchpad, tools, nudge)
+    }
 }
 
 impl<P: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<P> {
@@ -85,5 +98,24 @@ impl<P: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<P> {
         nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         (**self).complete(history, current_user_input, scratchpad, tools, nudge)
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+        on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        (**self).complete_streaming(
+            history,
+            current_user_input,
+            scratchpad,
+            tools,
+            nudge,
+            on_delta,
+        )
     }
 }
