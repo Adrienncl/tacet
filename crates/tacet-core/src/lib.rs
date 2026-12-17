@@ -9,6 +9,7 @@ pub mod memory;
 pub mod metrics;
 pub mod openai;
 pub mod startup;
+pub mod subagent;
 pub mod tool;
 
 #[cfg(test)]

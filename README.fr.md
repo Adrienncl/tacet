@@ -370,7 +370,7 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 ## Arborescence du workspace
 
 - `crates/tacet-core` — Boucle du moteur, `SessionHistory`, `TurnScratchpad`, `OutputVault`, `TurnMetrics`, `EngineEvent`, client compatible OpenAI.
-- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) ; `read_vault` est déclaré par `tacet-core`.
+- `crates/tacet-tools` — Outils natifs Rust asynchrones (`list_files`, `read_file`, `write_file`, `edit_file`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) ; `read_vault` et `run_subagent` (délégation bornée et non récursive vers un sous-agent au scratchpad purgé) sont déclarés par `tacet-core`.
 - `crates/tacet-cli` — Interface de chat terminal avec sessions persistées/reprises, contrôle d'environnement `tacet init` et config dry-run, lanceur de tâches non interactif `tacet task` et lanceur de benchmark `tacet eval`.
 - `crates/tacet-daemon` — Daemon local headless sur socket Unix et API HTTP/SSE locale avec routes de lecture et écritures authentifiées bornées, sessions et tâches durables, instantanés de santé atomiques et arrêt propre SIGTERM/SIGINT.
 - `crates/tacet-telegram` — Passerelle Telegram en long polling pour les chats autorisés via la socket Unix du daemon, avec offset atomique et arrêt propre.

@@ -19,6 +19,7 @@ use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
+use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::{AuditEventInput, Store, TaskBudgetKind};
 use tacet_tools::default_tools;
@@ -989,7 +990,7 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
     }
 }
 
-pub(crate) async fn run_task<P: LlmProvider>(
+pub(crate) async fn run_task<P: LlmProvider + 'static>(
     client: P,
     engine_config: EngineConfig,
     options: TaskOptions,
@@ -1155,14 +1156,20 @@ pub(crate) async fn run_task<P: LlmProvider>(
     }
 
     let token_totals = Arc::new(std::sync::Mutex::new(TokenReport::default()));
-    let budgeted_client = BudgetedClient {
+    let budgeted_client: Arc<dyn LlmProvider> = Arc::new(BudgetedClient {
         inner: client,
         db_path: db_path.clone(),
         day: day.clone(),
         max_tokens: max_tokens_per_day,
         totals: Arc::clone(&token_totals),
-    };
-    let mut engine = TacetEngine::new(budgeted_client, system_prompt, task_tools(), engine_config);
+    });
+    let mut tools = task_tools();
+    tools.push(Box::new(SubagentTool::new(
+        Arc::clone(&budgeted_client),
+        Arc::new(task_tools),
+        engine_config.clone(),
+    )));
+    let mut engine = TacetEngine::new(budgeted_client, system_prompt, tools, engine_config);
     let mut turn_index = 0u32;
     let turn_result = crate::session::run_turn_and_persist(
         &mut engine,
