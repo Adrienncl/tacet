@@ -292,10 +292,52 @@ pub(crate) enum TaskInput {
     Issue(IssueRef),
 }
 
+/// Structured telemetry report written by `tacet task --json-report <path>`.
+/// Contains only aggregate numeric counters and status (no secrets, env vars, or paths).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct TaskRunReport {
+    pub passed: bool,
+    pub attempts: u32,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub tool_rust_ms: u64,
+    pub llm_ms: u64,
+    pub raw_chars: usize,
+    pub sent_chars: usize,
+}
+
+impl TaskRunReport {
+    fn record_turn(&mut self, metrics: &TurnMetrics) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(metrics.prompt_tokens);
+        self.completion_tokens = self
+            .completion_tokens
+            .saturating_add(metrics.completion_tokens);
+        self.tool_rust_ms = self.tool_rust_ms.saturating_add(metrics.tool_rust_ms);
+        self.llm_ms = self.llm_ms.saturating_add(metrics.llm_ms);
+        self.raw_chars = self.raw_chars.saturating_add(metrics.raw_tool_chars);
+        self.sent_chars = self.sent_chars.saturating_add(metrics.sent_tool_chars);
+    }
+
+    fn write_json_report(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("failed to create report directory: {err}"))?;
+            }
+        }
+        let serialized = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("failed to serialize telemetry report: {err}"))?;
+        fs::write(path, format!("{serialized}\n"))
+            .map_err(|err| format!("failed to write telemetry report: {err}"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskOptions {
     pub input: TaskInput,
     pub json: bool,
+    pub json_report: Option<PathBuf>,
     pub push: bool,
     pub pr: bool,
     pub no_dry_run: bool,
@@ -310,6 +352,7 @@ pub(crate) fn usage() -> &'static str {
 pub(crate) fn print_help() {
     println!("{}", usage());
     println!("  --json    Print only the stable JSON report on stdout");
+    println!("  --json-report <path>  Write a structured JSON telemetry report to <path>");
     println!("  --push    Push the isolated branch to origin after checks and commit");
     println!("  --pr      Push and open a PR to main (implies --push; never merges)");
     println!("  --no-dry-run  Explicitly bypass the dry-run refusal of --push/--pr for this run");
@@ -328,6 +371,7 @@ pub(crate) fn print_help() {
 
 pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String> {
     let mut json = false;
+    let mut json_report = None;
     let mut push = false;
     let mut pr = false;
     let mut no_dry_run = false;
@@ -348,6 +392,18 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                 }
                 "--json" => {
                     json = true;
+                    continue;
+                }
+                "--json-report" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--json-report expects a file path".to_string())?;
+                    index += 1;
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err("--json-report expects a non-empty file path".to_string());
+                    }
+                    json_report = Some(PathBuf::from(trimmed));
                     continue;
                 }
                 "--push" => {
@@ -413,6 +469,7 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     Ok(TaskOptions {
         input: parse_task_input(trimmed)?,
         json,
+        json_report,
         push,
         pr,
         no_dry_run,
@@ -1027,6 +1084,23 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
     engine_config: EngineConfig,
     options: TaskOptions,
 ) -> i32 {
+    let mut telemetry = TaskRunReport::default();
+    let exit_code = run_task_inner(client, engine_config, &options, &mut telemetry).await;
+    telemetry.passed = exit_code == 0;
+    if let Some(path) = options.json_report.as_deref() {
+        if let Err(err) = telemetry.write_json_report(path) {
+            eprintln!("Failed to write JSON telemetry report: {err}");
+        }
+    }
+    exit_code
+}
+
+async fn run_task_inner<P: LlmProvider + 'static>(
+    client: P,
+    engine_config: EngineConfig,
+    options: &TaskOptions,
+    telemetry: &mut TaskRunReport,
+) -> i32 {
     let started = Instant::now();
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
@@ -1220,10 +1294,14 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
     match turn_result {
         Ok((_answer, metrics)) => {
             report.tokens.add_metrics(&metrics);
+            telemetry.record_turn(&metrics);
             report.set_step("agent", StepStatus::Success, None);
         }
         Err(err) => {
             report.tokens = tracked_tokens;
+            telemetry.attempts = telemetry.attempts.saturating_add(1);
+            telemetry.prompt_tokens = report.tokens.prompt;
+            telemetry.completion_tokens = report.tokens.completion;
             let err_text = err.to_string();
             let budget_in_turn = err_text.contains(BUDGET_ERROR_MARKER);
             if budget_in_turn {
@@ -1348,6 +1426,7 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
             match repair_result {
                 Ok((_answer, metrics)) => {
                     report.tokens.add_metrics(&metrics);
+                    telemetry.record_turn(&metrics);
                     report.set_step(
                         "agent",
                         StepStatus::Success,
@@ -1359,6 +1438,9 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
                 }
                 Err(err) => {
                     report.tokens = tracked_tokens;
+                    telemetry.attempts = telemetry.attempts.saturating_add(1);
+                    telemetry.prompt_tokens = report.tokens.prompt;
+                    telemetry.completion_tokens = report.tokens.completion;
                     let err_text = err.to_string();
                     if err_text.contains(BUDGET_ERROR_MARKER) {
                         let message = err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string();
@@ -3017,5 +3099,83 @@ mod tests {
         assert!(super::TASK_SYSTEM_PROMPT.contains("write_file"));
         assert!(super::TASK_SYSTEM_PROMPT.contains("as soon as the change is clear"));
         assert!(super::TASK_SYSTEM_PROMPT.contains("instead of re-reading"));
+    }
+
+    #[test]
+    fn parse_task_options_accepts_json_report_path() {
+        let args: Vec<String> = [
+            "--json-report",
+            "report.json",
+            "--max-retries",
+            "2",
+            "fix typo",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let options = parse_task_options(&args).expect("options should parse");
+        assert_eq!(options.json_report, Some(PathBuf::from("report.json")));
+        assert_eq!(options.max_retries, 2);
+
+        let missing: Vec<String> = ["--json-report"].into_iter().map(String::from).collect();
+        assert!(parse_task_options(&missing).is_err());
+
+        let empty: Vec<String> = ["--json-report", "   ", "fix typo"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_task_options(&empty).is_err());
+    }
+
+    #[test]
+    fn task_run_report_serializes_and_writes_to_temp_file() {
+        let mut report = TaskRunReport::default();
+        report.record_turn(&TurnMetrics {
+            prompt_tokens: 1200,
+            completion_tokens: 300,
+            tool_rust_ms: 15,
+            llm_ms: 850,
+            raw_tool_chars: 10_000,
+            sent_tool_chars: 2_000,
+            ..TurnMetrics::default()
+        });
+        report.record_turn(&TurnMetrics {
+            prompt_tokens: 800,
+            completion_tokens: 200,
+            tool_rust_ms: 10,
+            llm_ms: 650,
+            raw_tool_chars: 4_000,
+            sent_tool_chars: 1_000,
+            ..TurnMetrics::default()
+        });
+        report.passed = true;
+
+        let path = std::env::temp_dir().join(format!(
+            "tacet-task-run-report-{}-{}.json",
+            std::process::id(),
+            TASK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        report
+            .write_json_report(&path)
+            .expect("writing JSON report should succeed");
+
+        let raw = fs::read_to_string(&path).expect("report file should be readable");
+        let _ = fs::remove_file(&path);
+
+        let parsed: TaskRunReport =
+            serde_json::from_str(&raw).expect("report file should contain valid JSON");
+        assert_eq!(
+            parsed,
+            TaskRunReport {
+                passed: true,
+                attempts: 2,
+                prompt_tokens: 2000,
+                completion_tokens: 500,
+                tool_rust_ms: 25,
+                llm_ms: 1500,
+                raw_chars: 14_000,
+                sent_chars: 3_000,
+            }
+        );
     }
 }
