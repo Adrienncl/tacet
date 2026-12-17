@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Moteur d'agent autonome Tacet : isolation mémoire (Historique vs Scratchpad jetable), OutputVault et télémétrie tokens."
 
 [dependencies]
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

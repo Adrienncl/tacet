@@ -1659,6 +1659,9 @@ impl<P: LlmProvider + 'static> State<P> {
         let mut completed_event: Option<EventRecord> = None;
         let (answer, metrics) = {
             let run = engine.run_turn(&request.prompt, |event| {
+                if matches!(event, tacet_core::events::EngineEvent::AnswerDelta { .. }) {
+                    return;
+                }
                 let record = EventRecord::from(event);
                 if matches!(record, EventRecord::TurnCompleted { .. }) {
                     // Publish `turn_completed` only after the store transaction

@@ -89,6 +89,9 @@ pub enum EventRecord {
     ToolBudgetExhausted {
         calls_used: usize,
     },
+    AnswerDelta {
+        delta: String,
+    },
     TurnCompleted {
         final_answer: String,
         metrics: MetricsSummary,
@@ -135,6 +138,9 @@ impl EventRecord {
             }
             Self::TurnCompleted { final_answer, .. } => {
                 *final_answer = bound_event_text(final_answer);
+            }
+            Self::AnswerDelta { delta } => {
+                *delta = bound_event_text(delta);
             }
             Self::SchedulerRunFinished {
                 job_id,
@@ -209,6 +215,7 @@ impl From<EngineEvent> for EventRecord {
             EngineEvent::ToolBudgetExhausted { calls_used } => {
                 Self::ToolBudgetExhausted { calls_used }
             }
+            EngineEvent::AnswerDelta { delta } => Self::AnswerDelta { delta },
             EngineEvent::TurnCompleted {
                 final_answer,
                 metrics,
