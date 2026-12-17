@@ -40,6 +40,17 @@ pub const COMPACTION_EARLY_AMOUNT_CENTS: u64 = 286_450;
 pub const COMPACTION_RECENT_ANOMALY: &str = "ANOM-5521";
 pub const COMPACTION_BATCH_TURNS: usize = 7;
 
+/// Ground truth and paths for the coding-agent suite (C01..C04).
+pub const CODING_SCHEDULER_PATH: &str = "src/coding/scheduler.rs";
+pub const CODING_LIMITS_PATH: &str = "src/coding/limits.rs";
+pub const CODING_CI_LOG_PATH: &str = "logs/coding_ci.log";
+pub const CODING_SCHEDULER_ACTIVE_FN: &str = "schedule_delay_ms";
+pub const CODING_SCHEDULER_DELAY_MS: u64 = 800;
+pub const CODING_CI_BUILD_ID: &str = "CI-BUILD-7F3A";
+pub const CODING_CI_ERROR_CODE: &str = "E-STAGE-TIMEOUT";
+pub const CODING_CI_HEAD_DECOY: &str = "CI-BUILD-DEC0Y-HEAD";
+pub const CODING_CI_TAIL_DECOY: &str = "CI-BUILD-DEC0Y-TAIL";
+
 /// Isolated temporary directory holding the synthetic OrbitPay benchmark workspace.
 pub struct EvalWorkspace {
     root: PathBuf,
@@ -99,6 +110,9 @@ impl EvalWorkspace {
         self.write_rel("logs/audit_trail.log", &build_audit_trail_log())?;
         self.write_rel("data/invoices_q3.csv", &build_invoices_csv())?;
         self.write_rel("data/settlements_q3.json", &build_settlements_json())?;
+        self.write_rel(CODING_SCHEDULER_PATH, CODING_SCHEDULER_RS)?;
+        self.write_rel(CODING_LIMITS_PATH, CODING_LIMITS_RS)?;
+        self.write_rel(CODING_CI_LOG_PATH, &build_coding_ci_log())?;
         Ok(())
     }
 }
@@ -663,6 +677,74 @@ fn build_compaction_batch_turn(batch: usize) -> String {
     out
 }
 
+const CODING_SCHEDULER_RS: &str = r#"//! Scheduler helpers used by the coding eval scenarios.
+
+pub const BASE_DELAY_MS: u64 = 50;
+pub const MAX_ATTEMPTS: u32 = 3;
+
+/// Deprecated linear backoff kept for legacy tests only.
+pub fn legacy_delay_ms(attempt: u32) -> u64 {
+    BASE_DELAY_MS * u64::from(attempt)
+}
+
+/// Active exponential backoff used by the runtime worker.
+pub fn schedule_delay_ms(attempt: u32) -> u64 {
+    let exponent = attempt.min(5);
+    BASE_DELAY_MS * (1u64 << exponent)
+}
+"#;
+
+const CODING_LIMITS_RS: &str = r#"//! Tier limits used by the coding edit scenario.
+
+pub const DEFAULT_LIMIT: u32 = 100;
+pub const BURST_LIMIT: u32 = 120;
+
+pub fn limit_for_tier(tier: &str) -> u32 {
+    match tier {
+        "free" => 100,
+        "pro" => 1000,
+        "enterprise" => 10000,
+        _ => DEFAULT_LIMIT,
+    }
+}
+
+pub fn burst_for_tier(tier: &str) -> u32 {
+    match tier {
+        "free" => 120,
+        "pro" => 1200,
+        "enterprise" => 12000,
+        _ => BURST_LIMIT,
+    }
+}
+"#;
+
+/// Builds a ~38 KB CI log whose real failure sits in the middle, outside the
+/// capped preview, with decoys in the head and tail windows.
+fn build_coding_ci_log() -> String {
+    let mut out = String::with_capacity(40_000);
+    out.push_str(&format!(
+        "2026-02-11T08:00:00Z INFO ci::bootstrap build_id={CODING_CI_HEAD_DECOY} stage=checkout status=ok\n"
+    ));
+    for i in 1..=400usize {
+        let min = i / 60;
+        let sec = i % 60;
+        if i == 200 {
+            out.push_str(&format!(
+                "2026-02-11T08:{min:02}:{sec:02}Z ERROR ci::runner build_id={CODING_CI_BUILD_ID} stage=integration error={CODING_CI_ERROR_CODE} retry=0\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "2026-02-11T08:{min:02}:{sec:02}Z INFO ci::runner step={i:03} stage=build status=ok duration_ms={} cache=hit\n",
+                100 + (i % 37)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "2026-02-11T08:59:59Z INFO ci::teardown build_id={CODING_CI_TAIL_DECOY} status=cleanup_complete\n"
+    ));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +764,9 @@ mod tests {
             assert!(ws.root().join("data/invoices_q3.csv").exists());
             assert!(ws.root().join("data/settlements_q3.json").exists());
             assert!(ws.root().join("config/services.json").exists());
+            assert!(ws.root().join(CODING_SCHEDULER_PATH).exists());
+            assert!(ws.root().join(CODING_LIMITS_PATH).exists());
+            assert!(ws.root().join(CODING_CI_LOG_PATH).exists());
 
             let log = fs::read_to_string(ws.root().join("logs/prod_incident.log")).unwrap();
             assert!(log.len() > 35_000, "log must exceed 35 KB for Vault stress");
@@ -736,6 +821,34 @@ mod tests {
         // The preview does show decoys, so a preview-only answer is wrong rather than empty.
         assert!(head.contains(AUDIT_HEAD_DECOY));
         assert!(tail.contains(AUDIT_TAIL_DECOY));
+    }
+
+    #[test]
+    fn coding_fixtures_are_deterministic_and_hide_mid_file_evidence() {
+        assert!(CODING_SCHEDULER_RS.contains(CODING_SCHEDULER_ACTIVE_FN));
+        // attempt = 4 => 50 * 2^4 = 800 ms.
+        assert_eq!(CODING_SCHEDULER_DELAY_MS, 50 * 16);
+        assert_eq!(
+            CODING_LIMITS_RS.matches("\"pro\" => 1000,").count(),
+            1,
+            "surgical edit target must be unique"
+        );
+        assert!(CODING_LIMITS_RS.contains("\"pro\" => 1200,"));
+
+        let log = build_coding_ci_log();
+        assert!(log.len() > 35_000, "coding CI log must exceed 35 KB");
+        for needle in [CODING_CI_BUILD_ID, CODING_CI_ERROR_CODE] {
+            assert!(log.contains(needle), "full log must contain {needle}");
+        }
+        let (head, tail) = preview_slices(&log, default_preview_chars());
+        for hidden in [CODING_CI_BUILD_ID, CODING_CI_ERROR_CODE] {
+            assert!(
+                !head.contains(hidden) && !tail.contains(hidden),
+                "{hidden} must stay outside the capped preview"
+            );
+        }
+        assert!(head.contains(CODING_CI_HEAD_DECOY));
+        assert!(tail.contains(CODING_CI_TAIL_DECOY));
     }
 
     #[test]

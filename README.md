@@ -163,6 +163,9 @@ cargo run -p tacet-cli -- eval --mode compare --filter vault
 
 # List all available benchmark tasks offline (no API key required)
 cargo run -p tacet-cli -- eval --list --suite all
+
+# Run the 4 coding-agent scenarios (surgical edit, vault paging, subagent)
+cargo run -p tacet-cli -- eval --suite coding --runs 1 --temp 0
 ```
 
 Interactive chats persist only the clean `system`/`user`/`assistant` messages in `messages`, and store finished tool archives separately in `archived_turns` with bounded FIFO retention. Each turn's messages and optional archive are committed in one transaction; a persistence error stops the session instead of continuing out of sync. Resuming loads only stored messages into `SessionHistory`, reapplies the configured history compaction budget before the first prompt, and never feeds archived tool traces to the LLM. The in-memory `OutputVault` is not persisted, so raw vaulted outputs do not survive a process restart.
