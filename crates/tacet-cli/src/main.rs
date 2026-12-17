@@ -232,10 +232,15 @@ async fn main() {
                         std::process::exit(1);
                     }
                 };
-            if confirm_writes {
-                engine = engine
-                    .with_permission_gate(Arc::new(session::InteractivePermissionGate::new()));
-            }
+            let rules = match session::load_workspace_permission_rules() {
+                Ok(rules) => rules,
+                Err(err) => {
+                    eprintln!("Erreur : {err}");
+                    std::process::exit(1);
+                }
+            };
+            engine =
+                engine.with_permission_gate(session::build_permission_gate(confirm_writes, rules));
             run_interactive_loop(&mut engine, &mut store, session_id, &mut next_turn_index).await;
         }
         _ => {
@@ -275,10 +280,15 @@ async fn main() {
             let provider: Arc<dyn LlmProvider> = Arc::new(client);
             let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
             let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
-            if confirm_writes {
-                engine = engine
-                    .with_permission_gate(Arc::new(session::InteractivePermissionGate::new()));
-            }
+            let rules = match session::load_workspace_permission_rules() {
+                Ok(rules) => rules,
+                Err(err) => {
+                    eprintln!("Erreur : {err}");
+                    std::process::exit(1);
+                }
+            };
+            engine =
+                engine.with_permission_gate(session::build_permission_gate(confirm_writes, rules));
             run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
         }
     }

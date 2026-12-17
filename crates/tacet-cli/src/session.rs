@@ -3,11 +3,13 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fmt;
+use std::fs;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tacet_core::engine::TacetEngine;
@@ -18,11 +20,58 @@ use tacet_core::memory::{
     SessionHistory,
 };
 use tacet_core::metrics::TurnMetrics;
-use tacet_core::permissions::{ToolPermissionDecision, ToolPermissionGate};
+use tacet_core::permissions::{
+    AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate, ToolPermissionDecision,
+    ToolPermissionGate,
+};
 use tacet_store::{MessageRole, RetentionPolicy, Store, StoreError};
 
 /// Mutating or shell tools gated when `--confirm-writes` is enabled.
 const GATED_TOOLS: &[&str] = &["write_file", "edit_file", "run_shell", "git_commit"];
+
+/// Workspace permission rules file relative to the current directory.
+pub(crate) const WORKSPACE_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
+
+/// Loads optional workspace permission rules. A missing file yields `None`;
+/// an unreadable or invalid file returns an error so the CLI fails closed.
+pub(crate) fn load_permission_rules(path: &Path) -> Result<Option<PermissionRulesConfig>, String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => PermissionRulesConfig::from_json(&contents)
+            .map(Some)
+            .map_err(|err| {
+                format!(
+                    "règles de permissions invalides dans `{}` : {err}",
+                    path.display()
+                )
+            }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "lecture des règles de permissions `{}` impossible : {err}",
+            path.display()
+        )),
+    }
+}
+
+pub(crate) fn load_workspace_permission_rules() -> Result<Option<PermissionRulesConfig>, String> {
+    load_permission_rules(Path::new(WORKSPACE_PERMISSIONS_PATH))
+}
+
+/// Builds the active CLI permission gate, wrapping it with workspace rules
+/// when present.
+pub(crate) fn build_permission_gate(
+    confirm_writes: bool,
+    rules: Option<PermissionRulesConfig>,
+) -> Arc<dyn ToolPermissionGate> {
+    let inner: Arc<dyn ToolPermissionGate> = if confirm_writes {
+        Arc::new(InteractivePermissionGate::new())
+    } else {
+        Arc::new(AllowAllGate)
+    };
+    match rules {
+        Some(rules) => Arc::new(RuleBasedPermissionGate::new(rules, inner)),
+        None => inner,
+    }
+}
 
 /// Interactive CLI permission gate that prompts `[y/N/a]` before mutating tools.
 pub(crate) struct InteractivePermissionGate {
@@ -470,6 +519,66 @@ mod tests {
         tools: Vec<Box<dyn Tool>>,
     ) -> TacetEngine<P> {
         TacetEngine::with_history(provider, history, tools, EngineConfig::default()).unwrap()
+    }
+
+    fn temp_permissions_path(label: &str) -> PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "tacet_cli_permissions_{label}_{}_{ts}_{seq}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn workspace_permission_rules_handle_missing_valid_and_invalid_config() {
+        let missing = temp_permissions_path("missing");
+        let _ = fs::remove_file(&missing);
+        assert_eq!(load_permission_rules(&missing).unwrap(), None);
+
+        let valid = temp_permissions_path("valid");
+        fs::write(
+            &valid,
+            r#"{"allow":[{"tool":"read_file"}],"deny":[{"tool":"run_shell","prefix":"rm -rf"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_permission_rules(&valid).unwrap().unwrap();
+        assert_eq!(loaded.allow.len(), 1);
+        assert_eq!(loaded.deny.len(), 1);
+        assert_eq!(loaded.deny[0].prefix.as_deref(), Some("rm -rf"));
+        let _ = fs::remove_file(&valid);
+
+        let invalid = temp_permissions_path("invalid");
+        fs::write(&invalid, r#"{"allow":[{"prefix":"cargo"}]}"#).unwrap();
+        let err = load_permission_rules(&invalid).unwrap_err();
+        assert!(err.contains("règles de permissions invalides"));
+        let _ = fs::remove_file(&invalid);
+    }
+
+    #[tokio::test]
+    async fn build_permission_gate_wraps_active_gate_with_rules() {
+        let rules = PermissionRulesConfig::from_json(
+            r#"{"allow":[{"tool":"read_file"}],"deny":[{"tool":"run_shell","prefix":"rm -rf"}]}"#,
+        )
+        .unwrap();
+        let gate = build_permission_gate(false, Some(rules));
+        assert_eq!(
+            gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Allow
+        );
+        assert!(matches!(
+            gate.check("run_shell", r#"{"command":"rm -rf /"}"#).await,
+            ToolPermissionDecision::Deny(_)
+        ));
+
+        let open = build_permission_gate(false, None);
+        assert_eq!(
+            open.check("run_shell", r#"{"command":"rm -rf /"}"#).await,
+            ToolPermissionDecision::Allow
+        );
     }
 
     #[test]
