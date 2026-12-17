@@ -5,6 +5,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 /// Result of evaluating a tool call against a [`ToolPermissionGate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +38,128 @@ impl ToolPermissionGate for AllowAllGate {
         _arguments_json: &'a str,
     ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
         Box::pin(async { ToolPermissionDecision::Allow })
+    }
+}
+
+/// A single allow/deny rule matching a tool name and an optional prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRule {
+    /// Exact tool name the rule applies to.
+    pub tool: String,
+    /// Optional prefix matched against any top-level string argument value
+    /// (for example the `command` argument of `run_shell` or the `path` of
+    /// `write_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+}
+
+impl PermissionRule {
+    fn matches(&self, tool_name: &str, arguments_json: &str) -> bool {
+        if self.tool != tool_name {
+            return false;
+        }
+        match &self.prefix {
+            None => true,
+            Some(prefix) => arguments_match_prefix(arguments_json, prefix),
+        }
+    }
+}
+
+/// Workspace-level allow/deny rule lists loaded from `.tacet/permissions.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionRulesConfig {
+    /// Rules that permit matching tool calls without consulting the inner gate.
+    #[serde(default)]
+    pub allow: Vec<PermissionRule>,
+    /// Rules that block matching tool calls; deny always wins over allow.
+    #[serde(default)]
+    pub deny: Vec<PermissionRule>,
+}
+
+impl PermissionRulesConfig {
+    /// Parses and validates a JSON rules document.
+    pub fn from_json(json: &str) -> Result<Self, String> {
+        let config: Self = serde_json::from_str(json).map_err(|err| err.to_string())?;
+        if config
+            .allow
+            .iter()
+            .chain(config.deny.iter())
+            .any(|rule| rule.tool.trim().is_empty())
+        {
+            return Err("permission rule has an empty tool name".to_string());
+        }
+        Ok(config)
+    }
+
+    fn matching_deny<'a>(
+        &'a self,
+        tool_name: &str,
+        arguments_json: &str,
+    ) -> Option<&'a PermissionRule> {
+        self.deny
+            .iter()
+            .find(|rule| rule.matches(tool_name, arguments_json))
+    }
+
+    fn allows(&self, tool_name: &str, arguments_json: &str) -> bool {
+        self.allow
+            .iter()
+            .any(|rule| rule.matches(tool_name, arguments_json))
+    }
+}
+
+fn arguments_match_prefix(arguments_json: &str, prefix: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments_json) else {
+        return false;
+    };
+    match value {
+        serde_json::Value::Object(map) => map
+            .values()
+            .filter_map(serde_json::Value::as_str)
+            .any(|value| value.starts_with(prefix)),
+        _ => false,
+    }
+}
+
+/// Permission gate applying workspace allow/deny rules before delegating to an
+/// inner gate. Deny rules take precedence over allow rules; calls matching
+/// neither fall through to `inner`.
+pub struct RuleBasedPermissionGate {
+    rules: PermissionRulesConfig,
+    inner: Arc<dyn ToolPermissionGate>,
+}
+
+impl RuleBasedPermissionGate {
+    pub fn new(rules: PermissionRulesConfig, inner: Arc<dyn ToolPermissionGate>) -> Self {
+        Self { rules, inner }
+    }
+
+    pub fn rules(&self) -> &PermissionRulesConfig {
+        &self.rules
+    }
+}
+
+impl ToolPermissionGate for RuleBasedPermissionGate {
+    fn check<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
+        if let Some(rule) = self.rules.matching_deny(tool_name, arguments_json) {
+            let reason = match &rule.prefix {
+                Some(prefix) => {
+                    format!("denied by workspace rule for `{tool_name}` (prefix `{prefix}`)")
+                }
+                None => format!("denied by workspace rule for `{tool_name}`"),
+            };
+            return Box::pin(async move { ToolPermissionDecision::Deny(reason) });
+        }
+        if self.rules.allows(tool_name, arguments_json) {
+            return Box::pin(async { ToolPermissionDecision::Allow });
+        }
+        self.inner.check(tool_name, arguments_json)
     }
 }
 
@@ -109,6 +234,96 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
             let reason = self.0.to_string();
             Box::pin(async move { ToolPermissionDecision::Deny(reason) })
+        }
+    }
+
+    struct CountingDenyGate(Arc<AtomicUsize>);
+    impl ToolPermissionGate for CountingDenyGate {
+        fn check<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { ToolPermissionDecision::Deny("fallback gate".to_string()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_gate_prefers_deny_matches_prefixes_and_delegates_unmatched_calls() {
+        let config = PermissionRulesConfig::from_json(
+            r#"{
+                "allow": [
+                    {"tool": "run_shell"},
+                    {"tool": "write_file", "prefix": "src/"}
+                ],
+                "deny": [
+                    {"tool": "run_shell", "prefix": "rm -rf"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let gate = RuleBasedPermissionGate::new(
+            config,
+            Arc::new(CountingDenyGate(Arc::clone(&fallback_calls))),
+        );
+
+        // Caller sees matched rules, so deny wins even though an allow rule
+        // matches the same tool.
+        let denied = gate
+            .check("run_shell", r#"{"command":"rm -rf build/"}"#)
+            .await;
+        assert!(
+            matches!(denied, ToolPermissionDecision::Deny(ref reason) if reason.contains("rm -rf"))
+        );
+
+        // A generic allow rule permits other commands without calling inner.
+        assert_eq!(
+            gate.check("run_shell", r#"{"command":"cargo test"}"#).await,
+            ToolPermissionDecision::Allow
+        );
+
+        // A string-argument prefix allows only matching paths.
+        assert_eq!(
+            gate.check(
+                "write_file",
+                r#"{"path":"src/lib.rs","content":"fn main() {}"}"#
+            )
+            .await,
+            ToolPermissionDecision::Allow
+        );
+        let unmatched = gate
+            .check("write_file", r#"{"path":"README.md","content":"hi"}"#)
+            .await;
+        assert_eq!(
+            unmatched,
+            ToolPermissionDecision::Deny("fallback gate".to_string())
+        );
+        // Malformed arguments cannot match a prefix rule and fall back too.
+        let malformed = gate.check("write_file", "not-json").await;
+        assert_eq!(
+            malformed,
+            ToolPermissionDecision::Deny("fallback gate".to_string())
+        );
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn permission_rules_config_rejects_invalid_documents() {
+        let empty = PermissionRulesConfig::from_json("{}").unwrap();
+        assert!(empty.allow.is_empty() && empty.deny.is_empty());
+
+        for invalid in [
+            "{",
+            r#"{"allow":[{"prefix":"cargo"}]}"#,
+            r#"{"deny":[{"tool":"   "}]}"#,
+            r#"{"allow":[{"tool":"run_shell","unknown":true}]}"#,
+        ] {
+            assert!(
+                PermissionRulesConfig::from_json(invalid).is_err(),
+                "expected invalid config: {invalid}"
+            );
         }
     }
 
