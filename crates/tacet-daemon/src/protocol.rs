@@ -227,6 +227,7 @@ impl From<EngineEvent> for EventRecord {
                 Self::ToolBudgetExhausted { calls_used }
             }
             EngineEvent::AnswerDelta { delta } => Self::AnswerDelta { delta },
+            EngineEvent::TurnCancelled => Self::TurnInterrupted,
             EngineEvent::TurnCompleted {
                 final_answer,
                 metrics,

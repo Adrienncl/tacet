@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use tacet_core::cancellation::CancellationToken;
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
 use tacet_core::instructions::compose_system_prompt;
@@ -358,16 +359,28 @@ async fn run_interactive_loop<P: LlmProvider>(
         }
 
         let mut streamed = false;
-        match session::run_turn_and_persist(
-            engine,
-            store,
-            session_id,
-            next_turn_index,
-            trimmed,
-            |ev| print_engine_event(ev, &mut streamed),
-        )
-        .await
-        {
+        let result = {
+            let cancellation = CancellationToken::new();
+            let turn = session::run_turn_and_persist_cancellable(
+                engine,
+                store,
+                session_id,
+                next_turn_index,
+                trimmed,
+                cancellation.clone(),
+                |ev| print_engine_event(ev, &mut streamed),
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                result = &mut turn => result,
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("\n[annulation] Interruption demandée, arrêt du tour en cours...");
+                    cancellation.cancel();
+                    (&mut turn).await
+                }
+            }
+        };
+        match result {
             Ok((answer, metrics)) => {
                 if streamed {
                     print_ticket(&metrics, engine.history().messages().len());
@@ -377,6 +390,9 @@ async fn run_interactive_loop<P: LlmProvider>(
             }
             Err(session::TurnError::Engine(err)) => {
                 eprintln!("\n[erreur moteur] {err}");
+            }
+            Err(session::TurnError::Cancelled) => {
+                eprintln!("\n[tour annulé]");
             }
             Err(session::TurnError::Persistence(err)) => {
                 eprintln!("\n[erreur persistance] {err}");
@@ -439,6 +455,11 @@ fn print_engine_event(event: EngineEvent, streamed: &mut bool) {
             );
         }
         EngineEvent::TurnCompleted { .. } => {
+            if *streamed {
+                println!("\n");
+            }
+        }
+        EngineEvent::TurnCancelled => {
             if *streamed {
                 println!("\n");
             }

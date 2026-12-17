@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tacet_core::engine::TacetEngine;
+use tacet_core::cancellation::CancellationToken;
+use tacet_core::engine::{TacetEngine, TURN_CANCELLED};
 use tacet_core::events::EngineEvent;
 use tacet_core::llm::LlmProvider;
 use tacet_core::memory::{
@@ -166,6 +167,7 @@ impl From<HistoryError> for SessionError {
 #[derive(Debug)]
 pub(crate) enum TurnError {
     Engine(String),
+    Cancelled,
     Persistence(StoreError),
 }
 
@@ -173,6 +175,7 @@ impl fmt::Display for TurnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TurnError::Engine(err) => write!(f, "{err}"),
+            TurnError::Cancelled => write!(f, "turn cancelled"),
             TurnError::Persistence(err) => write!(f, "{err}"),
         }
     }
@@ -181,7 +184,7 @@ impl fmt::Display for TurnError {
 impl std::error::Error for TurnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            TurnError::Engine(_) => None,
+            TurnError::Engine(_) | TurnError::Cancelled => None,
             TurnError::Persistence(err) => Some(err),
         }
     }
@@ -319,10 +322,42 @@ where
     P: LlmProvider,
     F: FnMut(EngineEvent) + Send,
 {
+    run_turn_and_persist_cancellable(
+        engine,
+        store,
+        session_id,
+        next_turn_index,
+        prompt,
+        CancellationToken::new(),
+        on_event,
+    )
+    .await
+}
+
+/// Cancellable variant: a cancelled turn persists nothing to the session store.
+pub(crate) async fn run_turn_and_persist_cancellable<P, F>(
+    engine: &mut TacetEngine<P>,
+    store: &mut Store,
+    session_id: &str,
+    next_turn_index: &mut u32,
+    prompt: &str,
+    cancellation: CancellationToken,
+    on_event: F,
+) -> Result<(String, TurnMetrics), TurnError>
+where
+    P: LlmProvider,
+    F: FnMut(EngineEvent) + Send,
+{
     let (answer, metrics) = engine
-        .run_turn(prompt, on_event)
+        .run_turn_with_cancellation(prompt, cancellation, on_event)
         .await
-        .map_err(TurnError::Engine)?;
+        .map_err(|err| {
+            if err == TURN_CANCELLED {
+                TurnError::Cancelled
+            } else {
+                TurnError::Engine(err)
+            }
+        })?;
     let archived_turn = if metrics.tool_calls_count > 0 {
         engine.archived_turns().last()
     } else {

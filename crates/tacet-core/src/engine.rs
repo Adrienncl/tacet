@@ -15,6 +15,7 @@ use std::time::Instant;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::cancellation::CancellationToken;
 use crate::context::{
     estimate_tokens, tokens_to_chars, ContextBudget, DEFAULT_CONTEXT_TOKEN_BUDGET,
 };
@@ -32,6 +33,8 @@ use crate::tool::{enforce_output_budget, BoundedOutput, Tool, ToolSpec};
 pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
 /// Default heap budget (bytes) of the out-of-context archive of finished turns.
 pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
+/// Error string returned when a turn is stopped through its cancellation token.
+pub const TURN_CANCELLED: &str = "turn cancelled";
 /// Write-like tools whose executed arguments are replaced by a compact valid
 /// JSON summary in the model-facing transcript (full arguments stay archived).
 const WRITE_FILE_TOOL_NAME: &str = "write_file";
@@ -816,6 +819,22 @@ impl<P: LlmProvider> TacetEngine<P> {
     pub async fn run_turn<F>(
         &mut self,
         user_input: &str,
+        on_event: F,
+    ) -> Result<(String, TurnMetrics), String>
+    where
+        F: FnMut(EngineEvent) + Send,
+    {
+        self.run_turn_with_cancellation(user_input, CancellationToken::new(), on_event)
+            .await
+    }
+
+    /// Runs a turn that can be stopped cooperatively through `cancellation`.
+    /// On cancellation the scratchpad is purged into the archive, `TurnCancelled`
+    /// is emitted, and `SessionHistory` is left untouched.
+    pub async fn run_turn_with_cancellation<F>(
+        &mut self,
+        user_input: &str,
+        cancellation: CancellationToken,
         mut on_event: F,
     ) -> Result<(String, TurnMetrics), String>
     where
@@ -837,8 +856,14 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut budget_stop: Option<BudgetStop> = None;
         // Ephemeral per-turn read dedup state: dropped when this turn returns.
         let read_state = Mutex::new(ReadTurnState::default());
+        if cancellation.is_cancelled() {
+            return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+        }
 
         for step_index in 0..self.config.max_steps {
+            if cancellation.is_cancelled() {
+                return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+            }
             // Single token-budgeted working context: older results are already
             // compact references, the latest step's results stay full.
             scratchpad.fit_working_budget(working_token_budget, user_input, None, &mut self.vault);
@@ -850,22 +875,27 @@ impl<P: LlmProvider> TacetEngine<P> {
             let specs = self.active_tool_specs();
 
             let llm_start = Instant::now();
-            let mut delta_cb = |delta: &str| {
-                on_event(EngineEvent::AnswerDelta {
-                    delta: delta.to_string(),
-                });
+            let response = {
+                let mut delta_cb = |delta: &str| {
+                    on_event(EngineEvent::AnswerDelta {
+                        delta: delta.to_string(),
+                    });
+                };
+                let outcome = cancellation
+                    .run_until_cancelled(self.provider.complete_streaming(
+                        &self.history,
+                        user_input,
+                        &scratchpad,
+                        &specs,
+                        None,
+                        Some(&mut delta_cb),
+                    ))
+                    .await;
+                let Some(response) = outcome else {
+                    return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+                };
+                response?
             };
-            let response = self
-                .provider
-                .complete_streaming(
-                    &self.history,
-                    user_input,
-                    &scratchpad,
-                    &specs,
-                    None,
-                    Some(&mut delta_cb),
-                )
-                .await?;
             metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
             metrics.prompt_tokens += response.usage.prompt_tokens;
             metrics.completion_tokens += response.usage.completion_tokens;
@@ -964,10 +994,19 @@ impl<P: LlmProvider> TacetEngine<P> {
                     let mut decisions: Vec<ToolPermissionDecision> =
                         Vec::with_capacity(calls.len());
                     for call in &calls {
-                        let decision = self
-                            .permission_gate
-                            .check(&call.name, &call.arguments_json)
+                        let outcome = cancellation
+                            .run_until_cancelled(
+                                self.permission_gate.check(&call.name, &call.arguments_json),
+                            )
                             .await;
+                        let Some(decision) = outcome else {
+                            return self.cancel_turn(
+                                scratchpad,
+                                metrics,
+                                &read_state,
+                                &mut on_event,
+                            );
+                        };
                         match &decision {
                             ToolPermissionDecision::Allow => {
                                 on_event(EngineEvent::ToolStarted {
@@ -998,8 +1037,8 @@ impl<P: LlmProvider> TacetEngine<P> {
                             ),
                             ToolPermissionDecision::Allow => {
                                 let t0 = Instant::now();
-                                let res = self
-                                    .execute_tool(
+                                let outcome = cancellation
+                                    .run_until_cancelled(self.execute_tool(
                                         &c.name,
                                         &c.arguments_json,
                                         footers_and_budgets[0].1,
@@ -1009,8 +1048,16 @@ impl<P: LlmProvider> TacetEngine<P> {
                                             call_id: &c.id,
                                             call_number: calls_before_step + 1,
                                         },
-                                    )
+                                    ))
                                     .await;
+                                let Some(res) = outcome else {
+                                    return self.cancel_turn(
+                                        scratchpad,
+                                        metrics,
+                                        &read_state,
+                                        &mut on_event,
+                                    );
+                                };
                                 (res, t0.elapsed().as_millis() as u64)
                             }
                         };
@@ -1059,7 +1106,18 @@ impl<P: LlmProvider> TacetEngine<P> {
                                     as Pin<Box<dyn Future<Output = (String, u64)> + Send + '_>>
                             })
                             .collect();
-                        join_all_ordered(futs).await
+                        let outcome = cancellation
+                            .run_until_cancelled(join_all_ordered(futs))
+                            .await;
+                        let Some(raw_results) = outcome else {
+                            return self.cancel_turn(
+                                scratchpad,
+                                metrics,
+                                &read_state,
+                                &mut on_event,
+                            );
+                        };
+                        raw_results
                     };
                     metrics.tool_rust_ms += step_start.elapsed().as_millis() as u64;
 
@@ -1276,6 +1334,9 @@ impl<P: LlmProvider> TacetEngine<P> {
             }
         }
 
+        if cancellation.is_cancelled() {
+            return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+        }
         sync_observation_metrics(&read_state, &mut metrics);
         // Budget exhausted: the turn does not die with an error. Tools are withdrawn and the
         // engine forces a synthesis of what was gathered — a run that holds evidence must be able
@@ -1300,16 +1361,19 @@ impl<P: LlmProvider> TacetEngine<P> {
             .peak_working_context_tokens
             .max(scratchpad.estimate_model_tokens(user_input, Some(&forced_nudge)));
         let llm_start = Instant::now();
-        let forced = self
-            .provider
-            .complete(
+        let outcome = cancellation
+            .run_until_cancelled(self.provider.complete(
                 &self.history,
                 user_input,
                 &scratchpad,
                 &[],
                 Some(&forced_nudge),
-            )
-            .await?;
+            ))
+            .await;
+        let Some(forced) = outcome else {
+            return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+        };
+        let forced = forced?;
         metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
         metrics.prompt_tokens += forced.usage.prompt_tokens;
         metrics.completion_tokens += forced.usage.completion_tokens;
@@ -1335,16 +1399,19 @@ impl<P: LlmProvider> TacetEngine<P> {
                             Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
                         ));
                 let retry_start = Instant::now();
-                let retried = self
-                    .provider
-                    .complete(
+                let outcome = cancellation
+                    .run_until_cancelled(self.provider.complete(
                         &self.history,
                         user_input,
                         &scratchpad,
                         &[],
                         Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
-                    )
-                    .await?;
+                    ))
+                    .await;
+                let Some(retried) = outcome else {
+                    return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+                };
+                let retried = retried?;
                 metrics.llm_ms += retry_start.elapsed().as_millis() as u64;
                 metrics.prompt_tokens += retried.usage.prompt_tokens;
                 metrics.completion_tokens += retried.usage.completion_tokens;
@@ -1375,6 +1442,30 @@ impl<P: LlmProvider> TacetEngine<P> {
         };
 
         Ok(self.finish_turn(user_input, answer, scratchpad, metrics, &mut on_event))
+    }
+
+    /// Closes a cancelled turn without modifying `SessionHistory`: the scratchpad
+    /// is consumed into the archive, `TurnCancelled` is emitted, and the turn
+    /// returns the cancellation error so callers never persist a partial answer.
+    fn cancel_turn<F>(
+        &mut self,
+        scratchpad: TurnScratchpad,
+        mut metrics: TurnMetrics,
+        read_state: &Mutex<ReadTurnState>,
+        on_event: &mut F,
+    ) -> Result<(String, TurnMetrics), String>
+    where
+        F: FnMut(EngineEvent),
+    {
+        let entries_cleared = scratchpad.entries().len();
+        let archived = scratchpad.purge_into_archive();
+        if entries_cleared > 0 {
+            self.archive_turn(archived);
+            on_event(EngineEvent::ScratchpadPurged { entries_cleared });
+        }
+        sync_observation_metrics(read_state, &mut metrics);
+        on_event(EngineEvent::TurnCancelled);
+        Err(TURN_CANCELLED.to_string())
     }
 
     /// Closes a turn: purges the scratchpad, archives the traces, writes the clean
@@ -2035,7 +2126,7 @@ fn join_all_ordered<F: Future + ?Sized>(futs: Vec<Pin<Box<F>>>) -> JoinAllOrdere
 #[cfg(test)]
 mod streaming_tests {
     use super::*;
-    use crate::llm::{LlmResponse, TokenUsage};
+    use crate::llm::{LlmResponse, TokenUsage, ToolCall};
 
     struct StreamingMockProvider;
 
@@ -2095,5 +2186,94 @@ mod streaming_tests {
                 .count(),
             2
         );
+    }
+
+    struct SlowCancelledTool {
+        started: Arc<tokio::sync::Notify>,
+    }
+    impl Tool for SlowCancelledTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow_cancel_tool",
+                short_description: "Sleeps until cancelled.",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+        fn execute_raw<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok("never".to_string())
+            })
+        }
+    }
+
+    struct OneToolCallProvider;
+    impl LlmProvider for OneToolCallProvider {
+        fn complete<'a>(
+            &'a self,
+            _: &'a SessionHistory,
+            _: &'a str,
+            _: &'a TurnScratchpad,
+            _: &'a [ToolSpec],
+            _: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            Box::pin(async {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                        id: "call_cancel".to_string(),
+                        name: "slow_cancel_tool".to_string(),
+                        arguments_json: "{}".to_string(),
+                    }]),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_mid_tool_purges_scratchpad_and_emits_turn_cancelled() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let mut engine = TacetEngine::new(
+            OneToolCallProvider,
+            "Tu es Tacet.",
+            vec![Box::new(SlowCancelledTool {
+                started: Arc::clone(&started),
+            })],
+            EngineConfig::default(),
+        );
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let canceller = tokio::spawn(async move {
+            started.notified().await;
+            cancel.cancel();
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&events);
+        let result = engine
+            .run_turn_with_cancellation("lis", token, move |ev| {
+                recorded.lock().unwrap().push(ev);
+            })
+            .await;
+        canceller.await.unwrap();
+        assert_eq!(result.unwrap_err(), TURN_CANCELLED);
+        let events = events.lock().unwrap();
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::TurnCancelled)));
+        assert!(events
+            .iter()
+            .any(|ev| matches!(ev, EngineEvent::ScratchpadPurged { entries_cleared: 1 })));
+        assert_eq!(engine.history().messages().len(), 1);
+        assert!(engine
+            .history()
+            .messages()
+            .iter()
+            .all(|m| matches!(m.role, crate::memory::ConversationRole::System)));
+        assert_eq!(engine.archived_turns().len(), 1);
+        assert_eq!(engine.archived_turns()[0].entries.len(), 1);
     }
 }

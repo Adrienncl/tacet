@@ -46,4 +46,7 @@ pub enum EngineEvent {
         final_answer: String,
         metrics: TurnMetrics,
     },
+    /// The turn was stopped cooperatively before producing a final answer;
+    /// no user/assistant pair was written to `SessionHistory`.
+    TurnCancelled,
 }
