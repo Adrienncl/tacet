@@ -34,13 +34,14 @@ pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
 /// Write-like tools whose executed arguments are replaced by a compact valid
 /// JSON summary in the model-facing transcript (full arguments stay archived).
 const WRITE_FILE_TOOL_NAME: &str = "write_file";
+const EDIT_FILE_TOOL_NAME: &str = "edit_file";
 /// Hard cap on the compact model-facing write arguments projection.
 pub const MAX_WRITE_MODEL_ARGUMENTS_CHARS: usize = 512;
 const MAX_WRITE_PATH_CHARS: usize = 120;
 const MAX_WRITE_ERROR_CHARS: usize = 160;
 
 fn is_write_like_tool(tool_name: &str) -> bool {
-    tool_name == WRITE_FILE_TOOL_NAME
+    matches!(tool_name, WRITE_FILE_TOOL_NAME | EDIT_FILE_TOOL_NAME)
 }
 
 fn bounded_write_path(arguments_json: &str) -> String {
@@ -51,7 +52,7 @@ fn bounded_write_path(arguments_json: &str) -> String {
     truncate_chars(path, MAX_WRITE_PATH_CHARS)
 }
 
-fn bounded_write_projection(path: &str, field: &str, message: &str) -> String {
+fn bounded_write_projection(tool_name: &str, path: &str, field: &str, message: &str) -> String {
     let serialized = serde_json::json!({
         "path": path,
         field: message,
@@ -70,7 +71,7 @@ fn bounded_write_projection(path: &str, field: &str, message: &str) -> String {
         shorter
     } else {
         serde_json::json!({
-            "tool": WRITE_FILE_TOOL_NAME,
+            "tool": tool_name,
             "summary": "write arguments summarized",
         })
         .to_string()
@@ -78,28 +79,46 @@ fn bounded_write_projection(path: &str, field: &str, message: &str) -> String {
 }
 
 /// Compact success projection for an executed write-like call:
-/// `{"path":"...","summary":"wrote N bytes to ..."}`.
-fn write_success_projection(arguments_json: &str) -> String {
+/// `{"path":"...","summary":"wrote N bytes to ..."}` or
+/// `{"path":"...","summary":"edited ... (N -> M bytes)"}`.
+fn write_success_projection(tool_name: &str, arguments_json: &str) -> String {
     let value = serde_json::from_str::<Value>(arguments_json).ok();
     let path = bounded_write_path(arguments_json);
-    let bytes = value
-        .as_ref()
-        .and_then(|v| v.get("content"))
-        .and_then(Value::as_str)
-        .map(str::len)
-        .unwrap_or(0);
-    let summary = format!("wrote {bytes} bytes to {path}");
-    bounded_write_projection(&path, "summary", &summary)
+    let summary = if tool_name == EDIT_FILE_TOOL_NAME {
+        let old_bytes = value
+            .as_ref()
+            .and_then(|v| v.get("old_text"))
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        let new_bytes = value
+            .as_ref()
+            .and_then(|v| v.get("new_text"))
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        format!("edited {path} ({old_bytes} -> {new_bytes} bytes)")
+    } else {
+        let bytes = value
+            .as_ref()
+            .and_then(|v| v.get("content"))
+            .and_then(Value::as_str)
+            .map(str::len)
+            .unwrap_or(0);
+        format!("wrote {bytes} bytes to {path}")
+    };
+    bounded_write_projection(tool_name, &path, "summary", &summary)
 }
 
 /// Compact failure projection for a failed write-like call. It never includes
 /// the original content, only the bounded error-oriented summary.
-fn write_failure_projection(arguments_json: &str, raw_output: &str) -> String {
+fn write_failure_projection(tool_name: &str, arguments_json: &str, raw_output: &str) -> String {
     let path = bounded_write_path(arguments_json);
-    let first_line = raw_output.lines().next().unwrap_or("write_file failed");
+    let fallback = format!("{tool_name} failed");
+    let first_line = raw_output.lines().next().unwrap_or(&fallback);
     let detail = truncate_chars(first_line.to_string(), MAX_WRITE_ERROR_CHARS);
-    let summary = format!("write_file failed: {detail}");
-    bounded_write_projection(&path, "error", &summary)
+    let summary = format!("{tool_name} failed: {detail}");
+    bounded_write_projection(tool_name, &path, "error", &summary)
 }
 
 fn tool_output_is_error(raw_output: &str) -> bool {
@@ -882,7 +901,7 @@ impl<P: LlmProvider> TacetEngine<P> {
                         if is_write_like_tool(&call.name) {
                             scratchpad.set_model_arguments(
                                 &call.id,
-                                write_success_projection(&call.arguments_json),
+                                write_success_projection(&call.name, &call.arguments_json),
                             );
                         }
                     }
@@ -995,9 +1014,13 @@ impl<P: LlmProvider> TacetEngine<P> {
                         let write_failed = write_like && tool_output_is_error(&raw_output);
                         if write_like {
                             let projection = if write_failed {
-                                write_failure_projection(&call.arguments_json, &raw_output)
+                                write_failure_projection(
+                                    &call.name,
+                                    &call.arguments_json,
+                                    &raw_output,
+                                )
                             } else {
-                                write_success_projection(&call.arguments_json)
+                                write_success_projection(&call.name, &call.arguments_json)
                             };
                             scratchpad.set_model_arguments(&call.id, projection);
                         }

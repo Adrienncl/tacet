@@ -4564,6 +4564,111 @@ mod tests {
                 || message.content.contains(&"w".repeat(100))));
     }
 
+    struct ScriptedEditFileTool {
+        output: Result<String, String>,
+    }
+
+    impl Tool for ScriptedEditFileTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "edit_file",
+                short_description: "Edit a text file (test double).",
+                parameters_json_schema: r#"{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"]}"#,
+            }
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let result = self.output.clone();
+            Box::pin(async move { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_file_invalidates_observations_and_summarizes_arguments() {
+        let old_text = format!("OLD_START_{}", "a".repeat(2_000));
+        let new_text = format!("NEW_START_{}", "b".repeat(2_500));
+        let read_args = serde_json::json!({ "path": "notes/edit.txt" }).to_string();
+        let edit_args = serde_json::json!({
+            "path": "notes/edit.txt",
+            "old_text": old_text,
+            "new_text": new_text,
+        })
+        .to_string();
+        let budget_tokens = 2_000;
+        let (provider, snapshots) = WriteProjectionProvider::new(
+            vec![vec![
+                ("read_file", read_args.clone()),
+                ("edit_file", edit_args.clone()),
+                ("read_file", read_args.clone()),
+            ]],
+            budget_tokens,
+        );
+        let mut engine = TacetEngine::new(
+            provider,
+            "Tu es Tacet.",
+            vec![
+                Box::new(StaticOutputTool {
+                    name: "read_file",
+                    payload: "1:same-content\n".to_string(),
+                }),
+                Box::new(ScriptedEditFileTool {
+                    output: Ok("Modifié: notes/edit.txt (+500 octets, +0 lignes)".to_string()),
+                }),
+            ],
+            EngineConfig {
+                context_token_budget: budget_tokens,
+                max_steps: 6,
+                ..EngineConfig::default()
+            },
+        );
+
+        let (_, metrics) = engine
+            .run_turn("Lis puis édite puis relis", |_| {})
+            .await
+            .unwrap();
+        assert_eq!(metrics.tool_calls_count, 3);
+
+        // Both reads returned full content: the second read was NOT deduped because edit_file invalidated the path.
+        let read_previews: Vec<&str> = engine.archived_turns()[0]
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ScratchpadEntry::BoundedToolResult {
+                    tool_name,
+                    preview_for_llm,
+                    ..
+                } if tool_name == "read_file" => Some(preview_for_llm.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(read_previews.len(), 2);
+        assert!(read_previews.iter().all(
+            |p| p.starts_with("1:same-content\n") && !p.contains("unchanged since observation")
+        ));
+
+        // Model-facing projection summarizes edit_file arguments without leaking old_text/new_text.
+        let snapshots = snapshots.lock().unwrap();
+        let edit_req = snapshots[2]
+            .requests
+            .iter()
+            .find(|r| r.tool_name == "edit_file")
+            .expect("edit_file request visible in step 2");
+        assert!(edit_req.model_arguments.chars().count() <= MAX_WRITE_MODEL_ARGUMENTS_CHARS);
+        assert!(!edit_req.model_arguments.contains("OLD_START_"));
+        assert!(!edit_req.model_arguments.contains("NEW_START_"));
+        let summary: serde_json::Value =
+            serde_json::from_str(&edit_req.model_arguments).expect("valid JSON summary");
+        assert_eq!(summary["path"], "notes/edit.txt");
+        assert!(summary["summary"].as_str().unwrap().contains(&format!(
+            "edited notes/edit.txt ({} -> {} bytes)",
+            old_text.len(),
+            new_text.len()
+        )));
+    }
+
     fn seeded_history(turns: usize, filler: usize) -> SessionHistory {
         let mut history = SessionHistory::with_system_prompt("Tu es Tacet.");
         for turn in 0..turns {
