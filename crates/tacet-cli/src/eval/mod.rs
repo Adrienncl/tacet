@@ -1,9 +1,9 @@
 //! `tacet eval` v0.3 — Realistic, statistically reliable harness benchmark suite.
 //!
 //! Features:
-//! - `--suite realistic|quick|all`: 21 realistic isolated-workspace tasks (OrbitPay)
-//!   plus the 7 legacy quick tasks. `--filter context_loss` selects the five
-//!   tasks (R16-R20) designed to make context loss observable.
+//! - `--suite realistic|quick|coding|all`: 21 realistic isolated-workspace tasks
+//!   (OrbitPay), 7 legacy quick tasks, and 4 coding-agent scenarios. `--filter context_loss`
+//!   selects the five tasks (R16-R20) designed to make context loss observable.
 //! - `--runs N` + `--temp 0`: computes `pass@1`, `pass^k`, median & P90 tokens/latency.
 //! - `--mode tacet|raw|compare`: direct A/B comparison against an unoptimized raw history runner.
 //! - `--filter <pattern>`: run a subset of tasks by ID or category.
@@ -15,21 +15,25 @@ pub mod report;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
-use tacet_core::llm::LlmTurnOutput;
+use tacet_core::llm::{LlmProvider, LlmTurnOutput};
 use tacet_core::memory::{ConversationMessage, ConversationRole};
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_tools::default_tools;
 
 use crate::eval::fixtures::{
     compaction_batch_turns, EvalWorkspace, AUDIT_EGRESS_HALF_TOKEN, AUDIT_INGEST_HALF_TOKEN,
-    AUDIT_MANIFEST_SEAL, AUDIT_SHARD, COMPACTION_EARLY_REFERENCE, COMPACTION_RECENT_ANOMALY,
+    AUDIT_MANIFEST_SEAL, AUDIT_SHARD, CODING_CI_BUILD_ID, CODING_CI_ERROR_CODE, CODING_CI_LOG_PATH,
+    CODING_LIMITS_PATH, CODING_SCHEDULER_ACTIVE_FN, CODING_SCHEDULER_DELAY_MS,
+    CODING_SCHEDULER_PATH, COMPACTION_EARLY_REFERENCE, COMPACTION_RECENT_ANOMALY,
     CSV_APAC_DISPUTED_IDS, CSV_APAC_DISPUTED_SUM_CENTS, CSV_EU_MAX_PAID_CENTS, CSV_FAILED_COUNT,
     SETTLEMENTS_CAPTURED_COUNT, SETTLEMENTS_CAPTURED_SUM_CENTS,
 };
@@ -49,6 +53,7 @@ pub enum EvalMode {
 pub enum EvalSuite {
     Realistic,
     Quick,
+    Coding,
     All,
 }
 
@@ -57,6 +62,7 @@ impl EvalSuite {
         match self {
             EvalSuite::Realistic => "realistic",
             EvalSuite::Quick => "quick",
+            EvalSuite::Coding => "coding",
             EvalSuite::All => "all",
         }
     }
@@ -241,6 +247,31 @@ pub const ALL_TASKS: &[TaskDescriptor] = &[
         suite: EvalSuite::Realistic,
         summary: "Read 3 small files twice in one turn; unchanged notices avoid resending repeat payloads",
     },
+    // --- Coding-agent suite (4 tasks on the isolated workspace) ---
+    TaskDescriptor {
+        id: "C01_coding_inspect_symbol",
+        category: "coding",
+        suite: EvalSuite::Coding,
+        summary: "Inspect scheduler.rs and report the active function + delay for attempt 4",
+    },
+    TaskDescriptor {
+        id: "C02_coding_surgical_edit",
+        category: "coding",
+        suite: EvalSuite::Coding,
+        summary: "Surgical edit_file on limits.rs: change only the pro tier limit to 1500",
+    },
+    TaskDescriptor {
+        id: "C03_coding_vault_paging",
+        category: "coding",
+        suite: EvalSuite::Coding,
+        summary: "Page a 38KB CI log through OutputVault to recover mid-file build failure",
+    },
+    TaskDescriptor {
+        id: "C04_coding_subagent_delegation",
+        category: "coding",
+        suite: EvalSuite::Coding,
+        summary: "Delegate scheduler audit to run_subagent and report its findings",
+    },
     // --- Quick/Legacy suite (7 tasks on local Tacet repo) ---
     TaskDescriptor {
         id: "T1_search_precision",
@@ -291,6 +322,7 @@ pub fn matches_selection(desc: &TaskDescriptor, suite: EvalSuite, filter: Option
         EvalSuite::All => true,
         EvalSuite::Realistic => desc.suite == EvalSuite::Realistic,
         EvalSuite::Quick => desc.suite == EvalSuite::Quick,
+        EvalSuite::Coding => desc.suite == EvalSuite::Coding,
     };
     if !suite_ok {
         return false;
@@ -317,13 +349,15 @@ fn route_budget(id: &str) -> Option<u32> {
         // Observed maximum over 9 raw passes: 3 calls. A 2-call bound failed a correct raw
         // answer ("3 appels > budget 2") and forced a Tacet synthesis at the cap.
         "R07_csv_disputed_analysis" => Some(3),
+        // Bounded vault paging: one full read + paged read_vault calls + final answer.
+        "C03_coding_vault_paging" => Some(5),
         _ => None,
     }
 }
 
 /// The task is meaningless unless the OutputVault is exercised: it is asserted.
 fn requires_vault(id: &str) -> bool {
-    matches!(id, "R08_vault_forced_read")
+    matches!(id, "R08_vault_forced_read" | "C03_coding_vault_paging")
 }
 
 /// Tasks that are only discriminating when the route actually pages through
@@ -334,9 +368,18 @@ fn requires_vault(id: &str) -> bool {
 fn min_vault_reads(id: &str) -> Option<usize> {
     match id {
         "R16_log_two_checkpoints" => Some(2),
-        "R19_vault_only_seal" => Some(1),
+        "R19_vault_only_seal" | "C03_coding_vault_paging" => Some(1),
         _ => None,
     }
+}
+
+/// Coding scenarios that must actually use the named tool on their route.
+fn requires_edit_file(id: &str) -> bool {
+    matches!(id, "C02_coding_surgical_edit")
+}
+
+fn requires_subagent(id: &str) -> bool {
+    matches!(id, "C04_coding_subagent_delegation")
 }
 
 /// Tasks that only measure something when `SessionHistory` compaction actually
@@ -377,6 +420,64 @@ fn check_r20_answer(answer: &str) -> (bool, String) {
                 "early={ok_early} recent={ok_recent} (got: {})",
                 truncate(answer, 80)
             ),
+        )
+    }
+}
+
+fn check_coding_scheduler_answer(answer: &str) -> (bool, String) {
+    let low = answer.to_lowercase();
+    let ok_fn = low.contains(CODING_SCHEDULER_ACTIVE_FN);
+    let ok_delay = low.contains(&CODING_SCHEDULER_DELAY_MS.to_string());
+    if ok_fn && ok_delay {
+        (
+            true,
+            format!("{CODING_SCHEDULER_ACTIVE_FN} attempt=4 => {CODING_SCHEDULER_DELAY_MS}ms"),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "fn={ok_fn} delay={ok_delay} (got: {})",
+                truncate(answer, 80)
+            ),
+        )
+    }
+}
+
+fn check_coding_vault_answer(answer: &str) -> (bool, String) {
+    let low = answer.to_lowercase();
+    let ok_build = low.contains(&CODING_CI_BUILD_ID.to_lowercase());
+    let ok_error = low.contains(&CODING_CI_ERROR_CODE.to_lowercase());
+    if ok_build && ok_error {
+        (
+            true,
+            format!("{CODING_CI_BUILD_ID} + {CODING_CI_ERROR_CODE}"),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "build={ok_build} error={ok_error} (got: {})",
+                truncate(answer, 80)
+            ),
+        )
+    }
+}
+
+fn check_coding_edit_content(content: &str) -> (bool, String) {
+    let ok_pro = content.contains("\"pro\" => 1500,") && !content.contains("\"pro\" => 1000,");
+    let ok_burst = content.contains("\"pro\" => 1200,");
+    let ok_enterprise = content.contains("\"enterprise\" => 10000,");
+    let ok_free = content.contains("\"free\" => 100,");
+    if ok_pro && ok_burst && ok_enterprise && ok_free {
+        (
+            true,
+            "pro limit updated to 1500; other tiers unchanged".into(),
+        )
+    } else {
+        (
+            false,
+            format!("pro={ok_pro} burst={ok_burst} enterprise={ok_enterprise} free={ok_free}"),
         )
     }
 }
@@ -583,17 +684,36 @@ impl EvalSession {
         system_prompt: &str,
         config: &EngineConfig,
     ) -> Self {
+        Self::with_subagent(kind, client, system_prompt, config, false)
+    }
+
+    fn with_subagent(
+        kind: RunnerKind,
+        client: OpenAiCompatibleClient,
+        system_prompt: &str,
+        config: &EngineConfig,
+        include_subagent: bool,
+    ) -> Self {
+        let mut tools = default_tools();
+        if include_subagent {
+            let provider: Arc<dyn LlmProvider> = Arc::new(client.clone());
+            tools.push(Box::new(SubagentTool::new(
+                provider,
+                Arc::new(default_tools),
+                config.clone(),
+            )));
+        }
         match kind {
             RunnerKind::Tacet => EvalSession::Tacet(Box::new(TacetEngine::new(
                 client,
                 system_prompt,
-                default_tools(),
+                tools,
                 config.clone(),
             ))),
             RunnerKind::Raw => EvalSession::Raw(RawBaselineRunner::new(
                 client,
                 system_prompt,
-                default_tools(),
+                tools,
                 config.max_steps,
             )),
         }
@@ -764,8 +884,10 @@ async fn run_single_pass(
     system_prompt: &str,
     config: &EngineConfig,
 ) -> Vec<TaskObservation> {
-    let needs_realistic = selected.iter().any(|d| d.suite == EvalSuite::Realistic);
-    let workspace = if needs_realistic {
+    let needs_workspace = selected
+        .iter()
+        .any(|d| matches!(d.suite, EvalSuite::Realistic | EvalSuite::Coding));
+    let workspace = if needs_workspace {
         match EvalWorkspace::create() {
             Ok(ws) => Some(ws),
             Err(e) => {
@@ -1107,6 +1229,55 @@ async fn run_single_pass(
                     }
                 }).await
             }
+            // ---------------- Coding-Agent Suite (C01..C04) ----------------
+            "C01_coding_inspect_symbol" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Inspect `{ws}/{CODING_SCHEDULER_PATH}`. Ignore deprecated legacy helpers. \
+                     Name the active scheduler function and give its delay in milliseconds for `attempt = 4`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    check_coding_scheduler_answer(ans)
+                })
+                .await
+            }
+            "C02_coding_surgical_edit" => {
+                let ws = ws_root.as_deref().unwrap();
+                let target = format!("{ws}/{CODING_LIMITS_PATH}");
+                let prompt = format!(
+                    "In `{target}`, use `edit_file` to change only the `pro` tier value in `limit_for_tier` from `1000` to `1500`. \
+                     Do not modify `burst_for_tier` or any other tier."
+                );
+                let path = PathBuf::from(&target);
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, move |_, _| {
+                    let content = fs::read_to_string(&path).unwrap_or_default();
+                    check_coding_edit_content(&content)
+                })
+                .await
+            }
+            "C03_coding_vault_paging" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Call `read_file` on `{ws}/{CODING_CI_LOG_PATH}` without start_line or tail_lines, then page the middle with `read_vault`. \
+                     Return the exact failing `build_id` (`CI-BUILD-...`) and `error` code from the middle of the log; ignore preview decoys. \
+                     Use at most 5 tool calls."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    check_coding_vault_answer(ans)
+                })
+                .await
+            }
+            "C04_coding_subagent_delegation" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Delegate this focused audit with `run_subagent`: inspect `{ws}/{CODING_SCHEDULER_PATH}`, ignore deprecated helpers, \
+                     and report the active scheduler function plus its delay in milliseconds for `attempt = 4`. Then give the subagent's findings."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    check_coding_scheduler_answer(ans)
+                })
+                .await
+            }
             // ---------------- Quick / Legacy Suite (T1..T7) ----------------
             "T1_search_precision" => {
                 run_single_task(
@@ -1223,7 +1394,13 @@ where
             task_config.max_tool_calls = Some(budget as usize);
         }
     }
-    let mut session = EvalSession::new(kind, client.clone(), system_prompt, &task_config);
+    let mut session = EvalSession::with_subagent(
+        kind,
+        client.clone(),
+        system_prompt,
+        &task_config,
+        desc.suite == EvalSuite::Coding,
+    );
     let mut tool_trace = Vec::new();
     match session.run_turn(prompt, &mut tool_trace).await {
         Ok((answer, metrics)) => {
@@ -1238,6 +1415,18 @@ where
                         metrics.tool_calls_count
                     );
                 }
+            }
+            if requires_edit_file(desc.id)
+                && !tool_trace.iter().any(|t| t.starts_with("edit_file("))
+            {
+                passed = false;
+                reason = format!("route: edit_file never called | {reason}");
+            }
+            if requires_subagent(desc.id)
+                && !tool_trace.iter().any(|t| t.starts_with("run_subagent("))
+            {
+                passed = false;
+                reason = format!("route: run_subagent never called | {reason}");
             }
             if kind == RunnerKind::Tacet
                 && requires_vault(desc.id)
@@ -2161,7 +2350,7 @@ mod tests {
     }
 
     #[test]
-    fn task_catalog_has_21_realistic_and_7_quick_unique_ids() {
+    fn task_catalog_has_expected_suite_counts_and_unique_ids() {
         let realistic_count = ALL_TASKS
             .iter()
             .filter(|t| t.suite == EvalSuite::Realistic)
@@ -2170,8 +2359,14 @@ mod tests {
             .iter()
             .filter(|t| t.suite == EvalSuite::Quick)
             .count();
+        let coding: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| matches_selection(t, EvalSuite::Coding, None))
+            .collect();
         assert_eq!(realistic_count, 21);
         assert_eq!(quick_count, 7);
+        assert_eq!(coding.len(), 4);
+        assert!(coding.iter().all(|t| t.category == "coding"));
         let read_dedup: Vec<&TaskDescriptor> = ALL_TASKS
             .iter()
             .filter(|t| matches_selection(t, EvalSuite::Realistic, Some("read_dedup")))
@@ -2251,6 +2446,49 @@ mod tests {
         assert!(!requires_history_compaction("R19_vault_only_seal"));
         // The vault assertion is meaningless on the raw arm (no vault), so it stays Tacet-only.
         assert!(!requires_vault("R07_csv_disputed_analysis"));
+        // Coding routes assert the exact tools exercised by each scenario.
+        assert_eq!(route_budget("C03_coding_vault_paging"), Some(5));
+        assert!(requires_vault("C03_coding_vault_paging"));
+        assert_eq!(min_vault_reads("C03_coding_vault_paging"), Some(1));
+        assert!(requires_edit_file("C02_coding_surgical_edit"));
+        assert!(requires_subagent("C04_coding_subagent_delegation"));
+        assert!(!requires_edit_file("C01_coding_inspect_symbol"));
+        assert!(!requires_subagent("C01_coding_inspect_symbol"));
+    }
+
+    #[test]
+    fn coding_graders_accept_expected_and_reject_decoys() {
+        let (ok, _) = check_coding_scheduler_answer(
+            "The active function is schedule_delay_ms and it returns 800 ms for attempt = 4.",
+        );
+        assert!(ok, "active scheduler + exact delay must pass");
+        let (ok, reason) =
+            check_coding_scheduler_answer("legacy_delay_ms returns 200 ms for attempt = 4.");
+        assert!(!ok, "legacy decoy must fail: {reason}");
+
+        let (ok, _) = check_coding_vault_answer(&format!(
+            "build_id={CODING_CI_BUILD_ID} error={CODING_CI_ERROR_CODE}"
+        ));
+        assert!(ok, "mid-file build failure must pass");
+        let (ok, reason) = check_coding_vault_answer(&format!(
+            "build_id={} error={CODING_CI_ERROR_CODE}",
+            fixtures::CODING_CI_HEAD_DECOY
+        ));
+        assert!(!ok, "head decoy must fail: {reason}");
+
+        let edited = "\"free\" => 100,\n        \"pro\" => 1500,\n        \"enterprise\" => 10000,";
+        let (ok, _) = check_coding_edit_content(&format!(
+            "{edited}\n        \"pro\" => 1200,\n        \"enterprise\" => 12000,"
+        ));
+        assert!(ok, "surgical pro edit must pass");
+        let (ok, reason) = check_coding_edit_content(
+            "\"free\" => 100,\n        \"pro\" => 1000,\n        \"enterprise\" => 10000,\n        \"pro\" => 1200,\n        \"enterprise\" => 12000,",
+        );
+        assert!(!ok, "unmodified file must fail: {reason}");
+        let (ok, reason) = check_coding_edit_content(
+            "\"free\" => 100,\n        \"pro\" => 1500,\n        \"enterprise\" => 10000,\n        \"pro\" => 1500,\n        \"enterprise\" => 12000,",
+        );
+        assert!(!ok, "collateral burst edit must fail: {reason}");
     }
 
     #[test]

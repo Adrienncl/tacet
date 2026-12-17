@@ -464,7 +464,7 @@ fn print_answer_and_ticket(answer: &str, metrics: &TurnMetrics, history_len: usi
 
 fn print_eval_help() {
     println!("Usage: tacet eval [OPTIONS]");
-    println!("  --suite <realistic|quick|all>  Task suite to run (default: realistic)");
+    println!("  --suite <realistic|quick|coding|all>  Task suite to run (default: realistic)");
     println!("  --mode <tacet|raw|compare>     Runner mode (default: tacet)");
     println!("  --runs <N>                     Number of passes for pass@1 / pass^k (default: 1)");
     println!("  --temp <float>                 Sampling temperature (default: 0.0)");
@@ -490,6 +490,7 @@ fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
             "--suite" if i + 1 < args.len() => {
                 opts.suite = match args[i + 1].as_str() {
                     "quick" => eval::EvalSuite::Quick,
+                    "coding" => eval::EvalSuite::Coding,
                     "all" => eval::EvalSuite::All,
                     _ => eval::EvalSuite::Realistic,
                 };
