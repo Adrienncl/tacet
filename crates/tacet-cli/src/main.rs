@@ -1,3 +1,4 @@
+mod commands;
 mod eval;
 mod init;
 mod session;
@@ -14,8 +15,10 @@ use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::events::EngineEvent;
 use tacet_core::instructions::compose_system_prompt;
 use tacet_core::llm::LlmProvider;
+use tacet_core::memory::SessionHistory;
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_core::permissions::PermissionRulesConfig;
 use tacet_core::startup::EffectiveSettings;
 use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::Tool;
@@ -210,11 +213,17 @@ async fn main() {
                 mut next_turn_index,
                 compaction,
             } = resumed;
+            let session_id = session_id.to_string();
+            let system_prompt = history
+                .messages()
+                .first()
+                .map(|message| message.content.clone())
+                .unwrap_or_default();
             print_chat_header(
                 &model_name,
                 &engine_config,
                 &startup_summary,
-                session_id,
+                &session_id,
                 true,
             );
             if let Some(report) = compaction {
@@ -223,26 +232,17 @@ async fn main() {
                     report.removed, report.kept
                 );
             }
-            let provider: Arc<dyn LlmProvider> = Arc::new(client);
-            let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
-            let mut engine =
-                match TacetEngine::with_history(provider, history, tools, engine_config) {
-                    Ok(engine) => engine,
-                    Err(err) => {
-                        eprintln!("Erreur : historique stocké invalide : {err}");
-                        std::process::exit(1);
-                    }
-                };
-            let rules = match session::load_workspace_permission_rules() {
-                Ok(rules) => rules,
-                Err(err) => {
-                    eprintln!("Erreur : {err}");
-                    std::process::exit(1);
-                }
-            };
-            engine =
-                engine.with_permission_gate(session::build_permission_gate(confirm_writes, rules));
-            run_interactive_loop(&mut engine, &mut store, session_id, &mut next_turn_index).await;
+            run_interactive(
+                client,
+                system_prompt,
+                engine_config,
+                confirm_writes,
+                Some(history),
+                &mut store,
+                &session_id,
+                &mut next_turn_index,
+            )
+            .await;
         }
         _ => {
             let confirm_writes = args.iter().any(|arg| arg == "--confirm-writes");
@@ -278,19 +278,17 @@ async fn main() {
                 &session_id,
                 false,
             );
-            let provider: Arc<dyn LlmProvider> = Arc::new(client);
-            let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
-            let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
-            let rules = match session::load_workspace_permission_rules() {
-                Ok(rules) => rules,
-                Err(err) => {
-                    eprintln!("Erreur : {err}");
-                    std::process::exit(1);
-                }
-            };
-            engine =
-                engine.with_permission_gate(session::build_permission_gate(confirm_writes, rules));
-            run_interactive_loop(&mut engine, &mut store, &session_id, &mut next_turn_index).await;
+            run_interactive(
+                client,
+                system_prompt,
+                engine_config,
+                confirm_writes,
+                None,
+                &mut store,
+                &session_id,
+                &mut next_turn_index,
+            )
+            .await;
         }
     }
 }
@@ -332,15 +330,73 @@ fn print_chat_header(
         model, config.context_token_budget, config.max_steps
     );
     println!("{summary}");
-    println!("Commandes : tape ta demande, ou 'exit' pour quitter.\n");
+    println!("Commandes : tape ta demande, /help, ou 'exit' pour quitter.\n");
 }
 
-async fn run_interactive_loop<P: LlmProvider>(
-    engine: &mut TacetEngine<P>,
+struct ChatLoopContext {
+    provider: Arc<dyn LlmProvider>,
+    system_prompt: String,
+    engine_config: EngineConfig,
+    confirm_writes: bool,
+    permission_rules: Option<PermissionRulesConfig>,
+}
+
+async fn build_chat_engine(
+    context: &ChatLoopContext,
+    history: Option<SessionHistory>,
+) -> Result<TacetEngine<Arc<dyn LlmProvider>>, String> {
+    let tools = cli_tools(Arc::clone(&context.provider), &context.engine_config).await;
+    let gate =
+        session::build_permission_gate(context.confirm_writes, context.permission_rules.clone());
+    match history {
+        Some(history) => TacetEngine::with_history(
+            Arc::clone(&context.provider),
+            history,
+            tools,
+            context.engine_config.clone(),
+        )
+        .map(|engine| engine.with_permission_gate(gate))
+        .map_err(|err| format!("historique stocké invalide : {err}")),
+        None => Ok(TacetEngine::new(
+            Arc::clone(&context.provider),
+            context.system_prompt.clone(),
+            tools,
+            context.engine_config.clone(),
+        )
+        .with_permission_gate(gate)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_interactive(
+    client: OpenAiCompatibleClient,
+    system_prompt: String,
+    engine_config: EngineConfig,
+    confirm_writes: bool,
+    history: Option<SessionHistory>,
     store: &mut Store,
     session_id: &str,
     next_turn_index: &mut u32,
 ) {
+    let provider: Arc<dyn LlmProvider> = Arc::new(client);
+    let rules = session::load_workspace_permission_rules().unwrap_or_else(|err| {
+        eprintln!("Erreur : {err}");
+        std::process::exit(1)
+    });
+    let context = ChatLoopContext {
+        provider,
+        system_prompt,
+        engine_config,
+        confirm_writes,
+        permission_rules: rules,
+    };
+    let mut engine = build_chat_engine(&context, history)
+        .await
+        .unwrap_or_else(|err| {
+            eprintln!("Erreur : {err}");
+            std::process::exit(1)
+        });
+    let mut telemetry = commands::SessionTelemetry::default();
     let stdin = io::stdin();
     loop {
         print!("vous > ");
@@ -358,11 +414,42 @@ async fn run_interactive_loop<P: LlmProvider>(
             break;
         }
 
+        let command_context = commands::CommandContext {
+            telemetry: &telemetry,
+            confirm_writes: context.confirm_writes,
+            permission_rules: context.permission_rules.as_ref(),
+            history_len: engine.history().messages().len(),
+        };
+        match commands::dispatch(trimmed, &command_context) {
+            Some(commands::CommandOutcome::Print(text)) => {
+                println!("{text}\n");
+                continue;
+            }
+            Some(commands::CommandOutcome::Clear) => {
+                let reset = build_chat_engine(&context, None).await.and_then(|fresh| {
+                    session::reset_persisted_session(store, session_id, &context.system_prompt)
+                        .map(|()| {
+                            engine = fresh;
+                            *next_turn_index = 0;
+                        })
+                        .map_err(|err| err.to_string())
+                });
+                match reset {
+                    Ok(()) => println!("[clear] Historique effacé.\n"),
+                    Err(err) => {
+                        eprintln!("\n[erreur] Impossible d'effacer la session : {err}\n");
+                    }
+                }
+                continue;
+            }
+            None => {}
+        }
+
         let mut streamed = false;
         let result = {
             let cancellation = CancellationToken::new();
             let turn = session::run_turn_and_persist_cancellable(
-                engine,
+                &mut engine,
                 store,
                 session_id,
                 next_turn_index,
@@ -382,6 +469,7 @@ async fn run_interactive_loop<P: LlmProvider>(
         };
         match result {
             Ok((answer, metrics)) => {
+                telemetry.record(&metrics);
                 if streamed {
                     print_ticket(&metrics, engine.history().messages().len());
                 } else {
