@@ -269,18 +269,7 @@ impl OpenAiCompatibleClient {
 
         let usage = parsed
             .usage
-            .map(|u| {
-                let cached_tokens = u
-                    .prompt_tokens_details
-                    .and_then(|d| d.cached_tokens)
-                    .or(u.prompt_cache_hit_tokens)
-                    .unwrap_or(0);
-                TokenUsage {
-                    prompt_tokens: u.prompt_tokens.unwrap_or(0),
-                    completion_tokens: u.completion_tokens.unwrap_or(0),
-                    cached_tokens,
-                }
-            })
+            .map(ApiUsage::into_token_usage)
             .unwrap_or_default();
 
         let message = parsed
@@ -433,15 +422,7 @@ impl SseStreamAccumulator {
             .get("usage")
             .and_then(|v| serde_json::from_value::<ApiUsage>(v.clone()).ok())
         {
-            self.usage = TokenUsage {
-                prompt_tokens: u.prompt_tokens.unwrap_or(0),
-                completion_tokens: u.completion_tokens.unwrap_or(0),
-                cached_tokens: u
-                    .prompt_tokens_details
-                    .and_then(|d| d.cached_tokens)
-                    .or(u.prompt_cache_hit_tokens)
-                    .unwrap_or(0),
-            };
+            self.usage = u.into_token_usage();
         }
 
         if let Some(delta) = chunk.pointer("/choices/0/delta") {
@@ -554,6 +535,21 @@ struct ApiUsage {
 #[derive(Deserialize)]
 struct ApiPromptTokensDetails {
     cached_tokens: Option<u32>,
+}
+
+impl ApiUsage {
+    fn into_token_usage(self) -> TokenUsage {
+        let cached_tokens = self
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .or(self.prompt_cache_hit_tokens)
+            .unwrap_or(0);
+        TokenUsage {
+            prompt_tokens: self.prompt_tokens.unwrap_or(0),
+            completion_tokens: self.completion_tokens.unwrap_or(0),
+            cached_tokens,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -689,23 +685,53 @@ mod tests {
     #[test]
     fn parses_cached_tokens_from_openai_and_deepseek_shapes() {
         let openai_json = r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":128}}"#;
-        let u1: ApiUsage = serde_json::from_str(openai_json).unwrap();
-        let cached1 = u1
-            .prompt_tokens_details
-            .and_then(|d| d.cached_tokens)
-            .or(u1.prompt_cache_hit_tokens)
-            .unwrap_or(0);
-        assert_eq!(cached1, 128);
+        let u1 = serde_json::from_str::<ApiUsage>(openai_json)
+            .unwrap()
+            .into_token_usage();
+        assert_eq!(
+            (u1.prompt_tokens, u1.completion_tokens, u1.cached_tokens),
+            (200, 30, 128)
+        );
 
         let deepseek_json =
             r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_cache_hit_tokens":64}"#;
-        let u2: ApiUsage = serde_json::from_str(deepseek_json).unwrap();
-        let cached2 = u2
-            .prompt_tokens_details
-            .and_then(|d| d.cached_tokens)
-            .or(u2.prompt_cache_hit_tokens)
-            .unwrap_or(0);
-        assert_eq!(cached2, 64);
+        let u2 = serde_json::from_str::<ApiUsage>(deepseek_json)
+            .unwrap()
+            .into_token_usage();
+        assert_eq!(
+            (u2.prompt_tokens, u2.completion_tokens, u2.cached_tokens),
+            (200, 30, 64)
+        );
+
+        // OpenAI nested field takes precedence when both shapes are present.
+        let both_json = r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":128},"prompt_cache_hit_tokens":64}"#;
+        let u3 = serde_json::from_str::<ApiUsage>(both_json)
+            .unwrap()
+            .into_token_usage();
+        assert_eq!(u3.cached_tokens, 128);
+
+        // Providers omitting or nulling `prompt_tokens_details` default to 0.
+        for absent_json in [
+            r#"{"prompt_tokens":200,"completion_tokens":30}"#,
+            r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":null}"#,
+            r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{}}"#,
+            r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":null}}"#,
+        ] {
+            let u = serde_json::from_str::<ApiUsage>(absent_json)
+                .unwrap()
+                .into_token_usage();
+            assert_eq!(
+                (u.prompt_tokens, u.completion_tokens, u.cached_tokens),
+                (200, 30, 0),
+                "unexpected usage for {absent_json}"
+            );
+        }
+
+        let fallback_with_null_details = r#"{"prompt_tokens":200,"completion_tokens":30,"prompt_tokens_details":null,"prompt_cache_hit_tokens":48}"#;
+        let u4 = serde_json::from_str::<ApiUsage>(fallback_with_null_details)
+            .unwrap()
+            .into_token_usage();
+        assert_eq!(u4.cached_tokens, 48);
     }
 
     fn run_sse(lines: &[&str]) -> (crate::llm::LlmResponse, Vec<String>, bool) {
@@ -746,6 +772,21 @@ mod tests {
                 resp.usage.cached_tokens
             ),
             (12, 4, 6)
+        );
+
+        let (resp, _, done) = run_sse(&[
+            r#"data: {"choices":[{"delta":{"content":"No cache"}}]}"#,
+            r#"data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":2}}"#,
+            "data: [DONE]",
+        ]);
+        assert!(done);
+        assert_eq!(
+            (
+                resp.usage.prompt_tokens,
+                resp.usage.completion_tokens,
+                resp.usage.cached_tokens
+            ),
+            (15, 2, 0)
         );
 
         let (resp, streamed, done) = run_sse(&[

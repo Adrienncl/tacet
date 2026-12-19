@@ -49,6 +49,7 @@ Example report:
   "attempts": 1,
   "prompt_tokens": 1200,
   "completion_tokens": 300,
+  "cached_tokens": 800,
   "tool_rust_ms": 15,
   "llm_ms": 850,
   "raw_chars": 10000,

@@ -307,7 +307,10 @@ fn task_success_json_runs_checks_commits_only_changed_files_and_persists_state()
     assert!(!report["session_id"].as_str().unwrap().is_empty());
     let task_id = report["task_id"].as_str().unwrap().to_string();
     let session_id = report["session_id"].as_str().unwrap().to_string();
-    assert!(report["tokens"]["total"].as_u64().unwrap() > 0);
+    assert_eq!(report["tokens"]["prompt"], 50);
+    assert_eq!(report["tokens"]["completion"], 12);
+    assert_eq!(report["tokens"]["cached"], 2);
+    assert_eq!(report["tokens"]["total"], 62);
     assert!(report["duration_ms"].is_u64());
     assert_eq!(report["changed_files"], json!(["src/lib.rs"]));
     assert_eq!(report["diff_summary"]["files_changed"], 1);
