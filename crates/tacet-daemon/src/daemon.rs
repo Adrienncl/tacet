@@ -25,6 +25,9 @@ use tacet_core::instructions::{system_prompt_char_budget, SKILLS_CATALOG_HEADER}
 use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
+use tacet_core::permissions::{
+    AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate, ToolPermissionGate,
+};
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::{
@@ -47,6 +50,38 @@ use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+
+/// Workspace permission rules file relative to the daemon working directory.
+pub(crate) const WORKSPACE_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
+
+/// Loads optional workspace permission rules. A missing file yields `None`;
+/// an unreadable or invalid file returns an error so the daemon fails closed.
+pub(crate) fn load_permission_rules(path: &Path) -> Result<Option<PermissionRulesConfig>, String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => PermissionRulesConfig::from_json(&contents)
+            .map(Some)
+            .map_err(|err| format!("invalid permission rules in `{}`: {err}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "failed to read permission rules `{}`: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Builds the non-interactive daemon permission gate.
+///
+/// Headless daemon execution never prompts on stdin: `deny` rules reject tool
+/// calls cleanly, and `allow`/default rules fall through to `AllowAllGate`.
+pub(crate) fn build_daemon_permission_gate(
+    rules: Option<PermissionRulesConfig>,
+) -> Arc<dyn ToolPermissionGate> {
+    let inner: Arc<dyn ToolPermissionGate> = Arc::new(AllowAllGate);
+    match rules {
+        Some(rules) => Arc::new(RuleBasedPermissionGate::new(rules, inner)),
+        None => inner,
+    }
+}
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1694,6 +1729,10 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
+        let permission_rules = load_permission_rules(Path::new(WORKSPACE_PERMISSIONS_PATH))
+            .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
+        let permission_gate = build_daemon_permission_gate(permission_rules);
+
         let tools = build_daemon_tools(Path::new(MCP_CONFIG_PATH)).await;
         let mut engine = TacetEngine::with_history(
             SharedProvider(Arc::clone(&self.provider)),
@@ -1706,7 +1745,8 @@ impl<P: LlmProvider + 'static> State<P> {
                 "history_invalid",
                 format!("could not restore engine history: {err}"),
             )
-        })?;
+        })?
+        .with_permission_gate(permission_gate);
 
         let event_hub = Arc::clone(&self.events);
         let event_session_id = request.session_id.clone();
@@ -2669,7 +2709,7 @@ pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
 }
 
 #[cfg(test)]
-mod tests {
+mod skills_tests {
     use super::*;
 
     fn temp_workspace(name: &str) -> PathBuf {
@@ -2733,6 +2773,162 @@ async fn build_daemon_tools(mcp_config_path: &Path) -> Vec<Box<dyn Tool>> {
     }
     tools.extend(mcp_tools);
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tacet_core::engine::EngineConfig;
+    use tacet_core::events::EngineEvent;
+    use tacet_core::llm::{LlmTurnOutput, TokenUsage, ToolCall};
+    use tacet_core::permissions::ToolPermissionDecision;
+
+    fn temp_permissions_file(label: &str) -> PathBuf {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "tacet_daemon_permissions_{label}_{}_{ts}_{seq}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn load_permission_rules_handles_missing_valid_and_invalid_files() {
+        let missing = temp_permissions_file("missing");
+        let _ = fs::remove_file(&missing);
+        assert_eq!(load_permission_rules(&missing).unwrap(), None);
+
+        let valid = temp_permissions_file("valid");
+        fs::write(&valid, r#"{"deny":[{"tool":"run_shell"}]}"#).unwrap();
+        let loaded = load_permission_rules(&valid).unwrap().unwrap();
+        assert_eq!(loaded.deny.len(), 1);
+        assert_eq!(loaded.deny[0].tool, "run_shell");
+        let _ = fs::remove_file(&valid);
+
+        let invalid = temp_permissions_file("invalid");
+        fs::write(&invalid, r#"{"deny":"not_an_array"}"#).unwrap();
+        let err = load_permission_rules(&invalid).unwrap_err();
+        assert!(err.contains("invalid permission rules"));
+        let _ = fs::remove_file(&invalid);
+    }
+
+    #[tokio::test]
+    async fn build_daemon_permission_gate_denies_matching_rules_and_allows_others() {
+        let rules = PermissionRulesConfig::from_json(r#"{"deny":[{"tool":"run_shell"}]}"#).unwrap();
+        let gate = build_daemon_permission_gate(Some(rules));
+        assert!(matches!(
+            gate.check("run_shell", r#"{"command":"echo hi"}"#).await,
+            ToolPermissionDecision::Deny(_)
+        ));
+        assert_eq!(
+            gate.check("list_dir", r#"{"path":"."}"#).await,
+            ToolPermissionDecision::Allow
+        );
+
+        let open_gate = build_daemon_permission_gate(None);
+        assert_eq!(
+            open_gate
+                .check("run_shell", r#"{"command":"echo hi"}"#)
+                .await,
+            ToolPermissionDecision::Allow
+        );
+    }
+
+    struct ScriptedProvider {
+        responses: StdMutex<Vec<LlmResponse>>,
+    }
+
+    impl LlmProvider for ScriptedProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            _tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            Box::pin(async move {
+                let mut responses = self
+                    .responses
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Ok(responses.remove(0))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_engine_blocks_denied_tool_and_runs_allowed_tool() {
+        let rules = PermissionRulesConfig::from_json(r#"{"deny":[{"tool":"run_shell"}]}"#).unwrap();
+        let gate = build_daemon_permission_gate(Some(rules));
+        let provider = ScriptedProvider {
+            responses: StdMutex::new(vec![
+                LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![
+                        ToolCall {
+                            id: "call_denied".to_string(),
+                            name: "run_shell".to_string(),
+                            arguments_json: r#"{"command":"echo blocked"}"#.to_string(),
+                        },
+                        ToolCall {
+                            id: "call_allowed".to_string(),
+                            name: "list_dir".to_string(),
+                            arguments_json: r#"{"path":"."}"#.to_string(),
+                        },
+                    ]),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        cached_tokens: 0,
+                    },
+                },
+                LlmResponse {
+                    output: LlmTurnOutput::FinalAnswer("done".to_string()),
+                    usage: TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 5,
+                        cached_tokens: 0,
+                    },
+                },
+            ]),
+        };
+
+        let history = SessionHistory::from_messages(vec![ConversationMessage {
+            role: ConversationRole::System,
+            content: "system".to_string(),
+        }])
+        .unwrap();
+        let mut engine = TacetEngine::with_history(
+            provider,
+            history,
+            tacet_tools::default_tools(),
+            EngineConfig::default(),
+        )
+        .unwrap()
+        .with_permission_gate(gate);
+
+        let mut denied_tools = Vec::new();
+        let mut completed_tools = Vec::new();
+        let (answer, _metrics) = engine
+            .run_turn("check tools", |event| match event {
+                EngineEvent::ToolPermissionDenied { tool_name, .. } => {
+                    denied_tools.push(tool_name);
+                }
+                EngineEvent::ToolCompleted { tool_name, .. } => {
+                    completed_tools.push(tool_name);
+                }
+                _ => {}
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "done");
+        assert_eq!(denied_tools, vec!["run_shell".to_string()]);
+        assert_eq!(completed_tools, vec!["list_dir".to_string()]);
+    }
 }
 
 #[cfg(test)]
