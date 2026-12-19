@@ -300,6 +300,8 @@ pub(crate) struct TaskRunReport {
     pub attempts: u32,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    #[serde(default)]
+    pub cached_tokens: u32,
     pub tool_rust_ms: u64,
     pub llm_ms: u64,
     pub raw_chars: usize,
@@ -313,6 +315,7 @@ impl TaskRunReport {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(metrics.completion_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(metrics.cached_tokens);
         self.tool_rust_ms = self.tool_rust_ms.saturating_add(metrics.tool_rust_ms);
         self.llm_ms = self.llm_ms.saturating_add(metrics.llm_ms);
         self.raw_chars = self.raw_chars.saturating_add(metrics.raw_tool_chars);
@@ -1302,6 +1305,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
             telemetry.attempts = telemetry.attempts.saturating_add(1);
             telemetry.prompt_tokens = report.tokens.prompt;
             telemetry.completion_tokens = report.tokens.completion;
+            telemetry.cached_tokens = report.tokens.cached;
             let err_text = err.to_string();
             let budget_in_turn = err_text.contains(BUDGET_ERROR_MARKER);
             if budget_in_turn {
@@ -1441,6 +1445,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
                     telemetry.attempts = telemetry.attempts.saturating_add(1);
                     telemetry.prompt_tokens = report.tokens.prompt;
                     telemetry.completion_tokens = report.tokens.completion;
+                    telemetry.cached_tokens = report.tokens.cached;
                     let err_text = err.to_string();
                     if err_text.contains(BUDGET_ERROR_MARKER) {
                         let message = err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string();
@@ -3133,6 +3138,7 @@ mod tests {
         report.record_turn(&TurnMetrics {
             prompt_tokens: 1200,
             completion_tokens: 300,
+            cached_tokens: 400,
             tool_rust_ms: 15,
             llm_ms: 850,
             raw_tool_chars: 10_000,
@@ -3142,6 +3148,7 @@ mod tests {
         report.record_turn(&TurnMetrics {
             prompt_tokens: 800,
             completion_tokens: 200,
+            cached_tokens: 0,
             tool_rust_ms: 10,
             llm_ms: 650,
             raw_tool_chars: 4_000,
@@ -3171,11 +3178,31 @@ mod tests {
                 attempts: 2,
                 prompt_tokens: 2000,
                 completion_tokens: 500,
+                cached_tokens: 400,
                 tool_rust_ms: 25,
                 llm_ms: 1500,
                 raw_chars: 14_000,
                 sent_chars: 3_000,
             }
         );
+    }
+
+    #[test]
+    fn task_run_report_deserializes_legacy_json_without_cached_tokens() {
+        let legacy = r#"{
+            "passed": true,
+            "attempts": 1,
+            "prompt_tokens": 100,
+            "completion_tokens": 25,
+            "tool_rust_ms": 5,
+            "llm_ms": 200,
+            "raw_chars": 500,
+            "sent_chars": 100
+        }"#;
+        let parsed: TaskRunReport =
+            serde_json::from_str(legacy).expect("legacy report JSON should still deserialize");
+        assert_eq!(parsed.cached_tokens, 0);
+        assert_eq!(parsed.prompt_tokens, 100);
+        assert_eq!(parsed.completion_tokens, 25);
     }
 }

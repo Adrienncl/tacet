@@ -486,6 +486,10 @@ mod tests {
         assert_eq!(budget_event, Some(2));
         assert_eq!(metrics.tool_calls_count, 2, "aucun outil au-delà du budget");
         assert_eq!(metrics.total_tokens(), 520, "2 étapes + la synthèse forcée");
+        assert_eq!(
+            metrics.cached_tokens, 250,
+            "cached tokens summed across steps and forced synthesis"
+        );
         // The forced synthesis leaves no tool trace in the permanent history.
         assert_eq!(engine.history().messages().len(), 3);
         assert_eq!(engine.vault_entries_count(), 2);
