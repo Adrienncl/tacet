@@ -1,7 +1,9 @@
-//! `run_shell` tool: runs a short system command with a timeout (10 s)
-//! and a guard against destructive commands.
+//! `run_shell` tool: runs a short system command with a timeout (10 s),
+//! destructive-command guard, env allowlist, and optional Linux `bwrap` sandbox.
 
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
@@ -16,6 +18,247 @@ use tokio::time::timeout;
 use crate::process::{configure_process_group, ProcessGroupGuard};
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+#[cfg(any(target_os = "linux", test))]
+const RO_MOUNTS: &str =
+    "/usr /bin /lib /lib32 /lib64 /sbin /etc/alternatives /etc/ld.so.cache /etc/ssl";
+
+/// OS sandboxing mode for `run_shell`, configured via `TACET_SHELL_SANDBOX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SandboxMode {
+    #[default]
+    Auto,
+    Strict,
+    Off,
+}
+
+impl SandboxMode {
+    /// Parses `auto`, `strict`/`required`, or `off`. Unknown values fail closed.
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("auto") => Ok(Self::Auto),
+            Some("strict" | "required") => Ok(Self::Strict),
+            Some("off") => Ok(Self::Off),
+            Some(v) => Err(format!("Invalid TACET_SHELL_SANDBOX value '{v}'")),
+        }
+    }
+}
+
+/// Runtime sandbox configuration for `run_shell`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxConfig {
+    pub mode: SandboxMode,
+    pub workspace_root: Option<PathBuf>,
+    pub bwrap_path: Option<PathBuf>,
+}
+
+impl SandboxConfig {
+    pub fn from_env() -> Result<Self, String> {
+        let mode = SandboxMode::parse(std::env::var("TACET_SHELL_SANDBOX").ok().as_deref())?;
+        Ok(Self {
+            mode,
+            workspace_root: std::env::current_dir().ok(),
+            bwrap_path: None,
+        })
+    }
+
+    pub fn off() -> Self {
+        Self {
+            mode: SandboxMode::Off,
+            workspace_root: None,
+            bwrap_path: None,
+        }
+    }
+}
+
+/// Allowlists safe env vars so API keys, tokens, and credentials never leak.
+pub fn sanitized_env<I, K, V>(vars: I, sandboxed: bool) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    #[cfg(windows)]
+    const ALLOW: &str = "PATH PATHEXT SYSTEMROOT COMSPEC USERPROFILE TEMP TMP LANG";
+    #[cfg(not(windows))]
+    const ALLOW: &str = "PATH LANG LC_ALL LC_CTYPE TERM";
+    let (mut out, mut has_path) = (Vec::new(), false);
+    for (k, v) in vars {
+        let key = k.as_ref().to_string_lossy();
+        let allowed =
+            ALLOW.split_whitespace().any(|n| {
+                if cfg!(windows) {
+                    key.eq_ignore_ascii_case(n)
+                } else {
+                    key == n
+                }
+            }) || (!cfg!(windows) && !sandboxed && matches!(key.as_ref(), "HOME" | "TMPDIR"));
+        if allowed {
+            has_path |= key.eq_ignore_ascii_case("PATH");
+            out.push((key.into_owned(), v.as_ref().to_string_lossy().into_owned()));
+        }
+    }
+    if !cfg!(windows) && !has_path {
+        out.push(("PATH".into(), DEFAULT_PATH.into()));
+    }
+    if !cfg!(windows) && sandboxed {
+        out.extend([
+            ("HOME".into(), "/tmp".into()),
+            ("TMPDIR".into(), "/tmp".into()),
+        ]);
+    }
+    out
+}
+
+/// Builds `bwrap` argv confining `command` to `workspace` (`.tacet` read-only).
+#[cfg(any(target_os = "linux", test))]
+pub fn build_bwrap_args(
+    workspace: &Path,
+    command: &str,
+    env: &[(String, String)],
+) -> Result<Vec<OsString>, String> {
+    if workspace == Path::new("/") {
+        return Err("Refusing to sandbox with filesystem root '/' as workspace".into());
+    }
+    let mut a = Vec::<OsString>::new();
+    for p in RO_MOUNTS.split_whitespace() {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            let pair = if m.file_type().is_symlink() {
+                std::fs::read_link(p)
+                    .ok()
+                    .map(|t| ["--symlink".into(), t.into_os_string(), p.into()])
+            } else {
+                Some(["--ro-bind".into(), p.into(), p.into()])
+            };
+            if let Some(items) = pair {
+                a.extend(items);
+            }
+        }
+    }
+    let ws = workspace.as_os_str().to_os_string();
+    // Bind workspace after `--tmpfs /tmp` so workspaces under `/tmp` stay visible.
+    for s in [
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind",
+    ] {
+        a.push(s.into());
+    }
+    a.extend([ws.clone(), ws.clone()]);
+    let tacet = workspace.join(".tacet");
+    if std::fs::symlink_metadata(&tacet).is_ok_and(|m| !m.file_type().is_symlink()) {
+        let t = tacet.into_os_string();
+        a.extend(["--ro-bind".into(), t.clone(), t]);
+    }
+    a.extend(["--chdir".into(), ws]);
+    for s in [
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+    ] {
+        a.push(s.into());
+    }
+    for (k, v) in env {
+        a.extend(["--setenv".into(), k.into(), v.into()]);
+    }
+    for s in ["--", "/bin/sh", "-c", command] {
+        a.push(s.into());
+    }
+    Ok(a)
+}
+
+#[cfg(target_os = "linux")]
+fn bwrap_usable(bwrap: &Path, ws: &Path) -> bool {
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let env = sanitized_env(std::env::vars_os(), true);
+        build_bwrap_args(ws, "true", &env).is_ok_and(|a| {
+            std::process::Command::new(bwrap)
+                .args(a)
+                .env_clear()
+                .envs(env)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+    })
+}
+
+fn fallback_cmd(command: &str, warn: Option<&str>) -> (Command, bool) {
+    if let Some(msg) = warn {
+        static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        WARNED.get_or_init(|| eprintln!("[tacet] run_shell sandbox fallback (auto): {msg}"));
+    }
+    let (prog, args): (&str, &[&str]) = if cfg!(windows) {
+        ("powershell", &["-NoProfile", "-Command", command])
+    } else {
+        ("sh", &["-c", command])
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .envs(sanitized_env(std::env::vars_os(), false));
+    (cmd, false)
+}
+
+/// Resolves `command` under `config`; returns `(cmd, is_sandboxed)` or refuses in strict mode.
+pub fn resolve_shell_command(
+    command: &str,
+    config: &SandboxConfig,
+) -> Result<(Command, bool), String> {
+    if config.mode == SandboxMode::Off {
+        return Ok(fallback_cmd(command, None));
+    }
+    let deny_or_fallback = |msg: &str| {
+        if config.mode == SandboxMode::Strict {
+            Err(format!("Sandbox strict mode refused execution: {msg}"))
+        } else {
+            Ok(fallback_cmd(command, Some(msg)))
+        }
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let is_exec = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let bwrap = match &config.bwrap_path {
+            Some(p) => is_exec(p).then(|| p.clone()),
+            None => std::env::var_os("PATH").and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("bwrap"))
+                    .find(|c| is_exec(c))
+            }),
+        };
+        let Some(bwrap) = bwrap else {
+            return deny_or_fallback("bwrap is not available");
+        };
+        let raw_ws = config
+            .workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        let Some(ws) = raw_ws.and_then(|p| std::fs::canonicalize(p).ok()) else {
+            return deny_or_fallback("cannot canonicalize workspace directory");
+        };
+        if config.mode == SandboxMode::Auto && !bwrap_usable(&bwrap, &ws) {
+            return Ok(fallback_cmd(
+                command,
+                Some("bwrap cannot create namespaces"),
+            ));
+        }
+        let env = sanitized_env(std::env::vars_os(), true);
+        let args = match build_bwrap_args(&ws, command, &env) {
+            Ok(args) => args,
+            Err(e) => return deny_or_fallback(&e),
+        };
+        let mut cmd = Command::new(bwrap);
+        cmd.args(args).env_clear().envs(env);
+        Ok((cmd, true))
+    }
+    #[cfg(not(target_os = "linux"))]
+    deny_or_fallback("Linux bwrap sandboxing is unavailable on this platform")
+}
 
 pub struct RunShellTool;
 
@@ -47,21 +290,18 @@ impl Tool for RunShellTool {
                 ));
             }
 
-            run_shell_command(command, SHELL_TIMEOUT).await
+            run_shell_command_with_config(command, SHELL_TIMEOUT, &SandboxConfig::from_env()?).await
         })
     }
 }
 
-async fn run_shell_command(command: &str, limit: Duration) -> Result<String, String> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-Command", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
+/// Executes `command` under `config` with a hard timeout and process-group cleanup.
+pub async fn run_shell_command_with_config(
+    command: &str,
+    limit: Duration,
+    config: &SandboxConfig,
+) -> Result<String, String> {
+    let (mut cmd, _sandboxed) = resolve_shell_command(command, config)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -165,8 +405,11 @@ pub fn check_safety(command: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_safety, run_shell_command};
-    use std::path::PathBuf;
+    use super::{
+        build_bwrap_args, check_safety, resolve_shell_command, run_shell_command_with_config,
+        sanitized_env, SandboxConfig, SandboxMode,
+    };
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     #[test]
@@ -174,6 +417,58 @@ mod tests {
         assert!(check_safety("rm -rf /").is_some());
         assert!(check_safety("Stop-Computer -Force").is_some());
         assert!(check_safety("git status").is_none());
+    }
+
+    #[test]
+    fn sandbox_mode_env_args_and_fallback() {
+        assert_eq!(SandboxMode::parse(None).unwrap(), SandboxMode::Auto);
+        assert_eq!(
+            SandboxMode::parse(Some("STRICT")).unwrap(),
+            SandboxMode::Strict
+        );
+        assert_eq!(SandboxMode::parse(Some("off")).unwrap(), SandboxMode::Off);
+        assert!(SandboxMode::parse(Some("invalid")).is_err());
+        let env = sanitized_env([("PATH", "/usr/bin"), ("TACET_API_KEY", "x")], true);
+        let has_env = |k: &str| env.iter().any(|(ek, _)| ek == k);
+        assert!(
+            has_env("PATH") && has_env("HOME") && has_env("TMPDIR") && !has_env("TACET_API_KEY")
+        );
+        let ws = std::env::temp_dir().join(format!("tacet_bwrap_args_{}", std::process::id()));
+        let t_path = ws.join(".tacet");
+        std::fs::create_dir_all(&t_path).unwrap();
+        let (ws_s, t_s) = (ws.to_string_lossy(), t_path.to_string_lossy());
+        let args = build_bwrap_args(&ws, "echo hi", &env).unwrap();
+        let s: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+        let pos = |pat: &[&str]| s.windows(pat.len()).position(|w| w == pat);
+        assert!(pos(&["--tmpfs", "/tmp"]).unwrap() < pos(&["--bind", &ws_s, &ws_s]).unwrap());
+        assert!(pos(&["--ro-bind", &t_s, &t_s]).is_some() && pos(&["--unshare-all"]).is_some());
+        assert!(
+            pos(&["--clearenv"]).is_some() && pos(&["--", "/bin/sh", "-c", "echo hi"]).is_some()
+        );
+        assert!(build_bwrap_args(Path::new("/"), "echo hi", &env).is_err());
+        let _ = std::fs::remove_dir_all(&ws);
+        let bwrap_path = Some(PathBuf::from("/nonexistent/tacet-missing-bwrap"));
+        assert!(resolve_shell_command(
+            "true",
+            &SandboxConfig {
+                mode: SandboxMode::Strict,
+                workspace_root: None,
+                bwrap_path: bwrap_path.clone()
+            }
+        )
+        .is_err());
+        assert!(
+            !resolve_shell_command(
+                "true",
+                &SandboxConfig {
+                    mode: SandboxMode::Auto,
+                    workspace_root: None,
+                    bwrap_path
+                }
+            )
+            .unwrap()
+            .1
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -216,10 +511,58 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn bwrap_confines_filesystem_tacet_and_env() {
+        let pid_file = test_pid_path("sbx");
+        let base = pid_file.parent().unwrap();
+        let (ws, tacet, out_f) = (base.join("ws"), base.join("ws/.tacet"), base.join("out"));
+        let host_tmp = std::env::temp_dir().join(format!("tacet_sbx_t_{}", std::process::id()));
+        std::fs::create_dir_all(&tacet).unwrap();
+        let _ = (
+            std::fs::write(tacet.join("p"), "{}"),
+            std::fs::write(&out_f, "x"),
+            std::fs::write(&host_tmp, "y"),
+        );
+        let cfg = SandboxConfig {
+            mode: SandboxMode::Auto,
+            workspace_root: Some(ws.clone()),
+            bwrap_path: None,
+        };
+        if resolve_shell_command("true", &cfg).unwrap().1 {
+            let cmd = format!("echo ok > o && cat .tacet/p && (! cat '{}') && (! cat '{}') && (! echo x > .tacet/p)", out_f.display(), host_tmp.display());
+            let r = run_shell_command_with_config(&cmd, Duration::from_secs(5), &cfg)
+                .await
+                .unwrap();
+            assert!(r.starts_with("[exit=0]\n{}") && r.contains("Read-only file system"));
+            assert_eq!(std::fs::read_to_string(ws.join("o")).unwrap().trim(), "ok");
+            let env_out = run_shell_command_with_config("env", Duration::from_secs(5), &cfg)
+                .await
+                .unwrap();
+            let ok = [
+                "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "PWD", "SHLVL", "_",
+            ];
+            assert!(env_out
+                .lines()
+                .skip(1)
+                .filter_map(|l| l.split_once('=').map(|p| p.0))
+                .all(|k| ok.contains(&k)));
+        }
+        let _ = (
+            std::fs::remove_dir_all(base),
+            std::fs::remove_file(&host_tmp),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn timeout_kills_shell_descendants() {
         let pid_path = test_pid_path("timeout");
         let command = format!("sleep 30 & echo $! > '{}'; wait", pid_path.display());
-        let result = run_shell_command(&command, Duration::from_millis(200)).await;
+        let result = run_shell_command_with_config(
+            &command,
+            Duration::from_millis(200),
+            &SandboxConfig::off(),
+        )
+        .await;
         assert!(result.unwrap_err().contains("Timeout"));
         let pid: u32 = std::fs::read_to_string(&pid_path)
             .unwrap()
@@ -238,9 +581,10 @@ mod tests {
             "sleep 30 >/dev/null 2>&1 & echo $! > '{}'; echo done",
             pid_path.display()
         );
-        let result = run_shell_command(&command, Duration::from_secs(2))
-            .await
-            .unwrap();
+        let result =
+            run_shell_command_with_config(&command, Duration::from_secs(2), &SandboxConfig::off())
+                .await
+                .unwrap();
         assert!(result.contains("done"));
         let pid: u32 = std::fs::read_to_string(&pid_path)
             .unwrap()

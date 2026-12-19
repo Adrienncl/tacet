@@ -2676,6 +2676,15 @@ async fn http_interrupt_cancels_active_turn_and_idle_is_noop() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_interrupt_kills_running_shell_tool_process_group() {
+    // Disable the default bwrap sandbox so the test can read the host PID file and /proc entry.
+    struct SandboxOffGuard;
+    impl Drop for SandboxOffGuard {
+        fn drop(&mut self) {
+            std::env::remove_var("TACET_SHELL_SANDBOX");
+        }
+    }
+    std::env::set_var("TACET_SHELL_SANDBOX", "off");
+    let _guard = SandboxOffGuard;
     let tmp = TempDir::new("interrupt_shell");
     let config = auth_config(&tmp, EngineConfig::default());
     let daemon = Daemon::new(
