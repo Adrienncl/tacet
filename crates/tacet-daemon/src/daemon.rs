@@ -21,9 +21,11 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use tacet_core::cancellation::CancellationToken;
 use tacet_core::engine::{TacetEngine, TURN_CANCELLED};
+use tacet_core::instructions::{system_prompt_char_budget, SKILLS_CATALOG_HEADER};
 use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
+use tacet_core::skills::discover_skills;
 use tacet_core::tool::ToolSpec;
 use tacet_store::{
     AuditEventInput, CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError,
@@ -871,17 +873,62 @@ impl<P: LlmProvider + 'static> State<P> {
     }
 }
 
+/// Composes the daemon system prompt with the compact `.tacet/skills` catalog
+/// when workspace skills are discovered, preserving `base_prompt` verbatim when none exist.
+pub(crate) fn compose_daemon_system_prompt(
+    base_prompt: &str,
+    workspace_root: &Path,
+    context_token_budget: usize,
+) -> String {
+    let skills = discover_skills(workspace_root);
+    if skills.is_empty() {
+        return base_prompt.to_string();
+    }
+    let max_chars = system_prompt_char_budget(context_token_budget);
+    let mut prompt = base_prompt.to_string();
+    let used = prompt
+        .chars()
+        .count()
+        .saturating_add(SKILLS_CATALOG_HEADER.chars().count());
+    let Some(mut remaining) = max_chars.checked_sub(used) else {
+        return prompt;
+    };
+    let mut added = false;
+    for skill in skills {
+        let line = format!("- {}: {}\n", skill.name, skill.summary);
+        let line_chars = line.chars().count();
+        if line_chars > remaining {
+            break;
+        }
+        if !added {
+            prompt.push_str(SKILLS_CATALOG_HEADER);
+            added = true;
+        }
+        prompt.push_str(&line);
+        remaining -= line_chars;
+    }
+    prompt
+}
+
 impl<P: LlmProvider + 'static> State<P> {
+    fn effective_system_prompt(&self) -> String {
+        let workspace_root = std::env::current_dir().unwrap_or_default();
+        compose_daemon_system_prompt(
+            &self.config.system_prompt,
+            &workspace_root,
+            self.config.engine_config.context_token_budget,
+        )
+    }
+
     pub(crate) async fn create_api_session(
         &self,
         title: Option<String>,
     ) -> Result<Session, StoreError> {
         let session_id = generate_session_id();
+        let system_prompt = self.effective_system_prompt();
         let mut store = self.store.lock().await;
         let created = store.create_session(&session_id)?;
-        if let Err(err) =
-            store.append_message(&session_id, MessageRole::System, &self.config.system_prompt)
-        {
+        if let Err(err) = store.append_message(&session_id, MessageRole::System, &system_prompt) {
             let _ = store.delete_session(&session_id);
             return Err(err);
         }
@@ -1586,10 +1633,13 @@ impl<P: LlmProvider + 'static> State<P> {
             (stored, is_new)
         };
 
+        let new_session_system_prompt = is_new_session.then(|| self.effective_system_prompt());
         let (history, next_turn_index) = if is_new_session {
             let history = SessionHistory::from_messages(vec![ConversationMessage {
                 role: ConversationRole::System,
-                content: self.config.system_prompt.clone(),
+                content: new_session_system_prompt
+                    .clone()
+                    .unwrap_or_else(|| self.config.system_prompt.clone()),
             }])
             .map_err(|err| {
                 TurnFailure::new(
@@ -1744,10 +1794,13 @@ impl<P: LlmProvider + 'static> State<P> {
         {
             let mut store = self.store.lock().await;
             if is_new_session {
+                let system_prompt = new_session_system_prompt
+                    .as_deref()
+                    .unwrap_or(&self.config.system_prompt);
                 store
                     .create_session_with_completed_turn(
                         &request.session_id,
-                        &self.config.system_prompt,
+                        system_prompt,
                         &request.prompt,
                         &answer,
                         completion,
@@ -2611,4 +2664,58 @@ pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
         }
     }
     eprintln!("{}", Value::Object(record));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tacet_daemon_skills_{name}_{}_{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn daemon_system_prompt_unchanged_without_skills() {
+        let root = temp_workspace("empty");
+        let base = "Base daemon prompt.";
+        let composed = compose_daemon_system_prompt(base, &root, 12_000);
+        assert_eq!(composed, base);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_system_prompt_appends_discovered_skills_and_read_skill_loads_body() {
+        let root = temp_workspace("with_skill");
+        let skills_dir = root.join(".tacet").join("skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::write(
+            skills_dir.join("deploy.md"),
+            "# Deploy\n\nRun release checks before tagging.\n",
+        )
+        .unwrap();
+
+        let base = "Base daemon prompt.";
+        let composed = compose_daemon_system_prompt(base, &root, 12_000);
+        assert!(composed.starts_with(base));
+        assert!(composed.contains(SKILLS_CATALOG_HEADER));
+        assert!(composed.contains("- deploy: "));
+
+        let tools = tacet_tools::default_tools();
+        assert!(tools.iter().any(|tool| tool.spec().name == "read_skill"));
+
+        let read_skill = tacet_tools::ReadSkillTool::in_dir(&root);
+        let body = tacet_core::tool::Tool::execute(&read_skill, json!({"name": "deploy"})).unwrap();
+        assert!(body.contains("Run release checks before tagging."));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
