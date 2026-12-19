@@ -24,7 +24,7 @@ use tacet_core::engine::{TacetEngine, TURN_CANCELLED};
 use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
-use tacet_core::tool::ToolSpec;
+use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::{
     AuditEventInput, CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError,
     TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
@@ -49,6 +49,7 @@ pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 const PENDING_TASK_SESSION_ID: &str = "pending";
+const MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
 
 #[derive(Debug)]
 pub(crate) enum TaskLaunchError {
@@ -1643,10 +1644,11 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
+        let tools = build_daemon_tools(Path::new(MCP_CONFIG_PATH)).await;
         let mut engine = TacetEngine::with_history(
             SharedProvider(Arc::clone(&self.provider)),
             history,
-            tacet_tools::default_tools(),
+            tools,
             self.config.engine_config.clone(),
         )
         .map_err(|err| {
@@ -2611,4 +2613,111 @@ pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
         }
     }
     eprintln!("{}", Value::Object(record));
+}
+
+async fn build_daemon_tools(mcp_config_path: &Path) -> Vec<Box<dyn Tool>> {
+    let mut tools = tacet_tools::default_tools();
+    let (mcp_tools, mcp_warnings) = tacet_tools::load_mcp_tools(mcp_config_path).await;
+    for warning in mcp_warnings {
+        log_event("warn", "mcp_tool_load_warning", json!({"warning": warning}));
+    }
+    tools.extend(mcp_tools);
+    tools
+}
+
+#[cfg(test)]
+mod mcp_tests {
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-daemon-mcp-{label}-{}-{}",
+            std::process::id(),
+            TASK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[tokio::test]
+    async fn missing_mcp_config_falls_back_to_default_tools() {
+        let dir = unique_temp_dir("missing");
+        let missing = dir.join("mcp.json");
+        let expected = tacet_tools::default_tools().len();
+
+        let tools = build_daemon_tools(&missing).await;
+        assert_eq!(tools.len(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_mcp_config_falls_back_to_default_tools() {
+        let dir = unique_temp_dir("invalid");
+        let config_path = dir.join("mcp.json");
+        fs::write(&config_path, "{ not valid json").expect("write invalid config");
+        let expected = tacet_tools::default_tools().len();
+
+        let tools = build_daemon_tools(&config_path).await;
+        assert_eq!(tools.len(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failing_mcp_server_is_skipped_without_blocking() {
+        let dir = unique_temp_dir("failing");
+        let config_path = dir.join("mcp.json");
+        fs::write(
+            &config_path,
+            r#"{"mcpServers":{"broken":{"command":"nonexistent-tacet-mcp-bin"}}}"#,
+        )
+        .expect("write config");
+        let expected = tacet_tools::default_tools().len();
+
+        let tools = build_daemon_tools(&config_path).await;
+        assert_eq!(tools.len(), expected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn valid_stdio_mcp_server_registers_tools_alongside_defaults() {
+        const MOCK_SCRIPT: &str = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"mock","version":"0.1.0"}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}}}]}}\n'
+      ;;
+    *)
+      ;;
+  esac
+done
+"#;
+        let dir = unique_temp_dir("valid");
+        let config_path = dir.join("mcp.json");
+        let config = json!({
+            "mcpServers": {
+                "mock": {
+                    "command": "sh",
+                    "args": ["-c", MOCK_SCRIPT]
+                }
+            }
+        });
+        fs::write(&config_path, config.to_string()).expect("write config");
+        let expected_defaults = tacet_tools::default_tools().len();
+
+        let tools = build_daemon_tools(&config_path).await;
+        assert_eq!(tools.len(), expected_defaults + 1);
+        assert!(tools.iter().any(|t| t.spec().name == "mcp__mock__echo"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
