@@ -2669,6 +2669,7 @@ pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tacet_core::tool::Tool;
 
     fn temp_workspace(name: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -2692,8 +2693,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn daemon_system_prompt_appends_discovered_skills_and_read_skill_loads_body() {
+    #[tokio::test]
+    async fn daemon_system_prompt_appends_discovered_skills_and_read_skill_loads_body() {
         let root = temp_workspace("with_skill");
         let skills_dir = root.join(".tacet").join("skills");
         fs::create_dir_all(&skills_dir).unwrap();
@@ -2707,13 +2708,16 @@ mod tests {
         let composed = compose_daemon_system_prompt(base, &root, 12_000);
         assert!(composed.starts_with(base));
         assert!(composed.contains(SKILLS_CATALOG_HEADER));
-        assert!(composed.contains("- deploy: "));
+        assert!(composed.contains("- Deploy: "));
 
         let tools = tacet_tools::default_tools();
         assert!(tools.iter().any(|tool| tool.spec().name == "read_skill"));
 
         let read_skill = tacet_tools::ReadSkillTool::in_dir(&root);
-        let body = tacet_core::tool::Tool::execute(&read_skill, json!({"name": "deploy"})).unwrap();
+        let body = read_skill
+            .execute_raw(r#"{"name":"Deploy"}"#)
+            .await
+            .unwrap();
         assert!(body.contains("Run release checks before tagging."));
 
         let _ = fs::remove_dir_all(&root);
