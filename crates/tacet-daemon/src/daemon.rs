@@ -19,7 +19,8 @@ use tokio::process::Command;
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
-use tacet_core::engine::TacetEngine;
+use tacet_core::cancellation::CancellationToken;
+use tacet_core::engine::{TacetEngine, TURN_CANCELLED};
 use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
@@ -72,9 +73,9 @@ pub(crate) enum TurnStartError {
 }
 
 /// Registry of currently active turns keyed by session id, with one
-/// cancellation handle per active turn.
+/// cooperative cancellation token per active turn.
 struct ActiveTurns {
-    entries: StdMutex<HashMap<String, watch::Sender<bool>>>,
+    entries: StdMutex<HashMap<String, CancellationToken>>,
 }
 
 impl ActiveTurns {
@@ -99,12 +100,12 @@ impl ActiveTurns {
         if entries.len() >= max_active {
             return Err(TurnStartError::TooManyActive);
         }
-        let (sender, receiver) = watch::channel(false);
-        entries.insert(session_id.to_string(), sender);
+        let token = CancellationToken::new();
+        entries.insert(session_id.to_string(), token.clone());
         Ok(ActiveTurnGuard {
             registry: Arc::clone(self),
             session_id: session_id.to_string(),
-            cancel: receiver,
+            token,
         })
     }
 
@@ -114,8 +115,8 @@ impl ActiveTurns {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match entries.get(session_id) {
-            Some(sender) => {
-                let _ = sender.send(true);
+            Some(token) => {
+                token.cancel();
                 true
             }
             None => false,
@@ -128,8 +129,8 @@ impl ActiveTurns {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cancelled = Vec::with_capacity(entries.len());
-        for (session_id, sender) in entries.iter() {
-            let _ = sender.send(true);
+        for (session_id, token) in entries.iter() {
+            token.cancel();
             cancelled.push(session_id.clone());
         }
         cancelled
@@ -160,19 +161,16 @@ impl Drop for ActiveTaskGuard {
 struct ActiveTurnGuard {
     registry: Arc<ActiveTurns>,
     session_id: String,
-    cancel: watch::Receiver<bool>,
+    token: CancellationToken,
 }
 
 impl ActiveTurnGuard {
     fn cancelled(&self) -> bool {
-        *self.cancel.borrow()
+        self.token.is_cancelled()
     }
 
-    async fn wait_cancelled(&mut self) {
-        if *self.cancel.borrow() {
-            return;
-        }
-        let _ = self.cancel.changed().await;
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
     }
 }
 
@@ -1544,7 +1542,11 @@ impl<P: LlmProvider + 'static> State<P> {
                 let mut fields = turn_log_fields(&request.session_id, scheduled);
                 fields["code"] = json!(failure.code);
                 log_event("warn", "turn_failed", fields);
-                if failure.code == "interrupted" {
+                if failure.code == "interrupted"
+                    && !events
+                        .iter()
+                        .any(|record| matches!(record, EventRecord::TurnInterrupted))
+                {
                     let record = EventRecord::TurnInterrupted;
                     self.events.publish(&request.session_id, record.clone());
                     events.push(record);
@@ -1657,8 +1659,8 @@ impl<P: LlmProvider + 'static> State<P> {
         let event_hub = Arc::clone(&self.events);
         let event_session_id = request.session_id.clone();
         let mut completed_event: Option<EventRecord> = None;
-        let (answer, metrics) = {
-            let run = engine.run_turn(&request.prompt, |event| {
+        let (answer, metrics) = engine
+            .run_turn_with_cancellation(&request.prompt, active.token(), |event| {
                 if matches!(event, tacet_core::events::EngineEvent::AnswerDelta { .. }) {
                     return;
                 }
@@ -1671,16 +1673,15 @@ impl<P: LlmProvider + 'static> State<P> {
                     event_hub.publish(&event_session_id, record.clone());
                 }
                 events.push(record);
-            });
-            tokio::pin!(run);
-            tokio::select! {
-                biased;
-                result = &mut run => result.map_err(|err| TurnFailure::new("provider_error", err))?,
-                _ = active.wait_cancelled() => {
-                    return Err(TurnFailure::new("interrupted", "turn interrupted"));
+            })
+            .await
+            .map_err(|err| {
+                if err == TURN_CANCELLED || active.cancelled() {
+                    TurnFailure::new("interrupted", "turn interrupted")
+                } else {
+                    TurnFailure::new("provider_error", err)
                 }
-            }
-        };
+            })?;
 
         let archived_payload = match if metrics.tool_calls_count > 0 {
             engine.archived_turns().last()

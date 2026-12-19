@@ -2648,9 +2648,16 @@ async fn http_interrupt_cancels_active_turn_and_idle_is_noop() {
             .any(|kind| kind == "turn_interrupted")
     })
     .await;
-    assert!(events.iter().any(|event| {
-        event["type"] == "turn_interrupted" && event["session_id"] == session_id.as_str()
-    }));
+    let interrupted_count = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "turn_interrupted" && event["session_id"] == session_id.as_str()
+        })
+        .count();
+    assert_eq!(
+        interrupted_count, 1,
+        "cooperative cancellation must emit exactly one turn_interrupted event"
+    );
 
     let idle = http_post_json(
         addr,
