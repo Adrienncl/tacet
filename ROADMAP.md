@@ -28,11 +28,11 @@ Effort indicatif en jours de travail effectif (4–6 h/j). Un lot n'est fini que
 
 Un **driver** = un CLI déjà authentifié sur la machine, piloté en mode headless, sortie JSON en streaming, permissions passées en flag, annulation propre. Tacet garde la boucle, le CLI fournit le modèle.
 
-- [ ] Couche `drivers` : un trait commun (`lancer`, `annuler`, `events`), implémentations `claude -p`, `codex exec`, `agy -p`, `opencode run`.
-- [ ] **Détection d'authentification** : `tacet init` scanne ce qui est déjà connecté (claude, codex, agy, opencode) et propose « démarrer avec Claude Max » — **jamais de champ clé API en premier**.
-- [ ] Plusieurs abonnements simultanés sur la même machine : un même utilisateur a Gemini + opencode Go → deux drivers actifs côte à côte, chacun sa config et son quota.
-- [ ] **Erreurs de quota** : parsing de la limite remontée par le CLI (rate limit / usage limit) → arrêt propre de la tâche, marqueur « quota épuisé, reprise après reset », jamais de retry en boucle.
-- [ ] Annulation : le bouton Arrêter tue le driver (processus enfant inclus), pas seulement le tour.
+- [x] Couche `drivers` : un trait commun (`lancer`, `annuler`, `events`), implémentations `claude -p`, `codex exec`, `agy -p`, `opencode run`.
+- [x] **Détection d'authentification** : `tacet init` scanne ce qui est déjà connecté (claude, codex, agy, opencode) et propose « démarrer avec Claude Max » — **jamais de champ clé API en premier**.
+- [x] Plusieurs abonnements simultanés sur la même machine : un même utilisateur a Gemini + opencode Go → deux drivers actifs côte à côte, chacun sa config et son quota.
+- [x] **Erreurs de quota** : parsing de la limite remontée par le CLI (rate limit / usage limit) → arrêt propre de la tâche, marqueur « quota épuisé, reprise après reset », jamais de retry en boucle.
+- [~] Annulation : le bouton Arrêter tue le driver (processus enfant inclus), pas seulement le tour.
 - [ ] Les drivers sont aussi la base du **second chemin** : un driver `api` (le moteur Rust actuel, avec clé) reste utilisable pour du 24/7 sans quota d'abonnement.
 - **Sortie** : `tacet task` sur une issue réelle tourne via un abonnement, sans clé API, sur **au moins deux drivers différents** (ex. opencode Go/DeepSeek + Gemini) ; un quota épuisé échoue proprement et se reprend au reset.
 
@@ -47,8 +47,8 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 - [x] API daemon en écriture, jeton local, écoute loopback uniquement.
 - [x] Panneau web : chat streaming SSE, création de session, suivi d'une tâche, Arrêt d'urgence.
 - [x] Annulation d'un tour (`/interrupt`), arrêt d'urgence persistant.
-- [ ] Panneau : vue **permissions** (lire/éditer `.tacet/permissions.json`), vue **planning** (jobs cron, limites du jour), vue **réglages** (drivers, modèle, budget, plafonds).
-- [ ] Panneau : vue **quota** — l'état de chaque abonnement connecté (« session Claude Max : 40 % restant, reset dans 3 h »), en heures/quota, pas en dollars.
+- [~] Panneau : vue **permissions** (lire/éditer `.tacet/permissions.json`), vue **planning** (jobs cron, limites du jour), vue **réglages** (drivers, modèle, budget, plafonds).
+- [x] Panneau : vue **quota** — l'état de chaque abonnement connecté (« session Claude Max : 40 % restant, reset dans 3 h »), en heures/quota, pas en dollars.
 - [ ] Règle : Telegram/Discord en **lecture seule** ; toute écriture passe par le panneau derrière le jeton.
 - **Sortie** : depuis le panneau, créer une session, envoyer un prompt, interrompre, lancer une tâche, voir audit, quota et santé.
 
@@ -57,25 +57,25 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 - [x] `write_file`, `edit_file`.
 - [x] Outil `git` borné : worktree, branche, commit, push — jamais `main`, jamais de force-push (refus dans le code).
 - [x] Outil `github` via `gh` : lire une issue, créer la PR liée, commenter.
-- [ ] Tests d'intégration « refus » : push sur `main`, force-push, commande hors allowlist.
+- [x] Tests d'intégration « refus » : push sur `main`, force-push, commande hors allowlist.
 - **Sortie** : `tacet task` sur une issue réelle produit une PR liée, sans jamais toucher `main`.
 
 ### Lot C — Boucle autonome issue → PR (v0.11)
 
 - [x] `tacet task <issue|prompt>` : plan, code, fmt/clippy/test, commit, PR, rapport, retry borné.
 - [x] Banc d'éval (`tacet eval`) ; comparaison à une baseline.
-- [ ] Les tâches passent par un **driver** (Lot 0), pas par la clé API.
+- [x] Les tâches passent par un **driver** (Lot 0), pas par la clé API.
 - [ ] **C.0 — seuil vert écrit** : 3 à 5 tâches du sujet contexte/tokens, métriques (quota consommé par tâche, réussite, durée), seuil chiffré **par driver/modèle** ; le banc juge, tacet ne note pas son travail.
-- [ ] **Relecture par un agent d'un autre modèle** (ex. auteur DeepSeek → relecteur Gemini), prompt fixe, CI verte obligatoire.
-- [ ] Bouton **Valider** (accord humain) dans le panneau = seul chemin de fusion ; l'agent ne fusionne jamais seul.
-- [ ] File d'issues `ready` : prise **une par une**, arrêt si quota/budget dépassé ou pas de progrès, reprise après crash/reboot (idempotence).
-- [ ] Filet : plafond par tâche et par jour (quota ou tokens), bouton Arrêter qui tue session/tâche/driver, refus de tout push non demandé.
+- [x] **Relecture par un agent d'un autre modèle** (ex. auteur DeepSeek → relecteur Gemini), prompt fixe, CI verte obligatoire.
+- [x] Bouton **Valider** (accord humain) dans le panneau = seul chemin de fusion ; l'agent ne fusionne jamais seul.
+- [x] File d'issues `ready` : prise **une par une**, arrêt si quota/budget dépassé ou pas de progrès, reprise après crash/reboot (idempotence).
+- [~] Filet : plafond par tâche et par jour (quota ou tokens), bouton Arrêter qui tue session/tâche/driver, refus de tout push non demandé.
 - **Sortie** : sur 5 issues `ready` d'affilée, PRs produites, CI + relecteur (autre modèle) verts, fusion uniquement après clic Valider, aucun dépassement de plafond.
 
 ### Lot D — Mise en service (v1.0)
 
 - [x] `tacet init` : clé LLM, `gh auth`, dry-run sans push.
-- [ ] `tacet init` **par détection** : drivers connectés d'abord, clé API en second chemin seulement.
+- [x] `tacet init` **par détection** : drivers connectés d'abord, clé API en second chemin seulement.
 - [x] `scripts/install.sh`, service systemd utilisateur, guides EN/FR.
 - [x] Journal d'audit SQLite (rédigé), arrêt d'urgence.
 - [ ] Parcours machine vierge testé de bout en bout (install → init → service → reboot → mission seule).
@@ -87,9 +87,9 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 
 Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un téléphone et un PC, sans ouvrir le port au monde.
 
-- [ ] **PWA** : `manifest.webmanifest`, icônes, `display: standalone`, service worker (shell hors-ligne, pas de cache des réponses), installation sur écran d'accueil iOS (Safari/Brave) et Android (Chrome), thème sombre.
-- [ ] **Accès distant** : `Tailscale Serve` (HTTPS Tailnet) devant `127.0.0.1:7878` ; option `TACET_DAEMON_API_PUBLIC_URL` + vérification `Host`/`Origin` pour le domaine Tailnet ; refus de toute bind non-loopback (déjà le cas) sauf via le proxy local.
-- [ ] **Authentification** : jeton d'appairage à durée limitée → cookie de session HttpOnly/Secure (ou stockage sécurisé) au lieu du seul `sessionStorage` ; révocation depuis le panneau ; verrouillage après N échecs.
+- [~] **PWA** : `manifest.webmanifest`, icônes, `display: standalone`, service worker (shell hors-ligne, pas de cache des réponses), installation sur écran d'accueil iOS (Safari/Brave) et Android (Chrome), thème sombre.
+- [x] **Accès distant** : `Tailscale Serve` (HTTPS Tailnet) devant `127.0.0.1:7878` ; option `TACET_DAEMON_API_PUBLIC_URL` + vérification `Host`/`Origin` pour le domaine Tailnet ; refus de toute bind non-loopback (déjà le cas) sauf via le proxy local.
+- [~] **Authentification** : jeton d'appairage à durée limitée → cookie de session HttpOnly/Secure (ou stockage sécurisé) au lieu du seul `sessionStorage` ; révocation depuis le panneau ; verrouillage après N échecs.
 - [ ] **Notifications** : Telegram/Discord (messages d'état : tâche finie, PR prête, échec, dépassement budget) pour « PR à valider » et « arrêt d'urgence » — pas de Web Push.
 - [ ] **Ergonomie mobile** : vues chat / session / tâche / approbation des outils ; création de tâche en 2 gestes ; gestion des approbations de permissions depuis le téléphone.
 - [ ] Test réel sur iPhone (Brave) + Android + PC, en 4G (relais Tailnet) et en Wi-Fi.
@@ -98,8 +98,8 @@ Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un télé
 ## Lot F — Proactivité : déclencheurs (v1.2)
 
 - [x] Scheduler cron UTC + limites journalières par session (existant).
-- [ ] **Événements GitHub par polling** (`gh`/API en tâche de fond) : issues `ready`, commentaires sur PR, état CI — **pas de webhook** (le daemon est en loopback + Tailnet, GitHub ne peut pas l'atteindre sans ouvrir un port).
-- [ ] Dédoublonnage des événements, file bornée, budget par déclencheur, journal des déclenchements.
+- [x] **Événements GitHub par polling** (`gh`/API en tâche de fond) : issues `ready`, commentaires sur PR, état CI — **pas de webhook** (le daemon est en loopback + Tailnet, GitHub ne peut pas l'atteindre sans ouvrir un port).
+- [x] Dédoublonnage des événements, file bornée, budget par déclencheur, journal des déclenchements.
 - [ ] Règles : quel agent/quelle session réagit à quel événement, et **ce que l'agent peut faire** (lire seule / commenter / ouvrir une PR).
 - [ ] Réveils : nouvelle issue `ready` → tâche lancée ; CI grillée → relance bornée ; PR commentée → réponse ; tout tracé dans l'audit.
 - **Sortie** : une issue `ready` déclenche une tâche sans intervention ; une CI rouge relance au plus N fois ; aucun doublon.
@@ -109,9 +109,9 @@ Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un télé
 Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **DeepSeek**, chacun sur son abonnement.
 
 - [x] Limites de concurrence (`TACET_DAEMON_API_MAX_ACTIVE_TURNS`, `MAX_TASK_PROCESSES`), `run_subagent` borné.
-- [ ] **Agent = driver + modèle + rôle** : configuration par agent dans `.tacet/agents/*.toml` (driver/modèle, outils, permissions, quota), vue panneau.
-- [ ] **Conversation entre agents** : un agent envoie une demande à un autre agent (autre driver/modèle) et reçoit le résultat **sans polluer son contexte** (l'échange passe par des artéfacts/rapports, pas par du chat).
-- [ ] **Rôles** : dev, relecteur (modèle différent de l'auteur), ops ; chaque rôle a son driver et ses permissions.
+- [x] **Agent = driver + modèle + rôle** : configuration par agent dans `.tacet/agents/*.toml` (driver/modèle, outils, permissions, quota), vue panneau.
+- [x] **Conversation entre agents** : un agent envoie une demande à un autre agent (autre driver/modèle) et reçoit le résultat **sans polluer son contexte** (l'échange passe par des artéfacts/rapports, pas par du chat).
+- [~] **Rôles** : dev, relecteur (modèle différent de l'auteur), ops ; chaque rôle a son driver et ses permissions.
 - [ ] **Concurrence** : agents sur des worktrees distincts, quotas séparés par abonnement, verrou par branche, **cache de build partagé** (`CARGO_TARGET_DIR` commun verrouillé) et plafond de jobs de compilation pour ne pas saturer le VPS.
 - [ ] **Vue d'équipe** : qui travaille sur quoi, états, quota consommé par agent, bouton Arrêter par agent et global.
 - **Sortie** : 2 agents de modèles différents (ex. DeepSeek et Gemini, sur leurs abonnements) collaborent sur une issue — l'un code, l'autre relit — sans collision, quota borné, visible depuis le téléphone.
@@ -119,16 +119,16 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 ## Lot H — Mémoire et continuité (v1.4)
 
 - [x] Persistance SQLite (sessions, messages, archivés, métriques, tâches, audit, scheduler) + `memory.rs` + rétention.
-- [ ] **Mémoire long terme** : faits/leçons/règles du dépôt entre sessions, classés, avec source et date ; consultation/édition/purge depuis le panneau.
-- [ ] **Continuité de mission** : état de tâche persisté et reprise exacte après crash/reboot (tour interrompu, étape, diff).
+- [~] **Mémoire long terme** : faits/leçons/règles du dépôt entre sessions, classés, avec source et date ; consultation/édition/purge depuis le panneau.
+- [x] **Continuité de mission** : état de tâche persisté et reprise exacte après crash/reboot (tour interrompu, étape, diff).
 - [ ] **Reprise de contexte** : résumé déterministe de session passée réutilisable comme prompt d'amorce ; recherche dans les archives (par session/date/texte, sans tout renvoyer au modèle).
 - **Sortie** : l'agent se souvient d'une règle apprise il y a 5 sessions, redémarre une tâche interrompue sans la recommencer, et tout se purge.
 
 ## Lot I — Sécurité et confiance (v1.5)
 
 - [~] Déjà là : sandbox `bwrap`, allowlist d'env, permissions fichier, approbation interactive, rédaction des secrets dans l'audit, marqueurs `TACET_UNTRUSTED_GITHUB_ISSUE`, refus push `main`/force.
-- [ ] Tests d'**injection** via issue/PR/commentaire (consignes malveillantes, exfiltration de `.env`) avec assertions de refus.
-- [ ] **Réseau coupé pendant les tests** (`bwrap --unshare-net`) : le code produit par l'agent s'exécute, il ne doit pas pouvoir sortir.
+- [x] Tests d'**injection** via issue/PR/commentaire (consignes malveillantes, exfiltration de `.env`) avec assertions de refus.
+- [x] **Réseau coupé pendant les tests** (`bwrap --unshare-net`) : le code produit par l'agent s'exécute, il ne doit pas pouvoir sortir.
 - [ ] Permissions par agent et par outil, restrictions réseau par outil (`http_fetch`, MCP), limite de taille/coût par appel.
 - [ ] Secrets : jamais dans les logs/rapports JSON/SSE ; rotation documentée ; contrôle dans la CI (`privacy-guard.sh` étendu).
 - [ ] Quotas anti-boucle (tokens, temps, appels réseau, nombre de retries) et coupure automatique.
@@ -138,8 +138,8 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 ## Lot J — Distribution et exploitation (v2.0)
 
 - [x] `scripts/install.sh`, `tacet init`, systemd, documentation INSTALL/OPERATIONS.
-- [ ] **Releases précompilées** Linux x86_64 (et arm64), checksums, notes de version ; CI qui publie sur tag.
-- [ ] `tacet update` (téléchargement vérifié, arrêt propre, remplacement, redémarrage) et **rollback** vers la version précédente.
+- [x] **Releases précompilées** Linux x86_64 (et arm64), checksums, notes de version ; CI qui publie sur tag.
+- [x] `tacet update` (téléchargement vérifié, arrêt propre, remplacement, redémarrage) et **rollback** vers la version précédente.
 - [ ] Migrations SQLite automatiques + sauvegarde avant migration ; restauration guidée.
 - [ ] Supervision : health-check, logrotate, mode « tout est fermé » (arrêt d'urgence persistant), procédure de dépannage documentée.
 - [ ] Compatibilité : Linux (cible), Windows via WSL documenté ; pas de dépendance Node.
