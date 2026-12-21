@@ -6,9 +6,12 @@
 //! process group on cancellation.
 
 pub mod agy;
+pub mod claude;
 mod cli;
+mod cli_runner;
 pub mod codex;
 pub mod error;
+pub mod opencode;
 pub mod process;
 pub mod sandbox;
 
@@ -23,7 +26,9 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use claude::ClaudeDriver;
 pub use error::{is_quota_limit_message, parse_quota_error, DriverError};
+pub use opencode::OpencodeDriver;
 pub use process::{
     configure_process_group, kill_process_group, terminate_child, ProcessGroupGuard,
 };
