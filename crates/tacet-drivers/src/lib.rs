@@ -13,10 +13,12 @@ pub mod codex;
 pub mod error;
 pub mod opencode;
 pub mod process;
+pub mod registry;
 pub mod sandbox;
 
 pub use agy::AgyDriver;
 pub use codex::CodexDriver;
+pub use registry::{build_driver, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig};
 
 use std::collections::BTreeMap;
 use std::future::Future;
