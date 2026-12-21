@@ -9,7 +9,10 @@
 //! turns or buffering without bound.
 
 use std::convert::Infallible;
+use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 use std::time::Duration;
@@ -26,6 +29,7 @@ use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tacet_core::llm::LlmProvider;
+use tacet_core::permissions::PermissionRulesConfig;
 use tacet_store::{AuditEvent, Session, Store, TaskBudgetKind, TaskRunState};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -338,6 +342,8 @@ impl ApiFailure {
 fn is_known_get_route(segments: &[&str]) -> bool {
     match segments {
         ["", "v1", "health"]
+        | ["", "v1", "permissions"]
+        | ["", "v1", "drivers"]
         | ["", "v1", "sessions"]
         | ["", "v1", "sessions", _]
         | ["", "v1", "events"]
@@ -367,6 +373,25 @@ async fn handle_request<P: LlmProvider + 'static>(
             "request_too_large",
             format!("request path exceeds {MAX_PATH_BYTES} bytes"),
         );
+    }
+
+    if request.method() == Method::PUT {
+        let segments: Vec<&str> = path.split('/').collect();
+        if matches!(segments.as_slice(), ["", "v1", "permissions"]) {
+            return handle_put_permissions(state, request).await;
+        }
+        if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
+        }
+        let mut response = error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "only GET is allowed on this route",
+        );
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return response;
     }
 
     if request.method() == Method::POST {
@@ -426,6 +451,8 @@ async fn handle_request<P: LlmProvider + 'static>(
     let segments: Vec<&str> = path.split('/').collect();
     let result = match segments.as_slice() {
         ["", "v1", "health"] => handle_health(&state),
+        ["", "v1", "permissions"] => handle_permissions(&state),
+        ["", "v1", "drivers"] => Ok(handle_drivers()),
         ["", "v1", "sessions"] => handle_sessions(&state, &params),
         ["", "v1", "sessions", raw_id] => {
             decode_segment(raw_id).and_then(|id| handle_session_detail(&state, &id))
@@ -1192,6 +1219,121 @@ fn handle_health<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Respon
     ))
 }
 
+fn handle_permissions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let rules = crate::daemon::load_permission_rules(&state.daemon.config.permissions_path)
+        .map_err(|_| permissions_failure("permissions_read_failed"))?;
+    let response = PermissionsResponse {
+        exists: rules.is_some(),
+        rules: rules.unwrap_or_default(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_WRITE_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_put_permissions<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Ok(serialized) = serde_json::to_string(&body) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_permissions",
+            "permission rules must be a JSON object",
+        ));
+    };
+    let rules = match PermissionRulesConfig::from_json(&serialized) {
+        Ok(rules) => rules,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_permissions",
+                "expected allow/deny arrays of {tool, optional prefix} rules",
+            ))
+        }
+    };
+    if write_permission_rules(&state.daemon.config.permissions_path, &rules).is_err() {
+        return failure_response(permissions_failure("permissions_write_failed"));
+    }
+    respond_json(
+        StatusCode::OK,
+        &PermissionsResponse {
+            exists: true,
+            rules,
+        },
+        MAX_WRITE_RESPONSE_BYTES,
+    )
+}
+
+fn write_permission_rules(path: &Path, rules: &PermissionRulesConfig) -> Result<(), ()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|_| ())?;
+    }
+    let content = serde_json::to_vec_pretty(rules).map_err(|_| ())?;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, content).map_err(|_| ())?;
+    fs::rename(&tmp, path).map_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+fn permissions_failure(event: &'static str) -> ApiFailure {
+    log_event("error", event, json!({"kind": "permissions_error"}));
+    ApiFailure::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "could not access permission rules",
+    )
+}
+
+const DRIVER_CATALOG: [(&str, &str, &str); 4] = [
+    ("claude", "Claude Max", "claude"),
+    ("codex", "ChatGPT (Codex)", "codex"),
+    ("agy", "Gemini (agy)", "agy"),
+    ("opencode", "opencode Go", "opencode"),
+];
+
+fn executable_on_path(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        fs::metadata(dir.join(name))
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+fn handle_drivers() -> Response {
+    let quota =
+        |status: &str| json!({"status": status, "remaining_percent": null, "resets_at": null});
+    let mut drivers: Vec<Value> = DRIVER_CATALOG
+        .iter()
+        .map(|(kind, label, binary)| {
+            json!({
+                "kind": kind, "label": label, "binary": binary,
+                "detected": executable_on_path(binary), "configured": false,
+                "quota": quota("unknown"),
+            })
+        })
+        .collect();
+    drivers.push(json!({
+        "kind": "api", "label": "API key (optional)", "detected": false,
+        "configured": false, "quota": quota("not_applicable"),
+    }));
+    respond_json(
+        StatusCode::OK,
+        &json!({"drivers": drivers}),
+        MAX_HEALTH_RESPONSE_BYTES,
+    )
+}
+
 fn handle_sessions<P: LlmProvider>(
     state: &ApiState<P>,
     params: &[(String, String)],
@@ -1846,6 +1988,13 @@ struct EmergencyStopResponse {
 struct EmergencyResetResponse {
     ok: bool,
     stopped: bool,
+}
+
+#[derive(Serialize)]
+struct PermissionsResponse {
+    exists: bool,
+    #[serde(flatten)]
+    rules: PermissionRulesConfig,
 }
 
 #[derive(Serialize)]

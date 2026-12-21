@@ -51,9 +51,6 @@ use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-/// Workspace permission rules file relative to the daemon working directory.
-pub(crate) const WORKSPACE_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
-
 /// Loads optional workspace permission rules. A missing file yields `None`;
 /// an unreadable or invalid file returns an error so the daemon fails closed.
 pub(crate) fn load_permission_rules(path: &Path) -> Result<Option<PermissionRulesConfig>, String> {
@@ -1729,7 +1726,7 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
-        let permission_rules = load_permission_rules(Path::new(WORKSPACE_PERMISSIONS_PATH))
+        let permission_rules = load_permission_rules(&self.config.permissions_path)
             .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
         let permission_gate = build_daemon_permission_gate(permission_rules);
 

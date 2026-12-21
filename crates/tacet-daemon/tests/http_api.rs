@@ -306,6 +306,10 @@ impl HttpResponse {
         })
     }
 
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -2229,6 +2233,26 @@ async fn http_post_json(
     send_raw_http(addr, &bytes).await.unwrap()
 }
 
+async fn http_put_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
 async fn http_post_custom(
     addr: SocketAddr,
     path: &str,
@@ -3695,6 +3719,72 @@ async fn http_task_daily_budget_is_shared_and_survives_restart() {
     let health = http_get(addr, "/v1/health").await.json();
     assert_eq!(health["task_budget"]["runs_used"], 2);
     assert_eq!(health["task_budget"]["tokens_used"], 150);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_permissions_put_is_bearer_protected_and_drivers_report_has_no_secrets() {
+    let tmp = TempDir::new("permissions_drivers");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.permissions_path = tmp.path().join(".tacet/permissions.json");
+    let permissions_path = config.permissions_path.clone();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let payload = json!({"allow": [{"tool": "write_file", "prefix": "src/"}], "deny": [{"tool": "run_shell"}]});
+    let unauth = http_put_json(addr, "/v1/permissions", None, &payload).await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.json()["error"]["code"], "unauthorized");
+    assert!(!permissions_path.exists());
+
+    let saved = http_put_json(addr, "/v1/permissions", Some(TEST_API_TOKEN), &payload).await;
+    assert_eq!(saved.status, 200);
+    assert_eq!(saved.json()["allow"][0]["prefix"], "src/");
+    assert!(fs::read_to_string(&permissions_path)
+        .unwrap()
+        .contains("run_shell"));
+
+    let invalid_payload = json!({"allow": [{"prefix": "src/"}]});
+    let invalid = http_put_json(
+        addr,
+        "/v1/permissions",
+        Some(TEST_API_TOKEN),
+        &invalid_payload,
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(invalid.json()["error"]["code"], "invalid_permissions");
+    assert!(fs::read_to_string(&permissions_path)
+        .unwrap()
+        .contains("run_shell"));
+    assert_eq!(
+        http_get(addr, "/v1/permissions").await.json()["deny"][0]["tool"],
+        "run_shell"
+    );
+
+    let drivers = http_get(addr, "/v1/drivers").await;
+    assert_eq!(drivers.status, 200);
+    let body = drivers.text();
+    let tmp_path = tmp.path().to_string_lossy().into_owned();
+    assert!(!body.contains(TEST_API_TOKEN) && !body.contains(&tmp_path));
+    let drivers_json = drivers.json();
+    let list = drivers_json["drivers"].as_array().unwrap();
+    assert!(list.len() >= 4);
+    for kind in ["claude", "codex", "agy", "opencode"] {
+        let entry = list.iter().find(|entry| entry["kind"] == kind).unwrap();
+        assert!(entry["detected"].is_boolean());
+        assert_eq!(entry["configured"], false);
+        assert!(entry["quota"]["status"].is_string() && entry.get("path").is_none());
+    }
+
+    let panel = http_get(addr, "/").await.text();
+    let js = http_get(addr, "/app/app.js").await.text();
+    assert!(panel.contains("id=\"view-permissions\"") && panel.contains("id=\"view-quota\""));
+    assert!(js.contains("/v1/permissions") && js.contains("/v1/drivers") && js.contains("PUT"));
+
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
