@@ -1,0 +1,12 @@
+[package]
+name = "tacet-drivers"
+version.workspace = true
+edition.workspace = true
+description = "Subscription-backed CLI driver contracts, streaming events, quota errors, and cancellation helpers."
+
+[dependencies]
+serde.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

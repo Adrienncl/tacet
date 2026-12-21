@@ -3159,6 +3159,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tacet-drivers"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "tacet-store"
 version = "0.1.0"
 dependencies = [
