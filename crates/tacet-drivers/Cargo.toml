@@ -2,6 +2,7 @@
 name = "tacet-drivers"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Subscription-backed CLI driver contracts, streaming events, quota errors, and cancellation helpers."
 
 [dependencies]

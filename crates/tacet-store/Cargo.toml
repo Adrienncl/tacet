@@ -2,6 +2,7 @@
 name = "tacet-store"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "SQLite persistence layer for Tacet sessions, archived turns and non-secret settings."
 
 [dependencies]

@@ -2,6 +2,7 @@
 name = "tacet-dashboard"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Read-only Tauri 2 desktop dashboard for the local Tacet daemon HTTP/SSE API."
 
 [lib]
