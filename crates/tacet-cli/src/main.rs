@@ -6,6 +6,7 @@ mod queue;
 mod session;
 mod task;
 mod triggers;
+mod update;
 
 use std::env;
 use std::fs;
@@ -64,6 +65,18 @@ async fn main() {
             return;
         }
         let code = init::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("update") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            update::print_help();
+            return;
+        }
+        let code = update::run(&args[1..]).await;
         if code != 0 {
             std::process::exit(code);
         }

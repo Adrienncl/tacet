@@ -9,8 +9,10 @@ name = "tacet"
 path = "src/main.rs"
 
 [dependencies]
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 tacet-core = { path = "../tacet-core" }
 tacet-drivers = { path = "../tacet-drivers" }
 tacet-store = { path = "../tacet-store" }
