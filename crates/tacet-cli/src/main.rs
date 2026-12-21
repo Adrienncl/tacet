@@ -5,6 +5,7 @@ mod init;
 mod queue;
 mod session;
 mod task;
+mod triggers;
 
 use std::env;
 use std::fs;
