@@ -5,8 +5,14 @@
 //! [`DriverEvent`] progress, stop on quota exhaustion, and kill their child
 //! process group on cancellation.
 
+pub mod agy;
+mod cli;
+pub mod codex;
 pub mod error;
 pub mod process;
+
+pub use agy::AgyDriver;
+pub use codex::CodexDriver;
 
 use std::collections::BTreeMap;
 use std::future::Future;
