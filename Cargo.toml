@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/tacet-core",
+    "crates/tacet-drivers",
     "crates/tacet-tools",
     "crates/tacet-cli",
     "crates/tacet-store",

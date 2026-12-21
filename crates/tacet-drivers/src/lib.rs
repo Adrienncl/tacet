@@ -1,0 +1,100 @@
+//! `tacet-drivers` — foundational contracts for subscription-backed CLI drivers.
+//!
+//! A driver wraps an already-authenticated CLI (Claude, Codex, Agy, opencode)
+//! or the optional API-key path (`Api`) behind one async trait. Drivers stream
+//! [`DriverEvent`] progress, stop on quota exhaustion, and kill their child
+//! process group on cancellation.
+
+pub mod error;
+pub mod process;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+pub use error::{is_quota_limit_message, parse_quota_error, DriverError};
+pub use process::{
+    configure_process_group, kill_process_group, terminate_child, ProcessGroupGuard,
+};
+
+/// Supported driver backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverKind {
+    Claude,
+    Codex,
+    Agy,
+    Opencode,
+    Api,
+}
+
+/// Static configuration for one driver instance (one subscription or key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverConfig {
+    pub kind: DriverKind,
+    pub executable: String,
+    pub model: Option<String>,
+    pub extra_args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// One headless invocation request passed to [`Driver::run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverRunRequest {
+    pub prompt: String,
+    pub workdir: PathBuf,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
+}
+
+/// Streaming event emitted while a driver runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DriverEvent {
+    Progress {
+        message: String,
+    },
+    Output {
+        text: String,
+    },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_input_tokens: Option<u64>,
+    },
+    Completed {
+        exit_code: i32,
+    },
+    Failed {
+        message: String,
+    },
+}
+
+/// Channel used by drivers to stream [`DriverEvent`] values to the harness.
+pub type DriverEventSender = mpsc::Sender<DriverEvent>;
+
+/// Asynchronous contract implemented by every driver backend.
+///
+/// Boxed futures keep the crate free of an `async-trait` dependency while
+/// remaining object-safe (`Box<dyn Driver>`).
+pub trait Driver: Send + Sync {
+    /// Backend kind implemented by this driver.
+    fn kind(&self) -> DriverKind;
+
+    /// Starts one headless run, streaming events to `events`, and resolves when
+    /// the run finishes or fails. Quota limits must map to
+    /// [`DriverError::QuotaExhausted`] instead of retrying.
+    fn run<'a>(
+        &'a self,
+        request: DriverRunRequest,
+        events: DriverEventSender,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>>;
+
+    /// Cancels the active run and terminates its entire child process group.
+    /// Calling cancel without an active run is a no-op.
+    fn cancel<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>>;
+}

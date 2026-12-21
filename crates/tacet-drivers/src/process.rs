@@ -1,0 +1,139 @@
+//! Child-process and process-group helpers for clean driver cancellation.
+
+use std::time::Duration;
+use tokio::process::Command;
+
+/// Grace period between `SIGTERM` and `SIGKILL` when terminating a driver.
+const TERMINATE_GRACE: Duration = Duration::from_millis(500);
+
+/// Places the spawned command at the head of a dedicated process group so that
+/// grandchildren (wrappers, tool subprocesses) receive group signals too.
+pub fn configure_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: libc::c_int) {
+    // Safety: `kill(-pgid, signal)` takes no pointers and has no memory safety
+    // preconditions; ESRCH is expected when the group already exited.
+    let _ = unsafe { libc::kill(-(pid as libc::pid_t), signal) };
+}
+
+/// Sends `SIGKILL` to the whole process group led by `pid`.
+pub fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    signal_process_group(pid, libc::SIGKILL);
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+/// Terminates a child process and its entire process group, then reaps it.
+///
+/// On Unix the group receives `SIGTERM` first for a clean exit, then `SIGKILL`
+/// after [`TERMINATE_GRACE`]; remaining group members are force-killed even
+/// when the group leader exited early.
+pub async fn terminate_child(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    let Some(pid) = child.id() else {
+        return child.wait().await.map(|_| ());
+    };
+    #[cfg(unix)]
+    signal_process_group(pid, libc::SIGTERM);
+    #[cfg(not(unix))]
+    let _ = child.start_kill();
+    if tokio::time::timeout(TERMINATE_GRACE, child.wait())
+        .await
+        .is_err()
+    {
+        #[cfg(unix)]
+        signal_process_group(pid, libc::SIGKILL);
+        #[cfg(not(unix))]
+        let _ = child.kill().await;
+        child.wait().await.map(|_| ())?;
+    }
+    #[cfg(unix)]
+    signal_process_group(pid, libc::SIGKILL);
+    Ok(())
+}
+
+/// Kills the process group on drop unless disarmed by [`Self::kill`], covering
+/// cancellation paths where a run future is dropped before explicit cleanup.
+#[derive(Debug)]
+pub struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    /// Creates a guard for the process group of the freshly spawned child.
+    pub fn new(pid: Option<u32>) -> Self {
+        Self {
+            #[cfg(unix)]
+            pid,
+        }
+    }
+
+    /// Kills the whole process group now and disarms the drop guard.
+    pub fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take() {
+            kill_process_group(pid);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_child_kills_process_group_and_descendants() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "tacet-drivers-descendant-{}.pid",
+            std::process::id()
+        ));
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30 & echo $! > \"$1\"; echo ready; wait", "sh"])
+            .arg(&pid_file)
+            .stdout(Stdio::piped())
+            .kill_on_drop(true);
+        configure_process_group(&mut command);
+
+        let mut child = command.spawn().expect("spawn shell");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut lines = BufReader::new(stdout).lines();
+        assert_eq!(
+            lines.next_line().await.expect("read").expect("line"),
+            "ready"
+        );
+        let descendant_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("read descendant pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+
+        terminate_child(&mut child).await.expect("terminate child");
+        let _ = std::fs::remove_file(&pid_file);
+
+        for _ in 0..100 {
+            // Safety: signal 0 only checks process existence.
+            if unsafe { libc::kill(descendant_pid, 0) } != 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("descendant process survived driver cancellation");
+    }
+}
