@@ -24,12 +24,34 @@ fn unique_dir(label: &str) -> PathBuf {
     dir
 }
 
+fn path_without_subscription_clis() -> String {
+    let current = env::var("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = env::split_paths(&current)
+        .filter(|dir| {
+            !["claude", "codex", "agy", "opencode"]
+                .iter()
+                .any(|binary| dir.join(binary).exists())
+        })
+        .collect();
+    env::join_paths(dirs)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or(current)
+}
+
+fn write_fake_bin(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn run_init(dir: &Path, args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
+    let default_path = path_without_subscription_clis();
     let mut command = Command::new(env!("CARGO_BIN_EXE_tacet"));
     command
         .arg("init")
         .args(args)
         .current_dir(dir)
+        .env("PATH", default_path)
         .env_remove("TACET_API_KEY")
         .env_remove("TACET_API_BASE_URL")
         .env_remove("TACET_MODEL")
@@ -114,6 +136,7 @@ fn init_check_makes_no_writes_and_reports_missing_key_as_failure() {
     assert_eq!(
         check_names(&report),
         vec![
+            "subscription_clis",
             "llm_config",
             "github_cli",
             "local_config",
@@ -389,6 +412,47 @@ fn init_reports_git_repository_and_github_cli_status() {
         .unwrap()
         .iter()
         .all(|check| check["status"] != "failure"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_detects_authenticated_subscription_cli_before_api_key() {
+    let dir = unique_dir("subscription");
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    write_fake_bin(&fake_bin, "claude", "exit 0");
+    write_fake_bin(&fake_bin, "opencode", "exit 1");
+    let path = fake_bin.display().to_string();
+    let output = run_init(&dir, &["--check", "--json"], &[("PATH", &path)]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let report: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(
+        check_names(&report),
+        vec![
+            "subscription_clis",
+            "llm_config",
+            "github_cli",
+            "local_config",
+            "gitignore",
+            "repository"
+        ]
+    );
+    let subscription = check_by_name(&report, "subscription_clis");
+    assert_eq!(subscription["status"], "ok");
+    let message = subscription["message"].as_str().unwrap();
+    assert!(message.contains("claude") && message.contains("Claude Max"));
+    assert!(
+        !message.contains("opencode"),
+        "unauthenticated CLI listed: {message}"
+    );
+    assert_eq!(check_by_name(&report, "llm_config")["status"], "warning");
+
+    // Text output presents the detected subscription before the API-key path.
+    let text = stdout(&output);
+    let subscription_pos = text.find("subscription_clis").unwrap();
+    let llm_pos = text.find("llm_config").unwrap();
+    assert!(subscription_pos < llm_pos, "stdout: {text}");
+    assert!(!text.contains(&fake_bin.display().to_string()));
     let _ = fs::remove_dir_all(&dir);
 }
 
