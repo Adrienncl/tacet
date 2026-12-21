@@ -1,4 +1,5 @@
 mod commands;
+mod detection;
 mod eval;
 mod init;
 mod session;

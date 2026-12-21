@@ -18,6 +18,8 @@ use std::process::Command;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::detection::{CliDetection, CliStatus};
+
 pub(crate) const INIT_SCHEMA_VERSION: u32 = 1;
 pub(crate) const CONFIG_SCHEMA_VERSION: u64 = 1;
 pub(crate) const CONFIG_DIR: &str = ".tacet";
@@ -131,7 +133,7 @@ pub(crate) fn print_help() {
     println!("  -h, --help      Show this help");
     println!();
     println!(
-        "Checks the LLM key presence (without printing it), gh auth status (warning only), local .tacet/ config, .gitignore coverage, repository context and resolved store/task paths. Creates .tacet/config.json with dry_run=true by default and updates .gitignore; exits non-zero when a required check fails."
+        "Checks authenticated subscription CLIs first (claude, codex, agy, opencode), then the optional API-key path (without printing it), gh auth status (warning only), local .tacet/ config, .gitignore coverage, repository context and resolved store/task paths. Creates .tacet/config.json with dry_run=true by default and updates .gitignore; exits non-zero when a required check fails."
     );
 }
 
@@ -283,7 +285,12 @@ fn sanitize_url(raw: &str) -> String {
     }
 }
 
-fn llm_report(base_url: Option<&str>, model: Option<&str>, api_key: Option<&str>) -> CheckReport {
+fn llm_report(
+    base_url: Option<&str>,
+    model: Option<&str>,
+    api_key: Option<&str>,
+    has_subscription: bool,
+) -> CheckReport {
     let base_url = base_url
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -298,19 +305,66 @@ fn llm_report(base_url: Option<&str>, model: Option<&str>, api_key: Option<&str>
             "llm_config",
             format!("TACET_API_KEY configurée (base: {base_url}, modèle: {model}, clé masquée)."),
         ),
+        _ if has_subscription => CheckReport::warning(
+            "llm_config",
+            "TACET_API_KEY absente ; un abonnement CLI authentifié est détecté (chemin secondaire API non configuré).",
+            "Optionnel : copiez `.env.example` vers `.env` et renseignez TACET_API_KEY pour le second chemin API.",
+        ),
         _ => CheckReport::failure(
             "llm_config",
             "TACET_API_KEY absente ou non configurée.",
-            "Copiez `.env.example` vers `.env` et renseignez TACET_API_KEY.",
+            "Connectez un CLI d'abonnement (claude, codex, agy, opencode) ou copiez `.env.example` vers `.env` et renseignez TACET_API_KEY.",
         ),
     }
 }
 
-fn check_llm() -> CheckReport {
+fn check_llm(has_subscription: bool) -> CheckReport {
     let base_url = non_empty_owned(env::var("TACET_API_BASE_URL").ok());
     let model = non_empty_owned(env::var("TACET_MODEL").ok());
     let api_key = env::var("TACET_API_KEY").ok();
-    llm_report(base_url.as_deref(), model.as_deref(), api_key.as_deref())
+    llm_report(
+        base_url.as_deref(),
+        model.as_deref(),
+        api_key.as_deref(),
+        has_subscription,
+    )
+}
+
+fn cli_names(detections: &[CliDetection], status: CliStatus) -> Vec<String> {
+    detections
+        .iter()
+        .filter(|detection| detection.status == status)
+        .map(|detection| format!("{} (`{}`)", detection.label, detection.binary))
+        .collect()
+}
+
+fn check_subscription_clis(detections: &[CliDetection]) -> CheckReport {
+    let authenticated = cli_names(detections, CliStatus::Authenticated);
+    if !authenticated.is_empty() {
+        return CheckReport::ok(
+            "subscription_clis",
+            format!(
+                "Abonnements CLI authentifiés détectés (prioritaires) : {}.",
+                authenticated.join(", ")
+            ),
+        );
+    }
+    let installed = cli_names(detections, CliStatus::Unauthenticated);
+    if !installed.is_empty() {
+        return CheckReport::warning(
+            "subscription_clis",
+            format!(
+                "CLI d'abonnement détecté(s) mais non authentifié(s) : {}.",
+                installed.join(", ")
+            ),
+            "Connectez-vous avec `claude auth login`, `codex login`, `agy` ou `opencode auth login`, puis relancez `tacet init`.",
+        );
+    }
+    CheckReport::warning(
+        "subscription_clis",
+        "Aucun CLI d'abonnement détecté (claude, codex, agy, opencode).",
+        "Installez et connectez un CLI d'abonnement, ou configurez le second chemin TACET_API_KEY, puis relancez `tacet init`.",
+    )
 }
 
 fn check_github() -> CheckReport {
@@ -849,8 +903,11 @@ fn record_config_audit(cwd: &Path, dry_run: bool) {
 
 fn execute(cwd: &Path, opts: &InitOptions) -> InitReport {
     let paths = local_paths();
+    let detections = crate::detection::detect_subscription_clis();
+    let has_subscription = detections.iter().any(CliDetection::is_authenticated);
     let mut checks = Vec::new();
-    checks.push(check_llm());
+    checks.push(check_subscription_clis(&detections));
+    checks.push(check_llm(has_subscription));
     checks.push(check_github());
 
     let mut writes = Vec::new();
@@ -1321,12 +1378,17 @@ mod tests {
             Some("https://user:secret-password@example.com/v1?api_key=query-secret#frag"),
             Some("stub"),
             Some("synthetic-api-key-value"),
+            false,
         );
         assert_eq!(report.status, CheckStatus::Ok);
         assert!(report.message.contains("https://example.com/v1"));
         assert!(!report.message.contains("secret"));
         assert!(!report.message.contains("api_key"));
         assert!(!report.message.contains("synthetic-api-key-value"));
+
+        let fallback = llm_report(None, None, None, true);
+        assert_eq!(fallback.status, CheckStatus::Warning);
+        assert!(fallback.message.contains("abonnement CLI"));
     }
 
     #[test]
