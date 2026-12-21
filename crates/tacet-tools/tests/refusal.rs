@@ -279,6 +279,7 @@ async fn bwrap_sandbox_blocks_reads_outside_workspace_and_synthetic_home() {
         mode: SandboxMode::Auto,
         workspace_root: Some(workspace.clone()),
         bwrap_path: None,
+        unshare_net: true,
     };
     let sandboxed = resolve_shell_command("true", &config)
         .expect("auto sandbox config must resolve")

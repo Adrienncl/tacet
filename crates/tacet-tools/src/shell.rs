@@ -50,6 +50,8 @@ pub struct SandboxConfig {
     pub mode: SandboxMode,
     pub workspace_root: Option<PathBuf>,
     pub bwrap_path: Option<PathBuf>,
+    /// Emit `bwrap --unshare-net` so sandboxed commands cannot reach the network.
+    pub unshare_net: bool,
 }
 
 impl SandboxConfig {
@@ -59,6 +61,7 @@ impl SandboxConfig {
             mode,
             workspace_root: std::env::current_dir().ok(),
             bwrap_path: None,
+            unshare_net: true,
         })
     }
 
@@ -67,6 +70,7 @@ impl SandboxConfig {
             mode: SandboxMode::Off,
             workspace_root: None,
             bwrap_path: None,
+            unshare_net: false,
         }
     }
 }
@@ -116,6 +120,7 @@ pub fn build_bwrap_args(
     workspace: &Path,
     command: &str,
     env: &[(String, String)],
+    unshare_net: bool,
 ) -> Result<Vec<OsString>, String> {
     if workspace == Path::new("/") {
         return Err("Refusing to sandbox with filesystem root '/' as workspace".into());
@@ -157,6 +162,9 @@ pub fn build_bwrap_args(
     ] {
         a.push(s.into());
     }
+    if unshare_net {
+        a.push("--unshare-net".into());
+    }
     for (k, v) in env {
         a.extend(["--setenv".into(), k.into(), v.into()]);
     }
@@ -171,7 +179,7 @@ fn bwrap_usable(bwrap: &Path, ws: &Path) -> bool {
     static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *USABLE.get_or_init(|| {
         let env = sanitized_env(std::env::vars_os(), true);
-        build_bwrap_args(ws, "true", &env).is_ok_and(|a| {
+        build_bwrap_args(ws, "true", &env, true).is_ok_and(|a| {
             std::process::Command::new(bwrap)
                 .args(a)
                 .env_clear()
@@ -248,7 +256,7 @@ pub fn resolve_shell_command(
             ));
         }
         let env = sanitized_env(std::env::vars_os(), true);
-        let args = match build_bwrap_args(&ws, command, &env) {
+        let args = match build_bwrap_args(&ws, command, &env, config.unshare_net) {
             Ok(args) => args,
             Err(e) => return deny_or_fallback(&e),
         };
@@ -437,15 +445,18 @@ mod tests {
         let t_path = ws.join(".tacet");
         std::fs::create_dir_all(&t_path).unwrap();
         let (ws_s, t_s) = (ws.to_string_lossy(), t_path.to_string_lossy());
-        let args = build_bwrap_args(&ws, "echo hi", &env).unwrap();
+        let args = build_bwrap_args(&ws, "echo hi", &env, true).unwrap();
         let s: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
         let pos = |pat: &[&str]| s.windows(pat.len()).position(|w| w == pat);
         assert!(pos(&["--tmpfs", "/tmp"]).unwrap() < pos(&["--bind", &ws_s, &ws_s]).unwrap());
         assert!(pos(&["--ro-bind", &t_s, &t_s]).is_some() && pos(&["--unshare-all"]).is_some());
+        assert!(pos(&["--unshare-net"]).is_some());
         assert!(
             pos(&["--clearenv"]).is_some() && pos(&["--", "/bin/sh", "-c", "echo hi"]).is_some()
         );
-        assert!(build_bwrap_args(Path::new("/"), "echo hi", &env).is_err());
+        let args_no_net = build_bwrap_args(&ws, "echo hi", &env, false).unwrap();
+        assert!(!args_no_net.iter().any(|a| a == "--unshare-net"));
+        assert!(build_bwrap_args(Path::new("/"), "echo hi", &env, true).is_err());
         let _ = std::fs::remove_dir_all(&ws);
         let bwrap_path = Some(PathBuf::from("/nonexistent/tacet-missing-bwrap"));
         assert!(resolve_shell_command(
@@ -453,7 +464,8 @@ mod tests {
             &SandboxConfig {
                 mode: SandboxMode::Strict,
                 workspace_root: None,
-                bwrap_path: bwrap_path.clone()
+                bwrap_path: bwrap_path.clone(),
+                unshare_net: true,
             }
         )
         .is_err());
@@ -463,7 +475,8 @@ mod tests {
                 &SandboxConfig {
                     mode: SandboxMode::Auto,
                     workspace_root: None,
-                    bwrap_path
+                    bwrap_path,
+                    unshare_net: true,
                 }
             )
             .unwrap()
@@ -526,6 +539,7 @@ mod tests {
             mode: SandboxMode::Auto,
             workspace_root: Some(ws.clone()),
             bwrap_path: None,
+            unshare_net: true,
         };
         if resolve_shell_command("true", &cfg).unwrap().1 {
             let cmd = format!("echo ok > o && cat .tacet/p && (! cat '{}') && (! cat '{}') && (! echo x > .tacet/p)", out_f.display(), host_tmp.display());
