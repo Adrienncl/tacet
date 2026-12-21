@@ -9,6 +9,8 @@ pub enum DriverError {
         message: String,
     },
     Io(String),
+    /// Guardrail refusal (for example, an invalid cross-model review setup).
+    Refused(String),
     Cancelled,
     /// Subscription quota or rate limit hit: stop cleanly and resume after reset.
     QuotaExhausted {
@@ -26,6 +28,7 @@ impl fmt::Display for DriverError {
         match self {
             Self::Spawn { command, message } => write!(f, "failed to spawn '{command}': {message}"),
             Self::Io(message) => write!(f, "driver I/O error: {message}"),
+            Self::Refused(message) => write!(f, "{message}"),
             Self::Cancelled => write!(f, "driver run cancelled"),
             Self::QuotaExhausted { reset_at, message } => {
                 write!(f, "quota exhausted: {message}")?;
