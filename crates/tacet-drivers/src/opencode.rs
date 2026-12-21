@@ -1,5 +1,5 @@
 //! Driver for an authenticated `opencode` CLI (`opencode run --format json`).
-use crate::cli::{cli_driver, error_from, str_at, u64_at};
+use crate::cli_runner::{cli_driver, error_from, str_at, u64_at};
 use crate::{parse_quota_error, DriverError, DriverEvent};
 use serde_json::Value;
 const BASE_ARGS: &[&str] = &["run", "--format", "json", "--auto"];
@@ -46,7 +46,7 @@ fn parse_event(line: &str) -> Result<Vec<DriverEvent>, DriverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::test_support::run_script;
+    use crate::cli_runner::test_support::run_script;
     use crate::{DriverError, DriverEvent};
     const OK: &str = r#"printf '%s\n' '{"type":"text","part":{"type":"text","text":"Hello"}}' '{"type":"step_finish","part":{"tokens":{"input":12,"output":3,"cache":{"read":4}}}}'"#;
     #[tokio::test]

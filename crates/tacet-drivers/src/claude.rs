@@ -1,5 +1,5 @@
 //! Driver for an authenticated Claude CLI (`claude -p --output-format stream-json`).
-use crate::cli::{cli_driver, error_from, str_at, u64_at};
+use crate::cli_runner::{cli_driver, error_from, str_at, u64_at};
 use crate::{parse_quota_error, DriverError, DriverEvent};
 use serde_json::Value;
 #[rustfmt::skip]
@@ -61,7 +61,7 @@ fn parse_event(line: &str) -> Result<Vec<DriverEvent>, DriverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::test_support::run_script;
+    use crate::cli_runner::test_support::run_script;
     use crate::{DriverError, DriverEvent};
     const OK: &str = r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}]}}' '{"type":"result","subtype":"success","is_error":false,"result":"Hello world","usage":{"input_tokens":12,"output_tokens":3,"cache_read_input_tokens":4}}'"#;
     #[tokio::test]
