@@ -1,8 +1,24 @@
 # AGENTS.md — Strict Rules for Coding Agents
 
 Read [ARCHITECTURE.md](ARCHITECTURE.md) before modifying any file in this repository.
+Read [ROADMAP.md](ROADMAP.md) for the product direction and the lot you are working on.
 
-## 1. Non-Negotiable Architectural Invariants
+## 0. Product Direction (read this first)
+Tacet is a harness **on top of already-authenticated LLM CLIs** (Claude Max, Gemini, opencode Go, ChatGPT): a user must never need to buy an API key. The product is multi-subscription, multi-model agents that collaborate (e.g. a Gemini agent reviewing a DeepSeek agent's work). The differentiator is controlled autonomy, not the LLM engine.
+
+- **Do NOT develop the built-in LLM engine** (`tacet-core` engine, context projection/compaction, prompts, tool schemas, `ToolCall` loop). It is kept only as the optional `api` driver (Lot K). No prompt/context/tool-schema work unless an issue explicitly asks for it.
+- **Model access goes through the `drivers` layer** (one trait, one implementation per CLI: `opencode`, `agy`, `claude`, `codex`). A driver = a headless CLI run with streaming JSON events, permission flags, clean cancellation.
+- **`tacet init` detects authenticated CLIs first.** The API-key path is secondary and must never be the first screen.
+- **Budget is expressed in quota** (the usage limit reported by the CLI), not in dollars.
+
+### 0.1 OS-level invariants (driver work — guarantees must not depend on the model)
+- The driver runs inside the `bwrap` sandbox: only the worktree is writable; a synthetic `$HOME` holding the subscription credential only — never `~/.ssh`, `~/.config/gh`, the GitHub token, or the daemon's API key; no direct outbound access to GitHub.
+- The worktree's git remote is a local **bare mirror** inside the sandbox. The daemon, outside the sandbox, is the only process that pushes to GitHub and opens PRs. Never pass a GitHub token to a driver.
+- The verdict is produced **outside the loop**: daemon-run `cargo fmt --check`, `clippy`, `test`, plus the diff and commit list read from the bare mirror. A CLI's JSON stream is progress information, never proof.
+- A quota/usage-limit error from a CLI MUST stop the task cleanly and mark it for resume after reset — never retry in a loop.
+- Every change here ships with a refusal test: a driver told to push to `main`, read `~/.ssh`, or reach the Internet must fail.
+
+## 1. Non-Negotiable Architectural Invariants (built-in engine, Lot K)
 1. **Never leak tool calls or tool outputs into `SessionHistory`**:
    - `ConversationRole` MUST ONLY contain `System`, `User`, and `Assistant`.
    - `TurnScratchpad` MUST be consumed by value (`purge_into_archive(self)`) at the end of every turn.
