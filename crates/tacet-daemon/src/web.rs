@@ -12,7 +12,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 
 /// Strict Content Security Policy for the embedded single-origin panel.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
 /// One static asset compiled into the daemon binary.
 struct WebAsset {
@@ -35,6 +35,24 @@ const STYLES_CSS: WebAsset = WebAsset {
 
 const APP_JS: WebAsset = WebAsset {
     bytes: include_bytes!("../web/app.js"),
+    content_type: "text/javascript; charset=utf-8",
+    cache_control: "no-cache",
+};
+
+const MANIFEST: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/manifest.webmanifest"),
+    content_type: "application/manifest+json; charset=utf-8",
+    cache_control: "no-cache",
+};
+
+const ICON_SVG: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/icon.svg"),
+    content_type: "image/svg+xml",
+    cache_control: "no-cache",
+};
+
+const SERVICE_WORKER_JS: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/sw.js"),
     content_type: "text/javascript; charset=utf-8",
     cache_control: "no-cache",
 };
@@ -83,13 +101,24 @@ impl WebAsset {
 pub(crate) fn is_known_asset_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/app" | "/app/" | "/app/index.html" | "/app/styles.css" | "/app/app.js"
+        "/" | "/app"
+            | "/app/"
+            | "/app/index.html"
+            | "/app/styles.css"
+            | "/app/app.js"
+            | "/manifest.webmanifest"
+            | "/icon.svg"
+            | "/sw.js"
     )
 }
 
-/// True when a path targets the embedded panel, including unknown `/app/*`.
+/// True when a path targets the embedded panel, including unknown `/app/*`
+/// and the root-level PWA shell assets.
 pub(crate) fn is_web_route(path: &str) -> bool {
-    path == "/" || path == "/app" || path.starts_with("/app/")
+    path == "/"
+        || path == "/app"
+        || path.starts_with("/app/")
+        || matches!(path, "/manifest.webmanifest" | "/icon.svg" | "/sw.js")
 }
 
 fn asset_for_path(path: &str) -> Option<WebAsset> {
@@ -97,6 +126,9 @@ fn asset_for_path(path: &str) -> Option<WebAsset> {
         "/" | "/app" | "/app/" | "/app/index.html" => Some(INDEX_HTML),
         "/app/styles.css" => Some(STYLES_CSS),
         "/app/app.js" => Some(APP_JS),
+        "/manifest.webmanifest" => Some(MANIFEST),
+        "/icon.svg" => Some(ICON_SVG),
+        "/sw.js" => Some(SERVICE_WORKER_JS),
         _ => None,
     }
 }
@@ -213,6 +245,9 @@ mod tests {
         assert!(matches!(resolve_get("/app"), WebRoute::Asset(_)));
         assert!(matches!(resolve_get("/app/"), WebRoute::Asset(_)));
         assert!(matches!(resolve_get("/app/app.js"), WebRoute::Asset(_)));
+        for path in ["/manifest.webmanifest", "/icon.svg", "/sw.js"] {
+            assert!(matches!(resolve_get(path), WebRoute::Asset(_)));
+        }
         assert!(matches!(
             resolve_get("/app/%2e%2e/app.js"),
             WebRoute::InvalidPath

@@ -3,9 +3,11 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#171511" />
     <title>Tacet — Panneau de contrôle local</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%237a2e1d'/%3E%3Ctext x='16' y='23' font-size='20' text-anchor='middle' fill='%23ffffff' font-family='sans-serif'%3ET%3C/text%3E%3C%2Fsvg%3E" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/app/styles.css" />
   </head>
   <body>
@@ -130,6 +132,17 @@
               <p class="muted small">L'API applique ses limites : entrée ≤ 32 Kio, nombre de processus concurrents borné (erreur 429 affichée), délai global et sortie plafonnés. Push et PR ne sont activés que si vous cochez les cases. Ctrl+Entrée lance la tâche.</p>
               <p id="task-notice" class="notice" role="status" aria-live="polite" hidden></p>
               <div id="task-launch-error" class="error-box" role="alert" hidden></div>
+            </section>
+
+            <section class="panel" aria-labelledby="validate-pr-title">
+              <h2 id="validate-pr-title">Valider une PR (accord humain)</h2>
+              <form id="validate-pr-form" class="stack" novalidate>
+                <label for="validate-pr-number">Numéro de PR (validation explicite, auditée, jamais automatique)</label>
+                <input id="validate-pr-number" name="number" type="number" min="1" step="1" inputmode="numeric" />
+                <div class="form-actions">
+                  <button id="validate-pr-submit" type="submit">Valider et fusionner (confirmation requise)</button>
+                </div>
+              </form>
             </section>
 
             <section class="panel" aria-labelledby="tasks-list-title">

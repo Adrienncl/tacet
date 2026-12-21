@@ -58,6 +58,9 @@ async fn main() {
     let task_cli_path = env::var_os("TACET_CLI_BIN")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let merge_command = env::var_os("TACET_MERGE_CMD")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let config = DaemonConfig {
         socket_path: env_path("TACET_DAEMON_SOCKET", DEFAULT_DAEMON_SOCKET_PATH),
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
@@ -97,6 +100,7 @@ async fn main() {
         ),
         api_task_timeout: Duration::from_secs(task_timeout_secs),
         task_cli_path,
+        merge_command,
         effective_config_summary: Some(settings.render_summary_with_env_file(&loaded_env_keys)),
         effective_config_env_file_overrides: settings
             .loaded_env_overrides(&loaded_env_keys)

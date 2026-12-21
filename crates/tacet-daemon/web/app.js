@@ -121,6 +121,9 @@ const els = {
   tasksRefresh: document.getElementById("tasks-refresh"),
   taskNotice: document.getElementById("task-notice"),
   taskLaunchError: document.getElementById("task-launch-error"),
+  validatePrForm: document.getElementById("validate-pr-form"),
+  validatePrNumber: document.getElementById("validate-pr-number"),
+  validatePrSubmit: document.getElementById("validate-pr-submit"),
   tasksList: document.getElementById("tasks-list"),
   taskDetail: document.getElementById("task-detail"),
   healthRefresh: document.getElementById("health-refresh"),
@@ -1463,6 +1466,34 @@ function scheduleTaskRefresh() {
   }, TASK_REFRESH_DEBOUNCE_MS);
 }
 
+/* Explicit human PR validation gate (never automatic) */
+
+async function validatePr(event) {
+  event.preventDefault();
+  const number = els.validatePrNumber.value.trim();
+  if (!/^[1-9][0-9]*$/.test(number)) {
+    setGlobalStatus("Numéro de PR invalide.", "error");
+    return;
+  }
+  if (!currentToken()) {
+    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+    return;
+  }
+  if (!window.confirm("Valider et fusionner la PR #" + number + " ?")) {
+    return;
+  }
+  if (!window.confirm("Valider et fusionner la PR #" + number + " ?")) {
+    return;
+  }
+  try {
+    const result = await apiPost("/v1/prs/" + encodeURIComponent(number) + "/validate", {});
+    const status = result && result.merge_status ? String(result.merge_status) : "inconnu";
+    setGlobalStatus("PR #" + number + " validée par un humain (fusion : " + status + ").", "ok");
+  } catch (error) {
+    setGlobalStatus("Validation impossible : " + formatApiError(error), "error");
+  }
+}
+
 /* Permissions and quota views */
 
 function showPermissionsNotice(kind, text) {
@@ -1890,6 +1921,7 @@ function wireEvents() {
     }
   });
   els.taskForm.addEventListener("submit", launchTask);
+  els.validatePrForm.addEventListener("submit", validatePr);
   els.taskInput.addEventListener("keydown", function (event) {
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
       event.preventDefault();
@@ -1972,6 +2004,9 @@ function init() {
   renderTurnControls();
   renderEmergencyControls();
   wireEvents();
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(function () {});
+  }
   setView("chat");
   setSessionTab("messages");
   loadSessions(true, false);
