@@ -2,10 +2,12 @@
 
 > 🇬🇧 **English version**: [README.md](README.md)
 
-**Un harnais d'agent autonome en Rust sobre en tokens et à contexte silencieux.**
+**Un orchestrateur d'agents autonomes en Rust, sobre en quota et à contexte silencieux — construit au-dessus de vos abonnements et CLI LLM existants.**
 
 *En musique, « Tacet » indique qu'un instrument garde le silence.*
-Les agents IA classiques empilent chaque schéma d'outil, sortie terminal brute et page HTML dans l'historique permanent — brûlant des dizaines de milliers de tokens sur une session 24h/24. **Tacet** isole l'exécution des outils hors de la mémoire permanente du LLM au niveau du système de types Rust, filtre les données en Rust natif en quelques millisecondes et mesure chaque tour avec une télémétrie intégrée.
+La plupart des utilisateurs paient déjà des abonnements IA (Claude Max, Gemini, ChatGPT, opencode Go) et utilisent leurs CLI habituels (`claude`, `codex`, `agy`, `opencode`) — ils n'ont pas besoin d'acheter des clés API séparées ni d'un énième moteur LLM. **Tacet** est la couche d'autonomie contrôlée au-dessus : il exécute tout le travail déterministe en Rust natif hors du LLM (worktrees git, checks, filtrage de logs, planification, audit SQLite), isole chaque étape dans des runs courts pour éviter qu'un historique gonflé ne brûle votre quota, et fait collaborer plusieurs agents de modèles différents sous contrôle humain.
+
+> **Direction produit** : voir [ROADMAP.md](ROADMAP.md). Les drivers CLI sur abonnement (`claude -p`, `codex exec`, `agy -p`, `opencode run`) sont la direction principale (Lot 0, en cours). Le moteur Rust intégré (`tacet-core`) est fonctionnel dès aujourd'hui et reste disponible comme driver `api` optionnel pour du 24h/24 sur clé API.
 
 ---
 
@@ -13,15 +15,21 @@ Les agents IA classiques empilent chaque schéma d'outil, sortie terminal brute 
 
 ```mermaid
 flowchart LR
-    User["Utilisateur / Trigger"] --> Engine["TacetEngine (Rust)"]
-    Engine --> History["SessionHistory (System / User / Assistant UNIQUEMENT)"]
-    Engine --> Scratch["TurnScratchpad (Jetable, replié en références & purgé après le tour)"]
-    Engine --> Tools["Outils Rust Natifs (0-5 ms)"]
-    Tools --> Budget["Filtre Budget Tokens"]
-    Budget -->|Aperçu plafonné| Scratch
-    Budget -->|Sortie brute complète| Vault["OutputVault (Hors-contexte)"]
-    Scratch -->|Fin de tour : purge_into_archive| Archive["ArchivedTurn (Audit / SQLite / UI)"]
+    User["Utilisateur / Panneau Web / Cron"] --> Orch["Orchestrateur Tacet (Daemon + Store + Sandbox)"]
+    Orch --> Rust["Préparation & Checks Rust natifs (0 token)"]
+    Orch --> Drivers["Drivers : CLI Abonnements (claude, codex, agy, opencode) | Moteur API intégré"]
+    Drivers -->|Artéfacts & diffs compacts| Orch
+    Orch --> Audit["Audit SQLite / PR (Validation humaine)"]
 ```
+
+- **Ton abonnement, ton CLI** : pilote des CLI déjà authentifiés (`claude`, `codex`, `agy`, `opencode`) en mode headless avec flux JSON, annulation propre et arrêt propre sur limite de quota — ou utilise le driver `api` intégré avec une clé compatible OpenAI.
+- **Orchestration à contexte silencieux (sobre en quota)** : les étapes déterministes (isolation de worktree, `cargo fmt`/`clippy`/`test`, filtrage d'erreurs, lecture d'issues GitHub) tournent en Rust natif à 0 token. Le bruit intermédiaire est archivé dans SQLite et purgé entre les étapes pour que chaque run ne reçoive que le strict nécessaire.
+- **Autonomie contrôlée** : exécution bornée de `tacet task` sur branche/worktree isolés (jamais `main`, jamais de force-push, jamais de fusion automatique), sandbox `bwrap`, arrêt d'urgence, plafonds journaliers et panneau web local en loopback.
+- **Collaboration multi-modèles** : fais tourner côte à côte des agents sur des abonnements différents (par exemple un modèle code le correctif et un autre le relit) sans collision de worktree ni pollution de contexte.
+
+### Moteur `api` intégré (`tacet-core`)
+
+Pour les usages sur clé API, Tacet embarque également un moteur Rust à contexte silencieux :
 
 - **Zéro pollution par les outils** : `ConversationRole` n'autorise que `System | User | Assistant`. Le `TurnScratchpad` est consommé par valeur (`purge_into_archive(self)`) à la fin de chaque tâche.
 - **Vitesse & filtrage Rust natif** : `list_files`, `read_file`, `write_file`, `edit_file`, `search_text` (avec contexte groupé), `http_fetch` (nettoyeur HTML -> texte pur en Rust), `run_shell` (timeout + garde-fou + allowlist env + sandbox Linux `bwrap` via `TACET_SHELL_SANDBOX=auto|strict|off`), `git` (worktree, commit, status bornés ; jamais sur `main`) et `github` (actions `gh` bornées issue/PR/commentaire, dépôt sur allowlist). `run_subagent` délègue une sous-tâche ciblée à un moteur enfant borné et non récursif doté de son propre scratchpad purgé et ne renvoie que son résumé final ; les serveurs MCP stdio déclarés dans `.tacet/mcp.json` exposent leurs outils comme `mcp__<server>__<tool>` via le même budget de sortie.
