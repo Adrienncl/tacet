@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -148,12 +148,33 @@ CREATE TABLE daily_task_usage (
 );
 "#;
 
+const SCHEMA_V6: &str = r#"
+CREATE TABLE long_term_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL CHECK (category IN ('fact', 'lesson', 'rule')),
+    content TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_long_term_memory_created ON long_term_memory(created_at DESC, id DESC);
+
+CREATE TABLE mission_checkpoints (
+    task_id TEXT PRIMARY KEY,
+    stage TEXT NOT NULL,
+    diff_summary TEXT NOT NULL,
+    interrupted_turn INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"#;
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, SCHEMA_V1),
     Migration::sql(2, SCHEMA_V2),
     Migration::sql(3, SCHEMA_V3),
     Migration::sql(4, SCHEMA_V4),
     Migration::sql(5, SCHEMA_V5),
+    Migration::sql(6, SCHEMA_V6),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -332,7 +353,7 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 5);
+        assert_eq!(pragma_i64(&conn, "user_version"), 6);
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         let sessions: i64 = conn
@@ -354,13 +375,14 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 5);
-        assert_eq!(MIGRATIONS.len(), 5);
+        assert_eq!(SCHEMA_VERSION, 6);
+        assert_eq!(MIGRATIONS.len(), 6);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
         assert_eq!(MIGRATIONS[3].target_version, 4);
         assert_eq!(MIGRATIONS[4].target_version, 5);
+        assert_eq!(MIGRATIONS[5].target_version, 6);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
@@ -390,6 +412,8 @@ mod tests {
             "daily_session_usage",
             "turn_metrics",
             "task_runs",
+            "long_term_memory",
+            "mission_checkpoints",
         ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
