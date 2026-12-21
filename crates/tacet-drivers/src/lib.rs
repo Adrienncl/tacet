@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod process;
+pub mod sandbox;
 
 use std::collections::BTreeMap;
 use std::future::Future;
