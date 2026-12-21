@@ -548,6 +548,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             api_token,
             shutdown_rx.clone(),
             config.api_sse_keepalive,
+            config.api_public_url.clone(),
         );
         let enabled_jobs = schedules.iter().filter(|job| job.enabled).count();
         if let Some(summary) = config.effective_config_summary.as_deref() {

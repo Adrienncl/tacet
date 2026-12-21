@@ -46,6 +46,19 @@ async fn main() {
         }
     };
 
+    let api_public_url = env::var("TACET_DAEMON_API_PUBLIC_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| match tacet_daemon::parse_api_public_url(&value) {
+            Ok(url) => url,
+            Err(err) => {
+                log_failure_with_reason(
+                    err.code(),
+                    err.reason().as_deref().unwrap_or("invalid API public URL"),
+                );
+                std::process::exit(1);
+            }
+        });
     let grace_secs = env::var("TACET_DAEMON_SHUTDOWN_GRACE_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -89,6 +102,7 @@ async fn main() {
         shutdown_grace: Duration::from_secs(grace_secs),
         api_bind,
         api_token: None,
+        api_public_url,
         api_token_path: env_path("TACET_DAEMON_API_TOKEN_PATH", DEFAULT_DAEMON_API_TOKEN_PATH),
         api_max_active_turns: env_usize(
             "TACET_DAEMON_API_MAX_ACTIVE_TURNS",

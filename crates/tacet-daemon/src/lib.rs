@@ -34,6 +34,7 @@ pub use config::{
     MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_API_TASK_STDERR_BYTES,
     MAX_API_TASK_STDOUT_BYTES,
 };
+pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
 pub use error::DaemonError;
 pub use health::{
