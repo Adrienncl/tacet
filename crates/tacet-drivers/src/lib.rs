@@ -5,6 +5,7 @@
 //! [`DriverEvent`] progress, stop on quota exhaustion, and kill their child
 //! process group on cancellation.
 
+pub mod agents;
 pub mod agy;
 pub mod claude;
 mod cli;
