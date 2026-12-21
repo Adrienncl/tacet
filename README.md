@@ -433,4 +433,4 @@ Only plain-text `MESSAGE_CREATE` events from allowlisted authors are processed; 
 - Coding agent rules: [AGENTS.md](AGENTS.md)
 - Workflow (**1 Issue = 1 PR**, focused PRs, independent review for large diffs, mandatory `tacet eval` for context/prompt/memory changes, never merge without green CI): [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy and private vulnerability reporting: [SECURITY.md](SECURITY.md)
-- License: [MIT](LICENSE)
+- License: [Apache-2.0](LICENSE)
