@@ -5,7 +5,10 @@
 //! [`DriverEvent`] progress, stop on quota exhaustion, and kill their child
 //! process group on cancellation.
 
+pub mod claude;
+mod cli;
 pub mod error;
+pub mod opencode;
 pub mod process;
 
 use std::collections::BTreeMap;
@@ -16,7 +19,9 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use claude::ClaudeDriver;
 pub use error::{is_quota_limit_message, parse_quota_error, DriverError};
+pub use opencode::OpencodeDriver;
 pub use process::{
     configure_process_group, kill_process_group, terminate_child, ProcessGroupGuard,
 };
