@@ -12,6 +12,7 @@ path = "src/main.rs"
 serde.workspace = true
 serde_json.workspace = true
 tacet-core = { path = "../tacet-core" }
+tacet-drivers = { path = "../tacet-drivers" }
 tacet-store = { path = "../tacet-store" }
 tacet-tools = { path = "../tacet-tools" }
 tokio.workspace = true

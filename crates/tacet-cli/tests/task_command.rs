@@ -1317,6 +1317,119 @@ fn task_max_retries_zero_fails_immediately_without_repair_turn() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn fake_driver(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("fake-driver-cli");
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    path
+}
+
+#[test]
+fn task_subscription_driver_runs_without_api_key_and_records_events() {
+    let dir = unique_dir("driver_success");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    let fake = fake_driver(
+        &dir,
+        r#"printf '%s\n' '{"type":"text","part":{"type":"text","text":"driver done"}}' '{"type":"step_finish","part":{"tokens":{"input":5,"output":2}}}'
+printf 'driver update\n' > notes.md
+exit 0"#,
+    );
+    let bin = fake.to_str().unwrap();
+    let args = [
+        "task",
+        "--driver",
+        "opencode",
+        "--driver-bin",
+        bin,
+        "--json",
+        "go",
+    ];
+    let output = run_task(
+        &repo,
+        &dir.join("state.sqlite"),
+        "http://127.0.0.1:1/v1",
+        &dir.join("target"),
+        &args,
+        &[("TACET_API_KEY", String::new())],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "success");
+    assert_eq!(report["changed_files"], json!(["notes.md"]));
+    let events = report["driver_events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "output" && e["text"] == "driver done"));
+    assert!(events
+        .iter()
+        .any(|e| e["type"] == "completed" && e["exit_code"] == 0));
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 2);
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.md")).unwrap(),
+        "driver update\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_subscription_driver_quota_exhausted_stops_cleanly_without_retry() {
+    let dir = unique_dir("driver_quota");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    let fake = fake_driver(
+        &dir,
+        r#"printf '%s\n' hit >> "$DRIVER_CALL_LOG"
+echo 'Error: usage limit reached. Resets at 2026-12-22T00:00:00Z' >&2
+exit 1"#,
+    );
+    let bin = fake.to_str().unwrap();
+    let args = [
+        "task",
+        "--driver",
+        "opencode",
+        "--driver-bin",
+        bin,
+        "--json",
+        "go",
+    ];
+    let call_log = dir.join("driver-calls.log");
+    let output = run_task(
+        &repo,
+        &dir.join("state.sqlite"),
+        "http://127.0.0.1:1/v1",
+        &dir.join("target"),
+        &args,
+        &[
+            ("TACET_API_KEY", String::new()),
+            ("DRIVER_CALL_LOG", call_log.display().to_string()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("valid JSON report");
+    assert_eq!(report["status"], "quota_exhausted");
+    assert_eq!(report["error_code"], "quota_exhausted");
+    assert_eq!(report["reset_at"], "2026-12-22T00:00:00Z");
+    assert!(report["commit"].is_null());
+    assert!(report["driver_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["type"] == "failed"));
+    let calls = fs::read_to_string(&call_log).unwrap();
+    assert_eq!(calls.lines().count(), 1, "quota must not retry: {calls}");
+    assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn task_exhausting_retries_fails_cleanly_without_committing() {
     let dir = unique_dir("exhaust_retries");
