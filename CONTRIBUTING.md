@@ -43,15 +43,15 @@ To keep `main` clean, reviewable, and safe for parallel development:
 Keep every PR small, single-purpose, and reviewable in one sitting:
 
 - **One logical change**: it implements only the linked issue. Do not bundle unrelated refactors, formatting-only churn, dependency bumps, or extra fixes. Required tests and docs belong in the same PR.
-- **Size budget**: at most **400 changed lines** (additions + deletions) and at most **15 changed files**, excluding `Cargo.lock`. Measure it with:
+- **Size guideline**: aim for roughly **800 changed production lines** (additions + deletions) and **15 changed files**, excluding `Cargo.lock`, tests (`tests/**`, `*_test.rs`), and docs (`*.md`). This is a soft guideline, not a hard cap — **never drop tests, error handling, or readability** just to stay under a line count. Measure it with:
   ```bash
-  git diff --shortstat origin/main...HEAD -- . ':(exclude)Cargo.lock'
+  git diff --shortstat origin/main...HEAD -- . ':(exclude)Cargo.lock' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/*_test.rs' ':(exclude,glob)**/*.md'
   ```
-- **Split when over budget**: split the work into separate issues and PRs instead of growing one PR. If the linked issue is inherently atomic (for example a single schema migration), explain why in the PR description and treat it as a large diff subject to independent review.
+- **Split when over guideline**: split unrelated work into separate issues and PRs instead of growing one PR. If the linked issue is inherently atomic (for example a single schema migration), explain why in the PR description and treat it as a large diff subject to independent review.
 
 ## Independent review for large diffs
 
-A PR is a **large diff** when it changes **more than 400 lines** (additions + deletions, excluding `Cargo.lock`) **or more than 15 files**, using the command above.
+A PR is a **large diff** when it changes **more than 800 production lines** (additions + deletions, excluding `Cargo.lock`, tests, and docs) **or more than 15 files**, using the command above.
 
 Large diffs MUST receive an independent review before merge, even when CI is green:
 
@@ -120,9 +120,9 @@ Every contribution must respect the 4 Golden Rules in [ARCHITECTURE.md](ARCHITEC
 
 ## Pull request checklist
 
-- The PR addresses one linked issue, developed in an isolated worktree, and meets the focused-PR size budget (at most 400 changed lines and 15 files excluding `Cargo.lock`) or explains why it is a large diff.
+- The PR addresses one linked issue, developed in an isolated worktree, and meets the focused-PR size guideline (aiming for roughly 800 changed production lines and 15 files, excluding `Cargo.lock`, tests, and docs) or explains why it is a large diff.
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `sh scripts/privacy-guard.sh` are green locally and in CI.
-- If the PR is a large diff (more than 400 changed lines or more than 15 files), an independent reviewer recorded `Independent review: approved` for the current head commit.
+- If the PR is a large diff (more than 800 production lines or more than 15 files), an independent reviewer recorded `Independent review: approved` for the current head commit.
 - If the PR changes context, prompts, or memory (including tool schemas), the `tacet eval` before/after trace is filled in the PR description; eval artifacts and logs are not committed.
 - No secrets, personal paths, personal emails, or local runtime artifacts are added; docs and README EN/FR are updated when behavior changes.
 - The 4 Golden Rules above are respected, and any new audit pattern has a synthetic fixture test.
