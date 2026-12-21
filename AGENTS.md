@@ -6,9 +6,9 @@ Read [ROADMAP.md](ROADMAP.md) for the product direction and the lot you are work
 ## 0. Product Direction (read this first)
 Tacet is a harness **on top of already-authenticated LLM CLIs** (Claude Max, Gemini, opencode Go, ChatGPT): a user must never need to buy an API key. The product is multi-subscription, multi-model agents that collaborate (e.g. a Gemini agent reviewing a DeepSeek agent's work). The differentiator is controlled autonomy, not the LLM engine.
 
-- **Do NOT develop the built-in LLM engine** (`tacet-core` engine, context projection/compaction, prompts, tool schemas, `ToolCall` loop). It is kept only as the optional `api` driver (Lot K). No prompt/context/tool-schema work unless an issue explicitly asks for it.
+- **Do NOT develop the built-in LLM engine** (`tacet-core` engine, context projection/compaction, prompts, tool schemas, `ToolCall` loop). It is deprecated and scheduled for removal once `tacet-daemon` and `tacet-cli` are migrated to `tacet-drivers`.
 - **Model access goes through the `drivers` layer** (one trait, one implementation per CLI: `opencode`, `agy`, `claude`, `codex`). A driver = a headless CLI run with streaming JSON events, permission flags, clean cancellation.
-- **`tacet init` detects authenticated CLIs first.** The API-key path is secondary and must never be the first screen.
+- **`tacet init` detects authenticated CLIs.** No API-key screen.
 - **Budget is expressed in quota** (the usage limit reported by the CLI), not in dollars.
 
 ### 0.1 OS-level invariants (driver work — guarantees must not depend on the model)

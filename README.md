@@ -7,7 +7,7 @@
 *In music, "Tacet" means an instrument stays silent.*
 Most users already pay for AI subscriptions (Claude Max, Gemini, ChatGPT, opencode Go) and use their preferred CLIs (`claude`, `codex`, `agy`, `opencode`) — they don't need to buy separate API keys or learn a new LLM engine. **Tacet** is the controlled autonomy layer on top: it runs deterministic work in native Rust outside the LLM (git worktrees, checks, log filtering, scheduling, SQLite audit), isolates each step into short runs so bloated context never burns your quota, and lets multiple agents on different models collaborate under human approval.
 
-> **Product direction**: See [ROADMAP.md](ROADMAP.md). Subscription CLI drivers (`claude -p`, `codex exec`, `agy -p`, `opencode run`) are the primary direction (Lot 0, in progress). The built-in Rust engine (`tacet-core`) ships today and remains available as the optional `api` driver for 24/7 API-key workloads.
+> **Product direction**: See [ROADMAP.md](ROADMAP.md). Tacet orchestrates your already-authenticated subscription CLIs (`claude -p`, `codex exec`, `agy -p`, `opencode run`) — no custom LLM engine, no API key required.
 
 ---
 
@@ -17,71 +17,15 @@ Most users already pay for AI subscriptions (Claude Max, Gemini, ChatGPT, openco
 flowchart LR
     User["User / Web Panel / Cron"] --> Orch["Tacet Orchestrator (Daemon + Store + Sandbox)"]
     Orch --> Rust["Deterministic Rust Prep & Checks (0 tokens)"]
-    Orch --> Drivers["Drivers: CLI Subscriptions (claude, codex, agy, opencode) | Built-in API Engine"]
+    Orch --> Drivers["Drivers: CLI Subscriptions (claude, codex, agy, opencode)"]
     Drivers -->|Compact artifacts & diffs| Orch
     Orch --> Audit["SQLite Audit / PR (Human Approval)"]
 ```
 
-- **Your subscription, your CLI**: Drive already-authenticated CLIs (`claude`, `codex`, `agy`, `opencode`) in headless mode with streaming JSON events, clean cancellation, and quota-aware stops — or fall back to the built-in `api` driver with an OpenAI-compatible key.
+- **Your subscription, your CLI**: Drive already-authenticated CLIs (`claude`, `codex`, `agy`, `opencode`) in headless mode with streaming JSON events, clean cancellation, and quota-aware stops.
 - **Silent-context orchestration (quota-frugal by design)**: Deterministic steps (worktree isolation, `cargo fmt`/`clippy`/`test`, error filtering, GitHub issue reads) run in native Rust at zero token cost. Intermediate noise is archived in SQLite and purged between steps so each agent run receives only compact, relevant context.
 - **Controlled autonomy**: Bounded `tacet task` execution in isolated branches/worktrees (never `main`, never force-push, never auto-merge), `bwrap` sandboxing, emergency stop, daily caps, and a local loopback web control panel.
 - **Multi-model collaboration**: Run agents on different subscriptions side by side (for example, one model writes the patch and another reviews it) without colliding on worktrees or polluting each other's context.
-
-### Built-in `api` Engine (`tacet-core`)
-
-For API-key workloads, Tacet also includes a silent-context Rust engine:
-
-- **Zero Tool Pollution**: `ConversationRole` only allows `System | User | Assistant`. `TurnScratchpad` is consumed by value (`purge_into_archive(self)`) at the end of every turn.
-- **Native Rust Speed & Filtering**: `list_files`, `read_file`, `write_file`, `edit_file`, `search_text` (with grouped 2-line context), `http_fetch` (pure-Rust HTML -> clean text stripper), `run_shell` (timeout + safety guard + env allowlist + Linux `bwrap` sandbox via `TACET_SHELL_SANDBOX=auto|strict|off`), `git` (bounded worktree, commit, status; never on `main`), and `github` (bounded `gh` issue/PR/comment actions, repository allowlisted). `run_subagent` delegates a focused sub-task to a bounded, non-recursive child engine with its own purged scratchpad and returns only its final summary; stdio MCP servers declared in `.tacet/mcp.json` expose their tools as `mcp__<server>__<tool>` through the same output budget.
-- **Token-Budgeted Working Context**: one deterministic local budget (`TACET_CONTEXT_TOKEN_BUDGET`, 8,192 tokens by default, ~4 chars/token, no network or tokenizer call) is split between the system prompt (10%), compacted history (45%), current-turn working context (35%) and answer headroom (10%). A tool result is sent in full to the step that consumes it, then collapses to a compact reference (tool, call id, size, vault entry) on every later step; the full text is vaulted before collapsing and stays readable through `read_vault`. References are never sliced: when the working share is exceeded, whole oldest request/result pairs leave the model projection while the archive keeps every full entry, and a collapsed `read_vault` result keeps pointing at its source vault instead of creating a nested one. Oversized outputs keep head (45%) + tail (55%) under a hard per-result safety cap, and `read_vault` stays statically declared so the tool prefix never mutates mid-turn.
-- **Turn Observation Dedup**: within a turn, successful tool observations are keyed by file version (normalized path, content hash, served range) or by tool name + normalized arguments + output digest for other outputs. Repeating an unchanged observation returns a short reference instead of the content and does not vault it again; a successful `write_file` invalidates that path so the new version is served in full. The registry is dropped at turn end and never enters `SessionHistory`.
-- **Bounded Session History**: between two turns, the oldest `User`/`Assistant` messages fold into one deterministic summary once the history exceeds its share of the context budget (or `TACET_HISTORY_MAX_CHARS`, whichever is smaller), so a 24/7 session never overflows the model context window.
-- **Headless Event Bus**: `tacet-core` emits `EngineEvent`s consumed today by `tacet-cli`, `tacet-daemon` (with its scheduler and Telegram/Discord gateways), and the read-only Tauri desktop dashboard.
-
----
-
-## Long Sessions (History Compaction)
-
-A 24/7 harness must not grow its prompt forever. `SessionHistory` therefore has a character cap, `TACET_HISTORY_MAX_CHARS` (40,000 by default), and is also bounded by the 45% history share of `TACET_CONTEXT_TOKEN_BUDGET` (~14,744 characters at the default 8,192-token budget):
-
-- **Between turns only**: compaction runs once a turn's final answer is written, never in the middle of a turn, so the prompt prefix stays stable.
-- **Deterministic summary**: the oldest contiguous block of `User`/`Assistant` messages is replaced by a single `Assistant` summary built in Rust from short excerpts of those messages. No extra LLM call is billed.
-- **Protected prefix and tail**: the system prompt and the last `TACET_HISTORY_KEEP_RECENT_TURNS` turns (2 by default) are never touched. An earlier summary is carried over as-is and its messages are counted once.
-- **Observable**: every pass emits `EngineEvent::HistoryCompacted { removed, kept }` and adds `history_compactions` / `history_compacted_chars` (plus a token estimate) to `TurnMetrics`.
-
-When the protected tail alone is larger than the budget, the history stays above it by design: the engine keeps correctness and stops compacting instead of looping.
-
----
-
-## Live Benchmark (`tacet eval --mode compare --runs 1 --temp 0` on `deepseek-v4.1-flash`)
-
-Evaluated across 15 realistic tasks in an isolated workspace (bug diagnosis, security audit, 40 KB log with vault overflow, 250-row CSV aggregation, missing-file recovery, 4-turn and 6-turn sessions) against a **Raw Baseline** (same model & tools, no truncation, no vault, no folding, no inter-turn purge), single pass at temperature 0 (`9eba255`):
-
-| Metric | Raw Baseline (15 tasks) | **Tacet (15 tasks)** | Delta |
-|---|---:|---:|---:|
-| **Task Accuracy** | 15/15 (100%) | **15/15 (100%)** | = |
-| **KV-Cache Hit Rate** | 65.8% | **71.3%** | **+5.4 pt** |
-| **Effective Prompt Tokens (0.1x cache)** | 137,621 | **40,835** | **-70.3%** |
-| **Total Tokens** | 345,685 | **124,393** | **-64.0%** |
-| **Tool Calls** | 39 | **57** | +18 |
-
-Both arms pass every task, so accuracy does not separate them — cost does. The aggregate is carried by the 6-turn session, where the raw baseline re-sends a 40 KB log on every turn (193,971 tokens vs 20,648). That is a single pass and carries no error bar; per-task figures come from `--json-out`. The +305 % regression this table was known for (`R13`) is gone: the route is capped and asserted since v0.4 (see next paragraph).
-
-Since v0.4 the harness announces, enforces and asserts the *route*, not only the answer: `R13` is capped at 4 tool calls (`max_tool_calls`), and an exhausted budget closes the turn with a synthesis of what was gathered instead of an error; `R08` must actually exercise the `OutputVault` (Tacet arm only). The table above is the pre-assertion baseline. Measured at k=3 on the capped engine: `R13` holds 4 calls and 4,506 median tokens, against 25,977 in the table (−82.7%) and 6,412 for the raw baseline (−29.7%).
-
-The bound applies to **both** arms: the raw baseline is asserted but never capped, so the two are compared on the same criterion. `R07` is capped at 3 calls, the raw arm's observed maximum over 9 passes. At 2, a correct raw answer was failed (`3 appels > budget 2`) and a Tacet turn was forced to synthesise at the cap: raw read 35/36. At 3, the raw arm reads 36/36 in two independent k=9 runs. The Tacet arm still loses one pass in nine to a forced-synthesis defect (the provider returns tool-call markup with no tools offered), tracked separately; the harness now reports it as an error instead of accepting it. A bound has to be calibrated on the route the model actually takes, not on the shortest one observed once.
-
-Five `context_loss` tasks (`R16`–`R20`) make quality loss observable rather than only cost: two audit checkpoints at 25 % and 75 % of a 45 KB log (both only reachable through `read_vault`), a two-turn follow-up whose detail is absent from turn 1's answer, a 34 KB JSON whose middle rows change the aggregate, a manifest seal absent from the preview, and a long-horizon session over the default `SessionHistory` history share that must recover an early claim reference from the compacted summary alongside a recent anomaly. They are run and reported with the route (`read_vault` calls, history compactions and compacted characters) next to `pass@1`, `pass^k`, tokens per success and p95 latency: `--filter context_loss`.
-
-`R21_repeat_read_dedup` is a compact 3-file read-heavy turn where each small file is read twice in the same turn, used to compare repeated calls and tokens (`--filter read_dedup`).
-
-Fresh measurements for the working-context and observation-dedup changes (#88, #95, #97, #99) on commit `7c98a1b` (`deepseek-v4.1-flash`, Tacet mode, temperature 0, 8,192-token context budget, max 25 steps):
-
-- `cargo run -p tacet-cli -- eval --filter read_dedup` (1 task, 1 pass): `R21_repeat_read_dedup` passed with **19,459** total tokens, 17 tool calls, 9 `read_vault` calls, 59% KV-cache hit, ~8,473 effective prompt tokens, ~891 raw tokens avoided and no history compaction. An earlier single pass of the same command on the same commit routed differently and used 32,519 tokens with 19 tool calls, so one R21 pass is a point estimate rather than a stable score.
-- `cargo run -p tacet-cli -- eval --filter vault --runs 3` selects **5** tasks (`R05`–`R08` plus `R19_vault_only_seal`, because the filter matches both category and task id): pass@1 **13/15 (86.7%)**, pass^k **60.0%**, median **82,012** total tokens per pass (p90 135,292; 292,647 across the 15 task runs), median effective prompt ~42,332 (p90 ~58,710, average 53.8% cache hit), 101 tool calls and 37 `read_vault` calls across the 3 passes, median Rust 367 ms / LLM 53,159 ms. Per-task medians: `R05` 13,199, `R06` 39,802, `R07` 4,944, `R08` 9,536, `R19` 16,554 tokens. Two passes failed at the tool-call cap: `R06` pass 1 (27 calls, forced synthesis missed the owner team) and `R07` pass 3 (3 calls, forced synthesis returned no answer). No raw-baseline arm was run in this measurement, so no current percentage delta is quoted.
-- No eval task isolates the replayed `write_file` argument summary (#97); its behavior is covered by unit/integration tests, not a token benchmark claim.
-
-Historical reference (2026-12-09, commit `84cb6e9`, before the token-budgeted working context and observation dedup): one pass is a point estimate, not an error bar, and even k=9 is not a fixed number. Two independent k=9 runs of the four vault tasks then selected by `--filter vault --runs 9 --temp 0` (bound at 3) put Tacet at **27,304** and **27,856** median tokens per pass against **61,889** and **73,532** for the raw baseline (**−55.9%** to **−62.1%**), effective prompt 10,395–11,142 vs 53,276–56,559 (**−80.3%/−80.5%**), KV-cache hit 61–62% vs 19–23%. No task reversed in either run then: `R05` −42.8%/−68.0%, `R06` −69.1%/−70.1%, `R07` −13.5%/−14.4%, `R08` −72.2%/−72.4%. Tacet paid in tool calls (102–115 vs 80–88); median latency was a wash (23.3–26.8 s vs 20.5–27.0 s). The per-task reversals quoted earlier (`R05` +32.1%, `R07` +29.5%) were single-pass artefacts: the raw arm's total swings with cache luck, and one earlier k=3 pass on this same subset read −60%. A subset total from one pass is not a measurement.
 
 ---
 
@@ -96,20 +40,16 @@ Historical reference (2026-12-09, commit `84cb6e9`, before the token-budgeted wo
 
 To launch the dashboard, start the daemon first and then run `cargo run -p tacet-dashboard` in a graphical terminal, as shown in [Tacet desktop dashboard](#tacet-desktop-dashboard).
 
-### 1. Configure `.env`
-Copy `.env.example` to `.env` and add your OpenAI-compatible API key (e.g. OpenCode Go, OpenRouter, Ollama, xAI):
+### 1. Detect your authenticated CLIs (`tacet init`)
+Run `tacet init` to detect the subscription CLIs already authenticated on your machine (`claude`, `codex`, `agy`, `opencode`) and check `gh auth` — no API key needed:
 
 ```bash
-cp .env.example .env
+cargo run -p tacet-cli -- init
 ```
 
+Optional daemon settings (database path, loopback bind, shutdown grace period) can be configured via `.env` (see `.env.example`):
+
 ```env
-TACET_API_BASE_URL=https://opencode.ai/zen/go/v1
-TACET_API_KEY=your_api_key_here
-TACET_MODEL=deepseek-v4.1-flash
-TACET_CONTEXT_TOKEN_BUDGET=8192
-TACET_HISTORY_MAX_CHARS=40000
-TACET_HISTORY_KEEP_RECENT_TURNS=2
 TACET_DB_PATH=.tacet/tacet.sqlite
 TACET_DAEMON_SOCKET=.tacet/daemon.sock
 TACET_DAEMON_HEALTH=.tacet/daemon-health.json
@@ -117,7 +57,7 @@ TACET_DAEMON_API_BIND=127.0.0.1:7878
 TACET_DAEMON_SHUTDOWN_GRACE_SECS=10
 ```
 
-`TACET_DB_PATH` is optional and defaults to `.tacet/tacet.sqlite`. Interactive chat, `tacet resume` and the daemon open the session database.
+`TACET_DB_PATH` is optional and defaults to `.tacet/tacet.sqlite`.
 
 `TACET_CONTEXT_TOKEN_BUDGET` defaults to 8,192 estimated tokens. The estimator is local and deterministic (~4 characters per token, partial tokens rounded up; no network call or tokenizer). The budget is split into four shares: system prompt 10% (~819 tokens), compacted `SessionHistory` 45% (~3,686 tokens), current-turn working context 35% (~2,867 tokens) and answer headroom 10% (~819 tokens). The current user input is counted in the working share.
 

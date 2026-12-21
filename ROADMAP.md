@@ -1,6 +1,6 @@
 # ROADMAP — Tacet
 
-**But final** : un harnais d'agents autonomes en Rust, installé sur un VPS Linux, **utilisable au quotidien depuis un PC et un iPhone/Android** : chaque agent tourne sur **un abonnement déjà payé** (Claude Max, Gemini, opencode Go, ChatGPT — aucune clé API à acheter), ou sur une clé API en second chemin ; **plusieurs agents de modèles différents collaborent** (un agent Gemini relit le travail d'un agent DeepSeek) ; l'agent prend des issues, produit des PR relues, ne fusionne que sur accord humain ; il se réveille seul sur des événements, travaille à plusieurs agents sans se marcher dessus, garde une mémoire, reste borné et audité, et s'installe / se met à jour en une commande.
+**But final** : un harnais d'agents autonomes en Rust, installé sur un VPS Linux, **utilisable au quotidien depuis un PC et un iPhone/Android** : chaque agent tourne sur **un abonnement déjà payé** (Claude Max, Gemini, opencode Go, ChatGPT — aucune clé API à acheter) ; **plusieurs agents de modèles différents collaborent** (un agent Gemini relit le travail d'un agent DeepSeek) ; l'agent prend des issues, produit des PR relues, ne fusionne que sur accord humain ; il se réveille seul sur des événements, travaille à plusieurs agents sans se marcher dessus, garde une mémoire, reste borné et audité, et s'installe / se met à jour en une commande.
 
 **Le point fort, en une ligne** : *ton abonnement, ton harnais, ton téléphone.* Le différenciateur n'est pas le moteur LLM (un utilisateur qui paie Claude Max ne veut pas racheter des tokens) mais **l'autonomie contrôlée sur des abonnements multiples**. Si un utilisateur a Gemini et opencode Go, il fait tourner un agent sur chacun et **ils travaillent ensemble**.
 
@@ -33,7 +33,6 @@ Un **driver** = un CLI déjà authentifié sur la machine, piloté en mode headl
 - [x] Plusieurs abonnements simultanés sur la même machine : un même utilisateur a Gemini + opencode Go → deux drivers actifs côte à côte, chacun sa config et son quota.
 - [x] **Erreurs de quota** : parsing de la limite remontée par le CLI (rate limit / usage limit) → arrêt propre de la tâche, marqueur « quota épuisé, reprise après reset », jamais de retry en boucle.
 - [~] Annulation : le bouton Arrêter tue le driver (processus enfant inclus), pas seulement le tour.
-- [ ] Les drivers sont aussi la base du **second chemin** : un driver `api` (le moteur Rust actuel, avec clé) reste utilisable pour du 24/7 sans quota d'abonnement.
 - **Sortie** : `tacet task` sur une issue réelle tourne via un abonnement, sans clé API, sur **au moins deux drivers différents** (ex. opencode Go/DeepSeek + Gemini) ; un quota épuisé échoue proprement et se reprend au reset.
 
 ---
@@ -74,8 +73,7 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 
 ### Lot D — Mise en service (v1.0)
 
-- [x] `tacet init` : clé LLM, `gh auth`, dry-run sans push.
-- [x] `tacet init` **par détection** : drivers connectés d'abord, clé API en second chemin seulement.
+- [x] `tacet init` **par détection** : drivers connectés (`claude`, `codex`, `agy`, `opencode`) et `gh auth`, dry-run sans push.
 - [x] `scripts/install.sh`, service systemd utilisateur, guides EN/FR.
 - [x] Journal d'audit SQLite (rédigé), arrêt d'urgence.
 - [ ] Parcours machine vierge testé de bout en bout (install → init → service → reboot → mission seule).
@@ -144,13 +142,6 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 - [ ] Supervision : health-check, logrotate, mode « tout est fermé » (arrêt d'urgence persistant), procédure de dépannage documentée.
 - [ ] Compatibilité : Linux (cible), Windows via WSL documenté ; pas de dépendance Node.
 - **Sortie** : `tacet update` passe sur un VPS sans perte de session ; rollback fonctionne ; nouveau VPS installé en < 10 min.
-
-## Lot K — Moteur intégré (optionnel, hors v1)
-
-Le moteur Rust actuel (boucle d'outils + contexte/tokens) reste utilisable comme **driver `api`** pour ceux qui ont une clé et veulent du 24/7 sans quota d'abonnement. Il ne bloque rien : il n'évolue que si le banc `tacet eval` en montre le besoin.
-
-- [ ] `tacet eval --driver` compare moteur intégré vs drivers abonnement sur les mêmes tâches.
-- [ ] N'ouvrir que sur écart mesuré (ex. quota/tâche ou latence sur gros contexte).
 
 ---
 
