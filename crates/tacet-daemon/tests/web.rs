@@ -219,6 +219,12 @@ impl HttpResponse {
     }
 }
 
+fn assert_static_asset(response: &HttpResponse, content_type: &str, cache_control: &str) {
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-type"), Some(content_type));
+    assert_eq!(response.header("cache-control"), Some(cache_control));
+}
+
 async fn read_http_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
     let mut buf = Vec::new();
     let read = reader.read_until(b'\n', &mut buf).await?;
@@ -567,8 +573,12 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(csp.contains("form-action 'none'"));
     let html = index.text();
     assert!(html.contains("<title>Tacet"));
+    assert!(html.contains("rel=\"manifest\""));
+    assert!(html.contains("/manifest.webmanifest"));
+    assert!(html.contains("/icon.svg"));
     assert!(html.contains("/app/styles.css"));
     assert!(html.contains("/app/app.js"));
+    assert!(html.contains("validate-pr-form"));
     assert!(!html.contains(TEST_TOKEN));
     assert!(!html.contains("http://"));
     assert!(!html.contains("https://"));
@@ -608,6 +618,29 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(!css_text.contains("https://"));
     assert!(!css_text.contains(TEST_TOKEN));
 
+    let manifest = http_get(addr, "/manifest.webmanifest").await;
+    assert_static_asset(
+        &manifest,
+        "application/manifest+json; charset=utf-8",
+        "no-cache",
+    );
+    let manifest_json = manifest.json();
+    assert_eq!(manifest_json["display"], "standalone");
+    assert_eq!(manifest_json["start_url"], "/");
+    assert_eq!(manifest_json["theme_color"], "#171511");
+    assert_eq!(manifest_json["icons"][0]["src"], "/icon.svg");
+
+    let icon = http_get(addr, "/icon.svg").await;
+    assert_static_asset(&icon, "image/svg+xml", "no-cache");
+    assert!(icon.text().contains("<svg") && icon.text().contains("#171511"));
+
+    let sw = http_get(addr, "/sw.js").await;
+    assert_static_asset(&sw, "text/javascript; charset=utf-8", "no-cache");
+    let sw_text = sw.text();
+    assert!(sw_text.contains("SHELL_ASSETS") && sw_text.contains("text/event-stream"));
+    assert!(sw_text.contains("url.pathname.indexOf(\"/v1/\") === 0"));
+    assert!(!sw_text.contains("cache.put(request") && !sw_text.contains(TEST_TOKEN));
+
     let js = http_get(addr, "/app/app.js").await;
     assert_eq!(js.status, 200);
     assert_eq!(
@@ -637,6 +670,10 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "Authorization",
         "Bearer",
         "EventSource",
+        "serviceWorker",
+        "/sw.js",
+        "/v1/prs/",
+        "validate-pr-form",
         "/v1/events",
         "/v1/sessions",
         "/v1/tasks",
@@ -694,6 +731,64 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     let bad_host = http_get_with_host(addr, "/", "evil.example").await;
     assert_eq!(bad_host.status, 403);
     assert_eq!(bad_host.json()["error"]["code"], "forbidden_host");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr_validation_requires_bearer_and_runs_mock_merge_only_explicitly() {
+    let tmp = TempDir::new("validate");
+    let mut config = base_config(&tmp);
+    let record = tmp.path().join("merge-pr.txt");
+    let script_body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n",
+        record.display()
+    );
+    let script = write_test_script(tmp.path(), "fake-merge.sh", &script_body);
+    config.merge_command = Some(script);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let origin = format!("http://{addr}");
+    macro_rules! post {
+        ($num:expr, $token:expr, $origin:expr) => {
+            http_post_json(
+                addr,
+                &format!("/v1/prs/{}/validate", $num),
+                $token,
+                $origin,
+                &json!({}),
+            )
+            .await
+        };
+    }
+
+    for token in [None, Some("wrong-token")] {
+        let response = post!(181, token, Some(&origin));
+        assert_eq!(response.status, 401);
+        assert_eq!(response.json()["error"]["code"], "unauthorized");
+    }
+    let foreign = post!(181, Some(TEST_TOKEN), Some("https://evil.example"));
+    assert_eq!(foreign.status, 403);
+    assert_eq!(foreign.json()["error"]["code"], "forbidden_origin");
+    assert!(!record.exists());
+
+    let validated = post!(181, Some(TEST_TOKEN), Some(&origin));
+    assert_eq!(validated.status, 200);
+    let body = validated.json();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["number"], 181);
+    assert_eq!(body["audited"], true);
+    assert_eq!(body["merged"], true);
+    assert_eq!(body["merge_status"], "success");
+    assert_eq!(fs::read_to_string(&record).unwrap(), "181\n");
+    let audit = http_get(addr, "/v1/audit?limit=10").await.json();
+    assert!(audit["events"].as_array().unwrap().iter().any(|event| {
+        event["actor"] == "ui"
+            && event["action"] == "pr_validate"
+            && event["outcome"] == "success"
+            && event["summary"].as_str().unwrap_or("").contains("pr=#181")
+    }));
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

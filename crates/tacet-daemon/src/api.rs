@@ -39,8 +39,8 @@ use crate::config::{
     ApiToken, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
 };
 use crate::daemon::{
-    current_shutdown_phase, log_event, session_title_setting_key, Clock, ShutdownPhase,
-    State as DaemonState, TaskLaunchError, TurnFailure,
+    current_shutdown_phase, log_event, session_title_setting_key, Clock, PrValidationError,
+    ShutdownPhase, State as DaemonState, TaskLaunchError, TurnFailure,
 };
 use crate::health::{HealthManager, HealthSnapshot};
 use crate::protocol::{EventRecord, MetricsSummary};
@@ -380,6 +380,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if matches!(segments.as_slice(), ["", "v1", "permissions"]) {
             return handle_put_permissions(state, request).await;
         }
+        if matches!(segments.as_slice(), ["", "v1", "prs", _, "validate"]) {
+            return post_only_response();
+        }
         if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
             return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
         }
@@ -405,6 +408,9 @@ async fn handle_request<P: LlmProvider + 'static>(
                 return handle_post_interrupt(state, request, raw_id).await;
             }
             ["", "v1", "tasks"] => return handle_post_task(state, request).await,
+            ["", "v1", "prs", raw_number, "validate"] => {
+                return handle_post_validate_pr(state, request, raw_number).await;
+            }
             ["", "v1", "emergency-stop"] => {
                 return handle_post_emergency_stop(state, request).await;
             }
@@ -481,16 +487,9 @@ async fn handle_request<P: LlmProvider + 'static>(
             Ok(response)
         }
         ["", "v1", "sessions", _, action] if matches!(*action, "turns" | "interrupt") => {
-            let mut response = error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "only POST is allowed on this route",
-            );
-            response
-                .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("POST"));
-            Ok(response)
+            Ok(post_only_response())
         }
+        ["", "v1", "prs", _, "validate"] => Ok(post_only_response()),
         _ => Err(ApiFailure::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -968,6 +967,68 @@ fn control_actor(source: Option<&str>) -> Result<&'static str, ApiFailure> {
             "invalid_request",
             "'source' must be one of api, ui or cli",
         )),
+    }
+}
+
+fn post_only_response() -> Response {
+    let mut response = error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "only POST is allowed on this route",
+    );
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST"));
+    response
+}
+
+fn parse_pr_number(raw: &str) -> Result<u64, ApiFailure> {
+    let invalid =
+        || ApiFailure::bad_request("invalid_pr_number", "PR number must be a positive integer");
+    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    match raw.parse::<u64>() {
+        Ok(number) if number > 0 && number <= u64::from(u32::MAX) => Ok(number),
+        _ => Err(invalid()),
+    }
+}
+
+async fn handle_post_validate_pr<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_number: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let number = match parse_pr_number(raw_number) {
+        Ok(number) => number,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.validate_pr(number).await {
+        Ok((merged, merge_status)) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true, "number": number, "audited": true,
+                "merged": merged, "merge_status": merge_status
+            }),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(PrValidationError::MergeFailed) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "merge_failed",
+            "merge command failed; validation audit recorded",
+        ),
+        Err(PrValidationError::MergeTimeout) => error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "merge_timeout",
+            "merge command timed out; validation audit recorded",
+        ),
+        Err(PrValidationError::Store) => failure_response(store_failure("validate_pr")),
     }
 }
 

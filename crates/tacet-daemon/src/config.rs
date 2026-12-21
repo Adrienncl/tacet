@@ -289,6 +289,9 @@ pub struct DaemonConfig {
     pub api_max_task_processes: usize,
     pub api_task_timeout: Duration,
     pub task_cli_path: Option<PathBuf>,
+    /// Optional merge executable invoked only by an explicit human PR
+    /// validation request; it receives the PR number as its only argument.
+    pub merge_command: Option<PathBuf>,
     /// Optional one-line effective configuration summary logged once the daemon
     /// has successfully bound its sockets and opened its store at startup.
     pub effective_config_summary: Option<String>,
@@ -333,6 +336,7 @@ impl DaemonConfig {
             api_max_task_processes: DEFAULT_API_MAX_TASK_PROCESSES,
             api_task_timeout: DEFAULT_API_TASK_TIMEOUT,
             task_cli_path: None,
+            merge_command: None,
             effective_config_summary: None,
             effective_config_env_file_overrides: Vec::new(),
         }

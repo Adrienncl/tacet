@@ -95,6 +95,13 @@ pub(crate) enum TaskLaunchError {
     Spawn(String),
 }
 
+/// Failure modes of an explicit human PR validation request.
+pub(crate) enum PrValidationError {
+    MergeFailed,
+    MergeTimeout,
+    Store,
+}
+
 /// Setting key prefix storing optional session titles without changing the
 /// existing read-only session row schema.
 pub(crate) fn session_title_setting_key(session_id: &str) -> String {
@@ -903,6 +910,61 @@ impl<P: LlmProvider + 'static> State<P> {
             },
         );
         Ok(())
+    }
+
+    /// Audits one explicit human PR validation and, only when configured,
+    /// runs the merge executable with the PR number as its sole argument.
+    /// Returns `(merged, merge_status)` after the audit row is persisted.
+    pub(crate) async fn validate_pr(
+        &self,
+        number: u64,
+    ) -> Result<(bool, &'static str), PrValidationError> {
+        let outcome: Result<(bool, &'static str), PrValidationError> =
+            match &self.config.merge_command {
+                None => Ok((false, "not_configured")),
+                Some(program) => {
+                    let mut command = Command::new(program);
+                    command
+                        .arg(number.to_string())
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true);
+                    match tokio::time::timeout(Duration::from_secs(60), command.status()).await {
+                        Ok(Ok(status)) if status.success() => Ok((true, "success")),
+                        Ok(Ok(_)) | Ok(Err(_)) => Err(PrValidationError::MergeFailed),
+                        Err(_) => Err(PrValidationError::MergeTimeout),
+                    }
+                }
+            };
+        let (outcome_label, merge_label) = match &outcome {
+            Ok((_, status)) => ("success", *status),
+            Err(PrValidationError::MergeFailed) => ("failed", "failed"),
+            Err(PrValidationError::MergeTimeout) => ("failed", "timeout"),
+            Err(PrValidationError::Store) => ("failed", "store_error"),
+        };
+        let summary = format!("human validation pr=#{number} merge={merge_label}");
+        let mut store = self.store.lock().await;
+        if store
+            .append_audit_event(&AuditEventInput {
+                timestamp: (self.clock)(),
+                actor: "ui",
+                action: "pr_validate",
+                session_id: None,
+                task_id: None,
+                outcome: outcome_label,
+                summary: &summary,
+            })
+            .is_err()
+        {
+            log_event(
+                "warn",
+                "audit_write_failed",
+                json!({"action": "pr_validate"}),
+            );
+            return Err(PrValidationError::Store);
+        }
+        outcome
     }
 }
 
