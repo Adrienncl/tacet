@@ -53,6 +53,10 @@ const state = {
   activity: [],
   eventSource: null,
   sseState: "connecting",
+  permissions: null,
+  drivers: null,
+  driversError: null,
+  driversLoading: false,
 };
 
 let detailRequestSeq = 0;
@@ -77,6 +81,8 @@ const els = {
     chat: document.getElementById("view-chat"),
     tasks: document.getElementById("view-tasks"),
     health: document.getElementById("view-health"),
+    permissions: document.getElementById("view-permissions"),
+    quota: document.getElementById("view-quota"),
   },
   sessionsList: document.getElementById("sessions-list"),
   sessionsRefresh: document.getElementById("sessions-refresh"),
@@ -128,6 +134,13 @@ const els = {
   auditList: document.getElementById("audit-list"),
   activityClear: document.getElementById("activity-clear"),
   activityList: document.getElementById("activity-list"),
+  permissionsEditor: document.getElementById("permissions-editor"),
+  permissionsForm: document.getElementById("permissions-form"),
+  permissionsSave: document.getElementById("permissions-save"),
+  permissionsRefresh: document.getElementById("permissions-refresh"),
+  permissionsNotice: document.getElementById("permissions-notice"),
+  quotaList: document.getElementById("quota-list"),
+  quotaRefresh: document.getElementById("quota-refresh"),
 };
 
 /* Small DOM helpers: text nodes only, never markup. */
@@ -316,7 +329,7 @@ async function apiRequest(path, options) {
   const opts = options || {};
   const method = opts.method || "GET";
   const headers = { Accept: "application/json" };
-  if (method === "POST") {
+  if (method !== "GET") {
     headers["Content-Type"] = "application/json";
     if (opts.auth !== false) {
       const token = currentToken();
@@ -335,7 +348,7 @@ async function apiRequest(path, options) {
       headers,
       cache: "no-store",
       credentials: "same-origin",
-      body: method === "POST" ? JSON.stringify(opts.body === undefined ? {} : opts.body) : undefined,
+      body: method !== "GET" ? JSON.stringify(opts.body === undefined ? {} : opts.body) : undefined,
     });
   } catch (networkError) {
     throw new ApiError(0, "network_error", "Daemon injoignable : " + (networkError && networkError.message ? networkError.message : "erreur réseau"));
@@ -432,6 +445,10 @@ function setView(view) {
   } else if (view === "health") {
     loadHealth();
     loadAudit();
+  } else if (view === "permissions") {
+    loadPermissions();
+  } else if (view === "quota") {
+    loadDrivers();
   }
 }
 
@@ -1446,6 +1463,105 @@ function scheduleTaskRefresh() {
   }, TASK_REFRESH_DEBOUNCE_MS);
 }
 
+/* Permissions and quota views */
+
+function showPermissionsNotice(kind, text) {
+  els.permissionsNotice.hidden = !text;
+  els.permissionsNotice.className = "notice " + (kind === "error" ? "notice-error" : "notice-ok");
+  els.permissionsNotice.textContent = text || "";
+}
+
+function permissionsFrom(data) {
+  return {
+    exists: Boolean(data && data.exists),
+    allow: Array.isArray(data && data.allow) ? data.allow : [],
+    deny: Array.isArray(data && data.deny) ? data.deny : [],
+  };
+}
+
+async function loadPermissions() {
+  els.permissionsSave.disabled = true;
+  try {
+    state.permissions = permissionsFrom(await apiGet("/v1/permissions"));
+    els.permissionsEditor.value = JSON.stringify({ allow: state.permissions.allow, deny: state.permissions.deny }, null, 2);
+    showPermissionsNotice("ok", state.permissions.exists ? "Règles chargées." : "Aucun fichier : valeurs vides par défaut.");
+  } catch (error) {
+    showPermissionsNotice("error", "Chargement impossible : " + formatApiError(error));
+  } finally {
+    els.permissionsSave.disabled = false;
+  }
+}
+
+async function savePermissions(event) {
+  event.preventDefault();
+  let parsed;
+  try {
+    parsed = JSON.parse(els.permissionsEditor.value || "{}");
+  } catch (_err) {
+    showPermissionsNotice("error", "JSON invalide : corrigez le document.");
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    showPermissionsNotice("error", "Les règles doivent être un objet JSON.");
+    return;
+  }
+  els.permissionsSave.disabled = true;
+  try {
+    state.permissions = permissionsFrom(await apiRequest("/v1/permissions", { method: "PUT", body: parsed, auth: true }));
+    els.permissionsEditor.value = JSON.stringify({ allow: state.permissions.allow, deny: state.permissions.deny }, null, 2);
+    showPermissionsNotice("ok", "Règles de permissions enregistrées.");
+  } catch (error) {
+    showPermissionsNotice("error", "Enregistrement impossible : " + formatApiError(error));
+  } finally {
+    els.permissionsSave.disabled = false;
+  }
+}
+
+async function loadDrivers() {
+  state.driversLoading = true;
+  state.driversError = null;
+  renderDrivers();
+  try {
+    const data = await apiGet("/v1/drivers");
+    state.drivers = Array.isArray(data.drivers) ? data.drivers : [];
+  } catch (error) {
+    state.drivers = null;
+    state.driversError = formatApiError(error);
+  } finally {
+    state.driversLoading = false;
+    renderDrivers();
+  }
+}
+
+function renderDrivers() {
+  clear(els.quotaList);
+  if (state.driversError) {
+    appendNotice(els.quotaList, state.driversError, "error-box");
+    return;
+  }
+  if (state.driversLoading && !state.drivers) {
+    appendNotice(els.quotaList, "Chargement des drivers…", "muted");
+    return;
+  }
+  const drivers = Array.isArray(state.drivers) ? state.drivers : [];
+  if (!drivers.length) {
+    appendNotice(els.quotaList, "Aucun driver signalé.", "muted");
+    return;
+  }
+  for (const driver of drivers) {
+    const quota = driver.quota && typeof driver.quota === "object" ? driver.quota : {};
+    const card = el("article", "step-item");
+    const head = el("div", "step-head");
+    head.appendChild(el("span", "", String(driver.label || driver.kind || "driver")));
+    head.appendChild(statusBadge(driver.detected ? "detected" : "missing"));
+    card.appendChild(head);
+    const rest = quota.remaining_percent === null || quota.remaining_percent === undefined ? "—" : String(quota.remaining_percent) + " %";
+    const reset = quota.resets_at === null || quota.resets_at === undefined ? "—" : formatTime(quota.resets_at);
+    card.appendChild(el("p", "muted small", "type " + String(driver.kind || "?") + " · configuré : " + (driver.configured ? "oui" : "non") + " · quota : " + String(quota.status || "inconnu") + " · restant : " + rest + " · reset : " + reset));
+    els.quotaList.appendChild(card);
+  }
+}
+
 /* Health and live activity views */
 
 async function loadHealth() {
@@ -1789,6 +1905,9 @@ function wireEvents() {
     }
   });
   els.healthRefresh.addEventListener("click", loadHealth);
+  els.permissionsRefresh.addEventListener("click", loadPermissions);
+  els.permissionsForm.addEventListener("submit", savePermissions);
+  els.quotaRefresh.addEventListener("click", loadDrivers);
   els.emergencyStop.addEventListener("click", submitEmergencyStop);
   els.emergencyReset.addEventListener("click", resetEmergencyStop);
   els.auditRefresh.addEventListener("click", loadAudit);

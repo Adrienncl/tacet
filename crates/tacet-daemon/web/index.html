@@ -28,6 +28,8 @@
         <button id="tab-chat" type="button" role="tab" aria-selected="true" aria-controls="view-chat" data-view="chat">Chat &amp; sessions</button>
         <button id="tab-tasks" type="button" role="tab" aria-selected="false" aria-controls="view-tasks" data-view="tasks" tabindex="-1">Tâches</button>
         <button id="tab-health" type="button" role="tab" aria-selected="false" aria-controls="view-health" data-view="health" tabindex="-1">Santé &amp; activité</button>
+        <button id="tab-permissions" type="button" role="tab" aria-selected="false" aria-controls="view-permissions" data-view="permissions" tabindex="-1">Permissions</button>
+        <button id="tab-quota" type="button" role="tab" aria-selected="false" aria-controls="view-quota" data-view="quota" tabindex="-1">Quota</button>
       </nav>
 
       <main>
@@ -146,6 +148,33 @@
               </div>
             </section>
           </div>
+        </section>
+
+        <section id="view-permissions" class="view" role="tabpanel" aria-labelledby="tab-permissions" hidden>
+          <section class="panel" aria-labelledby="permissions-title">
+            <div class="panel-head">
+              <h2 id="permissions-title">Permissions</h2>
+              <button id="permissions-refresh" type="button" class="secondary small">Actualiser</button>
+            </div>
+            <p class="muted small">Règles allow/deny de <code>.tacet/permissions.json</code>. L'enregistrement passe par <code>PUT /v1/permissions</code> avec le jeton d'API.</p>
+            <form id="permissions-form" class="stack" novalidate>
+              <label for="permissions-editor">JSON des règles</label>
+              <textarea id="permissions-editor" rows="12" spellcheck="false" placeholder='{"allow":[],"deny":[]}'></textarea>
+              <div class="form-actions"><button id="permissions-save" type="submit">Enregistrer</button></div>
+            </form>
+            <p id="permissions-notice" class="notice" role="status" aria-live="polite" hidden></p>
+          </section>
+        </section>
+
+        <section id="view-quota" class="view" role="tabpanel" aria-labelledby="tab-quota" hidden>
+          <section class="panel" aria-labelledby="quota-title">
+            <div class="panel-head">
+              <h2 id="quota-title">Quota des drivers</h2>
+              <button id="quota-refresh" type="button" class="secondary small">Actualiser</button>
+            </div>
+            <p class="muted small">Drivers détectés et état de quota signalé par les CLI (jamais de secrets, jetons ou chemins personnels).</p>
+            <div id="quota-list" class="stack" aria-live="polite"><p class="muted">Chargement…</p></div>
+          </section>
         </section>
 
         <section id="view-health" class="view" role="tabpanel" aria-labelledby="tab-health" hidden>

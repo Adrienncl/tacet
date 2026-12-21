@@ -19,6 +19,8 @@ pub const DEFAULT_DAEMON_SOCKET_PATH: &str = ".tacet/daemon.sock";
 pub const DEFAULT_DAEMON_HEALTH_PATH: &str = ".tacet/daemon-health.json";
 /// Default schedule config path, covered by the git-ignored `.tacet/` directory.
 pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
+/// Default workspace permission rules path, read and updated by the API/panel.
+pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default local write API bearer token file (owner-only, generated on first start).
 pub const DEFAULT_DAEMON_API_TOKEN_PATH: &str = ".tacet/api-token";
 /// Default loopback bind address for the local HTTP API.
@@ -271,6 +273,7 @@ pub struct DaemonConfig {
     pub health_path: PathBuf,
     pub database_path: PathBuf,
     pub schedules_path: PathBuf,
+    pub permissions_path: PathBuf,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -311,6 +314,7 @@ impl DaemonConfig {
             health_path: health_path.into(),
             database_path,
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
+            permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),
