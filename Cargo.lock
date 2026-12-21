@@ -3098,6 +3098,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tacet-core",
+ "tacet-drivers",
  "tacet-store",
  "tacet-tools",
  "tokio",

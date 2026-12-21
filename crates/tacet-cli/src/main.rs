@@ -100,6 +100,21 @@ async fn main() {
                 std::process::exit(code);
             }
         }
+        if task_options
+            .as_ref()
+            .is_some_and(|o| task::is_subscription_driver(o.driver))
+        {
+            let options = task_options.take().expect("task options");
+            let summary = settings.render_summary_with_env_file(&loaded_env_keys);
+            eprintln!("{summary}");
+            let (provider, events) =
+                task::driver_provider(options.driver, options.driver_bin.as_deref());
+            let code = task::run_task(provider, engine_config, options, Some(events)).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
+        }
     }
 
     let api_key = match env::var("TACET_API_KEY") {
@@ -145,7 +160,7 @@ async fn main() {
         Some("task") => {
             eprintln!("{startup_summary}");
             let options = task_options.expect("task options parsed before client setup");
-            let exit_code = task::run_task(client, engine_config, options).await;
+            let exit_code = task::run_task(client, engine_config, options, None).await;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }

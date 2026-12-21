@@ -16,11 +16,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tacet_core::engine::{EngineConfig, TacetEngine};
-use tacet_core::llm::{LlmProvider, LlmResponse};
-use tacet_core::memory::{SessionHistory, TurnScratchpad};
+use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput};
+use tacet_core::memory::{ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::{Tool, ToolSpec};
+use tacet_drivers::{
+    AgyDriver, ClaudeDriver, CodexDriver, Driver, DriverConfig, DriverError, DriverEvent,
+    DriverKind, DriverRunRequest, OpencodeDriver,
+};
 use tacet_store::{AuditEventInput, Store, TaskBudgetKind};
 use tacet_tools::default_tools;
 use tokio::io::AsyncReadExt;
@@ -50,6 +54,8 @@ const UNTRUSTED_ISSUE_BEGIN_MARKER: &str = "-----BEGIN TACET_UNTRUSTED_GITHUB_IS
 const UNTRUSTED_ISSUE_END_MARKER: &str = "-----END TACET_UNTRUSTED_GITHUB_ISSUE-----";
 const MAX_COMMIT_SUMMARY_CHARS: usize = 72;
 const PREFLIGHT_STEP: &str = "preflight";
+const DRIVER_QUOTA_MARKER: &str = "TACET_DRIVER_QUOTA_EXHAUSTED:";
+const DRIVER_ERROR_MARKER: &str = "TACET_DRIVER_ERROR:";
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -123,6 +129,7 @@ pub(crate) enum RunStatus {
     Running,
     Success,
     Failed,
+    QuotaExhausted,
 }
 
 impl RunStatus {
@@ -131,6 +138,7 @@ impl RunStatus {
             RunStatus::Running => "running",
             RunStatus::Success => "success",
             RunStatus::Failed => "failed",
+            RunStatus::QuotaExhausted => "quota_exhausted",
         }
     }
 }
@@ -233,6 +241,10 @@ pub(crate) struct TaskReport {
     pub error_step: Option<String>,
     pub error_code: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driver_events: Vec<DriverEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
 }
 
 impl TaskReport {
@@ -269,6 +281,8 @@ impl TaskReport {
             error_step: None,
             error_code: None,
             error: None,
+            driver_events: Vec::new(),
+            reset_at: None,
         }
     }
 
@@ -336,6 +350,123 @@ impl TaskRunReport {
     }
 }
 
+fn parse_driver(raw: &str) -> Result<DriverKind, String> {
+    Ok(match raw.trim().to_ascii_lowercase().as_str() {
+        "api" => DriverKind::Api,
+        "opencode" => DriverKind::Opencode,
+        "claude" => DriverKind::Claude,
+        "codex" => DriverKind::Codex,
+        "agy" => DriverKind::Agy,
+        other => {
+            return Err(format!(
+                "invalid --driver '{other}': expected opencode, claude, codex, agy or api"
+            ))
+        }
+    })
+}
+
+fn driver_name(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::Api => "api",
+        DriverKind::Opencode => "opencode",
+        DriverKind::Claude => "claude",
+        DriverKind::Codex => "codex",
+        DriverKind::Agy => "agy",
+    }
+}
+
+pub(crate) fn is_subscription_driver(kind: DriverKind) -> bool {
+    kind != DriverKind::Api
+}
+
+pub(crate) type DriverEvents = Arc<std::sync::Mutex<Vec<DriverEvent>>>;
+
+pub(crate) struct DriverProvider {
+    driver: Box<dyn Driver>,
+    events: DriverEvents,
+}
+
+pub(crate) fn driver_provider(
+    kind: DriverKind,
+    bin: Option<&Path>,
+) -> (DriverProvider, DriverEvents) {
+    let events: DriverEvents = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let config = DriverConfig {
+        kind,
+        executable: bin
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| driver_name(kind).to_string()),
+        model: None,
+        extra_args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+    };
+    let driver: Box<dyn Driver> = match kind {
+        DriverKind::Opencode => Box::new(OpencodeDriver::new(config)),
+        DriverKind::Claude => Box::new(ClaudeDriver::new(config)),
+        DriverKind::Codex => Box::new(CodexDriver::new(config)),
+        DriverKind::Agy => Box::new(AgyDriver::new(config)),
+        DriverKind::Api => unreachable!("api driver uses the built-in provider"),
+    };
+    let provider = DriverProvider {
+        driver,
+        events: Arc::clone(&events),
+    };
+    (provider, events)
+}
+
+impl LlmProvider for DriverProvider {
+    fn complete<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        _scratchpad: &'a TurnScratchpad,
+        _tools: &'a [ToolSpec],
+        _nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        let prompt = match history.messages().first() {
+            Some(first) if first.role == ConversationRole::System => {
+                format!("{}\n\n{current_user_input}", first.content)
+            }
+            _ => current_user_input.to_string(),
+        };
+        Box::pin(async move {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(64);
+            let sink = Arc::clone(&self.events);
+            let collector = tokio::spawn(async move {
+                let mut answer = String::new();
+                while let Some(event) = receiver.recv().await {
+                    if let DriverEvent::Output { text } = &event {
+                        answer.push_str(text);
+                    }
+                    sink.lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(event);
+                }
+                answer
+            });
+            let request = DriverRunRequest {
+                prompt,
+                workdir: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                model: None,
+                session_id: None,
+            };
+            let result = self.driver.run(request, sender).await;
+            let answer = collector.await.unwrap_or_default();
+            match result {
+                Ok(()) => Ok(LlmResponse {
+                    output: LlmTurnOutput::FinalAnswer(answer),
+                    usage: Default::default(),
+                }),
+                Err(DriverError::QuotaExhausted { reset_at, message }) => Err(format!(
+                    "{DRIVER_QUOTA_MARKER}{}\n{message}",
+                    reset_at.unwrap_or_default()
+                )),
+                Err(err) => Err(format!("{DRIVER_ERROR_MARKER}{err}")),
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TaskOptions {
     pub input: TaskInput,
@@ -346,6 +477,8 @@ pub(crate) struct TaskOptions {
     pub no_dry_run: bool,
     pub max_retries: u32,
     pub checks: Vec<CheckSpec>,
+    pub driver: DriverKind,
+    pub driver_bin: Option<PathBuf>,
 }
 
 pub(crate) fn usage() -> &'static str {
@@ -365,6 +498,10 @@ pub(crate) fn print_help() {
     println!(
         "  --check <JSON> Repeatable configured check for non-Cargo repositories: '{{\"name\":\"lint\",\"program\":\"npm\",\"args\":[\"run\",\"lint\"]}}' (overrides .tacet/config.json checks; direct exec, no shell)"
     );
+    println!(
+        "  --driver <opencode|claude|codex|agy|api>  Agent backend (default: api; subscription drivers need no API key)"
+    );
+    println!("  --driver-bin <path>  Override the subscription driver CLI executable");
     println!("  -h, --help  Show this help");
     println!();
     println!(
@@ -382,6 +519,8 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     let mut literal = false;
     let mut positional = Vec::new();
     let mut checks = Vec::new();
+    let mut driver = DriverKind::Api;
+    let mut driver_bin = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -452,6 +591,25 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                     checks.push(spec);
                     continue;
                 }
+                "--driver" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--driver expects a name".to_string())?;
+                    index += 1;
+                    driver = parse_driver(raw)?;
+                    continue;
+                }
+                "--driver-bin" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--driver-bin expects a path".to_string())?;
+                    index += 1;
+                    if raw.trim().is_empty() {
+                        return Err("--driver-bin expects a non-empty path".to_string());
+                    }
+                    driver_bin = Some(PathBuf::from(raw.trim()));
+                    continue;
+                }
                 value if value.starts_with('-') => {
                     return Err(format!("unknown option '{value}'"));
                 }
@@ -469,6 +627,9 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     if pr {
         push = true;
     }
+    if driver_bin.is_some() && !is_subscription_driver(driver) {
+        return Err("--driver-bin requires a subscription --driver".to_string());
+    }
     Ok(TaskOptions {
         input: parse_task_input(trimmed)?,
         json,
@@ -478,6 +639,8 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
         no_dry_run,
         max_retries,
         checks,
+        driver,
+        driver_bin,
     })
 }
 
@@ -1086,9 +1249,17 @@ pub(crate) async fn run_task<P: LlmProvider + 'static>(
     client: P,
     engine_config: EngineConfig,
     options: TaskOptions,
+    driver_events: Option<DriverEvents>,
 ) -> i32 {
     let mut telemetry = TaskRunReport::default();
-    let exit_code = run_task_inner(client, engine_config, &options, &mut telemetry).await;
+    let exit_code = run_task_inner(
+        client,
+        engine_config,
+        &options,
+        &mut telemetry,
+        driver_events.as_ref(),
+    )
+    .await;
     telemetry.passed = exit_code == 0;
     if let Some(path) = options.json_report.as_deref() {
         if let Err(err) = telemetry.write_json_report(path) {
@@ -1103,6 +1274,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
     engine_config: EngineConfig,
     options: &TaskOptions,
     telemetry: &mut TaskRunReport,
+    driver_events: Option<&DriverEvents>,
 ) -> i32 {
     let started = Instant::now();
     let cwd = match env::current_dir() {
@@ -1294,6 +1466,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    record_driver_events(&mut report, driver_events);
     match turn_result {
         Ok((_answer, metrics)) => {
             report.tokens.add_metrics(&metrics);
@@ -1307,24 +1480,11 @@ async fn run_task_inner<P: LlmProvider + 'static>(
             telemetry.completion_tokens = report.tokens.completion;
             telemetry.cached_tokens = report.tokens.cached;
             let err_text = err.to_string();
-            let budget_in_turn = err_text.contains(BUDGET_ERROR_MARKER);
-            if budget_in_turn {
-                let message = err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string();
-                return finish_failure_with_code(
-                    report,
-                    &mut store,
-                    "agent",
-                    Some("task_budget_exceeded"),
-                    message,
-                    started,
-                    options.json,
-                );
-            }
-            return finish_failure(
+            return finish_agent_error(
                 report,
                 &mut store,
-                "agent",
-                format!("agent turn failed: {err_text}"),
+                &err_text,
+                "agent turn failed: ",
                 started,
                 options.json,
             );
@@ -1427,6 +1587,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clone();
+            record_driver_events(&mut report, driver_events);
             match repair_result {
                 Ok((_answer, metrics)) => {
                     report.tokens.add_metrics(&metrics);
@@ -1447,23 +1608,11 @@ async fn run_task_inner<P: LlmProvider + 'static>(
                     telemetry.completion_tokens = report.tokens.completion;
                     telemetry.cached_tokens = report.tokens.cached;
                     let err_text = err.to_string();
-                    if err_text.contains(BUDGET_ERROR_MARKER) {
-                        let message = err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string();
-                        return finish_failure_with_code(
-                            report,
-                            &mut store,
-                            "agent",
-                            Some("task_budget_exceeded"),
-                            message,
-                            started,
-                            options.json,
-                        );
-                    }
-                    return finish_failure(
+                    return finish_agent_error(
                         report,
                         &mut store,
-                        "agent",
-                        format!("agent repair turn failed: {err_text}"),
+                        &err_text,
+                        "agent repair turn failed: ",
                         started,
                         options.json,
                     );
@@ -1788,6 +1937,9 @@ fn finish_failure_with_code(
     json: bool,
 ) -> i32 {
     finalize_failure_with_code(&mut report, step, error_code, message, started);
+    if error_code == Some("quota_exhausted") {
+        report.status = RunStatus::QuotaExhausted;
+    }
     if !is_daemon_launched() {
         audit_cli_action(
             store,
@@ -1806,6 +1958,43 @@ fn finish_failure_with_code(
     }
     print_report(&report, json);
     1
+}
+
+fn record_driver_events(report: &mut TaskReport, events: Option<&DriverEvents>) {
+    if let Some(events) = events {
+        report.driver_events = events.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    }
+}
+
+fn finish_agent_error(
+    mut report: TaskReport,
+    store: &mut Store,
+    err_text: &str,
+    prefix: &str,
+    started: Instant,
+    json: bool,
+) -> i32 {
+    let (code, message) = if let Some(rest) = err_text.split_once(DRIVER_QUOTA_MARKER).map(|r| r.1)
+    {
+        let (reset, msg) = rest.split_once('\n').unwrap_or((rest, "quota exhausted"));
+        report.reset_at = (!reset.trim().is_empty()).then(|| reset.trim().to_string());
+        (Some("quota_exhausted"), msg.trim().to_string())
+    } else if err_text.contains(BUDGET_ERROR_MARKER) {
+        (
+            Some("task_budget_exceeded"),
+            err_text.replace(BUDGET_ERROR_MARKER, "").trim().to_string(),
+        )
+    } else {
+        return finish_failure(
+            report,
+            store,
+            "agent",
+            format!("{prefix}{}", err_text.replace(DRIVER_ERROR_MARKER, "")),
+            started,
+            json,
+        );
+    };
+    finish_failure_with_code(report, store, "agent", code, message, started, json)
 }
 
 fn preflight_failure(json: bool, started: Instant, message: String) -> i32 {
@@ -2627,6 +2816,14 @@ mod tests {
             parse_task_options(&args(&["--no-dry-run", "--push", "do the thing"])).unwrap();
         assert!(opted_out.no_dry_run);
         assert!(opted_out.push);
+    }
+
+    #[test]
+    fn parse_driver_flags() {
+        let flags = ["--driver", "opencode", "--driver-bin", "fake-cli", "go"];
+        let options = parse_task_options(&args(&flags)).unwrap();
+        assert_eq!(options.driver, DriverKind::Opencode);
+        assert!(parse_task_options(&args(&["--driver", "nope", "go"])).is_err());
     }
 
     #[test]
