@@ -21,9 +21,10 @@ use serde_json::Value;
 pub use error::StoreError;
 pub use models::{
     ArchivedTurn, AuditEvent, AuditEventInput, CompletedTurn, DailySessionUsage, DailyTaskUsage,
-    Message, MessageRole, MessageStats, SchedulerJobState, SchedulerRun, SchedulerRunUpdate,
-    Session, SessionSummary, StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting,
-    TurnMetricsRecord, MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_OUTCOME_CHARS,
+    MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats, MissionCheckpoint,
+    SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionSummary,
+    StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_OUTCOME_CHARS,
     MAX_AUDIT_SUMMARY_CHARS,
 };
 pub use retention::{
@@ -1624,6 +1625,201 @@ impl Store {
             })
     }
 
+    /// Inserts one classified long-term memory entry and returns it.
+    pub fn insert_memory(
+        &mut self,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+    ) -> Result<MemoryEntry, StoreError> {
+        validate_memory_fields(content, source)?;
+        let now = now_unix();
+        self.conn.execute(
+            "INSERT INTO long_term_memory (category, content, source, created_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![category.as_str(), content, source, now],
+        )?;
+        Ok(MemoryEntry {
+            id: self.conn.last_insert_rowid(),
+            category,
+            content: content.to_string(),
+            source: source.to_string(),
+            created_at: now,
+        })
+    }
+
+    /// Returns one long-term memory entry by id, or `None` when it is absent.
+    pub fn load_memory(&self, id: i64) -> Result<Option<MemoryEntry>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, category, content, source, created_at \
+                 FROM long_term_memory WHERE id = ?1",
+                params![id],
+                memory_row,
+            )
+            .optional()?;
+        row.map(memory_entry_from_tuple).transpose()
+    }
+
+    /// Updates the category, content and source of an existing memory entry.
+    pub fn update_memory(
+        &mut self,
+        id: i64,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+    ) -> Result<bool, StoreError> {
+        validate_memory_fields(content, source)?;
+        let affected = self.conn.execute(
+            "UPDATE long_term_memory SET category = ?1, content = ?2, source = ?3 \
+             WHERE id = ?4",
+            params![category.as_str(), content, source, id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Searches memory by case-insensitive substring in content or source,
+    /// optionally filtered by category, newest entry first.
+    pub fn search_memory(
+        &self,
+        query: &str,
+        category: Option<MemoryCategory>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let needle = query.trim().to_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, category, content, source, created_at FROM long_term_memory \
+             WHERE (?1 IS NULL OR category = ?1) \
+             AND (instr(lower(content), ?2) > 0 OR instr(lower(source), ?2) > 0) \
+             ORDER BY created_at DESC, id DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![category.map(MemoryCategory::as_str), needle, limit],
+            memory_row,
+        )?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(memory_entry_from_tuple(row?)?);
+        }
+        Ok(entries)
+    }
+
+    /// Deletes one long-term memory entry, reporting whether it existed.
+    pub fn delete_memory(&mut self, id: i64) -> Result<bool, StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM long_term_memory WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Deletes all long-term memory entries, optionally restricted to one category.
+    pub fn purge_memory(&mut self, category: Option<MemoryCategory>) -> Result<usize, StoreError> {
+        let deleted = match category {
+            Some(category) => self.conn.execute(
+                "DELETE FROM long_term_memory WHERE category = ?1",
+                params![category.as_str()],
+            )?,
+            None => self.conn.execute("DELETE FROM long_term_memory", [])?,
+        };
+        Ok(deleted)
+    }
+
+    /// Inserts or updates the crash-resume checkpoint of an interrupted task.
+    pub fn save_mission_checkpoint(
+        &mut self,
+        task_id: &str,
+        stage: &str,
+        diff_summary: &str,
+        interrupted_turn: u32,
+    ) -> Result<MissionCheckpoint, StoreError> {
+        if task_id.trim().is_empty()
+            || task_id.len() > 128
+            || stage.trim().is_empty()
+            || stage.len() > 128
+            || diff_summary.len() > 16 * 1024
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "mission checkpoint fields must be non-empty and bounded".to_string(),
+            ));
+        }
+        let now = now_unix();
+        self.conn.execute(
+            "INSERT INTO mission_checkpoints \
+             (task_id, stage, diff_summary, interrupted_turn, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(task_id) DO UPDATE SET stage = excluded.stage, \
+             diff_summary = excluded.diff_summary, \
+             interrupted_turn = excluded.interrupted_turn, \
+             updated_at = excluded.updated_at",
+            params![
+                task_id,
+                stage,
+                diff_summary,
+                i64::from(interrupted_turn),
+                now
+            ],
+        )?;
+        Ok(MissionCheckpoint {
+            task_id: task_id.to_string(),
+            stage: stage.to_string(),
+            diff_summary: diff_summary.to_string(),
+            interrupted_turn,
+            updated_at: now,
+        })
+    }
+
+    /// Loads the saved mission checkpoint for a task, if any.
+    pub fn load_mission_checkpoint(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<MissionCheckpoint>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT task_id, stage, diff_summary, interrupted_turn, updated_at \
+                 FROM mission_checkpoints WHERE task_id = ?1",
+                params![task_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            None => Ok(None),
+            Some((task_id, stage, diff_summary, interrupted_turn, updated_at)) => {
+                let interrupted_turn = u32::try_from(interrupted_turn).map_err(|_| {
+                    StoreError::InvalidStoredValue(format!(
+                        "interrupted turn out of range: {interrupted_turn}"
+                    ))
+                })?;
+                Ok(Some(MissionCheckpoint {
+                    task_id,
+                    stage,
+                    diff_summary,
+                    interrupted_turn,
+                    updated_at,
+                }))
+            }
+        }
+    }
+
+    /// Clears the checkpoint of a task once it resumed or finished.
+    pub fn clear_mission_checkpoint(&mut self, task_id: &str) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM mission_checkpoints WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Deletes a session, its optional title setting, and cascades its messages
     /// and archived turns.
     pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
@@ -1635,6 +1831,47 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(affected > 0)
+    }
+}
+
+const MAX_MEMORY_CONTENT_BYTES: usize = 16 * 1024;
+const MAX_MEMORY_SOURCE_BYTES: usize = 512;
+
+type MemoryRow = (i64, String, String, String, i64);
+
+fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+    ))
+}
+
+fn memory_entry_from_tuple(
+    (id, category, content, source, created_at): MemoryRow,
+) -> Result<MemoryEntry, StoreError> {
+    Ok(MemoryEntry {
+        id,
+        category: MemoryCategory::from_db(&category)?,
+        content,
+        source,
+        created_at,
+    })
+}
+
+fn validate_memory_fields(content: &str, source: &str) -> Result<(), StoreError> {
+    let valid = !content.trim().is_empty()
+        && content.len() <= MAX_MEMORY_CONTENT_BYTES
+        && !source.trim().is_empty()
+        && source.len() <= MAX_MEMORY_SOURCE_BYTES;
+    if valid {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidStoredValue(
+            "memory content and source must be non-empty and bounded".to_string(),
+        ))
     }
 }
 
@@ -1702,7 +1939,9 @@ mod tests {
                 "audit_events",
                 "daily_session_usage",
                 "daily_task_usage",
+                "long_term_memory",
                 "messages",
+                "mission_checkpoints",
                 "scheduler_jobs",
                 "scheduler_runs",
                 "sessions",
@@ -3696,6 +3935,77 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.emergency_stopped_at().unwrap(), None);
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn memory_entries_support_crud_search_purge_and_persist_across_reopen() {
+        let path = temp_db_path("long-term-memory");
+        {
+            let mut store = Store::open(&path).unwrap();
+            let fact = store
+                .insert_memory(MemoryCategory::Fact, "Build uses cargo", "s1")
+                .unwrap();
+            let lesson = store
+                .insert_memory(MemoryCategory::Lesson, "Run fmt before clippy", "s2")
+                .unwrap();
+            let rule = store
+                .insert_memory(MemoryCategory::Rule, "Never push main", "AGENTS.md")
+                .unwrap();
+            let found = store.search_memory("CLIPPY", None, 10).unwrap();
+            assert_eq!((found.len(), found[0].id), (1, lesson.id));
+            let rules = store
+                .search_memory("", Some(MemoryCategory::Rule), 10)
+                .unwrap();
+            assert_eq!(rules, vec![rule]);
+            let edited = "Always run cargo fmt";
+            assert!(store
+                .update_memory(lesson.id, MemoryCategory::Lesson, edited, "s2")
+                .unwrap());
+            let oversized = "x".repeat(MAX_MEMORY_CONTENT_BYTES + 1);
+            assert!(store
+                .insert_memory(MemoryCategory::Fact, &oversized, "s")
+                .is_err());
+            assert!(store.delete_memory(fact.id).unwrap());
+            assert_eq!(store.purge_memory(Some(MemoryCategory::Rule)).unwrap(), 1);
+        }
+        {
+            let mut store = Store::open(&path).unwrap();
+            let lesson = store.load_memory(2).unwrap().unwrap();
+            assert_eq!(lesson.content, "Always run cargo fmt");
+            assert_eq!(store.purge_memory(None).unwrap(), 1);
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.search_memory("", None, 10).unwrap().is_empty());
+        drop(store);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mission_checkpoints_save_update_clear_and_persist_across_reopen() {
+        let path = temp_db_path("mission-checkpoints");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .save_mission_checkpoint("task-1", "implement", "2 files changed", 3)
+                .unwrap();
+            store
+                .save_mission_checkpoint("task-1", "verify", "3 files changed", 5)
+                .unwrap();
+        }
+        {
+            let mut store = Store::open(&path).unwrap();
+            let loaded = store.load_mission_checkpoint("task-1").unwrap().unwrap();
+            assert_eq!(
+                (loaded.stage.as_str(), loaded.interrupted_turn),
+                ("verify", 5)
+            );
+            assert_eq!(loaded.diff_summary, "3 files changed");
+            assert!(store.clear_mission_checkpoint("task-1").unwrap());
+        }
+        let store = Store::open(&path).unwrap();
+        assert!(store.load_mission_checkpoint("task-1").unwrap().is_none());
         drop(store);
         let _ = fs::remove_file(&path);
     }

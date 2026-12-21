@@ -229,6 +229,57 @@ pub struct DailyTaskUsage {
     pub updated_at: i64,
 }
 
+/// Classification of a long-term repository memory entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCategory {
+    Fact,
+    Lesson,
+    Rule,
+}
+
+impl MemoryCategory {
+    /// Canonical text stored in SQLite and accepted by the table `CHECK`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MemoryCategory::Fact => "fact",
+            MemoryCategory::Lesson => "lesson",
+            MemoryCategory::Rule => "rule",
+        }
+    }
+
+    /// Parses a stored category strictly; unknown values are rejected.
+    pub fn from_db(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "fact" => Ok(Self::Fact),
+            "lesson" => Ok(Self::Lesson),
+            "rule" => Ok(Self::Rule),
+            other => Err(StoreError::InvalidStoredValue(format!(
+                "invalid memory category: {other}"
+            ))),
+        }
+    }
+}
+
+/// One classified long-term memory entry persisted across sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryEntry {
+    pub id: i64,
+    pub category: MemoryCategory,
+    pub content: String,
+    pub source: String,
+    pub created_at: i64,
+}
+
+/// Persisted checkpoint of an interrupted mission so it can resume later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionCheckpoint {
+    pub task_id: String,
+    pub stage: String,
+    pub diff_summary: String,
+    pub interrupted_turn: u32,
+    pub updated_at: i64,
+}
+
 /// Which daily task cap was reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskBudgetKind {
