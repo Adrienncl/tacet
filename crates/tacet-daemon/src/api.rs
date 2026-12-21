@@ -8,8 +8,10 @@
 //! subscribers are disconnected with an explicit error instead of blocking
 //! turns or buffering without bound.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs;
+use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -36,7 +38,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::config::{
-    ApiToken, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
+    ApiPublicUrl, ApiToken, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
 };
 use crate::daemon::{
     current_shutdown_phase, log_event, session_title_setting_key, Clock, PrValidationError,
@@ -181,6 +183,47 @@ pub(crate) struct ApiState<P: LlmProvider> {
     keepalive: Duration,
     daemon: Arc<DaemonState<P>>,
     api_token: ApiToken,
+    api_public_url: Option<ApiPublicUrl>,
+    auth: Arc<StdMutex<AuthState>>,
+}
+
+const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
+const AUTH_MAX_FAILED_ATTEMPTS: u32 = 5;
+const AUTH_LOCKOUT_SECS: i64 = 60;
+
+#[derive(Default)]
+struct AuthState {
+    sessions: HashSet<String>,
+    failed_attempts: u32,
+    locked_until: i64,
+}
+
+impl AuthState {
+    fn issue_session(&mut self) -> Result<String, ()> {
+        let token = generate_session_token()?;
+        self.sessions.insert(token.clone());
+        Ok(token)
+    }
+
+    fn is_locked(&mut self, now: i64) -> bool {
+        if self.locked_until != 0 && self.locked_until <= now {
+            self.locked_until = 0;
+            self.failed_attempts = 0;
+        }
+        self.locked_until > now
+    }
+}
+
+fn lock_auth(auth: &Arc<StdMutex<AuthState>>) -> StdMutexGuard<'_, AuthState> {
+    auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn generate_session_token() -> Result<String, ()> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|_| ())?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 impl<P: LlmProvider> Clone for ApiState<P> {
@@ -193,6 +236,8 @@ impl<P: LlmProvider> Clone for ApiState<P> {
             keepalive: self.keepalive,
             daemon: Arc::clone(&self.daemon),
             api_token: self.api_token.clone(),
+            api_public_url: self.api_public_url.clone(),
+            auth: Arc::clone(&self.auth),
         }
     }
 }
@@ -204,6 +249,7 @@ impl<P: LlmProvider> ApiState<P> {
         api_token: ApiToken,
         shutdown: watch::Receiver<ShutdownPhase>,
         keepalive: Duration,
+        api_public_url: Option<ApiPublicUrl>,
     ) -> Self {
         let health = Arc::clone(&daemon.health);
         let events = Arc::clone(&daemon.events);
@@ -215,6 +261,8 @@ impl<P: LlmProvider> ApiState<P> {
             keepalive,
             daemon,
             api_token,
+            api_public_url,
+            auth: Arc::new(StdMutex::new(AuthState::default())),
         }
     }
 }
@@ -359,11 +407,11 @@ async fn handle_request<P: LlmProvider + 'static>(
     State(state): State<ApiState<P>>,
     request: Request,
 ) -> Response {
-    if !has_loopback_host(request.headers()) {
+    if !has_allowed_host(request.headers(), state.api_public_url.as_ref()) {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden_host",
-            "Host must name localhost, a 127.0.0.0/8 address or [::1]",
+            "Host must name localhost, a 127.0.0.0/8 address, [::1] or the configured public URL",
         );
     }
     let path = request.uri().path().to_string();
@@ -417,6 +465,8 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "emergency-stop", "reset"] => {
                 return handle_post_emergency_reset(state, request).await;
             }
+            ["", "v1", "auth", "pair"] => return handle_post_auth_pair(state, request).await,
+            ["", "v1", "auth", "logout"] => return handle_post_auth_logout(state, request).await,
             _ => {
                 if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
                     return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
@@ -490,6 +540,7 @@ async fn handle_request<P: LlmProvider + 'static>(
             Ok(post_only_response())
         }
         ["", "v1", "prs", _, "validate"] => Ok(post_only_response()),
+        ["", "v1", "auth", "pair" | "logout"] => Ok(post_only_response()),
         _ => Err(ApiFailure::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -502,7 +553,7 @@ async fn handle_request<P: LlmProvider + 'static>(
     }
 }
 
-fn write_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Result<(), Response> {
+fn origin_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Result<(), Response> {
     if request.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -510,28 +561,37 @@ fn write_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Resu
             "write routes do not accept query parameters, including tokens",
         ));
     }
-    if !has_loopback_origin(request.headers()) {
+    if !has_allowed_origin(request.headers(), state.api_public_url.as_ref()) {
         return Err(error_response(
             StatusCode::FORBIDDEN,
             "forbidden_origin",
-            "Origin must name localhost, a 127.0.0.0/8 address or [::1]",
+            "Origin must name localhost, a 127.0.0.0/8 address, [::1] or the configured public URL",
         ));
-    }
-    if !has_valid_bearer_token(request.headers(), &state.api_token) {
-        let mut response = error_response(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid bearer token",
-        );
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return Err(response);
     }
     Ok(())
 }
 
-fn has_loopback_origin(headers: &HeaderMap) -> bool {
+fn unauthorized_response(message: &'static str) -> Response {
+    let mut response = error_response(StatusCode::UNAUTHORIZED, "unauthorized", message);
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+fn write_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Result<(), Response> {
+    origin_prelude(state, request)?;
+    if !has_valid_bearer_token(request.headers(), &state.api_token)
+        && !has_valid_session_cookie(state, request.headers())
+    {
+        return Err(unauthorized_response(
+            "missing or invalid bearer token or session cookie",
+        ));
+    }
+    Ok(())
+}
+
+fn has_allowed_origin(headers: &HeaderMap, public: Option<&ApiPublicUrl>) -> bool {
     let mut values = headers.get_all(header::ORIGIN).iter();
     let Some(value) = values.next() else {
         return true;
@@ -539,7 +599,66 @@ fn has_loopback_origin(headers: &HeaderMap) -> bool {
     if values.next().is_some() {
         return false;
     }
-    value.to_str().is_ok_and(is_loopback_origin)
+    value.to_str().is_ok_and(|origin| {
+        is_loopback_origin(origin) || public.is_some_and(|public| public.matches_origin(origin))
+    })
+}
+
+fn has_allowed_host(headers: &HeaderMap, public: Option<&ApiPublicUrl>) -> bool {
+    let mut values = headers.get_all(header::HOST).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    value.to_str().is_ok_and(|authority| {
+        is_loopback_host_authority(authority)
+            || public.is_some_and(|public| public.matches_host(authority))
+    })
+}
+
+fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
+    let mut found = None;
+    for header in headers.get_all(header::COOKIE) {
+        let Ok(text) = header.to_str() else {
+            continue;
+        };
+        for value in text
+            .split(';')
+            .filter_map(|part| part.trim().strip_prefix("tacet_session="))
+        {
+            if found.is_some()
+                || value.len() != 64
+                || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            found = Some(value);
+        }
+    }
+    found
+}
+
+fn has_valid_session_cookie<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> bool {
+    let Some(token) = session_cookie_token(headers) else {
+        return false;
+    };
+    lock_auth(&state.auth).sessions.contains(token)
+}
+
+fn cookie_is_secure(public: &Option<ApiPublicUrl>) -> bool {
+    public.as_ref().is_some_and(|public| public.https)
+}
+
+fn insert_session_cookie(response: &mut Response, token: &str, max_age: i64, secure: bool) {
+    let secure = if secure { "; Secure" } else { "" };
+    let value = format!(
+        "tacet_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}"
+    );
+    if let Ok(cookie) = HeaderValue::from_str(&value) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -1108,6 +1227,87 @@ async fn handle_post_emergency_reset<P: LlmProvider + 'static>(
     }
 }
 
+async fn handle_post_auth_pair<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    let now = (state.daemon.clock)();
+    if lock_auth(&state.auth).is_locked(now) {
+        return failure_response(ApiFailure::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "too many failed pairing attempts; try again later",
+        ));
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(token) = body.get("token").and_then(Value::as_str).map(str::trim) else {
+        return failure_response(ApiFailure::bad_request("invalid_request", "expected token"));
+    };
+    let invalid = token.is_empty()
+        || token.len() > 512
+        || !constant_time_eq(token.as_bytes(), state.api_token.expose().as_bytes());
+    if invalid {
+        let mut auth = lock_auth(&state.auth);
+        auth.failed_attempts = auth.failed_attempts.saturating_add(1);
+        if auth.failed_attempts >= AUTH_MAX_FAILED_ATTEMPTS {
+            auth.locked_until = now + AUTH_LOCKOUT_SECS;
+        }
+        return unauthorized_response("invalid pairing token");
+    }
+    let Ok(session_token) = ({
+        let mut auth = lock_auth(&state.auth);
+        auth.failed_attempts = 0;
+        auth.locked_until = 0;
+        auth.issue_session()
+    }) else {
+        return failure_response(ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "could not create session",
+        ));
+    };
+    let secure = cookie_is_secure(&state.api_public_url);
+    let mut response = respond_json(
+        StatusCode::OK,
+        &json!({"ok":true}),
+        MAX_WRITE_RESPONSE_BYTES,
+    );
+    insert_session_cookie(&mut response, &session_token, SESSION_TTL_SECS, secure);
+    response
+}
+
+async fn handle_post_auth_logout<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    let cookie = session_cookie_token(request.headers());
+    let bearer = has_valid_bearer_token(request.headers(), &state.api_token);
+    let mut auth = lock_auth(&state.auth);
+    let cookie_valid = cookie.is_some_and(|token| auth.sessions.contains(token));
+    if !cookie_valid && !bearer {
+        return unauthorized_response("missing or invalid bearer token or session cookie");
+    }
+    let revoked = cookie.is_some_and(|token| auth.sessions.remove(token));
+    drop(auth);
+    let secure = cookie_is_secure(&state.api_public_url);
+    let mut response = respond_json(
+        StatusCode::OK,
+        &json!({"ok": true, "revoked": revoked}),
+        MAX_WRITE_RESPONSE_BYTES,
+    );
+    insert_session_cookie(&mut response, "", 0, secure);
+    response
+}
+
 fn handle_audit<P: LlmProvider>(
     state: &ApiState<P>,
     params: &[(String, String)],
@@ -1207,17 +1407,6 @@ fn handle_task_detail<P: LlmProvider>(
             "unknown task",
         )),
     }
-}
-
-fn has_loopback_host(headers: &HeaderMap) -> bool {
-    let mut values = headers.get_all(header::HOST).iter();
-    let Some(value) = values.next() else {
-        return false;
-    };
-    if values.next().is_some() {
-        return false;
-    }
-    value.to_str().is_ok_and(is_loopback_host_authority)
 }
 
 fn is_loopback_host_authority(authority: &str) -> bool {

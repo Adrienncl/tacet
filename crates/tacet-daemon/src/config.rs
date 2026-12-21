@@ -141,6 +141,65 @@ pub fn validate_api_bind(addr: SocketAddr) -> Result<(), DaemonError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiPublicUrl {
+    pub(crate) https: bool,
+    host: String,
+    port: u16,
+}
+
+impl ApiPublicUrl {
+    pub(crate) fn matches_host(&self, authority: &str) -> bool {
+        let authority = authority.to_ascii_lowercase();
+        (authority == self.host && self.port == if self.https { 443 } else { 80 })
+            || authority == format!("{}:{}", self.host, self.port)
+    }
+
+    pub(crate) fn matches_origin(&self, origin: &str) -> bool {
+        origin.split_once("://").is_some_and(|(scheme, authority)| {
+            scheme.eq_ignore_ascii_case(if self.https { "https" } else { "http" })
+                && self.matches_host(authority)
+        })
+    }
+}
+
+pub fn parse_api_public_url(value: &str) -> Result<ApiPublicUrl, DaemonError> {
+    let invalid = || DaemonError::InvalidApiConfig("invalid public API origin".into());
+    let (scheme, rest) = value.trim().split_once("://").ok_or_else(invalid)?;
+    let https = match scheme.to_ascii_lowercase().as_str() {
+        "https" => true,
+        "http" => false,
+        _ => return Err(invalid()),
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, raw_port) = rest
+        .split_once(':')
+        .map_or((rest, None), |(h, p)| (h, Some(p)));
+    let port = match raw_port {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => Some(
+            p.parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(invalid)?,
+        ),
+        Some(_) => return Err(invalid()),
+        None => None,
+    };
+    let host = host.to_ascii_lowercase();
+    let valid_host = !host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+    if !valid_host {
+        return Err(invalid());
+    }
+    Ok(ApiPublicUrl {
+        https,
+        host,
+        port: port.unwrap_or(if https { 443 } else { 80 }),
+    })
+}
+
 /// Local bearer token for authenticated write routes. Never rendered by `Debug`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiToken(String);
@@ -285,6 +344,8 @@ pub struct DaemonConfig {
     pub api_sse_keepalive: Duration,
     pub api_token: Option<ApiToken>,
     pub api_token_path: PathBuf,
+    /// Optional public origin allowed in `Host`/`Origin` (for example Tailscale Serve).
+    pub api_public_url: Option<ApiPublicUrl>,
     pub api_max_active_turns: usize,
     pub api_max_task_processes: usize,
     pub api_task_timeout: Duration,
@@ -332,6 +393,7 @@ impl DaemonConfig {
             api_sse_keepalive: DEFAULT_API_SSE_KEEPALIVE,
             api_token: None,
             api_token_path,
+            api_public_url: None,
             api_max_active_turns: DEFAULT_API_MAX_ACTIVE_TURNS,
             api_max_task_processes: DEFAULT_API_MAX_TASK_PROCESSES,
             api_task_timeout: DEFAULT_API_TASK_TIMEOUT,

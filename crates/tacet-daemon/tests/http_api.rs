@@ -15,6 +15,7 @@ use tacet_core::engine::EngineConfig;
 use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
 use tacet_core::memory::{SessionHistory, TurnScratchpad};
 use tacet_core::tool::ToolSpec;
+use tacet_daemon::parse_api_public_url;
 use tacet_daemon::{
     parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError, TaskLimits,
     API_SCHEMA_VERSION, DEFAULT_AUDIT_LIMIT, DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES,
@@ -2329,6 +2330,76 @@ async fn wait_for_task_status(addr: SocketAddr, task_id: &str, expected: &str) -
     }
 }
 
+async fn post(
+    addr: SocketAddr,
+    path: &str,
+    origin: &str,
+    extra: &[(&str, &str)],
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "POST {path} HTTP/1.1\r\nHost: tacet.example.com\r\nConnection: close\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in extra {
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_public_url_guard_and_cookie_auth_lifecycle() {
+    let tmp = TempDir::new("public_auth");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_public_url = Some(parse_api_public_url("https://tacet.example.com").unwrap());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let origin = "https://tacet.example.com";
+    let bearer = format!("Bearer {TEST_API_TOKEN}");
+    let pair_body = json!({"token": TEST_API_TOKEN});
+    for (host, expected) in [
+        ("tacet.example.com", 200),
+        ("tacet.example.com.evil.example", 403),
+    ] {
+        let raw = format!("GET /v1/health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let response = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+        assert_eq!(response.status, expected, "Host: {host}");
+    }
+    let auth = [("Authorization", bearer.as_str())];
+    let evil = "https://evil.example";
+    let rejected = post(addr, "/v1/sessions", evil, &auth, &json!({})).await;
+    assert_eq!(rejected.status, 403);
+    assert_eq!(rejected.json()["error"]["code"], "forbidden_origin");
+    let pair = post(addr, "/v1/auth/pair", origin, &[], &pair_body).await;
+    assert_eq!(pair.status, 200);
+    let set_cookie = pair.header("set-cookie").unwrap_or_default().to_string();
+    assert!(set_cookie.contains("HttpOnly; SameSite=Strict"));
+    assert!(set_cookie.contains("Secure"));
+    let cookie = set_cookie.split(';').next().unwrap_or_default().to_string();
+    let cookie_hdr = [("Cookie", cookie.as_str())];
+    let with_cookie = post(addr, "/v1/sessions", origin, &cookie_hdr, &json!({})).await;
+    assert_eq!(with_cookie.status, 201);
+    let logout = post(addr, "/v1/auth/logout", origin, &cookie_hdr, &json!({})).await;
+    assert_eq!(logout.json()["revoked"], true);
+    let after = post(addr, "/v1/sessions", origin, &cookie_hdr, &json!({})).await;
+    assert_eq!(after.status, 401);
+    let wrong = json!({"token": "wrong-pairing-token"});
+    for _ in 0..5 {
+        let failed = post(addr, "/v1/auth/pair", origin, &[], &wrong).await;
+        assert_eq!(failed.status, 401);
+    }
+    let locked = post(addr, "/v1/auth/pair", origin, &[], &pair_body).await;
+    assert_eq!(locked.status, 429);
+    assert_eq!(locked.json()["error"]["code"], "too_many_attempts");
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_write_api_authenticates_sessions_turns_and_guards() {
     let tmp = TempDir::new("write_api");
