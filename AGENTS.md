@@ -55,9 +55,9 @@ This repository is designed to be public. Coding agents MUST strictly prevent an
   - Every change MUST start from an open GitHub Issue describing a single, focused scope.
   - Every Pull Request MUST target `main` and link its Issue via `Closes #<issue-number>`.
   - Never bundle unrelated refactors or extra features into a PR.
-  - **Focused PR budget**: one logical change, at most **400 changed lines** (additions + deletions) and at most **15 files**, excluding `Cargo.lock` (`git diff --shortstat origin/main...HEAD -- . ':(exclude)Cargo.lock'`). Split over-budget work into separate issues/PRs; if inherently atomic, justify it in the PR and treat it as a large diff.
+  - **Focused PR guideline**: one logical change, aiming for roughly **800 changed lines** (additions + deletions) and **15 files**, excluding `Cargo.lock`, tests (`tests/**`, `*_test.rs`), and docs (`*.md`). This is a soft guideline, not a hard cap — **never drop tests, error handling, or readability** just to stay under a line count. Split unrelated work into separate issues/PRs; if an atomic feature exceeds the guideline, briefly note why in the PR description.
 - **Large diffs require independent review**:
-  - A PR changing **more than 400 lines** or **more than 15 files** (same exclusions) is a large diff. It MUST NOT merge without an independent review approved for the current head commit.
+  - A PR changing **more than 800 production lines** (excluding `Cargo.lock`, tests, and docs) or **more than 15 files** is a large diff. It MUST NOT merge without an independent review approved for the current head commit.
   - The reviewer MUST NOT have authored or co-authored the PR. For agent-produced work, run the review in a separate review task/session with fresh context, never in the authoring session. The reviewer records `Independent review: approved` (or requests changes) in a PR comment/review with the reviewed commit SHA; substantive new commits require re-review. Prefer splitting over approving an unreviewable diff.
 - **Standard Issue Structure**:
   - **Bug**: Current symptom → Targeted fix (affected files) → Test reproducing the bug.
