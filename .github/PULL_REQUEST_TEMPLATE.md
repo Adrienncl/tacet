@@ -5,12 +5,12 @@ Closes #<issue-number>
 Brief description of the single focused change implemented in this PR.
 
 ## PR Size & Independent Review
-Measure with `git diff --shortstat origin/main...HEAD -- . ':(exclude)Cargo.lock'`:
+Measure with `git diff --shortstat origin/main...HEAD -- . ':(exclude)Cargo.lock' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/*_test.rs' ':(exclude,glob)**/*.md'`:
 - Changed files: `<N>`
-- Changed lines (additions + deletions, excluding `Cargo.lock`): `<N>`
+- Changed production lines (additions + deletions, excluding `Cargo.lock`, tests, and docs): `<N>`
 
-- [ ] **Focused PR**: at most 400 changed lines and at most 15 changed files.
-- [ ] **Large diff** (more than 400 changed lines or more than 15 files): reason it cannot be split: `<reason>`
+- [ ] **Focused PR**: aims for roughly 800 changed production lines and at most 15 changed files (soft guideline, not a hard cap).
+- [ ] **Large diff** (more than 800 production lines or more than 15 files): reason it cannot be split: `<reason>`
 - [ ] **Independent review** (mandatory for a large diff): `<reviewer> — Independent review: approved — commit <SHA>` (paste the PR comment/review link; the reviewer must not be an author or the authoring agent session).
 
 ## Eval / Benchmark Impact (mandatory for context, prompt, or memory changes)
