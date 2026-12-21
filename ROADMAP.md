@@ -38,7 +38,7 @@ Un **driver** = un CLI déjà authentifié sur la machine, piloté en mode headl
 
 ---
 
-## Jalon 6 — v1.0 « Tacet autonome sur son dépôt » (en cours)
+## Jalon 6 — v0.12 « Tacet autonome sur son dépôt » (en cours)
 
 Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrôle.
 
@@ -72,7 +72,7 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 - [~] Filet : plafond par tâche et par jour (quota ou tokens), bouton Arrêter qui tue session/tâche/driver, refus de tout push non demandé.
 - **Sortie** : sur 5 issues `ready` d'affilée, PRs produites, CI + relecteur (autre modèle) verts, fusion uniquement après clic Valider, aucun dépassement de plafond.
 
-### Lot D — Mise en service (v1.0)
+### Lot D — Mise en service (v0.12)
 
 - [x] `tacet init` : clé LLM, `gh auth`, dry-run sans push.
 - [x] `tacet init` **par détection** : drivers connectés d'abord, clé API en second chemin seulement.
@@ -83,7 +83,7 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 
 ---
 
-## Lot E — Accès réel : PC + iPhone + Android (v1.1)
+## Lot E — Accès réel : PC + iPhone + Android (v0.13)
 
 Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un téléphone et un PC, sans ouvrir le port au monde.
 
@@ -95,7 +95,7 @@ Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un télé
 - [ ] Test réel sur iPhone (Brave) + Android + PC, en 4G (relais Tailnet) et en Wi-Fi.
 - **Sortie** : PWA installée sur iPhone et Android, accessible en 4G via Tailscale, chat SSE fluide, lancer une tâche et approuver une PR depuis le téléphone ; notifications reçues ; aucune exposition publique.
 
-## Lot F — Proactivité : déclencheurs (v1.2)
+## Lot F — Proactivité : déclencheurs (v0.14)
 
 - [x] Scheduler cron UTC + limites journalières par session (existant).
 - [x] **Événements GitHub par polling** (`gh`/API en tâche de fond) : issues `ready`, commentaires sur PR, état CI — **pas de webhook** (le daemon est en loopback + Tailnet, GitHub ne peut pas l'atteindre sans ouvrir un port).
@@ -104,7 +104,7 @@ Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un télé
 - [ ] Réveils : nouvelle issue `ready` → tâche lancée ; CI grillée → relance bornée ; PR commentée → réponse ; tout tracé dans l'audit.
 - **Sortie** : une issue `ready` déclenche une tâche sans intervention ; une CI rouge relance au plus N fois ; aucun doublon.
 
-## Lot G — Agents de modèles différents (v1.3)
+## Lot G — Agents de modèles différents (v0.15)
 
 Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **DeepSeek**, chacun sur son abonnement.
 
@@ -116,7 +116,7 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 - [ ] **Vue d'équipe** : qui travaille sur quoi, états, quota consommé par agent, bouton Arrêter par agent et global.
 - **Sortie** : 2 agents de modèles différents (ex. DeepSeek et Gemini, sur leurs abonnements) collaborent sur une issue — l'un code, l'autre relit — sans collision, quota borné, visible depuis le téléphone.
 
-## Lot H — Mémoire et continuité (v1.4)
+## Lot H — Mémoire et continuité (v0.16)
 
 - [x] Persistance SQLite (sessions, messages, archivés, métriques, tâches, audit, scheduler) + `memory.rs` + rétention.
 - [~] **Mémoire long terme** : faits/leçons/règles du dépôt entre sessions, classés, avec source et date ; consultation/édition/purge depuis le panneau.
@@ -124,7 +124,7 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 - [ ] **Reprise de contexte** : résumé déterministe de session passée réutilisable comme prompt d'amorce ; recherche dans les archives (par session/date/texte, sans tout renvoyer au modèle).
 - **Sortie** : l'agent se souvient d'une règle apprise il y a 5 sessions, redémarre une tâche interrompue sans la recommencer, et tout se purge.
 
-## Lot I — Sécurité et confiance (v1.5)
+## Lot I — Sécurité et confiance (v0.17)
 
 - [~] Déjà là : sandbox `bwrap`, allowlist d'env, permissions fichier, approbation interactive, rédaction des secrets dans l'audit, marqueurs `TACET_UNTRUSTED_GITHUB_ISSUE`, refus push `main`/force.
 - [x] Tests d'**injection** via issue/PR/commentaire (consignes malveillantes, exfiltration de `.env`) avec assertions de refus.
@@ -135,7 +135,7 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 - [ ] Journal d'audit : exports, rétention, vérification d'intégrité.
 - **Sortie** : banc d'attaque (5 scénarios) sans évasion de sandbox, sans fuite de secret, sans push non demandé.
 
-## Lot J — Distribution et exploitation (v2.0)
+## Lot J — Distribution et exploitation (v0.18)
 
 - [x] `scripts/install.sh`, `tacet init`, systemd, documentation INSTALL/OPERATIONS.
 - [x] **Releases précompilées** Linux x86_64 (et arm64), checksums, notes de version ; CI qui publie sur tag.
@@ -154,7 +154,7 @@ Le moteur Rust actuel (boucle d'outils + contexte/tokens) reste utilisable comme
 
 ---
 
-## Fin de la roadmap — v2.0 « utilisé en réel »
+## Fin de la roadmap — v1.0 « utilisé en réel »
 
 Critères cumulatifs, chacun vérifié en conditions réelles (VPS + PC + iPhone + Android) :
 
