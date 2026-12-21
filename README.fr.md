@@ -433,4 +433,4 @@ Seuls les événements `MESSAGE_CREATE` en texte simple d'expéditeurs autorisé
 - Règles pour agents de code : [AGENTS.md](AGENTS.md)
 - Workflow (**1 Issue = 1 PR**, PR focalisées, revue indépendante obligatoire pour les gros diffs, `tacet eval` obligatoire pour tout changement de contexte/prompt/mémoire, jamais de merge sans CI verte) : [CONTRIBUTING.md](CONTRIBUTING.md)
 - Politique de sécurité et signalement privé des vulnérabilités : [SECURITY.md](SECURITY.md) (en anglais)
-- Licence : [MIT](LICENSE)
+- Licence : [Apache-2.0](LICENSE)
