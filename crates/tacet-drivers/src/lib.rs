@@ -14,11 +14,13 @@ pub mod error;
 pub mod opencode;
 pub mod process;
 pub mod registry;
+pub mod review;
 pub mod sandbox;
 
 pub use agy::AgyDriver;
 pub use codex::CodexDriver;
 pub use registry::{build_driver, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig};
+pub use review::{parse_review_verdict, run_cross_model_review, ReviewRequest, ReviewVerdict};
 
 use std::collections::BTreeMap;
 use std::future::Future;
