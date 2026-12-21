@@ -2,6 +2,7 @@ mod commands;
 mod detection;
 mod eval;
 mod init;
+mod queue;
 mod session;
 mod task;
 
@@ -43,6 +44,18 @@ async fn main() {
     let engine_config = settings.config.clone();
 
     let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(|s| s.as_str()) == Some("queue") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            queue::print_help();
+            return;
+        }
+        let code = queue::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
 
     if args.first().map(|s| s.as_str()) == Some("init") {
         if args[1..].iter().any(|a| a == "--help" || a == "-h") {
