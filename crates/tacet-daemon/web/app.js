@@ -81,6 +81,7 @@ const els = {
   sseStatus: document.getElementById("sse-status"),
   tokenBadge: document.getElementById("token-badge"),
   tokenOpen: document.getElementById("token-open"),
+  quickTask: document.getElementById("quick-task"),
   tokenDialog: document.getElementById("token-dialog"),
   tokenForm: document.getElementById("token-form"),
   tokenInput: document.getElementById("token-input"),
@@ -1223,6 +1224,18 @@ function renderMetrics() {
 }
 
 /* Tasks view */
+
+// Mobile entry point: one gesture opens the tasks view and focuses the launch
+// form, so task creation stays reachable in at most two gestures on small screens.
+function openTaskLaunch() {
+  setView("tasks");
+  if (els.taskForm && typeof els.taskForm.scrollIntoView === "function") {
+    els.taskForm.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  if (els.taskInput && typeof els.taskInput.focus === "function") {
+    els.taskInput.focus();
+  }
+}
 
 async function loadTasks() {
   try {
@@ -2722,6 +2735,9 @@ function wireEvents() {
   els.tokenOpen.addEventListener("click", function () {
     openTokenDialog("");
   });
+  if (els.quickTask) {
+    els.quickTask.addEventListener("click", openTaskLaunch);
+  }
   els.tokenClose.addEventListener("click", function () {
     closeTokenDialog();
   });
@@ -2772,7 +2788,12 @@ function init() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(function () {});
   }
-  setView("chat");
+  const launchTaskShortcut = typeof window.location.search === "string" && window.location.search.indexOf("action=new-task") !== -1;
+  if (launchTaskShortcut) {
+    openTaskLaunch();
+  } else {
+    setView("chat");
+  }
   setSessionTab("messages");
   loadSessions(true, false);
   loadTasks();

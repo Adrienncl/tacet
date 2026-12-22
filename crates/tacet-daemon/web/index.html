@@ -2,12 +2,18 @@
 <html lang="fr">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#171511" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Tacet" />
     <title>Tacet — Panneau de contrôle local</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
     <link rel="stylesheet" href="/app/styles.css" />
   </head>
   <body>
@@ -20,6 +26,7 @@
         <div class="topbar-status">
           <span id="sse-status" class="badge status-warn" role="status" aria-live="polite">Flux en direct : connexion…</span>
           <span id="token-badge" class="badge status-warn" role="status" aria-live="polite">Jeton d'API absent</span>
+          <button id="quick-task" type="button" class="secondary" aria-label="Nouvelle tâche (ouvrir le formulaire de lancement)">Nouvelle tâche</button>
           <button id="token-open" type="button" class="secondary">Jeton d'API</button>
         </div>
       </header>
