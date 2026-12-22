@@ -29,21 +29,23 @@ async fn main() {
     let explicit_driver = env::var("TACET_DRIVER").ok();
     let drivers_config_path = env_path("TACET_DRIVERS_CONFIG", ".tacet/drivers.toml");
     let workdir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let driver_model = env::var("TACET_MODEL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
+    let mut active_driver = "api".to_string();
+    let mut active_model = Some(model.clone());
     let provider: Arc<dyn LlmProvider> = match resolve_subscription_driver(
         explicit_driver.as_deref(),
         &drivers_config_path,
-        env::var("TACET_MODEL")
-            .ok()
-            .filter(|v| !v.trim().is_empty()),
+        driver_model.clone(),
     ) {
-        Ok(Some((_name, driver))) => Arc::new(DriverLlmProvider::new(
-            driver,
-            workdir,
-            env::var("TACET_MODEL")
-                .ok()
-                .filter(|v| !v.trim().is_empty()),
-        )),
+        Ok(Some((name, driver))) => {
+            active_driver = name;
+            active_model = driver_model.clone();
+            Arc::new(DriverLlmProvider::new(driver, workdir, driver_model))
+        }
         Ok(None) => match env::var("TACET_API_KEY") {
             Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {
                 Arc::new(OpenAiCompatibleClient::new(base_url, key, model))
@@ -152,6 +154,8 @@ async fn main() {
         task_cli_path,
         merge_command,
         notifications,
+        active_driver: Some(active_driver),
+        active_model,
         effective_config_summary: Some(settings.render_summary_with_env_file(&loaded_env_keys)),
         effective_config_env_file_overrides: settings
             .loaded_env_overrides(&loaded_env_keys)

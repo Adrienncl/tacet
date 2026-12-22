@@ -30,6 +30,8 @@
         <button id="tab-chat" type="button" role="tab" aria-selected="true" aria-controls="view-chat" data-view="chat">Chat &amp; sessions</button>
         <button id="tab-tasks" type="button" role="tab" aria-selected="false" aria-controls="view-tasks" data-view="tasks" tabindex="-1">Tâches</button>
         <button id="tab-team" type="button" role="tab" aria-selected="false" aria-controls="view-team" data-view="team" tabindex="-1">Équipe</button>
+        <button id="tab-planning" type="button" role="tab" aria-selected="false" aria-controls="view-planning" data-view="planning" tabindex="-1">Planning</button>
+        <button id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="view-settings" data-view="settings" tabindex="-1">Réglages</button>
         <button id="tab-health" type="button" role="tab" aria-selected="false" aria-controls="view-health" data-view="health" tabindex="-1">Santé &amp; activité</button>
         <button id="tab-permissions" type="button" role="tab" aria-selected="false" aria-controls="view-permissions" data-view="permissions" tabindex="-1">Permissions</button>
         <button id="tab-quota" type="button" role="tab" aria-selected="false" aria-controls="view-quota" data-view="quota" tabindex="-1">Quota</button>
@@ -190,6 +192,36 @@
                   <p class="muted">Chargement…</p>
                 </div>
               </section>
+            </div>
+          </section>
+        </section>
+
+        <section id="view-planning" class="view" role="tabpanel" aria-labelledby="tab-planning" hidden>
+          <section class="panel" aria-labelledby="planning-title">
+            <div class="panel-head">
+              <h2 id="planning-title">Planning</h2>
+              <button id="planning-refresh" type="button" class="secondary small" aria-label="Actualiser le planning">Actualiser</button>
+            </div>
+            <p class="muted small">Vue lecture seule des jobs cron UTC et des limites/consommations du jour UTC. Les prompts des jobs ne sont jamais affichés.</p>
+            <p id="planning-summary" class="status-line" role="status" aria-live="polite">Chargement du planning…</p>
+            <p id="planning-notice" class="notice" role="status" aria-live="polite" hidden></p>
+            <div id="planning-content" class="stack" aria-live="polite">
+              <p class="muted">Chargement…</p>
+            </div>
+          </section>
+        </section>
+
+        <section id="view-settings" class="view" role="tabpanel" aria-labelledby="tab-settings" hidden>
+          <section class="panel" aria-labelledby="settings-title">
+            <div class="panel-head">
+              <h2 id="settings-title">Réglages</h2>
+              <button id="settings-refresh" type="button" class="secondary small" aria-label="Actualiser les réglages">Actualiser</button>
+            </div>
+            <p class="muted small">Vue lecture seule de la configuration effective du daemon : driver/modèle, budget de contexte, limites, timeouts et notifications. Aucun secret, jeton ni chemin personnel n'est exposé.</p>
+            <p id="settings-summary" class="status-line" role="status" aria-live="polite">Chargement des réglages…</p>
+            <p id="settings-notice" class="notice" role="status" aria-live="polite" hidden></p>
+            <div id="settings-content" class="stack" aria-live="polite">
+              <p class="muted">Chargement…</p>
             </div>
           </section>
         </section>

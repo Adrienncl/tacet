@@ -362,6 +362,10 @@ pub struct DaemonConfig {
     pub merge_command: Option<PathBuf>,
     /// Best-effort Telegram/Discord state notifications; disabled when empty.
     pub notifications: NotificationConfig,
+    /// Optional active driver label (for example `opencode` or `api`) exposed read-only.
+    pub active_driver: Option<String>,
+    /// Optional active model label exposed read-only by the settings view.
+    pub active_model: Option<String>,
     /// Optional one-line effective configuration summary logged once the daemon
     /// has successfully bound its sockets and opened its store at startup.
     pub effective_config_summary: Option<String>,
@@ -410,6 +414,8 @@ impl DaemonConfig {
             task_cli_path: None,
             merge_command: None,
             notifications: NotificationConfig::default(),
+            active_driver: None,
+            active_model: None,
             effective_config_summary: None,
             effective_config_env_file_overrides: Vec::new(),
         }

@@ -1477,3 +1477,95 @@ async fn web_panel_team_view_assets_and_stop_controls_are_present() {
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_planning_and_settings_views_assets_and_accessibility_are_present() {
+    let tmp = TempDir::new("planning_settings_panel");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let index = http_get(addr, "/").await;
+    assert_eq!(index.status, 200);
+    let html = index.text();
+    for expected in [
+        "id=\"tab-planning\"",
+        "data-view=\"planning\"",
+        "aria-controls=\"view-planning\"",
+        "id=\"view-planning\"",
+        "aria-labelledby=\"tab-planning\"",
+        "Planning",
+        "id=\"planning-refresh\"",
+        "aria-label=\"Actualiser le planning\"",
+        "id=\"planning-summary\"",
+        "role=\"status\"",
+        "aria-live=\"polite\"",
+        "id=\"planning-notice\"",
+        "id=\"planning-content\"",
+        "id=\"tab-settings\"",
+        "data-view=\"settings\"",
+        "aria-controls=\"view-settings\"",
+        "id=\"view-settings\"",
+        "aria-labelledby=\"tab-settings\"",
+        "Réglages",
+        "id=\"settings-refresh\"",
+        "aria-label=\"Actualiser les réglages\"",
+        "id=\"settings-summary\"",
+        "id=\"settings-notice\"",
+        "id=\"settings-content\"",
+    ] {
+        assert!(
+            html.contains(expected),
+            "missing planning/settings panel markup: {expected}"
+        );
+    }
+    assert!(!html.contains("style="));
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("onerror="));
+
+    let js = http_get(addr, "/app/app.js").await;
+    assert_eq!(js.status, 200);
+    let js_text = js.text();
+    for expected in [
+        "/v1/planning",
+        "/v1/settings",
+        "loadPlanning",
+        "renderPlanning",
+        "loadSettings",
+        "renderSettings",
+        "planningRefresh",
+        "settingsRefresh",
+        "textContent",
+        "createElement",
+        "aria-label",
+        "role",
+    ] {
+        assert!(
+            js_text.contains(expected),
+            "missing planning/settings panel behavior: {expected}"
+        );
+    }
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+    ] {
+        assert!(!js_text.contains(sink), "unexpected JS sink: {sink}");
+    }
+
+    for path in ["/v1/planning", "/v1/settings"] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 200, "GET {path}");
+        assert_eq!(
+            response.header("cache-control"),
+            Some("no-store"),
+            "GET {path}"
+        );
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
