@@ -9,12 +9,13 @@ use tacet_core::llm::LlmProvider;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
-    parse_api_bind, resolve_subscription_driver, Daemon, DaemonConfig, DriverLlmProvider,
-    SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES,
-    DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH,
-    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
-    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
-    DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+    parse_api_bind, resolve_notification_config, resolve_subscription_driver, Daemon, DaemonConfig,
+    DriverLlmProvider, NotificationConfigStatus, SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS,
+    DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND,
+    DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
+    DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
+    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
+    DEFAULT_TASK_MAX_TOKENS_PER_DAY,
 };
 
 #[tokio::main]
@@ -104,6 +105,11 @@ async fn main() {
     let merge_command = env::var_os("TACET_MERGE_CMD")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let (notifications, notification_status) =
+        resolve_notification_config(|name| env::var(name).ok());
+    if notification_status == NotificationConfigStatus::Invalid {
+        log_notification_config();
+    }
     let config = DaemonConfig {
         socket_path: env_path("TACET_DAEMON_SOCKET", DEFAULT_DAEMON_SOCKET_PATH),
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
@@ -145,6 +151,7 @@ async fn main() {
         api_task_timeout: Duration::from_secs(task_timeout_secs),
         task_cli_path,
         merge_command,
+        notifications,
         effective_config_summary: Some(settings.render_summary_with_env_file(&loaded_env_keys)),
         effective_config_env_file_overrides: settings
             .loaded_env_overrides(&loaded_env_keys)
@@ -205,6 +212,17 @@ fn log_failure_with_reason(code: &str, reason: &str) {
     eprintln!(
         "{}",
         json!({"level": "error", "event": "daemon_failed", "code": code, "reason": reason})
+    );
+}
+
+fn log_notification_config() {
+    eprintln!(
+        "{}",
+        json!({
+            "level": "warn",
+            "event": "notification_config",
+            "code": NotificationConfigStatus::Invalid.log_code().unwrap_or("invalid_config"),
+        })
     );
 }
 
