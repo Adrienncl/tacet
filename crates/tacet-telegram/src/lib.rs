@@ -1,9 +1,10 @@
 //! `tacet-telegram` — Telegram long-polling gateway for the local Tacet daemon.
 //!
-//! The gateway polls Telegram for allowed users' text messages, forwards each
-//! message as a `turn` request over the daemon Unix socket, persists the last
-//! handled update id atomically and shuts down gracefully on SIGTERM/SIGINT.
-//! It contains no engine, database or Telegram SDK dependency.
+//! The gateway polls Telegram for allowed users' text messages, answers each
+//! one with a short bounded read-only notice (plus a read-only daemon health
+//! probe), persists the last handled update id atomically and shuts down
+//! gracefully on SIGTERM/SIGINT. It never creates sessions, turns or tasks and
+//! contains no engine, database or Telegram SDK dependency.
 
 mod config;
 mod daemon_client;
@@ -19,9 +20,11 @@ pub use config::{
     DEFAULT_TELEGRAM_API_BASE_URL, DEFAULT_TELEGRAM_STATE_PATH,
 };
 pub use daemon_client::{
-    DaemonClientError, DaemonOutcome, DEFAULT_DAEMON_TURN_TIMEOUT, MAX_DAEMON_RESPONSE_BYTES,
+    DaemonClientError, DaemonHealthState, DEFAULT_DAEMON_HEALTH_TIMEOUT, MAX_DAEMON_RESPONSE_BYTES,
 };
 pub use error::TelegramError;
-pub use gateway::{safe_error_message, TelegramGateway, GENERIC_FAILURE_NOTICE};
+pub use gateway::{
+    read_only_notice, TelegramGateway, MAX_READ_ONLY_NOTICE_UTF16_UNITS, READ_ONLY_NOTICE,
+};
 pub use message::{split_message, MAX_TELEGRAM_MESSAGE_UTF16_UNITS};
 pub use state::TelegramState;

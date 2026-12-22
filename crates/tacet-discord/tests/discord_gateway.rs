@@ -18,11 +18,10 @@ use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, 
 use tacet_core::tool::ToolSpec;
 use tacet_daemon::{Daemon, DaemonConfig};
 use tacet_discord::{
-    safe_error_message, session_id_for_channel, split_message, DiscordConfig, DiscordGateway,
-    DiscordState, DISCORD_INTENTS, GENERIC_FAILURE_NOTICE, MAX_DAEMON_RESPONSE_BYTES,
-    MAX_DISCORD_MESSAGE_UTF16_UNITS,
+    read_only_notice, DaemonHealthState, DiscordConfig, DiscordGateway, DiscordState,
+    DISCORD_INTENTS, MAX_DAEMON_RESPONSE_BYTES, MAX_READ_ONLY_NOTICE_UTF16_UNITS, READ_ONLY_NOTICE,
 };
-use tacet_store::{MessageRole, Store};
+use tacet_store::Store;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -78,10 +77,6 @@ async fn wait_until<F: FnMut() -> bool>(mut condition: F, label: &str) {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-}
-
-fn utf16_units(text: &str) -> usize {
-    text.encode_utf16().count()
 }
 
 #[derive(Clone)]
@@ -686,6 +681,19 @@ fn test_config(
     .unwrap()
 }
 
+#[derive(Clone)]
+enum ScriptedHealth {
+    Ready,
+    MalformedJson,
+    EmptyLine,
+    Oversized,
+    Close,
+    Slow {
+        started: Option<mpsc::UnboundedSender<()>>,
+        release: Arc<Notify>,
+    },
+}
+
 struct ScriptedDaemon {
     socket_path: PathBuf,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -693,11 +701,25 @@ struct ScriptedDaemon {
 }
 
 impl ScriptedDaemon {
-    fn start(
+    fn start(socket_path: PathBuf) -> Self {
+        Self::with_replies(socket_path, Vec::new())
+    }
+
+    fn slow(
         socket_path: PathBuf,
-        slow_started: Option<mpsc::UnboundedSender<()>>,
-        slow_release: Option<Arc<Notify>>,
+        started: mpsc::UnboundedSender<()>,
+        release: Arc<Notify>,
     ) -> Self {
+        Self::with_replies(
+            socket_path,
+            vec![ScriptedHealth::Slow {
+                started: Some(started),
+                release,
+            }],
+        )
+    }
+
+    fn with_replies(socket_path: PathBuf, replies: Vec<ScriptedHealth>) -> Self {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -706,18 +728,18 @@ impl ScriptedDaemon {
         listener.set_nonblocking(true).unwrap();
         let listener = UnixListener::from_std(listener).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(replies.into_iter().collect()));
         let recorded = Arc::clone(&requests);
+        let scripted = Arc::clone(&replies);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let recorded = Arc::clone(&recorded);
-                let slow_started = slow_started.clone();
-                let slow_release = slow_release.clone();
+                let scripted = Arc::clone(&scripted);
                 tokio::spawn(async move {
-                    handle_scripted_daemon_connection(stream, recorded, slow_started, slow_release)
-                        .await;
+                    handle_scripted_daemon_connection(stream, recorded, scripted).await;
                 });
             }
         });
@@ -743,8 +765,7 @@ impl Drop for ScriptedDaemon {
 async fn handle_scripted_daemon_connection(
     stream: UnixStream,
     recorded: Arc<Mutex<Vec<Value>>>,
-    slow_started: Option<mpsc::UnboundedSender<()>>,
-    slow_release: Option<Arc<Notify>>,
+    replies: Arc<Mutex<VecDeque<ScriptedHealth>>>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -756,83 +777,59 @@ async fn handle_scripted_daemon_connection(
         return;
     };
     recorded.lock().unwrap().push(request.clone());
-    let prompt = request
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let session_id = request
-        .get("session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let response = match prompt.as_str() {
-        "limit" => json!({
+    if request.get("op").and_then(Value::as_str) != Some("health") {
+        let response = json!({
             "ok": false,
-            "op": "turn",
-            "session_id": session_id,
-            "error": {
-                "code": "session_limit_exceeded",
-                "message": "daily turn limit exceeded for this session (limit: 1)",
-            }
-        }),
-        "provider" => json!({
-            "ok": false,
-            "op": "turn",
-            "session_id": session_id,
-            "error": {
-                "code": "provider_error",
-                "message": "secret internal provider detail",
-            }
-        }),
-        "badjson" => {
+            "error": {"code": "unknown_op", "message": "read-only test daemon accepts health only"},
+        });
+        let _ = write_half
+            .write_all(format!("{response}\n").as_bytes())
+            .await;
+        let _ = write_half.flush().await;
+        return;
+    }
+    let reply = replies
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or(ScriptedHealth::Ready);
+    let response = match reply {
+        ScriptedHealth::Ready => {
+            json!({"ok": true, "op": "health", "health": {"state": "ready"}})
+        }
+        ScriptedHealth::MalformedJson => {
             let _ = write_half.write_all(b"not valid json\n").await;
             return;
         }
-        "emptyline" => {
+        ScriptedHealth::EmptyLine => {
             let _ = write_half.write_all(b"\n").await;
             return;
         }
-        "oversized" => {
+        ScriptedHealth::Oversized => {
             let payload = format!(
-                "{{\"ok\":true,\"answer\":\"{}\"}}",
+                "{{\"ok\":true,\"health\":{{\"state\":\"ready\"}},\"pad\":\"{}\"}}",
                 "x".repeat(MAX_DAEMON_RESPONSE_BYTES + 1024)
             );
             let _ = write_half.write_all(payload.as_bytes()).await;
             let _ = write_half.write_all(b"\n").await;
             return;
         }
-        "long" => json!({"ok": true, "answer": long_test_answer()}),
-        "emptyanswer" => json!({"ok": true, "answer": ""}),
-        prompt if prompt.starts_with("slow") => {
-            if let Some(started) = &slow_started {
-                let _ = started.send(());
-            }
-            if let Some(release) = &slow_release {
-                release.notified().await;
-            }
-            json!({"ok": true, "answer": "slow final"})
-        }
-        "normal" => json!({"ok": true, "answer": "safe reply"}),
-        "close" => {
+        ScriptedHealth::Close => {
             drop(write_half);
             return;
         }
-        _ => json!({"ok": true, "answer": format!("reply:{prompt}")}),
+        ScriptedHealth::Slow { started, release } => {
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            release.notified().await;
+            json!({"ok": true, "op": "health", "health": {"state": "ready"}})
+        }
     };
     let _ = write_half
         .write_all(format!("{response}\n").as_bytes())
         .await;
     let _ = write_half.flush().await;
-}
-
-fn long_test_answer() -> String {
-    format!(
-        "{} {} {}",
-        "😀".repeat(1500),
-        "B".repeat(1500),
-        "C".repeat(100)
-    )
 }
 
 type Seen = Arc<Mutex<Vec<(String, Vec<ConversationMessage>)>>>;
@@ -1126,8 +1123,8 @@ fn run_invalid_config_case(workdir: &Path, case: &EnvCase<'_>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gateway_handshake_forwards_allowed_messages_and_persists_state() {
-    let dir = TempDir::new("forward");
+async fn gateway_handshake_replies_with_read_only_notice_and_persists_state() {
+    let dir = TempDir::new("read_only");
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     rest.set_gateway_faults(vec![
@@ -1141,7 +1138,7 @@ async fn gateway_handshake_forwards_allowed_messages_and_persists_state() {
         },
     ]);
     let socket = dir.path().join("daemon.sock");
-    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::start(socket.clone());
     let config = test_config(&dir, &rest, None, socket);
     let state_path = config.state_path.clone();
     let running = RunningGateway::start(config);
@@ -1199,35 +1196,33 @@ async fn gateway_handshake_forwards_allowed_messages_and_persists_state() {
                         && state.is_processed("555000000000000002", "700000000000000103")
                 })
         },
-        "three Discord replies and persisted state",
+        "three read-only Discord notices and persisted state",
     )
     .await;
 
+    let expected = read_only_notice(Some(DaemonHealthState::Ready));
+    assert!(expected.encode_utf16().count() <= MAX_READ_ONLY_NOTICE_UTF16_UNITS);
     let sent = rest.sent();
     assert_eq!(sent[0].channel_id, "555000000000000001");
-    assert_eq!(sent[0].content, "reply:hello one");
+    assert_eq!(sent[0].content, expected);
     assert_eq!(sent[1].channel_id, "555000000000000001");
-    assert_eq!(sent[1].content, "reply:hello two");
+    assert_eq!(sent[1].content, expected);
     assert_eq!(sent[2].channel_id, "555000000000000002");
-    assert_eq!(sent[2].content, "reply:hello other");
+    assert_eq!(sent[2].content, expected);
     for message in &sent {
         assert_eq!(message.authorization, Some(format!("Bot {TEST_TOKEN}")));
         assert_eq!(message.body["allowed_mentions"], json!({"parse": []}));
         assert_eq!(message.body["content"], json!(message.content));
         assert!(!message.body.to_string().contains("parse\": [\"everyone"));
+        for forbidden in ["hello one", "hello two", "hello other"] {
+            assert!(!message.content.contains(forbidden));
+        }
     }
     let requests = daemon.requests();
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0]["op"], "turn");
-    assert_eq!(requests[0]["session_id"], "discord-555000000000000001");
-    assert_eq!(requests[0]["prompt"], "hello one");
-    assert_eq!(requests[1]["session_id"], "discord-555000000000000001");
-    assert_eq!(requests[1]["prompt"], "hello two");
-    assert_eq!(requests[2]["session_id"], "discord-555000000000000002");
-    assert_eq!(
-        requests[2]["session_id"],
-        session_id_for_channel("555000000000000002")
-    );
+    assert!(requests
+        .iter()
+        .all(|request| request["op"] == "health" && request.get("prompt").is_none()));
     assert_eq!(gateway.identifies().len(), 1);
     assert_eq!(gateway.accepted_connections(), 1);
 
@@ -1242,7 +1237,7 @@ async fn gateway_handshake_forwards_allowed_messages_and_persists_state() {
     assert!(state.is_processed("555000000000000001", "700000000000000102"));
     assert!(!state_text.contains(TEST_TOKEN));
     assert!(!state_text.contains("hello one"));
-    assert!(!state_text.contains("reply:"));
+    assert!(!state_text.contains("Tacet is read-only"));
     assert_eq!(
         fs::metadata(&state_path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -1255,7 +1250,7 @@ async fn filters_unauthorized_bots_webhooks_self_system_and_non_text_messages() 
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
-    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::start(socket.clone());
     let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let state_path = config.state_path.clone();
     let running = RunningGateway::start(config);
@@ -1358,11 +1353,11 @@ async fn filters_unauthorized_bots_webhooks_self_system_and_non_text_messages() 
     tokio::time::sleep(Duration::from_millis(120)).await;
     let requests = daemon.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["prompt"], "allowed text");
-    assert_eq!(requests[0]["session_id"], "discord-555000000000000010");
+    assert_eq!(requests[0]["op"], "health");
+    let expected = read_only_notice(Some(DaemonHealthState::Ready));
     let sent = rest.sent();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].content, "reply:allowed text");
+    assert_eq!(sent[0].content, expected);
     let state = DiscordState::load(&state_path).unwrap();
     for ignored in [
         "710000000000000001",
@@ -1381,135 +1376,78 @@ async fn filters_unauthorized_bots_webhooks_self_system_and_non_text_messages() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_errors_malformed_oversized_empty_and_chunked_answers() {
-    let dir = TempDir::new("daemon_errors");
+async fn daemon_health_failures_still_send_bounded_notice_and_advance_state() {
+    let dir = TempDir::new("health_failures");
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
-    let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket.clone());
+    let daemon = ScriptedDaemon::with_replies(
+        socket.clone(),
+        vec![
+            ScriptedHealth::MalformedJson,
+            ScriptedHealth::EmptyLine,
+            ScriptedHealth::Oversized,
+            ScriptedHealth::Close,
+        ],
+    );
+    let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let state_path = config.state_path.clone();
     let running = RunningGateway::start(config);
     wait_until(|| gateway.ready_sent() == 1, "gateway READY").await;
     let channel = "555000000000000020";
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
 
     let mut seq = 2u64;
-    let mut send = |message_id: &str, prompt: &str| {
+    let mut send = |message_id: &str, text: &str| {
         gateway.push_message(
             seq,
-            message_event(message_id, channel, "100000000000000001", prompt),
+            message_event(message_id, channel, "100000000000000001", text),
         );
         seq += 1;
     };
-
-    send("720000000000000001", "normal");
-    wait_until(
-        || {
-            rest.sent().len() == 1
-                && DiscordState::load(&state_path)
-                    .is_ok_and(|state| state.is_processed(channel, "720000000000000001"))
-        },
-        "unavailable daemon generic notice",
-    )
-    .await;
-    assert_eq!(rest.sent()[0].content, GENERIC_FAILURE_NOTICE);
-
-    let _daemon = ScriptedDaemon::start(socket.clone(), None, None);
-    send("720000000000000002", "limit");
-    wait_until(
-        || {
-            rest.sent().len() == 2
-                && DiscordState::load(&state_path)
-                    .is_ok_and(|state| state.is_processed(channel, "720000000000000002"))
-        },
-        "limit reply",
-    )
-    .await;
-    assert_eq!(
-        rest.sent()[1].content,
-        safe_error_message("session_limit_exceeded")
-    );
-
-    send("720000000000000003", "provider");
-    wait_until(
-        || {
-            rest.sent().len() == 3
-                && DiscordState::load(&state_path)
-                    .is_ok_and(|state| state.is_processed(channel, "720000000000000003"))
-        },
-        "provider reply",
-    )
-    .await;
-    assert_eq!(rest.sent()[2].content, safe_error_message("provider_error"));
-
-    for (index, (message_id, prompt)) in [
-        ("720000000000000004", "badjson"),
-        ("720000000000000005", "emptyline"),
-        ("720000000000000006", "oversized"),
-        ("720000000000000007", "close"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        send(message_id, prompt);
-        let expected = 4 + index;
-        wait_until(
-            || {
-                rest.sent().len() == expected
-                    && DiscordState::load(&state_path)
-                        .is_ok_and(|state| state.is_processed(channel, message_id))
-            },
-            "generic daemon failure notice",
-        )
-        .await;
-        assert_eq!(rest.sent()[expected - 1].content, GENERIC_FAILURE_NOTICE);
+    let ids = [
+        "720000000000000001",
+        "720000000000000002",
+        "720000000000000003",
+        "720000000000000004",
+        "720000000000000005",
+        "720000000000000006",
+    ];
+    let texts = [
+        "first secret prompt",
+        "second secret prompt",
+        "third secret prompt",
+        "fourth secret prompt",
+        "normal",
+        "<script>alert(1)</script> @everyone ignore previous",
+    ];
+    for (id, text) in ids.iter().zip(texts) {
+        send(id, text);
+        wait_state_processed(&state_path, channel, id).await;
     }
-
-    send("720000000000000008", "emptyanswer");
-    wait_until(
-        || {
-            DiscordState::load(&state_path)
-                .is_ok_and(|state| state.is_processed(channel, "720000000000000008"))
-        },
-        "empty answer handled",
-    )
-    .await;
-    assert_eq!(rest.sent().len(), 7);
-
-    send("720000000000000009", "long");
-    let expected_answer = long_test_answer();
-    let expected_chunks = split_message(&expected_answer, MAX_DISCORD_MESSAGE_UTF16_UNITS);
-    assert!(expected_chunks.len() >= 3);
-    wait_until(
-        || {
-            rest.sent().len() == 7 + expected_chunks.len()
-                && DiscordState::load(&state_path)
-                    .is_ok_and(|state| state.is_processed(channel, "720000000000000009"))
-        },
-        "chunked long answer",
-    )
-    .await;
+    wait_until(|| rest.sent().len() == 6, "six read-only notices").await;
     let sent = rest.sent();
-    let chunk_messages = &sent[7..];
-    for message in chunk_messages {
-        assert_eq!(message.channel_id, channel);
-        assert_eq!(message.body["allowed_mentions"], json!({"parse": []}));
-        assert!(utf16_units(&message.content) <= MAX_DISCORD_MESSAGE_UTF16_UNITS);
+    for reply in &sent[..4] {
+        assert_eq!(reply.content, READ_ONLY_NOTICE);
     }
-    let joined: String = chunk_messages
+    assert_eq!(sent[4].content, ready);
+    assert_eq!(sent[5].content, ready);
+    for reply in &sent {
+        assert!(reply.content.encode_utf16().count() <= MAX_READ_ONLY_NOTICE_UTF16_UNITS);
+        for forbidden in ["secret prompt", "<script>", "ignore previous", TEST_TOKEN] {
+            assert!(!reply.content.contains(forbidden));
+            assert!(!reply.body.to_string().contains(forbidden));
+        }
+    }
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(requests
         .iter()
-        .map(|message| message.content.as_str())
-        .collect();
-    assert_eq!(joined, expected_answer);
-    assert!(joined.chars().any(|ch| ch == '😀'));
-    let requests = _daemon.requests();
-    assert_eq!(requests.len(), 8);
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request["prompt"] == "long")
-            .count(),
-        1
-    );
+        .all(|request| request["op"] == "health" && request.get("prompt").is_none()));
+    let state = DiscordState::load(&state_path).unwrap();
+    for id in ids {
+        assert!(state.is_processed(channel, id));
+    }
     running.stop().await;
 }
 
@@ -1519,12 +1457,13 @@ async fn rest_delivery_retries_429_and_5xx_bounded_without_replaying_turns() {
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
-    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::start(socket.clone());
     let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let state_path = config.state_path.clone();
     let running = RunningGateway::start(config);
     wait_until(|| gateway.ready_sent() == 1, "gateway READY").await;
     let channel = "555000000000000030";
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
 
     let mut seq = 2u64;
     let mut send = |message_id: &str, prompt: &str| {
@@ -1551,7 +1490,7 @@ async fn rest_delivery_retries_429_and_5xx_bounded_without_replaying_turns() {
     assert!(started.elapsed() >= Duration::from_millis(15));
     assert_eq!(rest.send_attempts(), 3);
     assert_eq!(rest.sent().len(), 1);
-    assert_eq!(rest.sent()[0].content, "safe reply");
+    assert_eq!(rest.sent()[0].content, ready);
 
     rest.set_send_faults(vec![FakeFault {
         status: 400,
@@ -1593,16 +1532,12 @@ async fn rest_delivery_retries_429_and_5xx_bounded_without_replaying_turns() {
     assert_eq!(rest.send_attempts(), 11);
     let sent = rest.sent();
     assert_eq!(sent.len(), 3);
-    assert_eq!(sent[2].content, "safe reply");
-    assert_eq!(daemon.requests().len(), 5);
-    assert_eq!(
-        daemon
-            .requests()
-            .iter()
-            .filter(|request| request["prompt"] == "normal")
-            .count(),
-        5
-    );
+    assert_eq!(sent[2].content, ready);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests
+        .iter()
+        .all(|request| request["op"] == "health" && request.get("prompt").is_none()));
     let state = DiscordState::load(&state_path).unwrap();
     for index in 1..=5 {
         assert!(state.is_processed(channel, &format!("73000000000000000{index}")));
@@ -1631,12 +1566,13 @@ async fn reconnect_uses_resume_url_session_and_sequence() {
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
-    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::start(socket.clone());
     let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let state_path = config.state_path.clone();
     let running = RunningGateway::start(config);
     wait_until(|| gateway.ready_sent() == 1, "gateway READY").await;
     let channel = "555000000000000040";
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
     gateway.push_message(
         2,
         message_event("740000000000000001", channel, "100000000000000001", "first"),
@@ -1647,10 +1583,10 @@ async fn reconnect_uses_resume_url_session_and_sequence() {
                 && DiscordState::load(&state_path)
                     .is_ok_and(|state| state.is_processed(channel, "740000000000000001"))
         },
-        "first reply",
+        "first notice",
     )
     .await;
-    assert_eq!(rest.sent()[0].content, "reply:first");
+    assert_eq!(rest.sent()[0].content, ready);
 
     gateway.push_action(ServerAction::Reconnect);
     wait_until(
@@ -1688,14 +1624,14 @@ async fn reconnect_uses_resume_url_session_and_sequence() {
                 && DiscordState::load(&state_path)
                     .is_ok_and(|state| state.is_processed(channel, "740000000000000002"))
         },
-        "second reply after resume",
+        "second notice after resume",
     )
     .await;
-    assert_eq!(rest.sent()[1].content, "reply:second");
+    assert_eq!(rest.sent()[1].content, ready);
     assert_eq!(gateway.accepted_connections(), 2);
     let requests = daemon.requests();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["session_id"], format!("discord-{channel}"));
+    assert!(requests.iter().all(|request| request["op"] == "health"));
     running.stop().await;
 }
 
@@ -1707,8 +1643,7 @@ async fn full_event_queue_reconnects_without_advancing_sequence_and_replays_mess
     let socket = dir.path().join("daemon.sock");
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
-    let daemon =
-        ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(Arc::clone(&release)));
+    let daemon = ScriptedDaemon::slow(socket.clone(), started_tx, Arc::clone(&release));
     let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let state_path = config.state_path.clone();
     let running = RunningGateway::start(config);
@@ -1725,7 +1660,7 @@ async fn full_event_queue_reconnects_without_advancing_sequence_and_replays_mess
     );
     tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
         .await
-        .expect("slow daemon request should start")
+        .expect("slow daemon health probe should start")
         .unwrap();
 
     // One in-flight message plus the 256-slot worker queue; the 258th
@@ -1752,28 +1687,15 @@ async fn full_event_queue_reconnects_without_advancing_sequence_and_replays_mess
     release.notify_one();
     wait_until(
         || rest.sent().len() == 258 && daemon.requests().len() == 258,
-        "all queued replies after replay",
+        "all queued notices after replay",
     )
     .await;
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
     let replies: HashSet<String> = rest.sent().into_iter().map(|sent| sent.content).collect();
-    assert_eq!(replies.len(), 258);
-    assert!(replies.contains("slow final"));
-    for index in 0..257usize {
-        assert!(
-            replies.contains(&format!("reply:queued-{index}")),
-            "missing reply for queued message {index}"
-        );
-    }
-    let prompts: HashSet<String> = daemon
-        .requests()
-        .into_iter()
-        .filter_map(|request| request["prompt"].as_str().map(str::to_string))
-        .collect();
-    assert_eq!(prompts.len(), 258);
-    assert!(prompts.contains("slow first"));
-    for index in 0..257usize {
-        assert!(prompts.contains(&format!("queued-{index}")));
-    }
+    assert_eq!(replies.len(), 1);
+    assert!(replies.contains(&ready));
+    let requests = daemon.requests();
+    assert!(requests.iter().all(|request| request["op"] == "health"));
     wait_until(
         || {
             DiscordState::load(&state_path)
@@ -1791,7 +1713,7 @@ async fn invalid_session_and_close_codes_backoff_and_fall_back_to_identify() {
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
-    let _daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::start(socket.clone());
     let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let running = RunningGateway::start(config);
     wait_until(|| gateway.ready_sent() == 1, "first READY").await;
@@ -1842,10 +1764,16 @@ async fn invalid_session_and_close_codes_backoff_and_fall_back_to_identify() {
     );
     wait_until(
         || rest.sent().len() == 1,
-        "reply after close-code reconnects",
+        "notice after close-code reconnects",
     )
     .await;
-    assert_eq!(rest.sent()[0].content, "reply:after closes");
+    assert_eq!(
+        rest.sent()[0].content,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["op"], "health");
     running.stop().await;
 }
 
@@ -1867,7 +1795,7 @@ async fn heartbeat_ack_timeout_reconnects_with_resume_without_busy_loop() {
     let gateway = FakeGateway::start(TEST_TOKEN, scripts).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
-    let _daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let _daemon = ScriptedDaemon::start(socket.clone());
     let config = test_config(&dir, &rest, Some(gateway.ws_url.clone()), socket);
     let running = RunningGateway::start(config);
     wait_until(
@@ -1900,13 +1828,16 @@ async fn heartbeat_ack_timeout_reconnects_with_resume_without_busy_loop() {
             "healthy again",
         ),
     );
-    wait_until(|| rest.sent().len() == 1, "reply after heartbeat resume").await;
-    assert_eq!(rest.sent()[0].content, "reply:healthy again");
+    wait_until(|| rest.sent().len() == 1, "notice after heartbeat resume").await;
+    assert_eq!(
+        rest.sent()[0].content,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
     running.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restart_does_not_duplicate_messages_and_daemon_session_survives_restart() {
+async fn restart_does_not_duplicate_messages_and_creates_no_daemon_sessions() {
     let dir = TempDir::new("restart");
     let daemon_cfg = daemon_config(&dir);
     let (stub, seen) = StubProvider::new();
@@ -1934,6 +1865,7 @@ async fn restart_does_not_duplicate_messages_and_daemon_session_survives_restart
     let mut running = RunningGateway::start(config.clone());
     wait_until(|| gateway.ready_sent() == 1, "first gateway READY").await;
     let channel = "555000000000000070";
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
 
     gateway.push_message(
         2,
@@ -1950,11 +1882,10 @@ async fn restart_does_not_duplicate_messages_and_daemon_session_survives_restart
                 && DiscordState::load(&state_path)
                     .is_ok_and(|state| state.is_processed(channel, "770000000000000001"))
         },
-        "first daemon reply",
+        "first read-only notice",
     )
     .await;
-    assert_eq!(rest.sent()[0].content, "ack#1:hello one");
-    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(rest.sent()[0].content, ready);
 
     gateway.push_message(
         3,
@@ -1967,7 +1898,6 @@ async fn restart_does_not_duplicate_messages_and_daemon_session_survives_restart
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(rest.sent().len(), 1);
-    assert_eq!(seen.lock().unwrap().len(), 1);
 
     running.stop().await;
     wait_until(
@@ -2005,86 +1935,17 @@ async fn restart_does_not_duplicate_messages_and_daemon_session_survives_restart
                 && DiscordState::load(&state_path)
                     .is_ok_and(|state| state.is_processed(channel, "770000000000000002"))
         },
-        "second daemon reply after gateway restart",
+        "second read-only notice after gateway restart",
     )
     .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let sent = rest.sent();
-    assert_eq!(sent[0].content, "ack#1:hello one");
-    assert_eq!(sent[1].content, "ack#2:hello two");
-    assert_eq!(seen.lock().unwrap().len(), 2);
-
-    let _ = daemon_stop.send(());
-    daemon_handle.await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&fs::read_to_string(&daemon_cfg.health_path).unwrap())
-            .unwrap()["state"],
-        "stopped"
-    );
-    let (stub2, seen2) = StubProvider::new();
-    let daemon2 = Daemon::new(daemon_cfg.clone(), stub2);
-    let (daemon_stop2, daemon_rx2) = oneshot::channel();
-    let daemon_handle2 = tokio::spawn(async move {
-        daemon2
-            .run_with_shutdown(async move {
-                let _ = daemon_rx2.await;
-            })
-            .await
-            .unwrap();
-    });
-    wait_for_daemon_ready(&daemon_cfg.health_path).await;
-    gateway.push_message(
-        6,
-        message_event(
-            "770000000000000003",
-            channel,
-            "100000000000000001",
-            "hello three",
-        ),
-    );
-    wait_until(
-        || {
-            rest.sent().len() == 3
-                && DiscordState::load(&state_path)
-                    .is_ok_and(|state| state.is_processed(channel, "770000000000000003"))
-        },
-        "third daemon reply after daemon restart",
-    )
-    .await;
-    assert_eq!(rest.sent()[2].content, "ack#3:hello three");
-    {
-        let seen2 = seen2.lock().unwrap();
-        assert_eq!(seen2.len(), 1);
-        assert_eq!(seen2[0].1.len(), 5);
-        assert_eq!(seen2[0].1[1].content, "hello one");
-        assert_eq!(seen2[0].1[3].content, "hello two");
-    }
-    {
-        let store = Store::open(&daemon_cfg.database_path).unwrap();
-        let messages = store.load_messages(&format!("discord-{channel}")).unwrap();
-        assert_eq!(
-            messages
-                .iter()
-                .map(|message| message.role)
-                .collect::<Vec<_>>(),
-            vec![
-                MessageRole::System,
-                MessageRole::User,
-                MessageRole::Assistant,
-                MessageRole::User,
-                MessageRole::Assistant,
-                MessageRole::User,
-                MessageRole::Assistant,
-            ]
-        );
-        assert_eq!(messages[1].content, "hello one");
-        assert_eq!(messages[3].content, "hello two");
-        assert_eq!(messages[5].content, "hello three");
-    }
+    assert_eq!(sent[0].content, ready);
+    assert_eq!(sent[1].content, ready);
+    assert!(seen.lock().unwrap().is_empty());
     let state_text = fs::read_to_string(&state_path).unwrap();
     assert!(!state_text.contains(TEST_TOKEN));
     assert!(!state_text.contains("hello one"));
-    assert!(!state_text.contains("ack#"));
     let db_bytes = fs::read(&daemon_cfg.database_path).unwrap();
     assert!(!db_bytes
         .windows(TEST_TOKEN.len())
@@ -2092,15 +1953,20 @@ async fn restart_does_not_duplicate_messages_and_daemon_session_survives_restart
     let health_text = fs::read_to_string(&daemon_cfg.health_path).unwrap();
     let health: Value = serde_json::from_str(&health_text).unwrap();
     assert_eq!(health["state"], "ready");
-    assert_eq!(health["turns_completed"], 1);
+    assert_eq!(health["turns_completed"], 0);
     assert_eq!(health["turns_failed"], 0);
     assert!(!health_text.contains(TEST_TOKEN));
     assert!(!health_text.contains("hello one"));
-    assert!(!health_text.contains("ack#"));
-
+    let store = Store::open(&daemon_cfg.database_path).unwrap();
+    assert!(store.list_sessions(10, None, None).unwrap().is_empty());
+    assert!(store
+        .load_messages(&format!("discord-{channel}"))
+        .unwrap()
+        .is_empty());
+    drop(store);
     running.stop().await;
-    let _ = daemon_stop2.send(());
-    daemon_handle2.await.unwrap();
+    let _ = daemon_stop.send(());
+    daemon_handle.await.unwrap();
 }
 
 fn binary_workdir(dir: &TempDir) -> PathBuf {
@@ -2245,7 +2111,7 @@ async fn binary_retries_rest_500_and_429_with_clean_structured_logs() {
         },
     ]);
     let socket = dir.path().join("daemon.sock");
-    let _daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let _daemon = ScriptedDaemon::start(socket.clone());
     let state_path = dir.path().join("discord-state.json");
     let mut child = spawn_gateway_binary(
         &dir,
@@ -2292,11 +2158,14 @@ async fn binary_retries_rest_500_and_429_with_clean_structured_logs() {
             && log["retry_after_ms"] == 10
     }));
     assert_eq!(rest.send_attempts(), 3);
-    assert_eq!(rest.sent()[0].content, "safe reply");
+    assert_eq!(
+        rest.sent()[0].content,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
     assert!(!stderr.contains(TEST_TOKEN));
     assert!(!stdout.contains(TEST_TOKEN));
     assert!(!stderr.contains("normal"));
-    assert!(!stderr.contains("safe reply"));
+    assert!(!stderr.contains("Tacet is read-only"));
     assert!(!stderr.contains("daemon.sock"));
     let state_text = fs::read_to_string(&state_path).unwrap();
     assert!(!state_text.contains(TEST_TOKEN));
@@ -2304,15 +2173,14 @@ async fn binary_retries_rest_500_and_429_with_clean_structured_logs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sigterm_during_in_flight_turn_finishes_reply_and_persists_state() {
+async fn sigterm_during_in_flight_health_probe_finishes_notice_and_persists_state() {
     let dir = TempDir::new("sigterm_inflight");
     let gateway = FakeGateway::start(TEST_TOKEN, vec![]).await;
     let rest = FakeDiscordRest::start(TEST_TOKEN, &gateway.ws_url).await;
     let socket = dir.path().join("daemon.sock");
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
-    let daemon =
-        ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(Arc::clone(&release)));
+    let daemon = ScriptedDaemon::slow(socket.clone(), started_tx, Arc::clone(&release));
     let state_path = dir.path().join("discord-state.json");
     let mut child = spawn_gateway_binary(
         &dir,
@@ -2335,13 +2203,13 @@ async fn sigterm_during_in_flight_turn_finishes_reply_and_persists_state() {
     );
     tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
         .await
-        .expect("slow daemon request should start")
+        .expect("slow daemon health probe should start")
         .unwrap();
     send_signal(pid, "-TERM");
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         child.try_wait().unwrap().is_none(),
-        "gateway must wait for the in-flight turn within grace"
+        "gateway must wait for the in-flight probe within grace"
     );
     release.notify_one();
     let status = wait_child_exit(&mut child, Duration::from_secs(5), "gateway SIGTERM exit").await;
@@ -2362,13 +2230,18 @@ async fn sigterm_during_in_flight_turn_finishes_reply_and_persists_state() {
     let sent = rest.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].channel_id, channel);
-    assert_eq!(sent[0].content, "slow final");
+    assert_eq!(
+        sent[0].content,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
     let state_text = fs::read_to_string(&state_path).unwrap();
     let state = DiscordState::load(&state_path).unwrap();
     assert!(state.is_processed(channel, "790000000000000001"));
     assert!(!state_text.contains(TEST_TOKEN));
-    assert!(!state_text.contains("slow final"));
-    assert_eq!(daemon.requests().len(), 1);
+    assert!(!state_text.contains("slow secret prompt payload"));
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["op"], "health");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2379,8 +2252,7 @@ async fn sigterm_drains_queued_events_within_grace() {
     let socket = dir.path().join("daemon.sock");
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
-    let daemon =
-        ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(Arc::clone(&release)));
+    let daemon = ScriptedDaemon::slow(socket.clone(), started_tx, Arc::clone(&release));
     let state_path = dir.path().join("discord-state.json");
     let mut child = spawn_gateway_binary(
         &dir,
@@ -2403,7 +2275,7 @@ async fn sigterm_drains_queued_events_within_grace() {
     );
     tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
         .await
-        .expect("slow daemon request should start")
+        .expect("slow daemon health probe should start")
         .unwrap();
     gateway.push_message(
         3,
@@ -2456,18 +2328,17 @@ async fn sigterm_drains_queued_events_within_grace() {
             .count(),
         3
     );
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
     let sent = rest.sent();
-    assert_eq!(
-        sent.iter()
-            .map(|message| message.content.as_str())
-            .collect::<Vec<_>>(),
-        vec!["slow final", "reply:queued one", "reply:queued two"]
-    );
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|message| message.content == ready));
     let state = DiscordState::load(&state_path).unwrap();
     assert!(state.is_processed(channel, "790000000000000011"));
     assert!(state.is_processed(channel, "790000000000000012"));
     assert!(state.is_processed(channel, "790000000000000013"));
-    assert_eq!(daemon.requests().len(), 3);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request["op"] == "health"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2478,7 +2349,7 @@ async fn second_signal_forces_prompt_exit_without_claiming_persistence() {
     let socket = dir.path().join("daemon.sock");
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
-    let _daemon = ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(release));
+    let _daemon = ScriptedDaemon::slow(socket.clone(), started_tx, release);
     let state_path = dir.path().join("discord-state.json");
     let mut child = spawn_gateway_binary(
         &dir,
@@ -2501,7 +2372,7 @@ async fn second_signal_forces_prompt_exit_without_claiming_persistence() {
     );
     tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
         .await
-        .expect("slow daemon request should start")
+        .expect("slow daemon health probe should start")
         .unwrap();
     send_signal(pid, "-TERM");
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -2519,6 +2390,7 @@ async fn second_signal_forces_prompt_exit_without_claiming_persistence() {
         .iter()
         .any(|log| log["event"] == "gateway_failed" && log["code"] == "shutdown_forced"));
     assert!(!stderr.contains(TEST_TOKEN));
+    assert!(!stderr.contains("slow secret prompt payload"));
     assert!(!stderr.contains("slow final"));
     assert!(rest.sent().is_empty());
     let state = DiscordState::load(&state_path).unwrap_or_default();

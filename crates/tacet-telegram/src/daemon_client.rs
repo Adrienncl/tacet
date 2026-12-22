@@ -1,4 +1,4 @@
-//! Bounded newline-delimited JSON client for the local Tacet daemon socket.
+//! Bounded newline-delimited JSON client for read-only daemon socket operations.
 
 use std::path::Path;
 use std::time::Duration;
@@ -10,14 +10,41 @@ use tokio::net::UnixStream;
 
 /// Maximum accepted daemon response line size, matching the daemon request cap.
 pub const MAX_DAEMON_RESPONSE_BYTES: usize = 1024 * 1024;
-/// Default timeout for a complete daemon turn.
-pub const DEFAULT_DAEMON_TURN_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default timeout for a read-only daemon health request.
+pub const DEFAULT_DAEMON_HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Result of a daemon `turn` request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DaemonOutcome {
-    Answer(String),
-    StructuredError { code: String },
+/// Secret-free daemon lifecycle state reported by `{"op":"health"}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonHealthState {
+    Starting,
+    Ready,
+    Busy,
+    ShuttingDown,
+    Stopped,
+}
+
+impl DaemonHealthState {
+    /// Short human-readable label safe to include in a bounded bot notice.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Busy => "busy",
+            Self::ShuttingDown => "shutting down",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "starting" => Some(Self::Starting),
+            "ready" => Some(Self::Ready),
+            "busy" => Some(Self::Busy),
+            "shutting_down" => Some(Self::ShuttingDown),
+            "stopped" => Some(Self::Stopped),
+            _ => None,
+        }
+    }
 }
 
 /// Socket, framing or malformed-response failures.
@@ -47,33 +74,25 @@ impl DaemonClientError {
 struct RawDaemonResponse {
     ok: bool,
     #[serde(default)]
-    answer: Option<String>,
-    #[serde(default)]
-    error: Option<RawDaemonError>,
+    health: Option<RawHealthSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawDaemonError {
-    code: String,
+struct RawHealthSnapshot {
+    state: String,
 }
 
-/// Sends one `turn` request over a fresh Unix socket and parses the single-line reply.
-pub async fn send_turn(
+/// Fetches the daemon health snapshot over a fresh Unix socket using only `{"op":"health"}`.
+pub async fn fetch_health(
     socket_path: &Path,
-    session_id: &str,
-    prompt: &str,
     timeout: Duration,
-) -> Result<DaemonOutcome, DaemonClientError> {
+) -> Result<DaemonHealthState, DaemonClientError> {
     let io = async {
         let mut stream = UnixStream::connect(socket_path)
             .await
             .map_err(|_| DaemonClientError::Unavailable)?;
-        let mut request = serde_json::to_vec(&json!({
-            "op": "turn",
-            "session_id": session_id,
-            "prompt": prompt,
-        }))
-        .map_err(|_| DaemonClientError::MalformedResponse)?;
+        let mut request = serde_json::to_vec(&json!({"op": "health"}))
+            .map_err(|_| DaemonClientError::MalformedResponse)?;
         request.push(b'\n');
         stream
             .write_all(&request)
@@ -84,7 +103,7 @@ pub async fn send_turn(
             .await
             .map_err(|_| DaemonClientError::Unavailable)?;
         let bytes = read_bounded_line(&mut stream).await?;
-        parse_response(&bytes)
+        parse_health_response(&bytes)
     };
     tokio::time::timeout(timeout, io)
         .await
@@ -130,23 +149,18 @@ async fn read_bounded_line(stream: &mut UnixStream) -> Result<Vec<u8>, DaemonCli
     Ok(line)
 }
 
-fn parse_response(bytes: &[u8]) -> Result<DaemonOutcome, DaemonClientError> {
+fn parse_health_response(bytes: &[u8]) -> Result<DaemonHealthState, DaemonClientError> {
     let text = std::str::from_utf8(bytes).map_err(|_| DaemonClientError::MalformedResponse)?;
     if text.trim().is_empty() {
         return Err(DaemonClientError::EmptyResponse);
     }
     let response: RawDaemonResponse =
         serde_json::from_str(text).map_err(|_| DaemonClientError::MalformedResponse)?;
-    if response.ok {
-        response
-            .answer
-            .map(DaemonOutcome::Answer)
-            .ok_or(DaemonClientError::MalformedResponse)
-    } else {
-        let error = response
-            .error
-            .filter(|error| !error.code.trim().is_empty())
-            .ok_or(DaemonClientError::MalformedResponse)?;
-        Ok(DaemonOutcome::StructuredError { code: error.code })
+    if !response.ok {
+        return Err(DaemonClientError::MalformedResponse);
     }
+    let health = response
+        .health
+        .ok_or(DaemonClientError::MalformedResponse)?;
+    DaemonHealthState::parse(health.state.trim()).ok_or(DaemonClientError::MalformedResponse)
 }

@@ -3,7 +3,7 @@ name = "tacet-telegram"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Telegram long-polling gateway forwarding allowed chats to the local Tacet daemon."
+description = "Read-only Telegram long-polling gateway replying with bounded notices over the local Tacet daemon."
 
 [lib]
 name = "tacet_telegram"

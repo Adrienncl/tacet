@@ -1,4 +1,4 @@
-//! Discord Gateway WebSocket loop, REST delivery, filtering and graceful shutdown.
+//! Discord Gateway WebSocket loop, read-only notice replies, filtering and graceful shutdown.
 
 use std::future::Future;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::{DiscordConfig, MAX_RETRY_BACKOFF};
-use crate::daemon_client::{self, DaemonClientError, DaemonOutcome, DEFAULT_DAEMON_TURN_TIMEOUT};
+use crate::daemon_client::{self, DaemonHealthState, DEFAULT_DAEMON_HEALTH_TIMEOUT};
 use crate::discord::{DiscordApi, DiscordApiError};
 use crate::error::DiscordError;
 use crate::message::{split_message, MAX_DISCORD_MESSAGE_UTF16_UNITS};
@@ -27,27 +27,20 @@ const MAX_QUEUED_EVENTS: usize = 256;
 const GATEWAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const GATEWAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Safe user-facing notice when the daemon socket, framing or response is invalid.
-pub const GENERIC_FAILURE_NOTICE: &str =
-    "Tacet is temporarily unavailable. Please try again later.";
+/// Short bounded notice sent for every allowed text message. The gateway never
+/// accepts writes, so no session, turn, task or pull request can be created here.
+pub const READ_ONLY_NOTICE: &str =
+    "Tacet is read-only here. Use the web panel to send prompts or launch tasks.";
 
-/// Maps a structured daemon error code to a short, user-safe message.
-pub fn safe_error_message(code: &str) -> &'static str {
-    match code {
-        "session_limit_exceeded" => {
-            "Daily limit reached for this session. Please try again tomorrow (UTC)."
-        }
-        "shutting_down" => "Tacet is shutting down. Please retry shortly.",
-        "provider_error" => {
-            "Tacet could not complete the request right now. Please try again later."
-        }
-        _ => "Tacet could not complete the request. Please try again later.",
+/// Maximum UTF-16 units of any read-only notice built by this gateway.
+pub const MAX_READ_ONLY_NOTICE_UTF16_UNITS: usize = 256;
+
+/// Builds the bounded read-only notice, optionally including a safe daemon health label.
+pub fn read_only_notice(health: Option<DaemonHealthState>) -> String {
+    match health {
+        Some(state) => format!("{READ_ONLY_NOTICE} Daemon: {}.", state.label()),
+        None => READ_ONLY_NOTICE.to_string(),
     }
-}
-
-/// Deterministic daemon session id for a Discord channel.
-pub fn session_id_for_channel(channel_id: &str) -> String {
-    format!("discord-{channel_id}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -816,145 +809,62 @@ async fn process_message(
         return Ok(());
     }
 
-    let session_id = session_id_for_channel(&channel_id);
     log_event(
         "info",
-        "turn_requested",
+        "read_only_message",
         json!({
             "message_id": message_id,
             "channel_id": channel_id,
-            "session_id": session_id,
         }),
     );
-    match daemon_client::send_turn(
+    let health = match daemon_client::fetch_health(
         &config.daemon_socket_path,
-        &session_id,
-        content,
-        DEFAULT_DAEMON_TURN_TIMEOUT,
+        DEFAULT_DAEMON_HEALTH_TIMEOUT,
     )
     .await
     {
-        Ok(DaemonOutcome::Answer(answer)) => {
-            if answer.trim().is_empty() {
-                log_event(
-                    "info",
-                    "empty_answer",
-                    json!({"message_id": message_id, "channel_id": channel_id}),
-                );
-            } else {
-                let chunks = split_message(&answer, MAX_DISCORD_MESSAGE_UTF16_UNITS);
-                let total = chunks.len();
-                let mut delivered = 0usize;
-                let mut failed_code = "discord_unknown_error";
-                for chunk in &chunks {
-                    match send_text_with_retry(api, config, &channel_id, &message_id, chunk).await {
-                        Ok(()) => delivered += 1,
-                        Err(err) => {
-                            failed_code = err.code();
-                            break;
-                        }
-                    }
-                }
-                if delivered < total {
-                    log_event(
-                        "warn",
-                        "reply_dead_lettered",
-                        json!({
-                            "message_id": message_id,
-                            "channel_id": channel_id,
-                            "chunks_delivered": delivered,
-                            "chunks_total": total,
-                            "code": failed_code,
-                        }),
-                    );
-                } else {
-                    log_event(
-                        "info",
-                        "reply_sent",
-                        json!({
-                            "message_id": message_id,
-                            "channel_id": channel_id,
-                            "chunks": total,
-                        }),
-                    );
-                }
-            }
-        }
-        Ok(DaemonOutcome::StructuredError { code }) => {
-            log_event(
-                "warn",
-                "daemon_error",
-                json!({
-                    "message_id": message_id,
-                    "channel_id": channel_id,
-                    "code": code,
-                }),
-            );
-            let notice = safe_error_message(&code);
-            match send_text_with_retry(api, config, &channel_id, &message_id, notice).await {
-                Ok(()) => {
-                    log_event(
-                        "info",
-                        "error_reply_sent",
-                        json!({
-                            "message_id": message_id,
-                            "channel_id": channel_id,
-                            "code": code,
-                        }),
-                    );
-                }
-                Err(err) => {
-                    log_event(
-                        "warn",
-                        "reply_dead_lettered",
-                        json!({
-                            "message_id": message_id,
-                            "channel_id": channel_id,
-                            "chunks_delivered": 0,
-                            "chunks_total": 1,
-                            "code": err.code(),
-                        }),
-                    );
-                }
-            }
-        }
+        Ok(state) => Some(state),
         Err(err) => {
-            log_daemon_error("daemon_request_failed", &err, &message_id, &channel_id);
-            match send_text_with_retry(
-                api,
-                config,
-                &channel_id,
-                &message_id,
-                GENERIC_FAILURE_NOTICE,
-            )
-            .await
-            {
-                Ok(()) => {
-                    log_event(
-                        "info",
-                        "failure_reply_sent",
-                        json!({
-                            "message_id": message_id,
-                            "channel_id": channel_id,
-                            "code": err.code(),
-                        }),
-                    );
-                }
-                Err(err) => {
-                    log_event(
-                        "warn",
-                        "reply_dead_lettered",
-                        json!({
-                            "message_id": message_id,
-                            "channel_id": channel_id,
-                            "chunks_delivered": 0,
-                            "chunks_total": 1,
-                            "code": err.code(),
-                        }),
-                    );
-                }
+            log_daemon_error("daemon_health_failed", &err, &message_id, &channel_id);
+            None
+        }
+    };
+    let notice = read_only_notice(health);
+    let chunks = split_message(&notice, MAX_DISCORD_MESSAGE_UTF16_UNITS);
+    let total = chunks.len();
+    let mut delivered = 0usize;
+    let mut failed_code = "discord_unknown_error";
+    for chunk in &chunks {
+        match send_text_with_retry(api, config, &channel_id, &message_id, chunk).await {
+            Ok(()) => delivered += 1,
+            Err(err) => {
+                failed_code = err.code();
+                break;
             }
         }
+    }
+    if delivered < total {
+        log_event(
+            "warn",
+            "reply_dead_lettered",
+            json!({
+                "message_id": message_id,
+                "channel_id": channel_id,
+                "chunks_delivered": delivered,
+                "chunks_total": total,
+                "code": failed_code,
+            }),
+        );
+    } else {
+        log_event(
+            "info",
+            "reply_sent",
+            json!({
+                "message_id": message_id,
+                "channel_id": channel_id,
+                "chunks": total,
+            }),
+        );
     }
     state.record_and_save(&config.state_path, &channel_id, &message_id)?;
     Ok(())
@@ -1058,7 +968,12 @@ fn log_api_error(event: &str, err: &DiscordApiError, attempt: u32, mut fields: V
     log_event("warn", event, fields);
 }
 
-fn log_daemon_error(event: &str, err: &DaemonClientError, message_id: &str, channel_id: &str) {
+fn log_daemon_error(
+    event: &str,
+    err: &daemon_client::DaemonClientError,
+    message_id: &str,
+    channel_id: &str,
+) {
     log_event(
         "warn",
         event,
@@ -1120,4 +1035,30 @@ pub(crate) fn log_event(level: &str, event: &str, mut fields: Value) {
         map.insert("event".to_string(), json!(event));
     }
     eprintln!("{}", fields);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_notice_is_short_plain_text_for_every_daemon_state() {
+        for state in [
+            None,
+            Some(DaemonHealthState::Starting),
+            Some(DaemonHealthState::Ready),
+            Some(DaemonHealthState::Busy),
+            Some(DaemonHealthState::ShuttingDown),
+            Some(DaemonHealthState::Stopped),
+        ] {
+            let notice = read_only_notice(state);
+            assert!(notice.encode_utf16().count() <= MAX_READ_ONLY_NOTICE_UTF16_UNITS);
+            assert!(notice.starts_with(READ_ONLY_NOTICE));
+            assert!(notice.is_ascii());
+            assert!(!notice.contains('<'));
+            if state.is_none() {
+                assert_eq!(notice, READ_ONLY_NOTICE);
+            }
+        }
+    }
 }

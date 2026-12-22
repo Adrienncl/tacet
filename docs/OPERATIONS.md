@@ -204,27 +204,29 @@ Timeouts use `TACET_TRIGGERS_GH_TIMEOUT_SECS` (default 30), `TACET_TRIGGERS_TASK
 
 Both gateways connect to the running daemon through `TACET_DAEMON_SOCKET` and log structured JSON to stderr. `tacet-telegram` and `tacet-discord` are separate processes from `tacet-daemon`; run the daemon first.
 
+**Read-only gateways.** Incoming bot messages can never create a session, turn, task or pull request. For each allowlisted plain-text message the gateway performs only a read-only daemon health probe (`{"op":"health"}`) and replies with a short, bounded read-only notice; disallowed users, commands and non-text updates are still ignored, state deduplication, bounded sizing, retries, shutdown and notification delivery remain unchanged. The gateways require no `TACET_DAEMON_API_TOKEN` or other write-capable credential: every write goes through the web panel behind its loopback Bearer token.
+
 | Telegram variable | Default | Purpose |
 | --- | --- | --- |
 | `TACET_TELEGRAM_BOT_TOKEN` | required | BotFather bot token; empty, placeholder, or malformed values fail startup. |
-| `TACET_TELEGRAM_ALLOWED_USER_IDS` | required | Comma-separated numeric Telegram sender ids allowed to talk to the bot. Fails closed when empty or invalid. |
+| `TACET_TELEGRAM_ALLOWED_USER_IDS` | required | Comma-separated numeric Telegram sender ids allowed to receive the read-only notice. Fails closed when empty or invalid. |
 | `TACET_TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Telegram Bot API base URL. |
 | `TACET_TELEGRAM_STATE_PATH` | `.tacet/telegram-state.json` | Atomic state file containing only the last handled Telegram update id. |
 | `TACET_TELEGRAM_POLL_TIMEOUT_SECS` | `30` | Long-poll timeout in seconds. |
 | `TACET_TELEGRAM_RETRY_BACKOFF_MS` | `500` | Initial retry backoff in milliseconds, 1 to 30000, exponential and capped at 30 seconds. |
-| `TACET_TELEGRAM_SHUTDOWN_GRACE_SECS` | `10` | Grace period in seconds for the current update on shutdown. |
+| `TACET_TELEGRAM_SHUTDOWN_GRACE_SECS` | `10` | Grace period in seconds for the current update/health probe on shutdown. |
 
 | Discord variable | Default | Purpose |
 | --- | --- | --- |
 | `TACET_DISCORD_BOT_TOKEN` | required | Discord bot token; empty, placeholder, or malformed values fail startup. |
-| `TACET_DISCORD_ALLOWED_USER_IDS` | required | Comma-separated numeric Discord user ids allowed to talk to the bot. Fails closed when empty or invalid. |
+| `TACET_DISCORD_ALLOWED_USER_IDS` | required | Comma-separated numeric Discord user ids allowed to receive the read-only notice. Fails closed when empty or invalid. |
 | `TACET_DISCORD_API_BASE_URL` | `https://discord.com/api/v10` | Discord REST API base URL. |
 | `TACET_DISCORD_GATEWAY_URL` | unset | Optional explicit `ws://` or `wss://` Gateway URL; discovered through `GET /gateway/bot` when unset. |
 | `TACET_DISCORD_STATE_PATH` | `.tacet/discord-state.json` | Atomic state file containing handled Discord message ids per channel. |
 | `TACET_DISCORD_RETRY_BACKOFF_MS` | `500` | Initial retry backoff in milliseconds, 1 to 30000, exponential and capped at 30 seconds. |
-| `TACET_DISCORD_SHUTDOWN_GRACE_SECS` | `10` | Grace period in seconds for the current event on shutdown. |
+| `TACET_DISCORD_SHUTDOWN_GRACE_SECS` | `10` | Grace period in seconds for the current event/health probe on shutdown. |
 
-Gateway numeric settings are stricter than the daemon: invalid or out-of-range values fail gateway startup instead of falling back. See [`.env.example`](../.env.example) for the full commented template and the README gateway sections for message handling.
+Gateway numeric settings are stricter than the daemon: invalid or out-of-range values fail gateway startup instead of falling back. Neither gateway reads or needs a daemon API token. See [`.env.example`](../.env.example) for the full commented template and the README gateway sections for message handling.
 
 ### Minimal foreground run
 
