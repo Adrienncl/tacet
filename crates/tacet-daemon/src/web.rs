@@ -51,6 +51,30 @@ const ICON_SVG: WebAsset = WebAsset {
     cache_control: "no-cache",
 };
 
+const ICON_192_PNG: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/icon-192.png"),
+    content_type: "image/png",
+    cache_control: "no-cache",
+};
+
+const ICON_512_PNG: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/icon-512.png"),
+    content_type: "image/png",
+    cache_control: "no-cache",
+};
+
+const ICON_MASKABLE_512_PNG: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/icon-maskable-512.png"),
+    content_type: "image/png",
+    cache_control: "no-cache",
+};
+
+const APPLE_TOUCH_ICON_PNG: WebAsset = WebAsset {
+    bytes: include_bytes!("../web/apple-touch-icon.png"),
+    content_type: "image/png",
+    cache_control: "no-cache",
+};
+
 const SERVICE_WORKER_JS: WebAsset = WebAsset {
     bytes: include_bytes!("../web/sw.js"),
     content_type: "text/javascript; charset=utf-8",
@@ -108,6 +132,10 @@ pub(crate) fn is_known_asset_path(path: &str) -> bool {
             | "/app/app.js"
             | "/manifest.webmanifest"
             | "/icon.svg"
+            | "/icon-192.png"
+            | "/icon-512.png"
+            | "/icon-maskable-512.png"
+            | "/apple-touch-icon.png"
             | "/sw.js"
     )
 }
@@ -118,7 +146,16 @@ pub(crate) fn is_web_route(path: &str) -> bool {
     path == "/"
         || path == "/app"
         || path.starts_with("/app/")
-        || matches!(path, "/manifest.webmanifest" | "/icon.svg" | "/sw.js")
+        || matches!(
+            path,
+            "/manifest.webmanifest"
+                | "/icon.svg"
+                | "/icon-192.png"
+                | "/icon-512.png"
+                | "/icon-maskable-512.png"
+                | "/apple-touch-icon.png"
+                | "/sw.js"
+        )
 }
 
 fn asset_for_path(path: &str) -> Option<WebAsset> {
@@ -128,6 +165,10 @@ fn asset_for_path(path: &str) -> Option<WebAsset> {
         "/app/app.js" => Some(APP_JS),
         "/manifest.webmanifest" => Some(MANIFEST),
         "/icon.svg" => Some(ICON_SVG),
+        "/icon-192.png" => Some(ICON_192_PNG),
+        "/icon-512.png" => Some(ICON_512_PNG),
+        "/icon-maskable-512.png" => Some(ICON_MASKABLE_512_PNG),
+        "/apple-touch-icon.png" => Some(APPLE_TOUCH_ICON_PNG),
         "/sw.js" => Some(SERVICE_WORKER_JS),
         _ => None,
     }
@@ -245,7 +286,15 @@ mod tests {
         assert!(matches!(resolve_get("/app"), WebRoute::Asset(_)));
         assert!(matches!(resolve_get("/app/"), WebRoute::Asset(_)));
         assert!(matches!(resolve_get("/app/app.js"), WebRoute::Asset(_)));
-        for path in ["/manifest.webmanifest", "/icon.svg", "/sw.js"] {
+        for path in [
+            "/manifest.webmanifest",
+            "/icon.svg",
+            "/icon-192.png",
+            "/icon-512.png",
+            "/icon-maskable-512.png",
+            "/apple-touch-icon.png",
+            "/sw.js",
+        ] {
             assert!(matches!(resolve_get(path), WebRoute::Asset(_)));
         }
         assert!(matches!(
