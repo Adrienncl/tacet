@@ -108,7 +108,7 @@ struct PendingEntry {
 
 struct Inner {
     pending: HashMap<String, PendingEntry>,
-    resolved: HashMap<String, i64>,
+    resolved: HashMap<String, (i64, ApprovalDecision)>,
     resolved_order: VecDeque<String>,
 }
 
@@ -121,8 +121,12 @@ impl Inner {
         }
     }
 
-    fn mark_resolved(&mut self, id: &str, now: i64) {
-        if self.resolved.insert(id.to_string(), now).is_none() {
+    fn mark_resolved(&mut self, id: &str, now: i64, decision: ApprovalDecision) {
+        if self
+            .resolved
+            .insert(id.to_string(), (now, decision))
+            .is_none()
+        {
             self.resolved_order.push_back(id.to_string());
         }
         while self.resolved.len() > MAX_RESOLVED_TRACKING {
@@ -134,8 +138,9 @@ impl Inner {
     }
 
     fn prune_resolved(&mut self, now: i64) {
-        self.resolved
-            .retain(|_, resolved_at| resolved_at.saturating_add(RESOLVED_TRACKING_TTL_SECS) > now);
+        self.resolved.retain(|_, (resolved_at, _)| {
+            resolved_at.saturating_add(RESOLVED_TRACKING_TTL_SECS) > now
+        });
         self.resolved_order
             .retain(|id| self.resolved.contains_key(id));
     }
@@ -301,8 +306,8 @@ impl ApprovalManager {
         {
             let mut inner = lock_inner(&self.inner);
             if let Some(entry) = inner.pending.remove(id) {
-                inner.mark_resolved(id, now);
                 if now >= entry.approval.expires_at {
+                    inner.mark_resolved(id, now, ApprovalDecision::Expired);
                     let resolution = ApprovalResolution {
                         decision: ApprovalDecision::Expired,
                         actor: "system".to_string(),
@@ -317,6 +322,7 @@ impl ApprovalManager {
                     } else {
                         ApprovalDecision::Denied
                     };
+                    inner.mark_resolved(id, now, decision);
                     let reason = if approve {
                         "approved via paired panel session".to_string()
                     } else {
@@ -331,8 +337,13 @@ impl ApprovalManager {
                     };
                     resolved_entry = Some((entry, resolution));
                 }
-            } else if inner.resolved.contains_key(id) {
-                return Err(ApprovalResolveError::AlreadyResolved);
+            } else if let Some((_, decision)) = inner.resolved.get(id) {
+                return Err(match decision {
+                    ApprovalDecision::Expired => ApprovalResolveError::Expired,
+                    ApprovalDecision::Approved | ApprovalDecision::Denied => {
+                        ApprovalResolveError::AlreadyResolved
+                    }
+                });
             } else {
                 return Err(ApprovalResolveError::NotFound);
             }
@@ -362,7 +373,7 @@ impl ApprovalManager {
         let removed = {
             let mut inner = lock_inner(&self.inner);
             if let Some(entry) = inner.pending.remove(id) {
-                inner.mark_resolved(id, now);
+                inner.mark_resolved(id, now, decision);
                 Some((
                     entry.approval,
                     approval_resolution(decision, "system", None, reason, now),
@@ -392,7 +403,7 @@ impl ApprovalManager {
                 .collect();
             for id in ids {
                 if let Some(entry) = inner.pending.remove(&id) {
-                    inner.mark_resolved(&id, now);
+                    inner.mark_resolved(&id, now, ApprovalDecision::Expired);
                     let resolution = ApprovalResolution {
                         decision: ApprovalDecision::Expired,
                         actor: "system".to_string(),
@@ -517,7 +528,7 @@ impl ApprovalManager {
         let removed = {
             let mut inner = lock_inner(&self.inner);
             if let Some(entry) = inner.pending.remove(id) {
-                inner.mark_resolved(id, now);
+                inner.mark_resolved(id, now, ApprovalDecision::Denied);
                 Some((
                     entry.approval,
                     approval_resolution(
@@ -1024,11 +1035,11 @@ mod tests {
                 .resolve(&pending[0].id, true, "panel", None)
                 .await
                 .unwrap_err(),
-            ApprovalResolveError::AlreadyResolved
+            ApprovalResolveError::Expired
         );
 
         // A pending entry that expires before any decision is denied by
-        // default on the next resolve/list and reported as already resolved.
+        // default on the next resolve/list and reported as expired.
         let approval_gate2 = gate(&manager, Duration::from_secs(30));
         let task2 = {
             let approval_gate2 = Arc::clone(&approval_gate2);
@@ -1045,7 +1056,7 @@ mod tests {
                 .resolve(&pending2[0].id, true, "panel", None)
                 .await
                 .unwrap_err(),
-            ApprovalResolveError::AlreadyResolved
+            ApprovalResolveError::Expired
         );
         let decision2 = tokio::time::timeout(Duration::from_secs(2), task2)
             .await
@@ -1243,6 +1254,42 @@ mod tests {
         };
         let pending = wait_for_pending(&manager, 1).await;
         assert_eq!(pending[0].tool_name, "write_file");
+        manager
+            .resolve(&pending[0].id, true, "panel", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            ToolPermissionDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_wide_allow_rule_still_requires_interactive_approval() {
+        let (manager, _clock, _temp) = test_manager(Some(Duration::from_secs(5)), 4, 1_000);
+        let rules = tacet_core::permissions::PermissionRulesConfig::from_json(
+            r#"{"allow": [{"tool": "write_file"}, {"tool": "run_shell"}]}"#,
+        )
+        .unwrap();
+        let inner = gate(&manager, Duration::from_secs(5));
+        let gate = Arc::new(crate::daemon::build_daemon_permission_gate_with_inner(
+            Some(rules),
+            None,
+            inner as Arc<dyn ToolPermissionGate>,
+        ));
+        let task = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                gate.check("write_file", r#"{"path":"a.txt","content":"x"}"#)
+                    .await
+            })
+        };
+        let pending = wait_for_pending(&manager, 1).await;
+        assert_eq!(pending[0].tool_name, "write_file");
+        assert_eq!(pending[0].session_id, "session-1");
         manager
             .resolve(&pending[0].id, true, "panel", None)
             .await

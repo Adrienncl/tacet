@@ -151,7 +151,7 @@ pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/settings`.
 pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
-pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 128 * 1024;
+pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
 const MAX_PLANNING_SESSIONS: usize = 100;

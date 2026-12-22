@@ -6850,8 +6850,8 @@ async fn http_tool_approval_timeout_defaults_to_deny_and_rejects_late_decision()
     .await;
     assert_eq!(late.status, 409);
     let code = late.json()["error"]["code"].as_str().unwrap().to_string();
-    assert!(
-        code == "approval_already_resolved" || code == "approval_expired",
+    assert_eq!(
+        code, "approval_expired",
         "unexpected late decision code: {code}"
     );
     let audit = http_get(addr, "/v1/audit?limit=100").await.json();

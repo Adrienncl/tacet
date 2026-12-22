@@ -119,10 +119,12 @@ impl AgentPermissionRules {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionRulesConfig {
-    /// Rules that permit matching tool calls without consulting the inner gate.
+    /// Rules that permit matching tool calls; matching calls still consult the
+    /// inner gate (for example interactive approval) before execution.
     #[serde(default)]
     pub allow: Vec<PermissionRule>,
-    /// Rules that block matching tool calls; deny always wins over allow.
+    /// Rules that block matching tool calls; deny always wins over allow and
+    /// blocks without consulting the inner gate.
     #[serde(default)]
     pub deny: Vec<PermissionRule>,
     /// Optional strict permissions keyed by agent profile name.
@@ -169,12 +171,6 @@ impl PermissionRulesConfig {
             .find(|rule| rule.matches(tool_name, arguments_json))
     }
 
-    fn allows(&self, tool_name: &str, arguments_json: &str) -> bool {
-        self.allow
-            .iter()
-            .any(|rule| rule.matches(tool_name, arguments_json))
-    }
-
     /// Returns the agent-specific strict rules, falling back to the role rules
     /// when the agent has no dedicated entry. Returns `None` when neither is
     /// defined so callers can fail closed explicitly.
@@ -209,8 +205,9 @@ fn arguments_match_prefix(arguments_json: &str, prefix: &str) -> bool {
 }
 
 /// Permission gate applying workspace allow/deny rules before delegating to an
-/// inner gate. Deny rules take precedence over allow rules; calls matching
-/// neither fall through to `inner`.
+/// inner gate. Deny rules take precedence over allow rules and block without
+/// consulting the inner gate; matching allow rules and calls matching neither
+/// still delegate to `inner` (so an interactive approval gate is never bypassed).
 pub struct RuleBasedPermissionGate {
     rules: PermissionRulesConfig,
     inner: Arc<dyn ToolPermissionGate>,
@@ -241,9 +238,8 @@ impl ToolPermissionGate for RuleBasedPermissionGate {
             };
             return Box::pin(async move { ToolPermissionDecision::Deny(reason) });
         }
-        if self.rules.allows(tool_name, arguments_json) {
-            return Box::pin(async { ToolPermissionDecision::Allow });
-        }
+        // Matching allow rules still delegate to the inner gate so an
+        // interactive approval gate is never bypassed; unmatched calls do too.
         self.inner.check(tool_name, arguments_json)
     }
 }
@@ -406,7 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rule_gate_prefers_deny_matches_prefixes_and_delegates_unmatched_calls() {
+    async fn rule_gate_prefers_deny_and_delegates_allowed_and_unmatched_calls() {
         let config = PermissionRulesConfig::from_json(
             r#"{
                 "allow": [
@@ -434,20 +430,22 @@ mod tests {
             matches!(denied, ToolPermissionDecision::Deny(ref reason) if reason.contains("rm -rf"))
         );
 
-        // A generic allow rule permits other commands without calling inner.
+        // A generic allow rule delegates to the inner gate so interactive
+        // approval cannot be bypassed; the counting gate denies here.
         assert_eq!(
             gate.check("run_shell", r#"{"command":"cargo test"}"#).await,
-            ToolPermissionDecision::Allow
+            ToolPermissionDecision::Deny("fallback gate".to_string())
         );
 
-        // A string-argument prefix allows only matching paths.
+        // A string-argument prefix allows only matching paths and also
+        // delegates the final decision to the inner gate.
         assert_eq!(
             gate.check(
                 "write_file",
                 r#"{"path":"src/lib.rs","content":"fn main() {}"}"#
             )
             .await,
-            ToolPermissionDecision::Allow
+            ToolPermissionDecision::Deny("fallback gate".to_string())
         );
         let unmatched = gate
             .check("write_file", r#"{"path":"README.md","content":"hi"}"#)
@@ -462,7 +460,19 @@ mod tests {
             malformed,
             ToolPermissionDecision::Deny("fallback gate".to_string())
         );
-        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 4);
+
+        // With a permissive inner gate, matching allow rules still allow.
+        let allowed_gate = RuleBasedPermissionGate::new(
+            PermissionRulesConfig::from_json(r#"{"allow":[{"tool":"run_shell"}]}"#).unwrap(),
+            Arc::new(AllowAllGate),
+        );
+        assert_eq!(
+            allowed_gate
+                .check("run_shell", r#"{"command":"cargo test"}"#)
+                .await,
+            ToolPermissionDecision::Allow
+        );
     }
 
     #[test]
