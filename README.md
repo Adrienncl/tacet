@@ -115,12 +115,13 @@ Served directly by `tacet-daemon` on `http://127.0.0.1:7878/` (loopback-only, st
 - **Mobile-ready PWA**: installable on iOS/Android over a private Tailnet (`Tailscale Serve`).
 
 ### Triggers & Tool Guardrails
-- **GitHub trigger wakeups** (`tacet triggers status|poll|run`): poll `ready` issues, PR comments and failing CI via `gh` (or an offline snapshot), deduplicate into a bounded queue, apply `.tacet/triggers.json` rules/action policy, and drain FIFO with per-step timeouts, process-group cleanup, retained remaining triggers and redacted audit state in `.tacet/triggers-state.json`.
+- **GitHub trigger wakeups** (`tacet triggers status|poll|run`): poll `ready` issues, PR comments and failing CI via `gh` (or an offline snapshot), deduplicate into a bounded queue, apply `.tacet/triggers.json` rules/action policy, route wakeups through matching `.tacet/agents/*.json` profiles (driver/model) and optional deterministic `session_id` (legacy default launch is recorded in audit when no profile matches), and drain FIFO with per-step timeouts, process-group cleanup, retained remaining triggers and redacted audit state in `.tacet/triggers-state.json`.
 - **Network restrictions & per-call limits**: `http_fetch` allows public addresses only by default (loopback, private, link-local/metadata, multicast and reserved ranges are denied), configurable with `.tacet/tool-network.json` or `TACET_TOOL_NETWORK_POLICY`, with a 10-second timeout, 5 redirects and a 256 KiB response cap. MCP servers in `.tacet/mcp.json` default to `network: "none"` under `bwrap --unshare-net` and enforce `timeout_ms` and `max_response_bytes` (256 KiB default, max 4 MiB).
+- **Anti-loop quotas & automatic cutoff**: enforced per-turn caps bound wall-clock time (`TACET_MAX_TURN_SECS`, default 300), network calls (`TACET_MAX_NETWORK_CALLS`, counting `http_fetch` and `network: "host"` MCP tools, default 10) and automatic retries (`TACET_MAX_RETRIES`, default 1; `0` disables turn/network caps as documented). Hitting a cap cancels in-flight work cooperatively, stops issuing tool/model calls, records a `TACET_BUDGET_EXCEEDED` audit marker and fails with a bounded typed `budget_exceeded` error instead of looping. The effective caps are shown in the non-secret startup config summary and `GET /v1/settings`.
 
 ### Gateways & Desktop Dashboard
 - **Tauri 2 desktop dashboard** (`tacet-dashboard`): read-only desktop client over the daemon's loopback HTTP/SSE API.
-- **Telegram & Discord gateways** (`tacet-telegram`, `tacet-discord`): allowlisted messaging bridges over the daemon Unix socket with atomic offset persistence.
+- **Telegram & Discord gateways** (`tacet-telegram`, `tacet-discord`): allowlisted **read-only** messaging bridges over the daemon Unix socket. Allowed text messages receive a short bounded read-only notice and a read-only daemon health check; bots never create sessions, turns, tasks or PRs, need no daemon API write token, and keep atomic offset/message state persistence. Every write goes through the web panel behind its Bearer token.
 
 ---
 
@@ -150,8 +151,8 @@ See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability re
 | `crates/tacet-daemon` | Headless daemon: Unix socket, loopback HTTP/SSE API, embedded Web Panel/PWA, UTC cron scheduler, GitHub poller, and emergency stop. |
 | `crates/tacet-store` | Synchronous SQLite persistence for sessions, messages, archives, metrics, task runs, checkpoints, long-term memory, audit events, verified pre-migration backups, and atomic restore. |
 | `crates/tacet-dashboard` | Read-only Tauri 2 desktop dashboard over the daemon's loopback HTTP/SSE API. |
-| `crates/tacet-telegram` | Allowlisted Telegram long-polling gateway over the daemon Unix socket. |
-| `crates/tacet-discord` | Allowlisted Discord Gateway v10 WebSocket bridge over the daemon Unix socket. |
+| `crates/tacet-telegram` | Allowlisted read-only Telegram long-polling gateway over the daemon Unix socket. |
+| `crates/tacet-discord` | Allowlisted read-only Discord Gateway v10 WebSocket bridge over the daemon Unix socket. |
 
 ---
 

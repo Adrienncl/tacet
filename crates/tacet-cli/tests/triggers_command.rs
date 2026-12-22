@@ -1110,3 +1110,307 @@ exit 0"#,
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn trigger_rule_routes_through_agent_profile_and_session_with_report_and_dry_run() {
+    let dir = unique_dir("route_profile");
+    write_file(
+        &dir,
+        ".tacet/agents/deepseek-dev.json",
+        r#"{"name":"deepseek-dev","role":"dev","driver":"opencode","model":"deepseek-v4","allowed_tools":["read_file","edit_file"]}"#,
+    );
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"deepseek-dev","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":2,"session_id":"session-trigger"}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"success","pr":{"url":"https://github.com/example/repo/pull/42"}}'
+exit 0"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[42]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let state_path = dir.join(".tacet/triggers-state.json");
+    let before = fs::read(&state_path).unwrap();
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+
+    let dry = run_triggers(
+        &dir,
+        &["triggers", "run", "--dry-run", "--json"],
+        &overrides,
+    );
+    assert!(dry.status.success(), "stderr: {}", stderr(&dry));
+    let report: Value = serde_json::from_str(&stdout(&dry)).unwrap();
+    assert_eq!(report["planned"], 1);
+    assert_eq!(report["results"][0]["routing"], "profile");
+    assert_eq!(report["results"][0]["profile"], "deepseek-dev");
+    assert_eq!(report["results"][0]["driver"], "opencode");
+    assert_eq!(report["results"][0]["model"], "deepseek-v4");
+    assert_eq!(report["results"][0]["session_id"], "session-trigger");
+    let detail = report["results"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("route=profile"), "detail: {detail}");
+    assert!(detail.contains("deepseek-dev"), "detail: {detail}");
+    assert!(detail.contains("deepseek-v4"), "detail: {detail}");
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+    assert!(!log.exists());
+
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["results"][0]["routing"], "profile");
+    assert_eq!(report["results"][0]["profile"], "deepseek-dev");
+    assert_eq!(report["results"][0]["driver"], "opencode");
+    assert_eq!(report["results"][0]["model"], "deepseek-v4");
+    assert_eq!(report["results"][0]["session_id"], "session-trigger");
+    assert_eq!(
+        report["results"][0]["allowed_tools"],
+        serde_json::json!(["read_file", "edit_file"])
+    );
+    let detail = report["results"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("route=profile"), "detail: {detail}");
+    assert!(
+        detail.contains("session=session-trigger"),
+        "detail: {detail}"
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        vec!["task #42 --driver opencode --model deepseek-v4 --session-id session-trigger --pr --json"]
+    );
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    let started = state["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["outcome"] == "started")
+        .unwrap();
+    let started_detail = started["detail"].as_str().unwrap();
+    assert!(
+        started_detail.contains("route=profile"),
+        "detail: {started_detail}"
+    );
+    assert!(
+        started_detail.contains("driver=opencode"),
+        "detail: {started_detail}"
+    );
+    assert!(
+        started_detail.contains("model=deepseek-v4"),
+        "detail: {started_detail}"
+    );
+    assert!(
+        started_detail.contains("session=session-trigger"),
+        "detail: {started_detail}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_agent_falls_back_to_legacy_default_with_audit_note() {
+    let dir = unique_dir("route_legacy");
+    write_file(
+        &dir,
+        ".tacet/agents/other.json",
+        r#"{"name":"other","role":"dev","driver":"claude"}"#,
+    );
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"legacy-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":2}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"success"}'
+exit 0"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[43]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+    let dry = run_triggers(
+        &dir,
+        &["triggers", "run", "--dry-run", "--json"],
+        &overrides,
+    );
+    assert!(dry.status.success(), "stderr: {}", stderr(&dry));
+    let report: Value = serde_json::from_str(&stdout(&dry)).unwrap();
+    assert_eq!(report["results"][0]["routing"], "legacy_default");
+    assert!(report["results"][0]["profile"].is_null());
+    let dry_detail = report["results"][0]["detail"].as_str().unwrap();
+    assert!(
+        dry_detail.contains("legacy_default"),
+        "detail: {dry_detail}"
+    );
+    assert!(
+        dry_detail.contains("legacy default routing"),
+        "detail: {dry_detail}"
+    );
+
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["results"][0]["routing"], "legacy_default");
+    assert!(report["results"][0]["profile"].is_null());
+    assert!(report["results"][0]["driver"].is_null());
+    let detail = report["results"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("legacy_default"), "detail: {detail}");
+    assert!(
+        detail.contains("legacy default routing"),
+        "detail: {detail}"
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        vec!["task #43 --pr --json"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profile_routes_pr_comment_reply_with_driver_model_and_session() {
+    let dir = unique_dir("route_comment_profile");
+    write_file(
+        &dir,
+        ".tacet/agents/gemini-reviewer.json",
+        r#"{"name":"gemini-reviewer","role":"reviewer","driver":"agy","model":"gemini-2.5-pro","allowed_tools":["read_file"]}"#,
+    );
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"pr_comment","agent":"gemini-reviewer","role":"reviewer","allowed_action":"comment","max_retries":0,"max_dispatches":2,"session_id":"session-review"}]"#,
+    );
+    let tacet_log = dir.join("tacet.log");
+    let gh_log = dir.join("gh.log");
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf 'tacet > Thanks for the review!\n'
+exit 0"#,
+    );
+    write_fake_exe(
+        &dir,
+        "gh",
+        r#"printf '%s\n' "$*" >> "$GH_LOG"
+if [ "$1" = "api" ]; then
+  printf '%s\n' '{"body":"Please fix the typo"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  printf '%s\n' 'https://github.com/example/repo/pull/7#issuecomment-99'
+  exit 0
+fi
+exit 1"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","pr_comments":[[7,555]]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let path = path_with_bin(&dir.join("bin"));
+    let tacet_arg = tacet_log.display().to_string();
+    let gh_arg = gh_log.display().to_string();
+    let overrides = [
+        ("PATH", path.as_str()),
+        ("TACET_LOG", tacet_arg.as_str()),
+        ("GH_LOG", gh_arg.as_str()),
+    ];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["results"][0]["profile"], "gemini-reviewer");
+    assert_eq!(report["results"][0]["driver"], "agy");
+    assert_eq!(report["results"][0]["model"], "gemini-2.5-pro");
+    let tacet_calls = fs::read_to_string(&tacet_log).unwrap();
+    assert!(
+        tacet_calls
+            .starts_with("ask --driver agy --model gemini-2.5-pro --session-id session-review "),
+        "calls: {tacet_calls}"
+    );
+    assert!(tacet_calls.contains("TACET_UNTRUSTED_GITHUB_COMMENT"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invalid_agent_and_session_fields_are_rejected_at_load_and_queue_validation() {
+    let base = r#""role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1"#;
+    let bad_rules = [
+        format!(r#"[{{"kind":"issue_ready","agent":"a/b",{base}}}]"#),
+        format!(r#"[{{"kind":"issue_ready","agent":"../escape",{base}}}]"#),
+        format!(r#"[{{"kind":"issue_ready","agent":"a\\b",{base}}}]"#),
+        format!(r#"[{{"kind":"issue_ready","agent":"a","session_id":"../escape",{base}}}]"#),
+        format!(r#"[{{"kind":"issue_ready","agent":"a","session_id":"s/t",{base}}}]"#),
+        format!(r#"[{{"kind":"issue_ready","agent":"a","session_id":"s\u0007t",{base}}}]"#),
+        format!(r#"[{{"kind":"issue_ready","agent":"a\u0001b",{base}}}]"#),
+    ];
+    for (index, rules) in bad_rules.iter().enumerate() {
+        let dir = unique_dir(&format!("route_invalid_rules_{index}"));
+        write_file(&dir, ".tacet/triggers.json", rules);
+        write_file(
+            &dir,
+            "snapshot.json",
+            r#"{"repo":"example/repo","ready_issues":[44]}"#,
+        );
+        let bad = run_triggers(
+            &dir,
+            &["triggers", "poll", "--snapshot", "snapshot.json", "--json"],
+            &[],
+        );
+        assert_eq!(bad.status.code(), Some(1), "rules: {rules}");
+        assert!(
+            stderr(&bad).contains("invalid trigger rules"),
+            "stderr: {}",
+            stderr(&bad)
+        );
+        assert!(!dir.join(".tacet/triggers-state.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    for (index, (agent, session)) in [
+        ("dev-agent", Some("../escape")),
+        ("a/b", None),
+        ("dev-agent", Some("s\u{7}t")),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = unique_dir(&format!("route_queue_invalid_{index}"));
+        let mut entry = serde_json::json!({
+            "dedup_key": "issue_ready:example/repo:44",
+            "kind": "issue_ready",
+            "repo": "example/repo",
+            "target": 44,
+            "agent": agent,
+            "role": "dev",
+            "allowed_action": "open_pr"
+        });
+        if let Some(session) = session {
+            entry["session_id"] = Value::String((*session).to_string());
+        }
+        let state_path = dir.join(".tacet/triggers-state.json");
+        write_file(
+            &dir,
+            ".tacet/triggers-state.json",
+            &serde_json::to_string_pretty(&serde_json::json!({"queue": [entry]})).unwrap(),
+        );
+        let before = fs::read(&state_path).unwrap();
+        let bad = run_triggers(&dir, &["triggers", "run", "--json"], &[]);
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(
+            stderr(&bad).contains("invalid trigger queue"),
+            "stderr: {}",
+            stderr(&bad)
+        );
+        assert_eq!(fs::read(&state_path).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -10,7 +10,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -35,6 +35,71 @@ pub const DEFAULT_MAX_ARCHIVED_TURNS: usize = 32;
 pub const DEFAULT_MAX_ARCHIVED_BYTES: usize = 8 * 1024 * 1024;
 /// Error string returned when a turn is stopped through its cancellation token.
 pub const TURN_CANCELLED: &str = "turn cancelled";
+/// Stable prefix of typed anti-loop budget failures returned by the engine.
+pub const BUDGET_EXCEEDED_MARKER: &str = "TACET_BUDGET_EXCEEDED:";
+/// Default per-turn wall-clock cap in seconds (`None` disables it).
+pub const DEFAULT_MAX_TURN_SECS: u64 = 300;
+/// Default maximum network tool calls per turn (`None` disables it).
+pub const DEFAULT_MAX_NETWORK_CALLS: usize = 10;
+/// Default maximum automatic retry/repair attempts (`0` disables retries).
+pub const DEFAULT_MAX_RETRIES: usize = 1;
+
+/// Anti-loop quota that stopped a turn with a typed failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetLimit {
+    WallClock,
+    NetworkCalls,
+    Retries,
+}
+
+impl BudgetLimit {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::WallClock => "wall_clock",
+            Self::NetworkCalls => "network_calls",
+            Self::Retries => "retries",
+        }
+    }
+
+    /// Fixed, bounded, secret-free error text for this quota.
+    pub fn error(self, limit: u64) -> String {
+        format!(
+            "{BUDGET_EXCEEDED_MARKER} {} limit reached (limit: {limit})",
+            self.code()
+        )
+    }
+}
+
+/// Returns true when `err` is a typed anti-loop budget failure from the engine.
+pub fn is_budget_exceeded_error(err: &str) -> bool {
+    err.starts_with(BUDGET_EXCEEDED_MARKER)
+}
+
+enum LimitedAwait<T> {
+    Completed(T),
+    Cancelled,
+    TimedOut,
+}
+
+/// Awaits `future` cooperatively against cancellation and the turn deadline.
+async fn await_turn_future<T, F: Future<Output = T>>(
+    cancellation: &CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+    future: F,
+) -> LimitedAwait<T> {
+    match deadline {
+        Some(deadline) => tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => LimitedAwait::Cancelled,
+            _ = tokio::time::sleep_until(deadline) => LimitedAwait::TimedOut,
+            output = future => LimitedAwait::Completed(output),
+        },
+        None => match cancellation.run_until_cancelled(future).await {
+            Some(output) => LimitedAwait::Completed(output),
+            None => LimitedAwait::Cancelled,
+        },
+    }
+}
 /// Write-like tools whose executed arguments are replaced by a compact valid
 /// JSON summary in the model-facing transcript (full arguments stay archived).
 const WRITE_FILE_TOOL_NAME: &str = "write_file";
@@ -686,6 +751,13 @@ pub struct EngineConfig {
     /// Hard cap on tool calls per turn (parallel calls within one step each count).
     /// `None`: only `max_steps` bounds the turn.
     pub max_tool_calls: Option<usize>,
+    /// Per-turn wall-clock cap in seconds. `None` (or `Some(0)`) disables it.
+    pub max_turn_secs: Option<u64>,
+    /// Maximum network tool calls per turn (`http_fetch` and network-enabled
+    /// MCP tools). `None` (or `Some(0)`) disables it.
+    pub max_network_calls: Option<usize>,
+    /// Maximum automatic retry/repair attempts (`0` disables retries).
+    pub max_retries: usize,
     /// Total context budget in estimated tokens (deterministic local estimate,
     /// ~4 chars/token). Split into system, history, working-context and answer
     /// shares by `crate::context::ContextBudget`.
@@ -717,6 +789,9 @@ impl Default for EngineConfig {
         Self {
             max_steps: 25,
             max_tool_calls: None,
+            max_turn_secs: Some(DEFAULT_MAX_TURN_SECS),
+            max_network_calls: Some(DEFAULT_MAX_NETWORK_CALLS),
+            max_retries: DEFAULT_MAX_RETRIES,
             context_token_budget: DEFAULT_CONTEXT_TOKEN_BUDGET,
             max_vault_entries: crate::memory::DEFAULT_MAX_VAULT_ENTRIES,
             max_vault_bytes: crate::memory::DEFAULT_MAX_VAULT_BYTES,
@@ -856,13 +931,53 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut budget_stop: Option<BudgetStop> = None;
         // Ephemeral per-turn read dedup state: dropped when this turn returns.
         let read_state = Mutex::new(ReadTurnState::default());
+        let turn_limit_secs = self.config.max_turn_secs.filter(|&secs| secs > 0);
+        let turn_deadline =
+            turn_limit_secs.map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+        let network_cap = self.config.max_network_calls.filter(|&cap| cap > 0);
+        let mut network_calls_used = 0usize;
+        let deadline_passed = |deadline: Option<tokio::time::Instant>| {
+            deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        };
         if cancellation.is_cancelled() {
             return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+        }
+        if deadline_passed(turn_deadline) {
+            return self.fail_turn_budget(
+                scratchpad,
+                metrics,
+                &read_state,
+                BudgetLimit::WallClock,
+                turn_limit_secs.unwrap_or(0),
+                &mut on_event,
+            );
         }
 
         for step_index in 0..self.config.max_steps {
             if cancellation.is_cancelled() {
                 return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+            }
+            if deadline_passed(turn_deadline) {
+                return self.fail_turn_budget(
+                    scratchpad,
+                    metrics,
+                    &read_state,
+                    BudgetLimit::WallClock,
+                    turn_limit_secs.unwrap_or(0),
+                    &mut on_event,
+                );
+            }
+            if let Some(cap) = network_cap {
+                if network_calls_used >= cap {
+                    return self.fail_turn_budget(
+                        scratchpad,
+                        metrics,
+                        &read_state,
+                        BudgetLimit::NetworkCalls,
+                        cap as u64,
+                        &mut on_event,
+                    );
+                }
             }
             // Single token-budgeted working context: older results are already
             // compact references, the latest step's results stay full.
@@ -881,20 +996,35 @@ impl<P: LlmProvider> TacetEngine<P> {
                         delta: delta.to_string(),
                     });
                 };
-                let outcome = cancellation
-                    .run_until_cancelled(self.provider.complete_streaming(
+                let streamed = await_turn_future(
+                    &cancellation,
+                    turn_deadline,
+                    self.provider.complete_streaming(
                         &self.history,
                         user_input,
                         &scratchpad,
                         &specs,
                         None,
                         Some(&mut delta_cb),
-                    ))
-                    .await;
-                let Some(response) = outcome else {
-                    return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
-                };
-                response?
+                    ),
+                )
+                .await;
+                match streamed {
+                    LimitedAwait::Completed(response) => response?,
+                    LimitedAwait::Cancelled => {
+                        return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+                    }
+                    LimitedAwait::TimedOut => {
+                        return self.fail_turn_budget(
+                            scratchpad,
+                            metrics,
+                            &read_state,
+                            BudgetLimit::WallClock,
+                            turn_limit_secs.unwrap_or(0),
+                            &mut on_event,
+                        );
+                    }
+                }
             };
             metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
             metrics.prompt_tokens += response.usage.prompt_tokens;
@@ -934,6 +1064,29 @@ impl<P: LlmProvider> TacetEngine<P> {
                             } else {
                                 calls
                             }
+                        }
+                        None => calls,
+                    };
+                    // Network quota: keep only calls up to the remaining budget,
+                    // stop at the first network call over it and fail the turn
+                    // right after this batch without another model round-trip.
+                    let mut network_cap_truncated = false;
+                    let calls = match network_cap {
+                        Some(cap) => {
+                            let remaining = cap.saturating_sub(network_calls_used);
+                            let mut kept = Vec::with_capacity(calls.len());
+                            let mut network_kept = 0usize;
+                            for call in calls {
+                                if self.is_network_tool_name(&call.name) {
+                                    if network_kept >= remaining {
+                                        network_cap_truncated = true;
+                                        break;
+                                    }
+                                    network_kept += 1;
+                                }
+                                kept.push(call);
+                            }
+                            kept
                         }
                         None => calls,
                     };
@@ -994,18 +1147,32 @@ impl<P: LlmProvider> TacetEngine<P> {
                     let mut decisions: Vec<ToolPermissionDecision> =
                         Vec::with_capacity(calls.len());
                     for call in &calls {
-                        let outcome = cancellation
-                            .run_until_cancelled(
-                                self.permission_gate.check(&call.name, &call.arguments_json),
-                            )
-                            .await;
-                        let Some(decision) = outcome else {
-                            return self.cancel_turn(
-                                scratchpad,
-                                metrics,
-                                &read_state,
-                                &mut on_event,
-                            );
+                        let outcome = await_turn_future(
+                            &cancellation,
+                            turn_deadline,
+                            self.permission_gate.check(&call.name, &call.arguments_json),
+                        )
+                        .await;
+                        let decision = match outcome {
+                            LimitedAwait::Completed(decision) => decision,
+                            LimitedAwait::Cancelled => {
+                                return self.cancel_turn(
+                                    scratchpad,
+                                    metrics,
+                                    &read_state,
+                                    &mut on_event,
+                                );
+                            }
+                            LimitedAwait::TimedOut => {
+                                return self.fail_turn_budget(
+                                    scratchpad,
+                                    metrics,
+                                    &read_state,
+                                    BudgetLimit::WallClock,
+                                    turn_limit_secs.unwrap_or(0),
+                                    &mut on_event,
+                                );
+                            }
                         };
                         match &decision {
                             ToolPermissionDecision::Allow => {
@@ -1024,6 +1191,16 @@ impl<P: LlmProvider> TacetEngine<P> {
                         decisions.push(decision);
                     }
 
+                    let step_network_calls = calls
+                        .iter()
+                        .zip(decisions.iter())
+                        .filter(|(call, decision)| {
+                            matches!(decision, ToolPermissionDecision::Allow)
+                                && self.is_network_tool_name(&call.name)
+                        })
+                        .count();
+                    network_calls_used = network_calls_used.saturating_add(step_network_calls);
+
                     let step_start = Instant::now();
                     let raw_results: Vec<(String, u64)> = if calls.len() == 1 {
                         let c = &calls[0];
@@ -1037,8 +1214,10 @@ impl<P: LlmProvider> TacetEngine<P> {
                             ),
                             ToolPermissionDecision::Allow => {
                                 let t0 = Instant::now();
-                                let outcome = cancellation
-                                    .run_until_cancelled(self.execute_tool(
+                                let outcome = await_turn_future(
+                                    &cancellation,
+                                    turn_deadline,
+                                    self.execute_tool(
                                         &c.name,
                                         &c.arguments_json,
                                         footers_and_budgets[0].1,
@@ -1048,15 +1227,29 @@ impl<P: LlmProvider> TacetEngine<P> {
                                             call_id: &c.id,
                                             call_number: calls_before_step + 1,
                                         },
-                                    ))
-                                    .await;
-                                let Some(res) = outcome else {
-                                    return self.cancel_turn(
-                                        scratchpad,
-                                        metrics,
-                                        &read_state,
-                                        &mut on_event,
-                                    );
+                                    ),
+                                )
+                                .await;
+                                let res = match outcome {
+                                    LimitedAwait::Completed(res) => res,
+                                    LimitedAwait::Cancelled => {
+                                        return self.cancel_turn(
+                                            scratchpad,
+                                            metrics,
+                                            &read_state,
+                                            &mut on_event,
+                                        );
+                                    }
+                                    LimitedAwait::TimedOut => {
+                                        return self.fail_turn_budget(
+                                            scratchpad,
+                                            metrics,
+                                            &read_state,
+                                            BudgetLimit::WallClock,
+                                            turn_limit_secs.unwrap_or(0),
+                                            &mut on_event,
+                                        );
+                                    }
                                 };
                                 (res, t0.elapsed().as_millis() as u64)
                             }
@@ -1106,18 +1299,30 @@ impl<P: LlmProvider> TacetEngine<P> {
                                     as Pin<Box<dyn Future<Output = (String, u64)> + Send + '_>>
                             })
                             .collect();
-                        let outcome = cancellation
-                            .run_until_cancelled(join_all_ordered(futs))
-                            .await;
-                        let Some(raw_results) = outcome else {
-                            return self.cancel_turn(
-                                scratchpad,
-                                metrics,
-                                &read_state,
-                                &mut on_event,
-                            );
-                        };
-                        raw_results
+                        let outcome =
+                            await_turn_future(&cancellation, turn_deadline, join_all_ordered(futs))
+                                .await;
+                        match outcome {
+                            LimitedAwait::Completed(raw_results) => raw_results,
+                            LimitedAwait::Cancelled => {
+                                return self.cancel_turn(
+                                    scratchpad,
+                                    metrics,
+                                    &read_state,
+                                    &mut on_event,
+                                );
+                            }
+                            LimitedAwait::TimedOut => {
+                                return self.fail_turn_budget(
+                                    scratchpad,
+                                    metrics,
+                                    &read_state,
+                                    BudgetLimit::WallClock,
+                                    turn_limit_secs.unwrap_or(0),
+                                    &mut on_event,
+                                );
+                            }
+                        }
                     };
                     metrics.tool_rust_ms += step_start.elapsed().as_millis() as u64;
 
@@ -1324,6 +1529,19 @@ impl<P: LlmProvider> TacetEngine<P> {
                         }
                     }
 
+                    if let Some(cap) = network_cap {
+                        if network_cap_truncated || network_calls_used >= cap {
+                            return self.fail_turn_budget(
+                                scratchpad,
+                                metrics,
+                                &read_state,
+                                BudgetLimit::NetworkCalls,
+                                cap as u64,
+                                &mut on_event,
+                            );
+                        }
+                    }
+
                     if budget_exhausted_after_step {
                         budget_stop = Some(BudgetStop::ToolCalls {
                             used: metrics.tool_calls_count as usize,
@@ -1336,6 +1554,16 @@ impl<P: LlmProvider> TacetEngine<P> {
 
         if cancellation.is_cancelled() {
             return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+        }
+        if deadline_passed(turn_deadline) {
+            return self.fail_turn_budget(
+                scratchpad,
+                metrics,
+                &read_state,
+                BudgetLimit::WallClock,
+                turn_limit_secs.unwrap_or(0),
+                &mut on_event,
+            );
         }
         sync_observation_metrics(&read_state, &mut metrics);
         // Budget exhausted: the turn does not die with an error. Tools are withdrawn and the
@@ -1361,19 +1589,34 @@ impl<P: LlmProvider> TacetEngine<P> {
             .peak_working_context_tokens
             .max(scratchpad.estimate_model_tokens(user_input, Some(&forced_nudge)));
         let llm_start = Instant::now();
-        let outcome = cancellation
-            .run_until_cancelled(self.provider.complete(
+        let outcome = await_turn_future(
+            &cancellation,
+            turn_deadline,
+            self.provider.complete(
                 &self.history,
                 user_input,
                 &scratchpad,
                 &[],
                 Some(&forced_nudge),
-            ))
-            .await;
-        let Some(forced) = outcome else {
-            return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+            ),
+        )
+        .await;
+        let forced = match outcome {
+            LimitedAwait::Completed(forced) => forced?,
+            LimitedAwait::Cancelled => {
+                return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
+            }
+            LimitedAwait::TimedOut => {
+                return self.fail_turn_budget(
+                    scratchpad,
+                    metrics,
+                    &read_state,
+                    BudgetLimit::WallClock,
+                    turn_limit_secs.unwrap_or(0),
+                    &mut on_event,
+                );
+            }
         };
-        let forced = forced?;
         metrics.llm_ms += llm_start.elapsed().as_millis() as u64;
         metrics.prompt_tokens += forced.usage.prompt_tokens;
         metrics.completion_tokens += forced.usage.completion_tokens;
@@ -1382,53 +1625,97 @@ impl<P: LlmProvider> TacetEngine<P> {
         let answer = match forced.output {
             LlmTurnOutput::FinalAnswer(answer) if contains_tool_call_markup(&answer) => {
                 // Some providers emit their tool-call template instead of prose on the first
-                // tool-less synthesis. Retry exactly once with an explicit plain-text
-                // instruction, tools still withdrawn; a second offense is a real contract
-                // violation and must not be turned into a fake answer.
-                scratchpad.fit_working_budget(
-                    working_token_budget,
-                    user_input,
-                    Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
-                    &mut self.vault,
-                );
-                metrics.peak_working_context_tokens =
-                    metrics
-                        .peak_working_context_tokens
-                        .max(scratchpad.estimate_model_tokens(
-                            user_input,
-                            Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
-                        ));
-                let retry_start = Instant::now();
-                let outcome = cancellation
-                    .run_until_cancelled(self.provider.complete(
-                        &self.history,
+                // tool-less synthesis. Retry with an explicit plain-text instruction, tools
+                // still withdrawn, up to the configured retry cap; a persistent offense is a
+                // typed budget failure and must not be turned into a fake answer.
+                let max_retries = self.config.max_retries;
+                let mut accepted: Option<String> = None;
+                for attempt in 0..max_retries {
+                    scratchpad.fit_working_budget(
+                        working_token_budget,
                         user_input,
-                        &scratchpad,
-                        &[],
                         Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
-                    ))
+                        &mut self.vault,
+                    );
+                    metrics.peak_working_context_tokens =
+                        metrics
+                            .peak_working_context_tokens
+                            .max(scratchpad.estimate_model_tokens(
+                                user_input,
+                                Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
+                            ));
+                    let retry_start = Instant::now();
+                    let outcome = await_turn_future(
+                        &cancellation,
+                        turn_deadline,
+                        self.provider.complete(
+                            &self.history,
+                            user_input,
+                            &scratchpad,
+                            &[],
+                            Some(FORCED_SYNTHESIS_RETRY_INSTRUCTION),
+                        ),
+                    )
                     .await;
-                let Some(retried) = outcome else {
-                    return self.cancel_turn(scratchpad, metrics, &read_state, &mut on_event);
-                };
-                let retried = retried?;
-                metrics.llm_ms += retry_start.elapsed().as_millis() as u64;
-                metrics.prompt_tokens += retried.usage.prompt_tokens;
-                metrics.completion_tokens += retried.usage.completion_tokens;
-                metrics.cached_tokens += retried.usage.cached_tokens;
+                    let retried = match outcome {
+                        LimitedAwait::Completed(retried) => retried?,
+                        LimitedAwait::Cancelled => {
+                            return self.cancel_turn(
+                                scratchpad,
+                                metrics,
+                                &read_state,
+                                &mut on_event,
+                            );
+                        }
+                        LimitedAwait::TimedOut => {
+                            return self.fail_turn_budget(
+                                scratchpad,
+                                metrics,
+                                &read_state,
+                                BudgetLimit::WallClock,
+                                turn_limit_secs.unwrap_or(0),
+                                &mut on_event,
+                            );
+                        }
+                    };
+                    metrics.llm_ms += retry_start.elapsed().as_millis() as u64;
+                    metrics.prompt_tokens += retried.usage.prompt_tokens;
+                    metrics.completion_tokens += retried.usage.completion_tokens;
+                    metrics.cached_tokens += retried.usage.cached_tokens;
 
-                match retried.output {
-                    LlmTurnOutput::FinalAnswer(answer) if contains_tool_call_markup(&answer) => {
-                        return Err(format!(
-                            "{budget_label} : le fournisseur renvoie encore du markup d'appel d'outil à la place d'une réponse finale, alors qu'aucun outil ne lui est proposé."
-                        ));
+                    match retried.output {
+                        LlmTurnOutput::FinalAnswer(answer)
+                            if contains_tool_call_markup(&answer) =>
+                        {
+                            if attempt + 1 >= max_retries {
+                                break;
+                            }
+                        }
+                        LlmTurnOutput::FinalAnswer(answer) => {
+                            accepted = Some(answer);
+                            break;
+                        }
+                        LlmTurnOutput::ToolCalls(calls) => {
+                            return Err(format!(
+                                "{budget_label} : le fournisseur demande encore {} outil(s) alors qu'aucun ne lui est proposé.",
+                                calls.len()
+                            ));
+                        }
                     }
-                    LlmTurnOutput::FinalAnswer(answer) => answer,
-                    LlmTurnOutput::ToolCalls(calls) => {
-                        return Err(format!(
-                            "{budget_label} : le fournisseur demande encore {} outil(s) alors qu'aucun ne lui est proposé.",
-                            calls.len()
-                        ));
+                }
+                match accepted {
+                    Some(answer) => answer,
+                    None => {
+                        let message = format!(
+                            "{BUDGET_EXCEEDED_MARKER} retries limit reached (limit: {max_retries}) : {budget_label} : le fournisseur renvoie encore du markup d'appel d'outil à la place d'une réponse finale, alors qu'aucun outil ne lui est proposé."
+                        );
+                        return self.fail_turn_with(
+                            scratchpad,
+                            metrics,
+                            &read_state,
+                            message,
+                            &mut on_event,
+                        );
                     }
                 }
             }
@@ -1442,6 +1729,48 @@ impl<P: LlmProvider> TacetEngine<P> {
         };
 
         Ok(self.finish_turn(user_input, answer, scratchpad, metrics, &mut on_event))
+    }
+
+    /// Closes a failed budget-exceeded turn without touching `SessionHistory`:
+    /// the scratchpad is archived and a fixed, bounded, secret-free typed error
+    /// is returned (no forced synthesis and no further model/tool call).
+    fn fail_turn_budget<F>(
+        &mut self,
+        scratchpad: TurnScratchpad,
+        metrics: TurnMetrics,
+        read_state: &Mutex<ReadTurnState>,
+        limit: BudgetLimit,
+        value: u64,
+        on_event: &mut F,
+    ) -> Result<(String, TurnMetrics), String>
+    where
+        F: FnMut(EngineEvent),
+    {
+        self.fail_turn_with(
+            scratchpad,
+            metrics,
+            read_state,
+            limit.error(value),
+            on_event,
+        )
+    }
+
+    fn fail_turn_with<F>(
+        &mut self,
+        scratchpad: TurnScratchpad,
+        mut metrics: TurnMetrics,
+        read_state: &Mutex<ReadTurnState>,
+        error: String,
+        _on_event: &mut F,
+    ) -> Result<(String, TurnMetrics), String>
+    where
+        F: FnMut(EngineEvent),
+    {
+        // Like the other failed-turn paths, the ephemeral scratchpad is dropped
+        // rather than archived or written to `SessionHistory`.
+        drop(scratchpad);
+        sync_observation_metrics(read_state, &mut metrics);
+        Err(error)
     }
 
     /// Closes a cancelled turn without modifying `SessionHistory`: the scratchpad
@@ -1574,6 +1903,12 @@ impl<P: LlmProvider> TacetEngine<P> {
         let mut specs: Vec<ToolSpec> = self.tools.iter().map(|t| t.spec()).collect();
         specs.push(READ_VAULT_SPEC);
         specs
+    }
+
+    fn is_network_tool_name(&self, name: &str) -> bool {
+        self.tools
+            .iter()
+            .any(|tool| tool.spec().name == name && tool.is_network_tool())
     }
 
     async fn execute_tool(

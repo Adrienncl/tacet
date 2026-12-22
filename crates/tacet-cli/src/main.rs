@@ -28,6 +28,7 @@ use tacet_core::permissions::PermissionRulesConfig;
 use tacet_core::startup::EffectiveSettings;
 use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::Tool;
+use tacet_drivers::DriverKind;
 use tacet_store::Store;
 use tacet_tools::default_tools;
 
@@ -160,8 +161,11 @@ async fn main() {
             let options = task_options.take().expect("task options");
             let summary = settings.render_summary_with_env_file(&loaded_env_keys);
             eprintln!("{summary}");
-            let (provider, events) =
-                task::driver_provider(options.driver, options.driver_bin.as_deref());
+            let (provider, events) = task::driver_provider(
+                options.driver,
+                options.driver_bin.as_deref(),
+                options.model.as_deref(),
+            );
             let code = task::run_task(provider, engine_config, options, Some(events)).await;
             if code != 0 {
                 std::process::exit(code);
@@ -170,6 +174,45 @@ async fn main() {
         }
     }
 
+    let ask_options = if args.first().map(|s| s.as_str()) == Some("ask") {
+        match parse_ask_options(&args[1..]) {
+            Ok(options) => Some(options),
+            Err(err) => {
+                eprintln!("Erreur : {err}");
+                eprintln!("Usage : tacet ask [--driver <name>] [--driver-bin <path>] [--model <name>] [--session-id <id>] \"ta question\"");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(options) = ask_options.as_ref() {
+        if task::is_subscription_driver(options.driver) {
+            let summary = settings.render_summary_with_env_file(&loaded_env_keys);
+            eprintln!("{summary}");
+            let (provider, _events) = task::driver_provider(
+                options.driver,
+                options.driver_bin.as_deref(),
+                options.model.as_deref(),
+            );
+            let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+            let code = run_ask(provider, engine_config, options).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return;
+        }
+    }
+
+    let effective_model = task_options
+        .as_ref()
+        .and_then(|options| options.model.clone())
+        .or_else(|| {
+            ask_options
+                .as_ref()
+                .and_then(|options| options.model.clone())
+        })
+        .unwrap_or(model);
     let api_key = match env::var("TACET_API_KEY") {
         Ok(k) if !k.trim().is_empty() && !k.contains("colle_ta_cle") => k,
         _ => {
@@ -186,7 +229,7 @@ async fn main() {
         }
     };
 
-    let client = OpenAiCompatibleClient::new(base_url, api_key, model);
+    let client = OpenAiCompatibleClient::new(base_url, api_key, effective_model);
     let model_name = client.model().to_string();
     let startup_summary = settings.render_summary_with_env_file(&loaded_env_keys);
 
@@ -219,22 +262,23 @@ async fn main() {
             }
         }
         Some("ask") => {
-            let prompt = args[1..].join(" ");
-            if prompt.trim().is_empty() {
+            let options = ask_options.unwrap_or_else(|| AskOptions {
+                prompt: args[1..].join(" "),
+                driver: DriverKind::Api,
+                driver_bin: None,
+                model: None,
+                session_id: None,
+            });
+            if options.prompt.trim().is_empty() {
                 eprintln!("Usage : tacet ask \"ta question\"");
                 std::process::exit(1);
             }
             eprintln!("{startup_summary}");
-            let workspace_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let system_prompt = compose_system_prompt(
-                SYSTEM_PROMPT,
-                &workspace_root,
-                engine_config.context_token_budget,
-            );
             let provider: Arc<dyn LlmProvider> = Arc::new(client);
-            let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
-            let mut engine = TacetEngine::new(provider, system_prompt, tools, engine_config);
-            run_and_print(&mut engine, &prompt).await;
+            let code = run_ask(provider, engine_config, &options).await;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Some("resume") => {
             let mut confirm_writes = false;
@@ -622,6 +666,150 @@ fn print_engine_event(event: EngineEvent, streamed: &mut bool) {
             }
         }
         EngineEvent::TurnStarted { .. } => {}
+    }
+}
+
+struct AskOptions {
+    prompt: String,
+    driver: DriverKind,
+    driver_bin: Option<PathBuf>,
+    model: Option<String>,
+    session_id: Option<String>,
+}
+
+fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
+    let mut prompt_parts = Vec::new();
+    let mut driver = DriverKind::Api;
+    let mut driver_bin = None;
+    let mut model = None;
+    let mut session_id = None;
+    let mut literal = false;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
+        if !literal {
+            match arg.as_str() {
+                "--" => {
+                    literal = true;
+                    continue;
+                }
+                "--driver" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--driver expects a name".to_string())?;
+                    index += 1;
+                    driver = task::parse_driver(raw)?;
+                    continue;
+                }
+                "--driver-bin" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--driver-bin expects a path".to_string())?;
+                    index += 1;
+                    if raw.trim().is_empty() {
+                        return Err("--driver-bin expects a non-empty path".to_string());
+                    }
+                    driver_bin = Some(PathBuf::from(raw.trim()));
+                    continue;
+                }
+                "--model" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--model expects a name".to_string())?;
+                    index += 1;
+                    model = Some(task::validate_model_value(raw)?);
+                    continue;
+                }
+                "--session-id" | "--session" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--session-id expects an id".to_string())?;
+                    index += 1;
+                    session_id = Some(task::validate_session_id_value(raw)?);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        prompt_parts.push(arg.clone());
+    }
+    if driver_bin.is_some() && !task::is_subscription_driver(driver) {
+        return Err("--driver-bin requires a subscription --driver".to_string());
+    }
+    let prompt = prompt_parts.join(" ");
+    if prompt.trim().is_empty() {
+        return Err("empty ask prompt".to_string());
+    }
+    Ok(AskOptions {
+        prompt,
+        driver,
+        driver_bin,
+        model,
+        session_id,
+    })
+}
+
+async fn run_ask(
+    provider: Arc<dyn LlmProvider>,
+    engine_config: EngineConfig,
+    options: &AskOptions,
+) -> i32 {
+    let workspace_root = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let system_prompt = compose_system_prompt(
+        SYSTEM_PROMPT,
+        &workspace_root,
+        engine_config.context_token_budget,
+    );
+    let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
+    let mut engine = TacetEngine::new(provider, system_prompt.clone(), tools, engine_config);
+    let Some(session_id) = options.session_id.as_deref() else {
+        run_and_print(&mut engine, &options.prompt).await;
+        return 0;
+    };
+    let path = session::database_path();
+    let mut store = match session::open_session_store(&path) {
+        Ok(store) => store,
+        Err(err) => {
+            eprintln!(
+                "Erreur ouverture base de sessions `{}` : {err}",
+                path.display()
+            );
+            return 1;
+        }
+    };
+    let session_id =
+        match session::ensure_persisted_session(&mut store, Some(session_id), &system_prompt) {
+            Ok(id) => id,
+            Err(err) => {
+                eprintln!("Erreur création session : {err}");
+                return 1;
+            }
+        };
+    let mut turn_index = session::next_turn_index(&store, &session_id).unwrap_or_default();
+    let mut streamed = false;
+    let result = session::run_turn_and_persist(
+        &mut engine,
+        &mut store,
+        &session_id,
+        &mut turn_index,
+        &options.prompt,
+        |ev| print_engine_event(ev, &mut streamed),
+    )
+    .await;
+    match result {
+        Ok((answer, metrics)) => {
+            if streamed {
+                print_ticket(&metrics, engine.history().messages().len());
+            } else {
+                print_answer_and_ticket(&answer, &metrics, engine.history().messages().len());
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("\n[erreur moteur] {err}");
+            1
+        }
     }
 }
 

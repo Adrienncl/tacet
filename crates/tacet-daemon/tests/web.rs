@@ -225,6 +225,18 @@ fn assert_static_asset(response: &HttpResponse, content_type: &str, cache_contro
     assert_eq!(response.header("cache-control"), Some(cache_control));
 }
 
+fn assert_png_dimensions(response: &HttpResponse, width: u32, height: u32) {
+    assert_static_asset(response, "image/png", "no-cache");
+    assert!(
+        response.body.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "asset is not a PNG"
+    );
+    assert_eq!(&response.body[12..16], b"IHDR");
+    let actual_width = u32::from_be_bytes(response.body[16..20].try_into().unwrap());
+    let actual_height = u32::from_be_bytes(response.body[20..24].try_into().unwrap());
+    assert_eq!((actual_width, actual_height), (width, height));
+}
+
 async fn read_http_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<String> {
     let mut buf = Vec::new();
     let read = reader.read_until(b'\n', &mut buf).await?;
@@ -619,6 +631,14 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(html.contains("rel=\"manifest\""));
     assert!(html.contains("/manifest.webmanifest"));
     assert!(html.contains("/icon.svg"));
+    assert!(html.contains("rel=\"apple-touch-icon\""));
+    assert!(html.contains("/apple-touch-icon.png"));
+    assert!(html.contains("viewport-fit=cover"));
+    assert!(html.contains("name=\"mobile-web-app-capable\" content=\"yes\""));
+    assert!(html.contains("name=\"apple-mobile-web-app-capable\" content=\"yes\""));
+    assert!(html.contains("name=\"apple-mobile-web-app-title\" content=\"Tacet\""));
+    assert!(html.contains("id=\"quick-task\""));
+    assert!(html.contains("aria-label=\"Nouvelle tâche"));
     assert!(html.contains("/app/styles.css"));
     assert!(html.contains("/app/app.js"));
     assert!(html.contains("validate-pr-form"));
@@ -671,6 +691,10 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(!css_text.contains("http://"));
     assert!(!css_text.contains("https://"));
     assert!(!css_text.contains(TEST_TOKEN));
+    assert!(css_text.contains("env(safe-area-inset-top)"));
+    assert!(css_text.contains("min-height: 2.75rem"));
+    assert!(css_text.contains("overflow-x: auto"));
+    assert!(css_text.contains("@media (max-width: 420px)"));
 
     let manifest = http_get(addr, "/manifest.webmanifest").await;
     assert_static_asset(
@@ -679,20 +703,72 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "no-cache",
     );
     let manifest_json = manifest.json();
+    assert_eq!(manifest_json["id"], "/");
     assert_eq!(manifest_json["display"], "standalone");
+    assert_eq!(manifest_json["display_override"][0], "standalone");
+    assert_eq!(manifest_json["orientation"], "any");
+    assert_eq!(manifest_json["lang"], "fr");
     assert_eq!(manifest_json["start_url"], "/");
+    assert_eq!(manifest_json["scope"], "/");
     assert_eq!(manifest_json["theme_color"], "#171511");
-    assert_eq!(manifest_json["icons"][0]["src"], "/icon.svg");
+    assert_eq!(manifest_json["background_color"], "#171511");
+    assert!(manifest_json["categories"].as_array().unwrap().len() >= 2);
+    assert!(!manifest_json["shortcuts"].as_array().unwrap().is_empty());
+    let icons = manifest_json["icons"].as_array().unwrap();
+    assert!(icons
+        .iter()
+        .any(|icon| icon["src"] == "/icon.svg" && icon["type"] == "image/svg+xml"));
+    for (src, sizes, purpose) in [
+        ("/icon-192.png", "192x192", "any"),
+        ("/icon-512.png", "512x512", "any"),
+        ("/icon-maskable-512.png", "512x512", "maskable"),
+    ] {
+        assert!(
+            icons.iter().any(|icon| icon["src"] == src
+                && icon["sizes"] == sizes
+                && icon["type"] == "image/png"
+                && icon["purpose"] == purpose),
+            "missing manifest icon {src}"
+        );
+    }
 
     let icon = http_get(addr, "/icon.svg").await;
     assert_static_asset(&icon, "image/svg+xml", "no-cache");
     assert!(icon.text().contains("<svg") && icon.text().contains("#171511"));
 
+    for (path, width, height) in [
+        ("/icon-192.png", 192, 192),
+        ("/icon-512.png", 512, 512),
+        ("/icon-maskable-512.png", 512, 512),
+        ("/apple-touch-icon.png", 180, 180),
+    ] {
+        let response = http_get(addr, path).await;
+        assert_png_dimensions(&response, width, height);
+    }
+
     let sw = http_get(addr, "/sw.js").await;
     assert_static_asset(&sw, "text/javascript; charset=utf-8", "no-cache");
     let sw_text = sw.text();
     assert!(sw_text.contains("SHELL_ASSETS") && sw_text.contains("text/event-stream"));
+    assert!(sw_text.contains("tacet-shell-v2"));
     assert!(sw_text.contains("url.pathname.indexOf(\"/v1/\") === 0"));
+    for asset in [
+        "/",
+        "/app/styles.css",
+        "/app/app.js",
+        "/manifest.webmanifest",
+        "/icon.svg",
+        "/icon-192.png",
+        "/icon-512.png",
+        "/icon-maskable-512.png",
+        "/apple-touch-icon.png",
+    ] {
+        assert!(
+            sw_text.contains(&format!("\"{asset}\"")),
+            "service worker shell cache missing {asset}"
+        );
+    }
+    assert!(!sw_text.contains("/v1/events") && !sw_text.contains("/v1/health"));
     assert!(!sw_text.contains("cache.put(request") && !sw_text.contains(TEST_TOKEN));
 
     let js = http_get(addr, "/app/app.js").await;
@@ -746,6 +822,11 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "source: \"ui\"",
         "emergency_stop_changed",
         "requestSubmit",
+        "quick-task",
+        "openTaskLaunch",
+        "action=new-task",
+        "taskForm.scrollIntoView",
+        "taskInput.focus",
     ] {
         assert!(
             js_text.contains(expected),

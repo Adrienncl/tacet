@@ -49,12 +49,17 @@
 html {
   font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow-wrap: break-word;
+  -webkit-tap-highlight-color: transparent;
 }
 
 [hidden] {
@@ -65,6 +70,10 @@ body {
   width: min(1280px, 100%);
   margin: 0 auto;
   padding: 1rem;
+  padding-top: calc(1rem + env(safe-area-inset-top));
+  padding-right: calc(1rem + env(safe-area-inset-right));
+  padding-bottom: calc(1rem + env(safe-area-inset-bottom));
+  padding-left: calc(1rem + env(safe-area-inset-left));
 }
 
 h1,
@@ -171,6 +180,12 @@ pre,
   margin-bottom: 0.75rem;
 }
 
+.view-tabs button,
+.tabs button {
+  touch-action: manipulation;
+  white-space: nowrap;
+}
+
 .tabs {
   margin-bottom: 0;
 }
@@ -183,8 +198,9 @@ button {
   color: var(--accent-ink);
   border-radius: var(--radius);
   padding: 0.5rem 0.85rem;
-  min-height: 2.4rem;
+  min-height: 2.75rem;
   font-weight: 600;
+  touch-action: manipulation;
 }
 
 button.secondary,
@@ -207,7 +223,7 @@ button.danger {
 
 button.small {
   padding: 0.3rem 0.6rem;
-  min-height: 2rem;
+  min-height: 2.25rem;
   font-size: 0.875rem;
 }
 
@@ -227,6 +243,7 @@ dialog:focus-visible {
 
 input[type="text"],
 input[type="password"],
+input[type="number"],
 select,
 textarea {
   font: inherit;
@@ -236,7 +253,8 @@ textarea {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 0.5rem 0.6rem;
-  min-height: 2.4rem;
+  min-height: 2.75rem;
+  font-size: 1rem;
 }
 
 textarea {
@@ -507,7 +525,14 @@ label {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
+  min-height: 2.75rem;
   font-weight: 500;
+}
+
+.inline-check input {
+  width: 1.25rem;
+  height: 1.25rem;
+  min-height: 1.25rem;
 }
 
 .kv-grid {
@@ -602,6 +627,10 @@ dialog::backdrop {
 @media (max-width: 760px) {
   .app {
     padding: 0.6rem;
+    padding-top: calc(0.6rem + env(safe-area-inset-top));
+    padding-right: calc(0.6rem + env(safe-area-inset-right));
+    padding-bottom: calc(0.6rem + env(safe-area-inset-bottom));
+    padding-left: calc(0.6rem + env(safe-area-inset-left));
   }
 
   .chat-layout,
@@ -622,6 +651,54 @@ dialog::backdrop {
 
   .kv-grid {
     grid-template-columns: 1fr;
+  }
+
+  .view-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 0.25rem;
+    scrollbar-width: thin;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .view-tabs button {
+    flex: 0 0 auto;
+    min-height: 2.75rem;
+  }
+
+  button.small {
+    min-height: 2.75rem;
+  }
+
+  .topbar-status {
+    width: 100%;
+  }
+
+  .topbar-status button {
+    flex: 1 1 auto;
+  }
+
+  .panel {
+    padding: 0.75rem;
+  }
+}
+
+@media (max-width: 420px) {
+  h1 {
+    font-size: 1.3rem;
+  }
+
+  .tagline {
+    font-size: 0.9rem;
+  }
+
+  .task-detail-panel .data-table,
+  .data-table {
+    font-size: 0.82rem;
+  }
+
+  .message {
+    padding: 0.5rem 0.6rem;
   }
 }
 
