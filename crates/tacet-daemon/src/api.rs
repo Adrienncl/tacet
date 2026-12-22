@@ -40,14 +40,16 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::config::{
-    ApiPublicUrl, ApiToken, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
+    ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES,
+    MAX_API_SESSION_TITLE_BYTES,
 };
 use crate::daemon::{
     current_shutdown_phase, log_event, session_title_setting_key, Clock, PrValidationError,
     ShutdownPhase, State as DaemonState, TaskLaunchError, TurnFailure,
 };
-use crate::health::{HealthManager, HealthSnapshot};
+use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
+use crate::team::{bound_label, load_team_profiles, normalize_agent_name};
 use crate::web;
 
 /// Stable schema version carried by every SSE event envelope.
@@ -112,6 +114,9 @@ pub const MAX_AUDIT_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/health`.
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
+/// Maximum serialized response bytes for `GET /v1/team`.
+pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_METRIC_SUMMARY_BYTES: usize = 64 * 1024;
 const MAX_WRITE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TASKS_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -412,6 +417,7 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "tasks"]
         | ["", "v1", "tasks", _]
         | ["", "v1", "audit"]
+        | ["", "v1", "team"]
         | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
         _ => false,
@@ -446,7 +452,12 @@ async fn handle_request<P: LlmProvider + 'static>(
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
         }
-        if matches!(segments.as_slice(), ["", "v1", "prs", _, "validate"]) {
+        if matches!(
+            segments.as_slice(),
+            ["", "v1", "prs", _, "validate"]
+                | ["", "v1", "team", "stop"]
+                | ["", "v1", "agents", _, "stop"]
+        ) {
             return post_only_response();
         }
         if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
@@ -467,6 +478,14 @@ async fn handle_request<P: LlmProvider + 'static>(
         let segments: Vec<&str> = path.split('/').collect();
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
+        }
+        if matches!(
+            segments.as_slice(),
+            ["", "v1", "prs", _, "validate"]
+                | ["", "v1", "team", "stop"]
+                | ["", "v1", "agents", _, "stop"]
+        ) {
+            return post_only_response();
         }
         if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
             return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
@@ -497,6 +516,10 @@ async fn handle_request<P: LlmProvider + 'static>(
                 return handle_post_interrupt(state, request, raw_id).await;
             }
             ["", "v1", "tasks"] => return handle_post_task(state, request).await,
+            ["", "v1", "team", "stop"] => return handle_post_team_stop(state, request).await,
+            ["", "v1", "agents", raw_name, "stop"] => {
+                return handle_post_agent_stop(state, request, raw_name).await;
+            }
             ["", "v1", "prs", raw_number, "validate"] => {
                 return handle_post_validate_pr(state, request, raw_number).await;
             }
@@ -566,6 +589,8 @@ async fn handle_request<P: LlmProvider + 'static>(
             decode_segment(raw_id).and_then(|id| handle_task_detail(&state, &id))
         }
         ["", "v1", "audit"] => handle_audit(&state, &params),
+        ["", "v1", "team"] => handle_team(&state),
+        ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -971,7 +996,17 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
             format!("prompt exceeds {MAX_API_PROMPT_BYTES} bytes"),
         ));
     }
-    let (outcome, events) = state.daemon.submit_api_turn(&session_id, prompt).await;
+    let agent = match parsed.agent.as_deref() {
+        None => None,
+        Some(raw) => match validate_agent_attribution(raw, &state.daemon.config.agents_dir) {
+            Ok(agent) => Some(agent),
+            Err(failure) => return failure_response(failure),
+        },
+    };
+    let (outcome, events) = state
+        .daemon
+        .submit_api_turn(&session_id, prompt, agent)
+        .await;
     match outcome {
         Ok(success) => {
             let response = TurnSubmitResponse {
@@ -1081,9 +1116,16 @@ async fn handle_post_task<P: LlmProvider + 'static>(
             format!("task input exceeds {MAX_API_PROMPT_BYTES} bytes"),
         ));
     }
+    let agent = match parsed.agent.as_deref() {
+        None => None,
+        Some(raw) => match validate_agent_attribution(raw, &state.daemon.config.agents_dir) {
+            Ok(agent) => Some(agent),
+            Err(failure) => return failure_response(failure),
+        },
+    };
     match state
         .daemon
-        .launch_task(input, parsed.push, parsed.pr)
+        .launch_task(input, parsed.push, parsed.pr, agent)
         .await
     {
         Ok(task) => respond_json(
@@ -1132,6 +1174,20 @@ async fn handle_post_task<P: LlmProvider + 'static>(
         )),
         Err(TaskLaunchError::Store) => failure_response(store_failure("launch_task")),
     }
+}
+
+fn validate_agent_attribution(raw: &str, agents_dir: &Path) -> Result<String, ApiFailure> {
+    let name = normalize_agent_name(raw).map_err(|message| {
+        ApiFailure::bad_request("invalid_agent", format!("invalid 'agent': {message}"))
+    })?;
+    let loaded = load_team_profiles(agents_dir);
+    if !loaded.profiles.is_empty() && !loaded.profiles.iter().any(|profile| profile.name == name) {
+        return Err(ApiFailure::bad_request(
+            "unknown_agent",
+            "agent is not configured in the team roster",
+        ));
+    }
+    Ok(name)
 }
 
 fn control_actor(source: Option<&str>) -> Result<&'static str, ApiFailure> {
@@ -1285,6 +1341,102 @@ async fn handle_post_emergency_reset<P: LlmProvider + 'static>(
         ),
         Err(_) => failure_response(store_failure("emergency_stop_reset")),
     }
+}
+
+async fn handle_post_team_stop<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: EmergencyControlRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected optional string field 'source'",
+            ))
+        }
+    };
+    let actor = match control_actor(parsed.source.as_deref()) {
+        Ok(actor) => actor,
+        Err(failure) => return failure_response(failure),
+    };
+    let outcome = state.daemon.stop_team(actor).await;
+    respond_json(
+        StatusCode::OK,
+        &TeamStopResponse {
+            ok: true,
+            interrupted_turns: outcome.interrupted_turns,
+            interrupted_tasks: outcome.interrupted_tasks,
+        },
+        MAX_WRITE_RESPONSE_BYTES,
+    )
+}
+
+async fn handle_post_agent_stop<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_name: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let name = match decode_segment(raw_name).and_then(|raw| {
+        if raw.len() > MAX_AGENT_NAME_BYTES {
+            return Err(ApiFailure::bad_request(
+                "invalid_agent",
+                "agent name is too long",
+            ));
+        }
+        normalize_agent_name(&raw).map_err(|message| {
+            ApiFailure::bad_request("invalid_agent", format!("invalid agent name: {message}"))
+        })
+    }) {
+        Ok(name) => name,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: EmergencyControlRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected optional string field 'source'",
+            ))
+        }
+    };
+    let actor = match control_actor(parsed.source.as_deref()) {
+        Ok(actor) => actor,
+        Err(failure) => return failure_response(failure),
+    };
+    let loaded = load_team_profiles(&state.daemon.config.agents_dir);
+    if !loaded.profiles.iter().any(|profile| profile.name == name) {
+        return failure_response(ApiFailure::new(
+            StatusCode::NOT_FOUND,
+            "agent_not_found",
+            "unknown agent",
+        ));
+    }
+    let outcome = state.daemon.stop_agent(actor, &name).await;
+    respond_json(
+        StatusCode::OK,
+        &AgentStopResponse {
+            ok: true,
+            agent: name,
+            interrupted_turns: outcome.interrupted_turns,
+            interrupted_tasks: outcome.interrupted_tasks,
+        },
+        MAX_WRITE_RESPONSE_BYTES,
+    )
 }
 
 async fn handle_post_auth_pair<P: LlmProvider + 'static>(
@@ -1800,6 +1952,150 @@ fn handle_health<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Respon
         StatusCode::OK,
         &snapshot,
         MAX_HEALTH_RESPONSE_BYTES,
+    ))
+}
+
+fn team_task_json(state: TaskRunState, active_agent: Option<Option<String>>) -> TeamTaskJson {
+    let agent = match active_agent {
+        Some(agent) => agent.and_then(|value| normalize_agent_name(&value).ok()),
+        None => state
+            .payload
+            .get("agent")
+            .and_then(Value::as_str)
+            .and_then(|raw| normalize_agent_name(raw).ok()),
+    };
+    TeamTaskJson {
+        task_id: bound_label(&state.task_id, MAX_SESSION_ID_BYTES),
+        session_id: bound_label(&state.session_id, MAX_SESSION_ID_BYTES),
+        agent,
+        status: "running".to_string(),
+        created_at: state.created_at,
+        updated_at: state.updated_at,
+    }
+}
+
+fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    let day = crate::scheduler::utc_day_string(generated_at);
+    let loaded = load_team_profiles(&state.daemon.config.agents_dir);
+    let active_turns: Vec<TeamTurnJson> = state
+        .daemon
+        .active_turn_snapshot()
+        .into_iter()
+        .map(|turn| TeamTurnJson {
+            session_id: bound_label(&turn.session_id, MAX_SESSION_ID_BYTES),
+            agent: turn
+                .agent
+                .and_then(|agent| normalize_agent_name(&agent).ok()),
+            status: "running".to_string(),
+            started_at: turn.started_at,
+        })
+        .take(MAX_TEAM_ACTIVE_ITEMS)
+        .collect();
+    let active_attributions = state.daemon.active_task_attributions();
+    let (task_budget, active_tasks) = {
+        let store = lock_store(&state.store);
+        let usage = store
+            .load_task_daily_usage(&day)
+            .map_err(|_| store_failure("load_task_daily_usage"))?;
+        let task_budget = TaskBudgetHealth {
+            day,
+            runs_used: usage.as_ref().map_or(0, |usage| usage.runs),
+            runs_limit: state.daemon.config.task_limits.max_runs_per_day,
+            tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
+            tokens_limit: state.daemon.config.task_limits.max_tokens_per_day,
+        };
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for (task_id, agent) in &active_attributions {
+            seen.insert(task_id.clone());
+            match store
+                .load_task_run(task_id)
+                .map_err(|_| store_failure("load_task_run"))?
+            {
+                Some(row) => rows.push(team_task_json(row, Some(agent.clone()))),
+                None => rows.push(TeamTaskJson {
+                    task_id: bound_label(task_id, MAX_SESSION_ID_BYTES),
+                    session_id: "pending".to_string(),
+                    agent: agent
+                        .as_deref()
+                        .and_then(|value| normalize_agent_name(value).ok()),
+                    status: "running".to_string(),
+                    created_at: generated_at,
+                    updated_at: generated_at,
+                }),
+            }
+        }
+        let listed = store
+            .list_task_runs(MAX_TASKS_LIMIT)
+            .map_err(|_| store_failure("list_task_runs"))?;
+        for row in listed {
+            if row.status == "running" && !seen.contains(&row.task_id) {
+                seen.insert(row.task_id.clone());
+                rows.push(team_task_json(row, None));
+            }
+        }
+        rows.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+        rows.truncate(MAX_TEAM_ACTIVE_ITEMS);
+        (task_budget, rows)
+    };
+    let agents: Vec<TeamAgentJson> = loaded
+        .profiles
+        .iter()
+        .map(|profile| {
+            let agent_turns: Vec<TeamTurnJson> = active_turns
+                .iter()
+                .filter(|turn| turn.agent.as_deref() == Some(profile.name.as_str()))
+                .cloned()
+                .collect();
+            let agent_tasks: Vec<TeamTaskJson> = active_tasks
+                .iter()
+                .filter(|task| task.agent.as_deref() == Some(profile.name.as_str()))
+                .cloned()
+                .collect();
+            let status = if agent_turns.is_empty() && agent_tasks.is_empty() {
+                "idle"
+            } else {
+                "working"
+            };
+            TeamAgentJson {
+                name: profile.name.clone(),
+                role: profile.role.to_string(),
+                driver: profile.driver.to_string(),
+                model: profile.model.clone(),
+                allowed_tools: profile.allowed_tools.clone(),
+                quota_budget: profile.quota_budget,
+                status,
+                active_turns: agent_turns,
+                active_tasks: agent_tasks,
+            }
+        })
+        .collect();
+    let usage = TeamUsageJson {
+        day: task_budget.day.clone(),
+        agents: agents.len(),
+        active_turns: active_turns.len(),
+        active_tasks: active_tasks.len(),
+        skipped_profiles: loaded.skipped_files,
+        task_budget: task_budget.clone(),
+    };
+    let response = TeamResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at,
+        agents,
+        active_turns,
+        active_tasks,
+        usage,
+        task_budget,
+        emergency_stop: EmergencyStopHealth {
+            active: state.daemon.emergency_stop_active(),
+            stopped_at: state.daemon.emergency_stop_timestamp(),
+        },
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_TEAM_RESPONSE_BYTES,
     ))
 }
 
@@ -2489,6 +2785,8 @@ struct SessionCreateResponse {
 struct TurnSubmitRequest {
     #[serde(alias = "message", alias = "content")]
     prompt: String,
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2516,6 +2814,8 @@ struct TaskLaunchRequest {
     push: bool,
     #[serde(default)]
     pr: bool,
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2523,6 +2823,8 @@ struct TaskJson {
     task_id: String,
     session_id: String,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     created_at: i64,
     updated_at: i64,
     report: Value,
@@ -2530,10 +2832,16 @@ struct TaskJson {
 
 impl From<TaskRunState> for TaskJson {
     fn from(state: TaskRunState) -> Self {
+        let agent = state
+            .payload
+            .get("agent")
+            .and_then(Value::as_str)
+            .and_then(|raw| normalize_agent_name(raw).ok());
         Self {
             task_id: state.task_id,
             session_id: state.session_id,
             status: state.status,
+            agent,
             created_at: state.created_at,
             updated_at: state.updated_at,
             report: state.payload,
@@ -2572,6 +2880,74 @@ struct EmergencyStopResponse {
 struct EmergencyResetResponse {
     ok: bool,
     stopped: bool,
+}
+
+#[derive(Serialize)]
+struct TeamStopResponse {
+    ok: bool,
+    interrupted_turns: usize,
+    interrupted_tasks: usize,
+}
+
+#[derive(Serialize)]
+struct AgentStopResponse {
+    ok: bool,
+    agent: String,
+    interrupted_turns: usize,
+    interrupted_tasks: usize,
+}
+
+#[derive(Serialize, Clone)]
+struct TeamTurnJson {
+    session_id: String,
+    agent: Option<String>,
+    status: String,
+    started_at: i64,
+}
+
+#[derive(Serialize, Clone)]
+struct TeamTaskJson {
+    task_id: String,
+    session_id: String,
+    agent: Option<String>,
+    status: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Serialize)]
+struct TeamAgentJson {
+    name: String,
+    role: String,
+    driver: String,
+    model: Option<String>,
+    allowed_tools: Vec<String>,
+    quota_budget: Option<u64>,
+    status: &'static str,
+    active_turns: Vec<TeamTurnJson>,
+    active_tasks: Vec<TeamTaskJson>,
+}
+
+#[derive(Serialize)]
+struct TeamUsageJson {
+    day: String,
+    agents: usize,
+    active_turns: usize,
+    active_tasks: usize,
+    skipped_profiles: usize,
+    task_budget: TaskBudgetHealth,
+}
+
+#[derive(Serialize)]
+struct TeamResponse {
+    schema_version: u32,
+    generated_at: i64,
+    agents: Vec<TeamAgentJson>,
+    active_turns: Vec<TeamTurnJson>,
+    active_tasks: Vec<TeamTaskJson>,
+    usage: TeamUsageJson,
+    task_budget: TaskBudgetHealth,
+    emergency_stop: EmergencyStopHealth,
 }
 
 #[derive(Serialize)]

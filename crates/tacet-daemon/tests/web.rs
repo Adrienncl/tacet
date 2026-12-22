@@ -1398,3 +1398,82 @@ esac
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_team_view_assets_and_stop_controls_are_present() {
+    let tmp = TempDir::new("team_panel");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let index = http_get(addr, "/").await;
+    assert_eq!(index.status, 200);
+    let html = index.text();
+    for expected in [
+        "id=\"tab-team\"",
+        "data-view=\"team\"",
+        "id=\"view-team\"",
+        "aria-labelledby=\"tab-team\"",
+        "Équipe",
+        "id=\"team-refresh\"",
+        "id=\"team-stop\"",
+        "id=\"team-agents\"",
+        "id=\"team-active\"",
+        "confirmation requise",
+        "aria-label=\"Arrêter toute l'équipe",
+    ] {
+        assert!(
+            html.contains(expected),
+            "missing team panel markup: {expected}"
+        );
+    }
+    assert!(!html.contains("style="));
+    assert!(!html.contains("onclick="));
+
+    let js = http_get(addr, "/app/app.js").await;
+    assert_eq!(js.status, 200);
+    let js_text = js.text();
+    for expected in [
+        "/v1/team",
+        "/v1/team/stop",
+        "/v1/agents/",
+        "loadTeam",
+        "stopTeamAgent",
+        "stopTeam",
+        "window.confirm",
+        "aria-label",
+        "textContent",
+        "turn_interrupted",
+        "task_status_changed",
+    ] {
+        assert!(
+            js_text.contains(expected),
+            "missing team panel behavior: {expected}"
+        );
+    }
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+    ] {
+        assert!(!js_text.contains(sink), "unexpected JS sink: {sink}");
+    }
+
+    let css = http_get(addr, "/app/styles.css").await;
+    assert_eq!(css.status, 200);
+    let css_text = css.text();
+    for expected in [".team-list", ".team-card", ".team-meta", ".work-list"] {
+        assert!(
+            css_text.contains(expected),
+            "missing team panel style: {expected}"
+        );
+    }
+
+    let team = http_get(addr, "/v1/team").await;
+    assert_eq!(team.status, 200);
+    assert_eq!(team.json()["agents"], json!([]));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

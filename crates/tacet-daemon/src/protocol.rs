@@ -262,6 +262,9 @@ impl ErrorInfo {
 pub struct TurnRequest {
     pub session_id: String,
     pub prompt: String,
+    /// Optional agent attribution used by per-agent team stop controls.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 impl TurnRequest {

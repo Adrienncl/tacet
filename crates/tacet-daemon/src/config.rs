@@ -22,6 +22,10 @@ pub const DEFAULT_DAEMON_HEALTH_PATH: &str = ".tacet/daemon-health.json";
 pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 /// Default workspace permission rules path, read and updated by the API/panel.
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
+/// Default directory holding optional per-agent JSON profiles.
+pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
+/// Maximum UTF-8 byte length of a trimmed agent name or attribution value.
+pub const MAX_AGENT_NAME_BYTES: usize = 128;
 /// Default local write API bearer token file (owner-only, generated on first start).
 pub const DEFAULT_DAEMON_API_TOKEN_PATH: &str = ".tacet/api-token";
 /// Default loopback bind address for the local HTTP API.
@@ -334,6 +338,8 @@ pub struct DaemonConfig {
     pub database_path: PathBuf,
     pub schedules_path: PathBuf,
     pub permissions_path: PathBuf,
+    /// Optional directory of `*.json` agent profiles shown by the team view.
+    pub agents_dir: PathBuf,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -382,6 +388,7 @@ impl DaemonConfig {
             database_path,
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
+            agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),

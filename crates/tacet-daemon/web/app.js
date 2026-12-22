@@ -58,6 +58,8 @@ const state = {
   driversError: null,
   driversLoading: false,
   memory: { entries: [], loading: false, error: null, editingId: null },
+  team: null,
+  teamError: null,
 };
 
 let detailRequestSeq = 0;
@@ -65,6 +67,7 @@ let archiveRequestSeq = 0;
 let metricsRequestSeq = 0;
 let taskDetailRequestSeq = 0;
 let taskRefreshTimer = null;
+let teamRefreshTimer = null;
 
 const els = {
   globalStatus: document.getElementById("global-status"),
@@ -81,6 +84,7 @@ const els = {
   views: {
     chat: document.getElementById("view-chat"),
     tasks: document.getElementById("view-tasks"),
+    team: document.getElementById("view-team"),
     health: document.getElementById("view-health"),
     permissions: document.getElementById("view-permissions"),
     quota: document.getElementById("view-quota"),
@@ -160,6 +164,12 @@ const els = {
   memoryRefresh: document.getElementById("memory-refresh"),
   memoryPurge: document.getElementById("memory-purge"),
   memoryList: document.getElementById("memory-list"),
+  teamRefresh: document.getElementById("team-refresh"),
+  teamStop: document.getElementById("team-stop"),
+  teamNotice: document.getElementById("team-notice"),
+  teamSummary: document.getElementById("team-summary"),
+  teamAgents: document.getElementById("team-agents"),
+  teamActive: document.getElementById("team-active"),
 };
 
 /* Small DOM helpers: text nodes only, never markup. */
@@ -472,6 +482,8 @@ function setView(view) {
   } else if (view === "health") {
     loadHealth();
     loadAudit();
+  } else if (view === "team") {
+    loadTeam();
   } else if (view === "permissions") {
     loadPermissions();
   } else if (view === "quota") {
@@ -1811,6 +1823,179 @@ async function purgeMemory() {
   }
 }
 
+/* Team activity view */
+
+function showTeamNotice(kind, text) {
+  if (!text) {
+    els.teamNotice.hidden = true;
+    els.teamNotice.textContent = "";
+    return;
+  }
+  els.teamNotice.hidden = false;
+  els.teamNotice.className = "notice" + (kind === "ok" ? " notice-ok" : kind === "error" ? " notice-error" : "");
+  els.teamNotice.textContent = text;
+}
+
+function teamAgentLabel(agent) {
+  return agent === undefined || agent === null || String(agent).trim() === "" ? "non attribué" : String(agent);
+}
+
+function appendTeamWorkItem(list, text) {
+  list.appendChild(el("li", "", text));
+}
+
+async function loadTeam() {
+  try {
+    const data = await apiGet("/v1/team");
+    state.team = data;
+    state.teamError = null;
+    renderTeam();
+  } catch (error) {
+    state.teamError = formatApiError(error);
+    renderTeam();
+  }
+}
+
+function renderTeamWork(turns, tasks) {
+  const list = el("ul", "work-list");
+  for (const turn of turns) {
+    appendTeamWorkItem(list, "Tour actif · session " + String(turn.session_id || "—") + " · agent " + teamAgentLabel(turn.agent));
+  }
+  for (const task of tasks) {
+    appendTeamWorkItem(list, "Tâche active · " + String(task.task_id || "—") + " · agent " + teamAgentLabel(task.agent) + " · statut " + String(task.status || "running"));
+  }
+  return list;
+}
+
+function renderTeam() {
+  clear(els.teamSummary);
+  clear(els.teamAgents);
+  clear(els.teamActive);
+  if (state.teamError) {
+    els.teamSummary.textContent = "Équipe indisponible";
+    els.teamAgents.appendChild(el("p", "error-box", "Erreur de chargement : " + state.teamError));
+    els.teamActive.appendChild(el("p", "error-box", "Erreur de chargement : " + state.teamError));
+    return;
+  }
+  const data = state.team;
+  if (!data || typeof data !== "object") {
+    els.teamSummary.textContent = "Chargement de l'équipe…";
+    return;
+  }
+  const agents = Array.isArray(data.agents) ? data.agents : [];
+  const activeTurns = Array.isArray(data.active_turns) ? data.active_turns : [];
+  const activeTasks = Array.isArray(data.active_tasks) ? data.active_tasks : [];
+  const budget = data.task_budget && typeof data.task_budget === "object" ? data.task_budget : {};
+  const runsUsed = budget.runs_used === undefined ? 0 : budget.runs_used;
+  const runsLimit = budget.runs_limit === undefined ? "?" : budget.runs_limit;
+  const tokensUsed = budget.tokens_used === undefined ? 0 : budget.tokens_used;
+  const tokensLimit = budget.tokens_limit === undefined ? "?" : budget.tokens_limit;
+  els.teamSummary.textContent = String(agents.length) + " agent(s) configuré(s) · " + String(activeTurns.length) + " tour(s) actif(s) · " + String(activeTasks.length) + " tâche(s) active(s) · tâches du jour " + String(runsUsed) + "/" + String(runsLimit) + " · tokens " + String(tokensUsed) + "/" + String(tokensLimit);
+
+  if (!agents.length) {
+    els.teamAgents.appendChild(el("p", "muted", data.usage && data.usage.skipped_profiles ? "Aucun agent valide chargé (" + String(data.usage.skipped_profiles) + " fichier(s) ignoré(s))." : "Aucun agent configuré dans .tacet/agents."));
+  }
+  for (const agent of agents) {
+    const name = agent && agent.name !== undefined ? String(agent.name) : "agent";
+    const card = el("article", "team-card");
+    card.setAttribute("role", "listitem");
+    card.setAttribute("aria-label", "Agent " + name);
+    const head = el("div", "team-card-head");
+    head.appendChild(el("h3", "", name));
+    head.appendChild(statusBadge(agent.status || "idle"));
+    card.appendChild(head);
+    const meta = el("dl", "team-meta");
+    const addMeta = function (label, value) {
+      meta.appendChild(el("dt", "", label));
+      meta.appendChild(el("dd", "", value));
+    };
+    addMeta("Rôle", agent.role || "—");
+    addMeta("Driver", agent.driver || "—");
+    addMeta("Modèle", agent.model || "—");
+    addMeta("Outils autorisés", Array.isArray(agent.allowed_tools) && agent.allowed_tools.length ? agent.allowed_tools.join(", ") : "—");
+    addMeta("Budget quota", agent.quota_budget === undefined || agent.quota_budget === null ? "non défini" : String(agent.quota_budget));
+    card.appendChild(meta);
+    const turns = Array.isArray(agent.active_turns) ? agent.active_turns : [];
+    const tasks = Array.isArray(agent.active_tasks) ? agent.active_tasks : [];
+    card.appendChild(el("h4", "", "Travail actif"));
+    if (turns.length || tasks.length) {
+      card.appendChild(renderTeamWork(turns, tasks));
+    } else {
+      card.appendChild(el("p", "muted", "Aucun travail actif pour cet agent."));
+    }
+    const button = el("button", "danger small", "Arrêter");
+    button.type = "button";
+    button.setAttribute("aria-label", "Arrêter l'agent " + name);
+    button.addEventListener("click", function () {
+      stopTeamAgent(name);
+    });
+    const actions = el("div", "form-actions");
+    actions.appendChild(button);
+    card.appendChild(actions);
+    els.teamAgents.appendChild(card);
+  }
+
+  if (!activeTurns.length && !activeTasks.length) {
+    els.teamActive.appendChild(el("p", "muted", "Aucun travail actif."));
+    return;
+  }
+  els.teamActive.appendChild(renderTeamWork(activeTurns, activeTasks));
+}
+
+async function stopTeamAgent(name) {
+  if (!currentToken()) {
+    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+    return;
+  }
+  showTeamNotice("", "Arrêt de l'agent " + name + "…");
+  try {
+    const result = await apiPost("/v1/agents/" + encodeURIComponent(String(name)) + "/stop", { source: "ui" });
+    const turns = result && typeof result.interrupted_turns === "number" ? result.interrupted_turns : 0;
+    const tasks = result && typeof result.interrupted_tasks === "number" ? result.interrupted_tasks : 0;
+    showTeamNotice("ok", "Agent " + name + " arrêté : " + String(turns) + " tour(s) et " + String(tasks) + " tâche(s) interrompu(s).");
+    await loadTeam();
+  } catch (error) {
+    showTeamNotice("error", "Arrêt de l'agent impossible : " + formatApiError(error));
+  }
+}
+
+async function stopTeam() {
+  if (!currentToken()) {
+    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+    return;
+  }
+  if (!window.confirm("Arrêter toute l'équipe ? Tous les tours et toutes les tâches actifs seront interrompus (groupes de processus compris). L'arrêt d'urgence persistant n'est pas activé.")) {
+    return;
+  }
+  els.teamStop.disabled = true;
+  showTeamNotice("", "Arrêt de toute l'équipe…");
+  try {
+    const result = await apiPost("/v1/team/stop", { source: "ui" });
+    const turns = result && typeof result.interrupted_turns === "number" ? result.interrupted_turns : 0;
+    const tasks = result && typeof result.interrupted_tasks === "number" ? result.interrupted_tasks : 0;
+    showTeamNotice("ok", "Équipe arrêtée : " + String(turns) + " tour(s) et " + String(tasks) + " tâche(s) interrompu(s).");
+    await loadTeam();
+    loadTasks();
+    loadAudit();
+  } catch (error) {
+    showTeamNotice("error", "Arrêt de l'équipe impossible : " + formatApiError(error));
+  } finally {
+    els.teamStop.disabled = false;
+  }
+}
+
+function scheduleTeamRefresh() {
+  if (teamRefreshTimer !== null) {
+    return;
+  }
+  teamRefreshTimer = window.setTimeout(function () {
+    teamRefreshTimer = null;
+    if (state.view === "team") {
+      loadTeam();
+    }
+  }, TASK_REFRESH_DEBOUNCE_MS);
+}
+
 /* Health and live activity views */
 
 async function loadHealth() {
@@ -2050,6 +2235,9 @@ function handleStreamEvent(event) {
     loadAudit();
     scheduleTaskRefresh();
   }
+  if (state.view === "team" && ["turn_started", "turn_interrupted", "turn_completed", "task_status_changed", "session_created", "emergency_stop_changed"].indexOf(event.type) !== -1) {
+    scheduleTeamRefresh();
+  }
 }
 
 function handleSseErrorFrame(data) {
@@ -2171,6 +2359,8 @@ function wireEvents() {
   });
   els.emergencyStop.addEventListener("click", submitEmergencyStop);
   els.emergencyReset.addEventListener("click", resetEmergencyStop);
+  els.teamRefresh.addEventListener("click", loadTeam);
+  els.teamStop.addEventListener("click", stopTeam);
   els.auditRefresh.addEventListener("click", loadAudit);
   els.activityClear.addEventListener("click", function () {
     state.activity = [];
