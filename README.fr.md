@@ -178,7 +178,7 @@ sh scripts/privacy-guard.sh
 
 - **Contrat d'architecture** : [docs/ARCHITECTURE.fr.md](docs/ARCHITECTURE.fr.md) ([EN](ARCHITECTURE.md))
 - **Feuille de route** : [ROADMAP.md](ROADMAP.md)
-- **Installation & exploitation** : [docs/INSTALL.fr.md](docs/INSTALL.fr.md) ([EN](docs/INSTALL.md)) · [docs/OPERATIONS.md](docs/OPERATIONS.md) · [docs/DOGFOODING.md](docs/DOGFOODING.md)
+- **Installation & exploitation** : [docs/INSTALL.fr.md](docs/INSTALL.fr.md) ([EN](docs/INSTALL.md)) · [docs/OPERATIONS.md](docs/OPERATIONS.md) · [docs/DOGFOODING.md](docs/DOGFOODING.md) · [docs/EVAL.md](docs/EVAL.md)
 - **Contribution & règles** : [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md)
 - **Politique de sécurité** : [SECURITY.md](SECURITY.md)
 - **Licence** : [Apache-2.0](LICENSE)

@@ -50,6 +50,7 @@ async fn main() {
     let engine_config = settings.config.clone();
 
     let args: Vec<String> = env::args().skip(1).collect();
+    let mut eval_options: Option<eval::EvalOptions> = None;
 
     if args.first().map(|s| s.as_str()) == Some("queue") {
         if args[1..].iter().any(|a| a == "--help" || a == "-h") {
@@ -128,11 +129,16 @@ async fn main() {
             print_eval_help();
             return;
         }
-        let eval_opts = parse_eval_options(&args[1..]);
-        if eval_opts.list_only {
-            eval::print_task_list(&eval_opts);
+        let opts = parse_eval_options(&args[1..]);
+        if let Err(err) = eval::validate_eval_options(&opts) {
+            eprintln!("Erreur : {err}");
+            std::process::exit(2);
+        }
+        if opts.list_only {
+            eval::print_task_list(&opts);
             return;
         }
+        eval_options = Some(opts);
     }
 
     let mut task_options = None;
@@ -217,9 +223,14 @@ async fn main() {
         }
     }
 
-    let effective_model = task_options
+    let effective_model = eval_options
         .as_ref()
         .and_then(|options| options.model.clone())
+        .or_else(|| {
+            task_options
+                .as_ref()
+                .and_then(|options| options.model.clone())
+        })
         .or_else(|| {
             ask_options
                 .as_ref()
@@ -262,9 +273,15 @@ async fn main() {
             }
         }
         Some("eval") => {
-            let eval_opts = parse_eval_options(&args[1..]);
+            let eval_opts = eval_options
+                .take()
+                .unwrap_or_else(|| parse_eval_options(&args[1..]));
             let eval_client = client.with_temperature(eval_opts.temperature);
-            eval::run_eval_suite(eval_client, SYSTEM_PROMPT, engine_config, eval_opts).await;
+            let exit_code =
+                eval::run_eval_suite(eval_client, SYSTEM_PROMPT, engine_config, eval_opts).await;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
         }
         Some("task") => {
             eprintln!("{startup_summary}");
@@ -853,14 +870,21 @@ fn print_answer_and_ticket(answer: &str, metrics: &TurnMetrics, history_len: usi
 
 fn print_eval_help() {
     println!("Usage: tacet eval [OPTIONS]");
-    println!("  --suite <realistic|quick|coding|all>  Task suite to run (default: realistic)");
+    println!(
+        "  --suite <realistic|quick|coding|context|all>  Task suite to run (default: realistic)"
+    );
     println!("  --mode <tacet|raw|compare>     Runner mode (default: tacet)");
     println!("  --runs <N>                     Number of passes for pass@1 / pass^k (default: 1)");
     println!("  --temp <float>                 Sampling temperature (default: 0.0)");
     println!("  --filter <pattern>             Filter tasks by ID or category substring");
+    println!("  --model <name>                 Override the model used for this eval run");
+    println!("  --driver <name>                Driver profile for threshold lookup (default: api)");
+    println!("  --thresholds <path>            Threshold config JSON (default: built-in config/eval-thresholds.json)");
     println!("  --json-out <path>              Save structured JSON report to <path>");
     println!("  --baseline <path>              Compare against a saved baseline JSON report");
     println!("  --list                         List selected tasks without calling the LLM");
+    println!();
+    println!("Thresholds gate: measured suite pass@1, per-task tokens/quota and per-task duration are compared to the profile matching driver + model + suite + mode. Exit code is 0 when the threshold passes, 1 when it is missed and 2 on invalid options/config.");
 }
 
 fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
@@ -880,6 +904,7 @@ fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
                 opts.suite = match args[i + 1].as_str() {
                     "quick" => eval::EvalSuite::Quick,
                     "coding" => eval::EvalSuite::Coding,
+                    "context" => eval::EvalSuite::Context,
                     "all" => eval::EvalSuite::All,
                     _ => eval::EvalSuite::Realistic,
                 };
@@ -905,6 +930,18 @@ fn parse_eval_options(args: &[String]) -> eval::EvalOptions {
             }
             "--baseline" if i + 1 < args.len() => {
                 opts.baseline = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--thresholds" if i + 1 < args.len() => {
+                opts.thresholds = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--driver" if i + 1 < args.len() => {
+                opts.driver = args[i + 1].trim().to_ascii_lowercase();
+                i += 2;
+            }
+            "--model" if i + 1 < args.len() => {
+                opts.model = Some(args[i + 1].clone());
                 i += 2;
             }
             "--list" => {

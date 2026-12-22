@@ -13,6 +13,10 @@ use tacet_core::metrics::TurnMetrics;
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const CACHE_DISCOUNT: f64 = 0.1;
 
+fn default_driver() -> String {
+    "api".to_string()
+}
+
 /// Single execution result for one task in one pass.
 #[derive(Debug, Clone)]
 pub struct TaskObservation {
@@ -22,6 +26,8 @@ pub struct TaskObservation {
     pub reason: String,
     pub tool_trace: Vec<String>,
     pub metrics: TurnMetrics,
+    /// Wall-clock duration of the task in milliseconds (all turns and checks).
+    pub duration_ms: u64,
 }
 
 /// Complete serialized report for an eval campaign (`tacet` or `raw`).
@@ -30,6 +36,9 @@ pub struct EvalReport {
     pub schema_version: u32,
     pub timestamp_unix: u64,
     pub git_sha: Option<String>,
+    /// Driver profile used for threshold lookup (currently `api`).
+    #[serde(default = "default_driver")]
+    pub driver: String,
     pub model: String,
     pub suite: String,
     pub mode: String,
@@ -62,6 +71,12 @@ pub struct SuiteStats {
     #[serde(default)]
     pub p95_llm_ms: u64,
     pub median_tool_rust_ms: u64,
+    /// Median wall-clock duration of a task observation (all tasks, all passes).
+    #[serde(default)]
+    pub median_task_duration_ms: u64,
+    /// 95th percentile wall-clock duration of a task observation.
+    #[serde(default)]
+    pub p95_task_duration_ms: u64,
     pub total_tool_calls: usize,
     /// `read_vault` calls across all passes (Tacet arm only; the raw arm has no vault).
     #[serde(default)]
@@ -99,6 +114,12 @@ pub struct TaskAggregate {
     /// 95th percentile of this task's LLM latency across passes.
     #[serde(default)]
     pub p95_llm_ms: u64,
+    /// Median wall-clock duration of this task across passes.
+    #[serde(default)]
+    pub median_duration_ms: u64,
+    /// 95th percentile wall-clock duration of this task across passes.
+    #[serde(default)]
+    pub p95_duration_ms: u64,
     pub avg_tool_calls: f64,
     /// Average `read_vault` calls per pass.
     #[serde(default)]
@@ -148,6 +169,7 @@ pub struct BaselineDiff {
 
 #[derive(Debug, Clone)]
 pub struct ReportMetadata<'a> {
+    pub driver: &'a str,
     pub model: &'a str,
     pub suite: &'a str,
     pub mode: &'a str,
@@ -200,6 +222,7 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
             .map(|o| o.metrics.effective_prompt_tokens(CACHE_DISCOUNT))
             .collect();
         let mut llm_vals: Vec<u64> = obs_list.iter().map(|o| o.metrics.llm_ms).collect();
+        let mut duration_vals: Vec<u64> = obs_list.iter().map(|o| o.duration_ms).collect();
 
         let sum_prompt: u64 = obs_list
             .iter()
@@ -278,6 +301,8 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
             avg_cache_hit_rate,
             median_llm_ms: percentile_u64(&mut llm_vals, 0.50),
             p95_llm_ms: percentile_u64(&mut llm_vals, 0.95),
+            median_duration_ms: percentile_u64(&mut duration_vals, 0.50),
+            p95_duration_ms: percentile_u64(&mut duration_vals, 0.95),
             avg_tool_calls,
             avg_vault_reads,
             avg_history_compactions,
@@ -293,6 +318,7 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
     let mut pass_eff_prompt: Vec<f64> = Vec::with_capacity(passes.len());
     let mut pass_llm_ms: Vec<u64> = Vec::with_capacity(passes.len());
     let mut pass_rust_ms: Vec<u64> = Vec::with_capacity(passes.len());
+    let mut task_durations: Vec<u64> = Vec::new();
 
     let mut agg_metrics = TurnMetrics::default();
     let mut total_passed_runs = 0usize;
@@ -303,6 +329,7 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         let mut pm = TurnMetrics::default();
         for obs in pass {
             pm = add_metrics(&pm, &obs.metrics);
+            task_durations.push(obs.duration_ms);
             total_vault_reads += count_vault_reads(&obs.tool_trace);
             if obs.passed {
                 total_passed_runs += 1;
@@ -343,6 +370,8 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         median_llm_ms: percentile_u64(&mut pass_llm_ms, 0.50),
         p95_llm_ms: percentile_u64(&mut pass_llm_ms, 0.95),
         median_tool_rust_ms: percentile_u64(&mut pass_rust_ms, 0.50),
+        median_task_duration_ms: percentile_u64(&mut task_durations, 0.50),
+        p95_task_duration_ms: percentile_u64(&mut task_durations, 0.95),
         total_tool_calls: agg_metrics.tool_calls_count as usize,
         total_vault_reads,
         total_history_compactions: agg_metrics.history_compactions,
@@ -363,6 +392,7 @@ pub fn build_report(meta: ReportMetadata<'_>, passes: &[Vec<TaskObservation>]) -
         schema_version: REPORT_SCHEMA_VERSION,
         timestamp_unix,
         git_sha: detect_git_sha(),
+        driver: meta.driver.to_string(),
         model: meta.model.to_string(),
         suite: meta.suite.to_string(),
         mode: meta.mode.to_string(),
@@ -625,6 +655,7 @@ mod tests {
             passed,
             reason: if passed { "ok".into() } else { "fail".into() },
             tool_trace: vec!["read_file".into()],
+            duration_ms: llm_ms + 10,
             metrics: TurnMetrics {
                 prompt_tokens: prompt,
                 completion_tokens: 100,
@@ -666,6 +697,7 @@ mod tests {
 
         let report = build_report(
             ReportMetadata {
+                driver: "api",
                 model: "test-model",
                 suite: "realistic",
                 mode: "tacet",
@@ -699,6 +731,7 @@ mod tests {
 
         let report = build_report(
             ReportMetadata {
+                driver: "api",
                 model: "test-model",
                 suite: "realistic",
                 mode: "tacet",
@@ -737,6 +770,7 @@ mod tests {
         ]];
 
         let meta = ReportMetadata {
+            driver: "api",
             model: "test-model",
             suite: "realistic",
             mode: "tacet",
@@ -768,6 +802,7 @@ mod tests {
 
         let report = build_report(
             ReportMetadata {
+                driver: "api",
                 model: "test-model",
                 suite: "realistic",
                 mode: "tacet",
@@ -791,6 +826,7 @@ mod tests {
         let passes = vec![vec![obs("T1", true, 1500, 750, 350)]];
         let report = build_report(
             ReportMetadata {
+                driver: "api",
                 model: "test-model",
                 suite: "quick",
                 mode: "tacet",
