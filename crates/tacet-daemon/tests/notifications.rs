@@ -345,7 +345,7 @@ async fn task_success_includes_pr_url_and_failure_includes_bounded_error_code() 
 
     let report = json!({
         "pr": {"url": "https://github.com/example/repo/pull/218"},
-        "error": "raw provider payload with a local path /home/example/secret"
+        "error": "raw provider payload with a local path synthetic/private/secret"
     });
     let success = EventRecord::TaskStatusChanged {
         task_id: "task-1".to_string(),
@@ -371,7 +371,7 @@ async fn task_success_includes_pr_url_and_failure_includes_bounded_error_code() 
     let unsafe_code = EventRecord::TaskStatusChanged {
         task_id: "task-4".to_string(),
         status: "failed".to_string(),
-        error_code: Some("/home/example/secret".to_string()),
+        error_code: Some("synthetic/private/secret".to_string()),
     };
     dispatcher.notify_event(&unsafe_code, None).await;
 
