@@ -395,6 +395,7 @@ pub struct McpToolAdapter {
     spec: ToolSpec,
     remote_name: String,
     client: Arc<Mutex<McpClient>>,
+    network: McpNetworkPolicy,
 }
 
 impl McpToolAdapter {
@@ -431,13 +432,24 @@ impl McpToolAdapter {
             spec,
             remote_name: info.name,
             client,
+            network: McpNetworkPolicy::None,
         }
+    }
+
+    /// Marks the adapter as network-enabled when its server uses `network: "host"`.
+    pub fn with_network(mut self, network: McpNetworkPolicy) -> Self {
+        self.network = network;
+        self
     }
 }
 
 impl Tool for McpToolAdapter {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+
+    fn is_network_tool(&self) -> bool {
+        self.network == McpNetworkPolicy::Host
     }
 
     fn execute_raw<'a>(
@@ -471,6 +483,7 @@ pub async fn load_mcp_tools(config_path: &Path) -> (Vec<Box<dyn Tool>>, Vec<Stri
     let mut warnings = Vec::new();
 
     for (server_name, server_cfg) in config.mcp_servers {
+        let network = server_cfg.network;
         let mut client = match McpClient::connect(server_cfg).await {
             Ok(client) => client,
             Err(err) => {
@@ -494,11 +507,9 @@ pub async fn load_mcp_tools(config_path: &Path) -> (Vec<Box<dyn Tool>>, Vec<Stri
 
         let shared = Arc::new(Mutex::new(client));
         for info in discovered {
-            tools.push(Box::new(McpToolAdapter::new(
-                &server_name,
-                info,
-                Arc::clone(&shared),
-            )));
+            tools.push(Box::new(
+                McpToolAdapter::new(&server_name, info, Arc::clone(&shared)).with_network(network),
+            ));
         }
     }
 
@@ -793,8 +804,21 @@ done
         assert!(warnings[0].contains("broken"));
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].spec().name, "mcp__working__echo");
+        assert!(tools[0].is_network_tool());
 
         let out = tools[0].execute_raw(r#"{"msg":"hi"}"#).await.unwrap();
         assert_eq!(out, "hello from mock");
+    }
+
+    #[tokio::test]
+    async fn mcp_adapter_network_classification_follows_server_policy() {
+        let mut client = McpClient::connect(mock_config(2_000)).await.unwrap();
+        let tools = client.list_tools().await.unwrap();
+        let shared = Arc::new(Mutex::new(client));
+        let denied = McpToolAdapter::new("mock", tools[0].clone(), Arc::clone(&shared));
+        assert!(!denied.is_network_tool());
+        let allowed = McpToolAdapter::new("mock", tools[0].clone(), shared)
+            .with_network(McpNetworkPolicy::Host);
+        assert!(allowed.is_network_tool());
     }
 }

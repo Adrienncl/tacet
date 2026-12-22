@@ -185,6 +185,10 @@ impl Tool for HttpFetchTool {
         }
     }
 
+    fn is_network_tool(&self) -> bool {
+        true
+    }
+
     fn execute_raw<'a>(
         &'a self,
         arguments_json: &'a str,

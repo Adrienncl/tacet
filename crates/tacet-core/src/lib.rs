@@ -19,12 +19,14 @@ pub mod tool;
 mod tests {
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use crate::context::{estimate_tokens, ContextBudget, DEFAULT_CONTEXT_TOKEN_BUDGET};
     use crate::engine::{
-        EngineConfig, TacetEngine, FORCED_SYNTHESIS_RETRY_INSTRUCTION,
-        MAX_WRITE_MODEL_ARGUMENTS_CHARS,
+        is_budget_exceeded_error, EngineConfig, TacetEngine, BUDGET_EXCEEDED_MARKER,
+        FORCED_SYNTHESIS_RETRY_INSTRUCTION, MAX_WRITE_MODEL_ARGUMENTS_CHARS,
     };
     use crate::llm::{
         contains_tool_call_markup, LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall,
@@ -5166,5 +5168,273 @@ mod tests {
             EngineConfig::default(),
         );
         assert_eq!(invalid_engine.err(), Some(HistoryError::Empty));
+    }
+
+    struct DropFlagTool {
+        name: &'static str,
+        network: bool,
+        calls: Arc<AtomicUsize>,
+        dropped: Option<Arc<AtomicBool>>,
+        started: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    struct DropFlagGuard(Arc<AtomicBool>);
+    impl Drop for DropFlagGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Tool for DropFlagTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name,
+                short_description: "Counting quota test tool.",
+                parameters_json_schema: r#"{"type":"object","properties":{}}"#,
+            }
+        }
+
+        fn is_network_tool(&self) -> bool {
+            self.network
+        }
+
+        fn execute_raw<'a>(
+            &'a self,
+            _arguments_json: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+            let calls = Arc::clone(&self.calls);
+            let dropped = self.dropped.clone();
+            let started = self.started.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(started) = started {
+                    started.notify_one();
+                }
+                if let Some(dropped) = dropped {
+                    let _guard = DropFlagGuard(dropped);
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                Ok("ok".to_string())
+            })
+        }
+    }
+
+    struct RepeatingToolProvider {
+        calls: Arc<AtomicUsize>,
+        tool_name: &'static str,
+        per_step: usize,
+        secret: &'static str,
+    }
+
+    impl LlmProvider for RepeatingToolProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_user_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = self.calls.fetch_add(1, Ordering::SeqCst);
+            let tool_name = self.tool_name;
+            let per_step = self.per_step;
+            let secret = self.secret;
+            let forced = tools.is_empty();
+            Box::pin(async move {
+                if forced {
+                    return Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("forced synthesis".to_string()),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                let calls = (0..per_step)
+                    .map(|offset| ToolCall {
+                        id: format!("call_{step}_{offset}"),
+                        name: tool_name.to_string(),
+                        arguments_json: format!(r#"{{"token":"{secret}"}}"#),
+                    })
+                    .collect();
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(calls),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn wall_clock_cap_cancels_slow_tool_without_further_model_calls() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = TacetEngine::new(
+            RepeatingToolProvider {
+                calls: Arc::clone(&provider_calls),
+                tool_name: "slow_deadline_tool",
+                per_step: 1,
+                secret: "synthetic-secret-wall-clock",
+            },
+            "Tu es Tacet.",
+            vec![Box::new(DropFlagTool {
+                name: "slow_deadline_tool",
+                network: false,
+                calls: Arc::clone(&calls),
+                dropped: Some(Arc::clone(&dropped)),
+                started: Some(Arc::clone(&started)),
+            })],
+            EngineConfig {
+                max_turn_secs: Some(1),
+                ..EngineConfig::default()
+            },
+        );
+        let started_at = std::time::Instant::now();
+        let err = engine.run_turn("attends", |_| {}).await.unwrap_err();
+        assert!(is_budget_exceeded_error(&err), "unexpected error: {err}");
+        assert!(err.contains(BUDGET_EXCEEDED_MARKER));
+        assert!(err.contains("wall_clock"), "unexpected error: {err}");
+        assert!(err.len() < 160, "error must stay bounded: {err}");
+        assert!(!err.contains("synthetic-secret-wall-clock"));
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "wall-clock cutoff must interrupt the slow tool promptly"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "slow tool future was dropped"
+        );
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.history().messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn network_cap_bounds_network_calls_and_stops_model_turns() {
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = TacetEngine::new(
+            RepeatingToolProvider {
+                calls: Arc::clone(&provider_calls),
+                tool_name: "net_quota_tool",
+                per_step: 1,
+                secret: "synthetic-secret-network",
+            },
+            "Tu es Tacet.",
+            vec![Box::new(DropFlagTool {
+                name: "net_quota_tool",
+                network: true,
+                calls: Arc::clone(&tool_calls),
+                dropped: None,
+                started: None,
+            })],
+            EngineConfig {
+                max_network_calls: Some(2),
+                max_steps: 10,
+                ..EngineConfig::default()
+            },
+        );
+        let err = engine.run_turn("ping", |_| {}).await.unwrap_err();
+        assert!(is_budget_exceeded_error(&err), "unexpected error: {err}");
+        assert!(err.contains("network_calls"), "unexpected error: {err}");
+        assert!(err.len() < 160, "error must stay bounded: {err}");
+        assert!(!err.contains("synthetic-secret-network"));
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            provider_calls.load(Ordering::SeqCst),
+            2,
+            "no model turn may be issued after the network cap is hit"
+        );
+        assert_eq!(engine.history().messages().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn network_cap_truncates_parallel_batch_without_over_cap_calls() {
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = TacetEngine::new(
+            RepeatingToolProvider {
+                calls: Arc::clone(&provider_calls),
+                tool_name: "net_batch_tool",
+                per_step: 3,
+                secret: "synthetic-secret-batch",
+            },
+            "Tu es Tacet.",
+            vec![Box::new(DropFlagTool {
+                name: "net_batch_tool",
+                network: true,
+                calls: Arc::clone(&tool_calls),
+                dropped: None,
+                started: None,
+            })],
+            EngineConfig {
+                max_network_calls: Some(2),
+                max_steps: 10,
+                ..EngineConfig::default()
+            },
+        );
+        let err = engine.run_turn("ping", |_| {}).await.unwrap_err();
+        assert!(is_budget_exceeded_error(&err), "unexpected error: {err}");
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn non_network_tools_do_not_consume_network_quota() {
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = TacetEngine::new(
+            RepeatingToolProvider {
+                calls: Arc::clone(&provider_calls),
+                tool_name: "local_quota_tool",
+                per_step: 2,
+                secret: "synthetic-secret-local",
+            },
+            "Tu es Tacet.",
+            vec![Box::new(DropFlagTool {
+                name: "local_quota_tool",
+                network: false,
+                calls: Arc::clone(&tool_calls),
+                dropped: None,
+                started: None,
+            })],
+            EngineConfig {
+                max_network_calls: Some(1),
+                max_steps: 1,
+                ..EngineConfig::default()
+            },
+        );
+        let (_answer, metrics) = engine.run_turn("local", |_| {}).await.unwrap();
+        assert_eq!(metrics.tool_calls_count, 2);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn retry_cap_stops_repeated_forced_synthesis_failures() {
+        let forced_calls = Arc::new(Mutex::new(0usize));
+        let mut engine = TacetEngine::new(
+            AlwaysMarkupProvider {
+                forced_calls: Arc::clone(&forced_calls),
+            },
+            "Tu es Tacet.",
+            vec![Box::new(HugeLogTool)],
+            EngineConfig {
+                max_steps: 5,
+                max_tool_calls: Some(1),
+                max_retries: 2,
+                context_token_budget: 240,
+                ..EngineConfig::default()
+            },
+        );
+        let err = engine.run_turn("Analyse le log", |_| {}).await.unwrap_err();
+        assert!(is_budget_exceeded_error(&err), "unexpected error: {err}");
+        assert!(err.contains("retries"), "unexpected error: {err}");
+        assert!(err.contains("markup"), "unexpected error: {err}");
+        assert!(err.len() < 320, "error must stay bounded: {err}");
+        assert_eq!(
+            *forced_calls.lock().unwrap(),
+            3,
+            "initial forced synthesis + 2 retries max"
+        );
+        assert_eq!(engine.history().messages().len(), 1);
     }
 }
