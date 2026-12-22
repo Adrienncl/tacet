@@ -643,6 +643,10 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(html.contains("/app/app.js"));
     assert!(html.contains("validate-pr-form"));
     assert!(!html.contains(TEST_TOKEN));
+    assert!(!html.contains("sessionStorage"));
+    assert!(!html.contains("localStorage"));
+    assert!(!html.contains("Authorization"));
+    assert!(!html.contains("Bearer"));
     assert!(!html.contains("http://"));
     assert!(!html.contains("https://"));
     assert!(!html.contains("onclick="));
@@ -666,6 +670,15 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "memory-filter-form",
         "memory-purge",
         "Mémoire",
+        "pair-dialog",
+        "pair-form",
+        "pair-code-input",
+        "auth-badge",
+        "auth-open",
+        "auth-logout",
+        "auth-sessions-list",
+        "auth-sessions-revoke-all",
+        "S'appairer",
     ] {
         assert!(html.contains(expected), "missing panel control: {expected}");
     }
@@ -782,6 +795,10 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert!(!js_text.contains(TEST_TOKEN));
     assert!(!js_text.contains("http://"));
     assert!(!js_text.contains("https://"));
+    assert!(!js_text.contains("sessionStorage"));
+    assert!(!js_text.contains("localStorage"));
+    assert!(!js_text.contains("Authorization"));
+    assert!(!js_text.contains("Bearer"));
     for sink in [
         "innerHTML",
         "outerHTML",
@@ -796,9 +813,15 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     }
     for expected in [
         "textContent",
-        "sessionStorage",
-        "Authorization",
-        "Bearer",
+        "credentials: \"same-origin\"",
+        "/v1/auth/pair",
+        "/v1/auth/logout",
+        "/v1/auth/sessions",
+        "/v1/auth/sessions/revoke",
+        "pair-form",
+        "pair-code-input",
+        "auth-badge",
+        "auth-sessions-list",
         "EventSource",
         "serviceWorker",
         "/sw.js",

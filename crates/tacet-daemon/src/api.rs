@@ -8,7 +8,7 @@
 //! subscribers are disconnected with an explicit error instead of blocking
 //! turns or buffering without bound.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
@@ -41,7 +41,8 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::config::{
-    ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES,
+    ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES,
+    MAX_API_PAIRING_CODE_TTL_SECS, MAX_API_PAIRING_MAX_OUTSTANDING, MAX_API_PROMPT_BYTES,
     MAX_API_SESSION_TITLE_BYTES,
 };
 use crate::daemon::{
@@ -227,27 +228,158 @@ pub(crate) struct ApiState<P: LlmProvider> {
 const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 const AUTH_MAX_FAILED_ATTEMPTS: u32 = 5;
 const AUTH_LOCKOUT_SECS: i64 = 60;
+const MAX_AUTH_SESSIONS: usize = 64;
+const MAX_AUTH_SESSION_LIST: usize = 50;
+const MAX_AUTH_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_PAIRING_CODE_BYTES: usize = 256;
+const MAX_SESSION_REVOKE_ID_BYTES: usize = 128;
+
+#[derive(Clone)]
+struct PairingCode {
+    code: String,
+    expires_at: i64,
+}
+
+#[derive(Clone)]
+struct SessionRecord {
+    id: String,
+    created_at: i64,
+    last_seen_at: i64,
+    expires_at: i64,
+}
 
 #[derive(Default)]
 struct AuthState {
-    sessions: HashSet<String>,
+    /// Session cookie token (secret) to bounded safe metadata for display/revocation.
+    sessions: HashMap<String, SessionRecord>,
+    /// Single-use pairing codes stored in memory only; consumed atomically.
+    pairing_codes: Vec<PairingCode>,
     failed_attempts: u32,
     locked_until: i64,
 }
 
 impl AuthState {
-    fn issue_session(&mut self) -> Result<String, ()> {
-        let token = generate_session_token()?;
-        self.sessions.insert(token.clone());
+    fn prune_expired(&mut self, now: i64) {
+        self.sessions.retain(|_, record| record.expires_at > now);
+        self.pairing_codes.retain(|entry| entry.expires_at > now);
+    }
+
+    fn issue_session(&mut self, now: i64) -> Result<String, ()> {
+        self.prune_expired(now);
+        while self.sessions.len() >= MAX_AUTH_SESSIONS {
+            let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, record)| (record.created_at, record.last_seen_at))
+                .map(|(token, _)| token.clone())
+            else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+        let token = generate_hex_bytes(32)?;
+        let id = generate_hex_bytes(16)?;
+        self.sessions.insert(
+            token.clone(),
+            SessionRecord {
+                id,
+                created_at: now,
+                last_seen_at: now,
+                expires_at: now.saturating_add(SESSION_TTL_SECS),
+            },
+        );
         Ok(token)
     }
 
+    fn mint_pairing_code(
+        &mut self,
+        now: i64,
+        ttl_secs: i64,
+        max_outstanding: usize,
+    ) -> Result<(String, i64), ()> {
+        self.pairing_codes.retain(|entry| entry.expires_at > now);
+        if self.pairing_codes.len() >= max_outstanding.max(1) {
+            return Err(());
+        }
+        let code = generate_hex_bytes(32)?;
+        let expires_at = now.saturating_add(ttl_secs.max(1));
+        self.pairing_codes.push(PairingCode {
+            code: code.clone(),
+            expires_at,
+        });
+        Ok((code, expires_at))
+    }
+
+    fn consume_pairing_code(&mut self, code: &str, now: i64) -> bool {
+        self.pairing_codes.retain(|entry| entry.expires_at > now);
+        let Some(index) = self
+            .pairing_codes
+            .iter()
+            .position(|entry| constant_time_eq(entry.code.as_bytes(), code.as_bytes()))
+        else {
+            return false;
+        };
+        self.pairing_codes.remove(index);
+        true
+    }
+
+    fn validate_session_cookie(&mut self, token: &str, now: i64) -> Option<String> {
+        self.prune_expired(now);
+        let record = self.sessions.get_mut(token)?;
+        if now > record.last_seen_at {
+            record.last_seen_at = now;
+        }
+        Some(record.id.clone())
+    }
+
     fn is_locked(&mut self, now: i64) -> bool {
+        self.prune_expired(now);
         if self.locked_until != 0 && self.locked_until <= now {
             self.locked_until = 0;
             self.failed_attempts = 0;
         }
         self.locked_until > now
+    }
+
+    fn record_failed_attempt(&mut self, now: i64) {
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        if self.failed_attempts >= AUTH_MAX_FAILED_ATTEMPTS {
+            self.locked_until = now.saturating_add(AUTH_LOCKOUT_SECS);
+        }
+    }
+
+    fn clear_lockout(&mut self) {
+        self.failed_attempts = 0;
+        self.locked_until = 0;
+    }
+
+    fn session_summaries(&mut self, now: i64) -> Vec<SessionRecord> {
+        self.prune_expired(now);
+        let mut sessions: Vec<SessionRecord> = self.sessions.values().cloned().collect();
+        sessions.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        sessions.truncate(MAX_AUTH_SESSION_LIST);
+        sessions
+    }
+
+    fn revoke_session_by_id(&mut self, id: &str) -> usize {
+        let before = self.sessions.len();
+        self.sessions.retain(|_, record| record.id != id);
+        before.saturating_sub(self.sessions.len())
+    }
+
+    fn revoke_all_sessions(&mut self) -> usize {
+        let count = self.sessions.len();
+        self.sessions.clear();
+        count
+    }
+
+    fn session_id_for_token(&self, token: &str) -> Option<&str> {
+        self.sessions.get(token).map(|record| record.id.as_str())
     }
 }
 
@@ -255,8 +387,8 @@ fn lock_auth(auth: &Arc<StdMutex<AuthState>>) -> StdMutexGuard<'_, AuthState> {
     auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn generate_session_token() -> Result<String, ()> {
-    let mut bytes = [0u8; 32];
+fn generate_hex_bytes(len: usize) -> Result<String, ()> {
+    let mut bytes = vec![0u8; len];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
         .map_err(|_| ())?;
@@ -440,6 +572,7 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "team"]
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
+        | ["", "v1", "auth", "sessions"]
         | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
         _ => false,
@@ -479,6 +612,8 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "prs", _, "validate"]
                 | ["", "v1", "team", "stop"]
                 | ["", "v1", "agents", _, "stop"]
+                | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
+                | ["", "v1", "auth", "sessions", "revoke"]
         ) {
             return post_only_response();
         }
@@ -506,6 +641,8 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "prs", _, "validate"]
                 | ["", "v1", "team", "stop"]
                 | ["", "v1", "agents", _, "stop"]
+                | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
+                | ["", "v1", "auth", "sessions", "revoke"]
         ) {
             return post_only_response();
         }
@@ -553,6 +690,12 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "auth", "pair"] => return handle_post_auth_pair(state, request).await,
             ["", "v1", "auth", "logout"] => return handle_post_auth_logout(state, request).await,
+            ["", "v1", "auth", "pairing-codes"] => {
+                return handle_post_pairing_codes(state, request).await;
+            }
+            ["", "v1", "auth", "sessions", "revoke"] => {
+                return handle_post_auth_sessions_revoke(state, request).await;
+            }
             _ => {
                 if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
                     return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
@@ -616,7 +759,10 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
+        ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
+        ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
+        ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -634,7 +780,6 @@ async fn handle_request<P: LlmProvider + 'static>(
             Ok(post_only_response())
         }
         ["", "v1", "prs", _, "validate"] => Ok(post_only_response()),
-        ["", "v1", "auth", "pair" | "logout"] => Ok(post_only_response()),
         _ => Err(ApiFailure::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -738,7 +883,10 @@ fn has_valid_session_cookie<P: LlmProvider>(state: &ApiState<P>, headers: &Heade
     let Some(token) = session_cookie_token(headers) else {
         return false;
     };
-    lock_auth(&state.auth).sessions.contains(token)
+    let now = (state.daemon.clock)();
+    lock_auth(&state.auth)
+        .validate_session_cookie(token, now)
+        .is_some()
 }
 
 fn cookie_is_secure(public: &Option<ApiPublicUrl>) -> bool {
@@ -1467,6 +1615,88 @@ async fn handle_post_agent_stop<P: LlmProvider + 'static>(
     )
 }
 
+fn handle_auth_sessions<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiFailure> {
+    let now = (state.daemon.clock)();
+    let cookie_token = session_cookie_token(headers).map(str::to_string);
+    let (sessions, current_session_id) = {
+        let mut auth = lock_auth(&state.auth);
+        let current = cookie_token
+            .as_deref()
+            .and_then(|token| auth.validate_session_cookie(token, now));
+        let sessions = auth.session_summaries(now);
+        (sessions, current)
+    };
+    let sessions: Vec<Value> = sessions
+        .into_iter()
+        .map(|record| {
+            json!({
+                "id": record.id,
+                "created_at": record.created_at,
+                "last_seen_at": record.last_seen_at,
+                "expires_at": record.expires_at,
+            })
+        })
+        .collect();
+    let body = json!({
+        "sessions": sessions,
+        "current_session_id": current_session_id,
+        "max_sessions": MAX_AUTH_SESSIONS,
+        "max_listed": MAX_AUTH_SESSION_LIST,
+    });
+    Ok(respond_json(StatusCode::OK, &body, MAX_AUTH_RESPONSE_BYTES))
+}
+
+async fn handle_post_pairing_codes<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if !has_valid_bearer_token(request.headers(), &state.api_token) {
+        return unauthorized_response("missing or invalid bearer token");
+    }
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    let now = (state.daemon.clock)();
+    let ttl_secs = state
+        .daemon
+        .config
+        .api_pairing_code_ttl
+        .as_secs()
+        .clamp(1, MAX_API_PAIRING_CODE_TTL_SECS);
+    let max_outstanding = state
+        .daemon
+        .config
+        .api_pairing_code_max_outstanding
+        .clamp(1, MAX_API_PAIRING_MAX_OUTSTANDING);
+    let minted = lock_auth(&state.auth).mint_pairing_code(now, ttl_secs as i64, max_outstanding);
+    let (code, expires_at) = match minted {
+        Ok(value) => value,
+        Err(()) => {
+            return failure_response(ApiFailure::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_pairing_codes",
+                "too many outstanding pairing codes; wait for expiry or consume one",
+            ))
+        }
+    };
+    respond_json(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "code": code,
+            "expires_at": expires_at,
+            "ttl_secs": ttl_secs,
+        }),
+        MAX_AUTH_RESPONSE_BYTES,
+    )
+}
+
 async fn handle_post_auth_pair<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
@@ -1486,31 +1716,36 @@ async fn handle_post_auth_pair<P: LlmProvider + 'static>(
         Ok(body) => body,
         Err(failure) => return failure_response(failure),
     };
-    let Some(token) = body.get("token").and_then(Value::as_str).map(str::trim) else {
-        return failure_response(ApiFailure::bad_request("invalid_request", "expected token"));
-    };
-    let invalid = token.is_empty()
-        || token.len() > 512
-        || !constant_time_eq(token.as_bytes(), state.api_token.expose().as_bytes());
-    if invalid {
-        let mut auth = lock_auth(&state.auth);
-        auth.failed_attempts = auth.failed_attempts.saturating_add(1);
-        if auth.failed_attempts >= AUTH_MAX_FAILED_ATTEMPTS {
-            auth.locked_until = now + AUTH_LOCKOUT_SECS;
-        }
-        return unauthorized_response("invalid pairing token");
-    }
-    let Ok(session_token) = ({
-        let mut auth = lock_auth(&state.auth);
-        auth.failed_attempts = 0;
-        auth.locked_until = 0;
-        auth.issue_session()
-    }) else {
-        return failure_response(ApiFailure::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "could not create session",
+    let Some(code) = body.get("code").and_then(Value::as_str).map(str::trim) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "expected pairing code",
         ));
+    };
+    if code.is_empty() || code.len() > MAX_PAIRING_CODE_BYTES {
+        lock_auth(&state.auth).record_failed_attempt(now);
+        return unauthorized_response("invalid or expired pairing code");
+    }
+    let issued = {
+        let mut auth = lock_auth(&state.auth);
+        if auth.consume_pairing_code(code, now) {
+            auth.clear_lockout();
+            Some(auth.issue_session(now))
+        } else {
+            auth.record_failed_attempt(now);
+            None
+        }
+    };
+    let session_token = match issued {
+        None => return unauthorized_response("invalid or expired pairing code"),
+        Some(Ok(token)) => token,
+        Some(Err(())) => {
+            return failure_response(ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "could not create session",
+            ))
+        }
     };
     let secure = cookie_is_secure(&state.api_public_url);
     let mut response = respond_json(
@@ -1529,14 +1764,19 @@ async fn handle_post_auth_logout<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    let cookie = session_cookie_token(request.headers());
+    let cookie = session_cookie_token(request.headers()).map(str::to_string);
     let bearer = has_valid_bearer_token(request.headers(), &state.api_token);
+    let now = (state.daemon.clock)();
     let mut auth = lock_auth(&state.auth);
-    let cookie_valid = cookie.is_some_and(|token| auth.sessions.contains(token));
+    let cookie_valid = cookie
+        .as_deref()
+        .is_some_and(|token| auth.validate_session_cookie(token, now).is_some());
     if !cookie_valid && !bearer {
         return unauthorized_response("missing or invalid bearer token or session cookie");
     }
-    let revoked = cookie.is_some_and(|token| auth.sessions.remove(token));
+    let revoked = cookie
+        .as_deref()
+        .is_some_and(|token| auth.sessions.remove(token).is_some());
     drop(auth);
     let secure = cookie_is_secure(&state.api_public_url);
     let mut response = respond_json(
@@ -1545,6 +1785,90 @@ async fn handle_post_auth_logout<P: LlmProvider + 'static>(
         MAX_WRITE_RESPONSE_BYTES,
     );
     insert_session_cookie(&mut response, "", 0, secure);
+    response
+}
+
+fn validate_auth_session_id(raw: &str) -> Result<&str, ApiFailure> {
+    let id = raw.trim();
+    if id.is_empty()
+        || id.len() > MAX_SESSION_REVOKE_ID_BYTES
+        || id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_session_id",
+            "session id must be non-empty, bounded and free of whitespace or control characters",
+        ));
+    }
+    Ok(id)
+}
+
+async fn handle_post_auth_sessions_revoke<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let cookie_token = session_cookie_token(request.headers()).map(str::to_string);
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let all = match body.get("all") {
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "'all' must be a boolean",
+            ))
+        }
+        None => false,
+    };
+    let now = (state.daemon.clock)();
+    let secure = cookie_is_secure(&state.api_public_url);
+    if all {
+        let (revoked, remaining) = {
+            let mut auth = lock_auth(&state.auth);
+            let revoked = auth.revoke_all_sessions();
+            (revoked, auth.sessions.len())
+        };
+        let mut response = respond_json(
+            StatusCode::OK,
+            &json!({"ok": true, "revoked": revoked, "remaining": remaining}),
+            MAX_WRITE_RESPONSE_BYTES,
+        );
+        insert_session_cookie(&mut response, "", 0, secure);
+        return response;
+    }
+    let Some(raw_id) = body.get("session_id").and_then(Value::as_str) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "expected session_id or all=true",
+        ));
+    };
+    let id = match validate_auth_session_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let (revoked, remaining, current_revoked) = {
+        let mut auth = lock_auth(&state.auth);
+        auth.prune_expired(now);
+        let current_id = cookie_token
+            .as_deref()
+            .and_then(|token| auth.session_id_for_token(token))
+            .map(str::to_string);
+        let revoked = auth.revoke_session_by_id(id);
+        let current_revoked = current_id.as_deref() == Some(id) && revoked > 0;
+        (revoked, auth.sessions.len(), current_revoked)
+    };
+    let mut response = respond_json(
+        StatusCode::OK,
+        &json!({"ok": true, "revoked": revoked, "remaining": remaining}),
+        MAX_WRITE_RESPONSE_BYTES,
+    );
+    if current_revoked {
+        insert_session_cookie(&mut response, "", 0, secure);
+    }
     response
 }
 

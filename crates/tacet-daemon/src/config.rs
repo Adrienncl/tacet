@@ -42,6 +42,14 @@ pub const DEFAULT_API_MAX_TASK_PROCESSES: usize = 2;
 pub const DEFAULT_API_TASK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Default bounded wait for an in-flight turn during shutdown.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+/// Default time-to-live for a single-use panel pairing code.
+pub const DEFAULT_API_PAIRING_CODE_TTL_SECS: u64 = 10 * 60;
+/// Upper bound applied to an env-configured pairing code TTL.
+pub const MAX_API_PAIRING_CODE_TTL_SECS: u64 = 60 * 60;
+/// Default maximum number of outstanding in-memory pairing codes.
+pub const DEFAULT_API_PAIRING_MAX_OUTSTANDING: usize = 16;
+/// Upper bound applied to an env-configured outstanding pairing code count.
+pub const MAX_API_PAIRING_MAX_OUTSTANDING: usize = 64;
 /// Maximum accepted HTTP request body size on authenticated write routes.
 pub const MAX_API_BODY_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of a prompt sent through HTTP turns or task runs.
@@ -356,6 +364,10 @@ pub struct DaemonConfig {
     pub api_max_active_turns: usize,
     pub api_max_task_processes: usize,
     pub api_task_timeout: Duration,
+    /// Time-to-live for single-use panel pairing codes held in memory only.
+    pub api_pairing_code_ttl: Duration,
+    /// Maximum outstanding single-use pairing codes held at once.
+    pub api_pairing_code_max_outstanding: usize,
     pub task_cli_path: Option<PathBuf>,
     /// Optional merge executable invoked only by an explicit human PR
     /// validation request; it receives the PR number as its only argument.
@@ -411,6 +423,8 @@ impl DaemonConfig {
             api_max_active_turns: DEFAULT_API_MAX_ACTIVE_TURNS,
             api_max_task_processes: DEFAULT_API_MAX_TASK_PROCESSES,
             api_task_timeout: DEFAULT_API_TASK_TIMEOUT,
+            api_pairing_code_ttl: Duration::from_secs(DEFAULT_API_PAIRING_CODE_TTL_SECS),
+            api_pairing_code_max_outstanding: DEFAULT_API_PAIRING_MAX_OUTSTANDING,
             task_cli_path: None,
             merge_command: None,
             notifications: NotificationConfig::default(),

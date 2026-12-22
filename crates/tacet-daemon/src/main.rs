@@ -101,6 +101,9 @@ async fn main() {
         "TACET_DAEMON_TASK_TIMEOUT_SECS",
         DEFAULT_API_TASK_TIMEOUT.as_secs(),
     );
+    let pairing_ttl_secs =
+        env_u64_positive("TACET_DAEMON_API_PAIRING_TTL_SECS", 10 * 60).min(60 * 60);
+    let pairing_max_outstanding = env_usize("TACET_DAEMON_API_PAIRING_MAX_OUTSTANDING", 16).min(64);
     let task_cli_path = env::var_os("TACET_CLI_BIN")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
@@ -151,6 +154,8 @@ async fn main() {
             DEFAULT_API_MAX_TASK_PROCESSES,
         ),
         api_task_timeout: Duration::from_secs(task_timeout_secs),
+        api_pairing_code_ttl: Duration::from_secs(pairing_ttl_secs),
+        api_pairing_code_max_outstanding: pairing_max_outstanding,
         task_cli_path,
         merge_command,
         notifications,

@@ -25,9 +25,9 @@
         </div>
         <div class="topbar-status">
           <span id="sse-status" class="badge status-warn" role="status" aria-live="polite">Flux en direct : connexion…</span>
-          <span id="token-badge" class="badge status-warn" role="status" aria-live="polite">Jeton d'API absent</span>
+          <span id="auth-badge" class="badge status-warn" role="status" aria-live="polite">Session non appairée</span>
           <button id="quick-task" type="button" class="secondary" aria-label="Nouvelle tâche (ouvrir le formulaire de lancement)">Nouvelle tâche</button>
-          <button id="token-open" type="button" class="secondary">Jeton d'API</button>
+          <button id="auth-open" type="button" class="secondary">Session</button>
         </div>
       </header>
 
@@ -101,7 +101,7 @@
                     <div class="form-actions">
                       <button id="prompt-submit" type="submit" disabled>Envoyer</button>
                       <button id="prompt-stop" type="button" class="danger" disabled>Arrêter</button>
-                      <span id="turn-hint" class="muted small">Un jeton d'API est requis pour envoyer un message ou arrêter un tour.</span>
+                      <span id="turn-hint" class="muted small">Une session appairée est requise pour envoyer un message ou arrêter un tour.</span>
                     </div>
                   </form>
                 </div>
@@ -183,7 +183,7 @@
                 <button id="team-stop" type="button" class="danger" aria-label="Arrêter toute l'équipe (confirmation requise)">Arrêter toute l'équipe (confirmation requise)</button>
               </div>
             </div>
-            <p class="muted small">Agents configurés dans <code>.tacet/agents/*.json</code> et travail actif (tours et tâches). Les lectures sont ouvertes ; Arrêter exige le jeton d'API et une confirmation pour l'arrêt global. L'arrêt d'équipe n'active pas l'arrêt d'urgence persistant.</p>
+            <p class="muted small">Agents configurés dans <code>.tacet/agents/*.json</code> et travail actif (tours et tâches). Les lectures sont ouvertes ; Arrêter exige une session appairée et une confirmation pour l'arrêt global. L'arrêt d'équipe n'active pas l'arrêt d'urgence persistant.</p>
             <p id="team-summary" class="status-line" role="status" aria-live="polite">Chargement de l'équipe…</p>
             <p id="team-notice" class="notice" role="status" aria-live="polite" hidden></p>
             <div class="stack">
@@ -239,7 +239,7 @@
               <h2 id="permissions-title">Permissions</h2>
               <button id="permissions-refresh" type="button" class="secondary small">Actualiser</button>
             </div>
-            <p class="muted small">Règles allow/deny de <code>.tacet/permissions.json</code>. L'enregistrement passe par <code>PUT /v1/permissions</code> avec le jeton d'API.</p>
+            <p class="muted small">Règles allow/deny de <code>.tacet/permissions.json</code>. L'enregistrement passe par <code>PUT /v1/permissions</code> avec la session appairée.</p>
             <form id="permissions-form" class="stack" novalidate>
               <label for="permissions-editor">JSON des règles</label>
               <textarea id="permissions-editor" rows="12" spellcheck="false" placeholder='{"allow":[],"deny":[]}'></textarea>
@@ -264,7 +264,7 @@
           <div class="memory-layout">
             <section class="panel" aria-labelledby="memory-form-title">
               <h2 id="memory-form-title">Entrée mémoire</h2>
-              <p class="muted small">Faits, leçons et règles du dépôt conservés entre les sessions. La lecture est ouverte ; toute écriture passe par l'API avec le jeton local et est auditée.</p>
+              <p class="muted small">Faits, leçons et règles du dépôt conservés entre les sessions. La lecture est ouverte ; toute écriture passe par l'API avec une session appairée et est auditée.</p>
               <form id="memory-form" class="stack" novalidate>
                 <input id="memory-id" type="hidden" value="" />
                 <label for="memory-category">Catégorie</label>
@@ -320,7 +320,7 @@
                 <h2 id="emergency-title">Arrêt d'urgence</h2>
                 <span id="emergency-badge" class="badge status-ok" role="status">Arrêt d'urgence inactif</span>
               </div>
-              <p class="muted small">Stoppe tous les tours et toutes les tâches actifs (groupes de processus compris), refuse les nouveaux tours et tâches jusqu'à réinitialisation explicite, et reste actif après un redémarrage. Un jeton d'API est requis ; l'action est auditée.</p>
+              <p class="muted small">Stoppe tous les tours et toutes les tâches actifs (groupes de processus compris), refuse les nouveaux tours et tâches jusqu'à réinitialisation explicite, et reste actif après un redémarrage. Une session appairée est requise ; l'action est auditée.</p>
               <p id="emergency-status" class="status-line" role="status" aria-live="polite">État inconnu : chargez la santé du daemon.</p>
               <div class="form-actions">
                 <button id="emergency-stop" type="button" class="danger">Arrêt d'urgence (confirmation requise)</button>
@@ -365,20 +365,33 @@
       </main>
     </div>
 
-    <dialog id="token-dialog" aria-labelledby="token-dialog-title">
-      <form id="token-form" class="stack" novalidate>
-        <h2 id="token-dialog-title">Jeton d'API local</h2>
-        <p class="muted small">Requis uniquement pour les écritures (créer une session, envoyer, arrêter, lancer une tâche, déclencher ou réinitialiser l'arrêt d'urgence). Le jeton reste dans <code>sessionStorage</code> pour cet onglet et n'est envoyé que dans l'en-tête <code>Authorization: Bearer</code>. Il n'est jamais placé dans une URL ni dans le HTML.</p>
-        <p class="muted small">Source : variable <code>TACET_DAEMON_API_TOKEN</code> ou fichier local <code>.tacet/api-token</code> (lisible par vous seul).</p>
-        <label for="token-input">Jeton</label>
-        <input id="token-input" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Coller le jeton local" />
-        <p id="token-error" class="error-box" role="alert" hidden></p>
-        <div class="form-actions">
-          <button id="token-save" type="submit">Enregistrer</button>
-          <button id="token-clear" type="button" class="secondary">Effacer le jeton</button>
-          <button id="token-close" type="button" class="secondary">Fermer</button>
+    <dialog id="pair-dialog" aria-labelledby="pair-dialog-title">
+      <div class="stack">
+        <h2 id="pair-dialog-title">Session du panneau</h2>
+        <p class="muted small">Générez un code d'appairage à usage unique et à durée limitée via <code>POST /v1/auth/pairing-codes</code> avec le jeton local statique (voir <code>docs/OPERATIONS.md</code>), puis saisissez ce code ici. Le navigateur ne stocke jamais ce jeton : l'échange pose uniquement un cookie de session <code>HttpOnly</code>, <code>SameSite=Strict</code> (et <code>Secure</code> derrière une URL publique HTTPS).</p>
+        <form id="pair-form" class="stack" novalidate>
+          <label for="pair-code-input">Code d'appairage à usage unique</label>
+          <input id="pair-code-input" name="code" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Coller le code d'appairage" />
+          <p id="pair-error" class="error-box" role="alert" hidden></p>
+          <div class="form-actions">
+            <button id="pair-submit" type="submit">S'appairer</button>
+            <button id="auth-logout" type="button" class="secondary">Se déconnecter</button>
+            <button id="auth-close" type="button" class="secondary">Fermer</button>
+          </div>
+        </form>
+        <p id="auth-notice" class="notice" role="status" aria-live="polite" hidden></p>
+        <div class="panel-head">
+          <h3>Sessions actives</h3>
+          <div class="form-actions">
+            <button id="auth-sessions-refresh" type="button" class="secondary small">Actualiser</button>
+            <button id="auth-sessions-revoke-all" type="button" class="danger small">Révoquer toutes les sessions</button>
+          </div>
         </div>
-      </form>
+        <p class="muted small">Métadonnées bornées uniquement : aucun jeton, code ni cookie brut n'est affiché. La révocation exige une session appairée.</p>
+        <div id="auth-sessions-list" class="stack" aria-live="polite">
+          <p class="muted">Chargement…</p>
+        </div>
+      </div>
     </dialog>
 
     <script src="/app/app.js" defer></script>
