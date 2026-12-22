@@ -734,6 +734,12 @@ dialog::backdrop {
   margin: 0;
 }
 
+.team-usage {
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
 .team-meta dt {
   color: var(--muted);
   font-size: 0.78rem;

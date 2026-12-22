@@ -23,6 +23,10 @@ pub const DEFAULT_MAX_SCHEDULER_RUN_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_AUDIT_EVENTS: usize = 1000;
 /// Default maximum serialized summary bytes kept in audit events (512 KiB).
 pub const DEFAULT_MAX_AUDIT_BYTES: usize = 512 * 1024;
+/// Maximum number of UTC days retained in per-agent daily usage counters.
+pub const MAX_DAILY_AGENT_USAGE_DAYS: usize = 31;
+/// Maximum total per-agent daily usage rows retained across all agents and days.
+pub const MAX_DAILY_AGENT_USAGE_ROWS: usize = 1024;
 
 /// Explicit retention bounds enforced synchronously by the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +370,55 @@ pub(crate) fn evict_excess_scheduler_runs(
         delete_stmt.execute(params![id])?;
         excess = excess.saturating_sub(1);
         total_bytes = total_bytes.saturating_sub(size);
+    }
+    Ok(())
+}
+
+/// Evicts per-agent daily usage rows outside the newest retained UTC days and
+/// above the total row cap. The freshly written row is always kept.
+pub(crate) fn evict_excess_daily_agent_usage(
+    tx: &Transaction<'_>,
+    keep_agent: &str,
+    keep_day: &str,
+) -> Result<(), StoreError> {
+    let kept: Vec<String> = {
+        let mut stmt =
+            tx.prepare("SELECT DISTINCT day FROM daily_agent_usage ORDER BY day DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit_to_i64(MAX_DAILY_AGENT_USAGE_DAYS)], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut days = Vec::new();
+        for row in rows {
+            days.push(row?);
+        }
+        days
+    };
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let placeholders = std::iter::repeat_n("?", kept.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let delete_sql = format!("DELETE FROM daily_agent_usage WHERE day NOT IN ({placeholders})");
+    let mut values: Vec<rusqlite::types::Value> =
+        kept.into_iter().map(rusqlite::types::Value::Text).collect();
+    tx.execute(&delete_sql, rusqlite::params_from_iter(values.drain(..)))?;
+
+    let count: i64 = tx.query_row("SELECT COUNT(*) FROM daily_agent_usage", [], |row| {
+        row.get(0)
+    })?;
+    let excess = count_to_usize(count, "daily agent usage count")?
+        .saturating_sub(MAX_DAILY_AGENT_USAGE_ROWS);
+    if excess > 0 {
+        tx.execute(
+            "DELETE FROM daily_agent_usage WHERE rowid IN (
+                SELECT rowid FROM daily_agent_usage
+                WHERE NOT (agent = ?1 AND day = ?2)
+                ORDER BY updated_at ASC, day ASC, agent ASC
+                LIMIT ?3
+            )",
+            params![keep_agent, keep_day, limit_to_i64(excess)],
+        )?;
     }
     Ok(())
 }

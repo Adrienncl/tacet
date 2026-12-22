@@ -342,6 +342,17 @@ pub struct DailyTaskUsage {
     pub updated_at: i64,
 }
 
+/// Persisted bounded UTC-day usage counters attributed to one agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyAgentUsage {
+    pub agent: String,
+    pub day: String,
+    pub turns: u64,
+    pub tasks: u64,
+    pub tokens: u64,
+    pub updated_at: i64,
+}
+
 /// Classification of a long-term repository memory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryCategory {

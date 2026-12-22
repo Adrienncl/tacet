@@ -2438,7 +2438,7 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
         .take(MAX_TEAM_ACTIVE_ITEMS)
         .collect();
     let active_attributions = state.daemon.active_task_attributions();
-    let (task_budget, active_tasks) = {
+    let (task_budget, active_tasks, agent_usages) = {
         let store = lock_store(&state.store);
         let usage = store
             .load_task_daily_usage(&day)
@@ -2450,6 +2450,13 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
             tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
             tokens_limit: state.daemon.config.task_limits.max_tokens_per_day,
         };
+        let mut agent_usages = Vec::with_capacity(loaded.profiles.len());
+        for profile in &loaded.profiles {
+            let usage = store
+                .load_agent_daily_usage(&profile.name, &task_budget.day)
+                .map_err(|_| store_failure("load_agent_daily_usage"))?;
+            agent_usages.push(usage.map_or((0, 0, 0), |row| (row.turns, row.tasks, row.tokens)));
+        }
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
         for (task_id, agent) in &active_attributions {
@@ -2482,12 +2489,17 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
         }
         rows.sort_by(|left, right| left.task_id.cmp(&right.task_id));
         rows.truncate(MAX_TEAM_ACTIVE_ITEMS);
-        (task_budget, rows)
+        (task_budget, rows, agent_usages)
     };
     let agents: Vec<TeamAgentJson> = loaded
         .profiles
         .iter()
-        .map(|profile| {
+        .enumerate()
+        .map(|(index, profile)| {
+            let (turns, tasks, tokens) = agent_usages.get(index).copied().unwrap_or((0, 0, 0));
+            let used_budget = turns.saturating_add(tasks);
+            let quota_budget = profile.quota_budget;
+            let remaining_budget = quota_budget.map(|budget| budget.saturating_sub(used_budget));
             let agent_turns: Vec<TeamTurnJson> = active_turns
                 .iter()
                 .filter(|turn| turn.agent.as_deref() == Some(profile.name.as_str()))
@@ -2509,8 +2521,17 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
                 driver: profile.driver.to_string(),
                 model: profile.model.clone(),
                 allowed_tools: profile.allowed_tools.clone(),
-                quota_budget: profile.quota_budget,
+                quota_budget,
                 status,
+                usage: TeamAgentUsageJson {
+                    day: task_budget.day.clone(),
+                    turns,
+                    tasks,
+                    tokens,
+                    quota_budget,
+                    used_budget,
+                    remaining_budget,
+                },
                 active_turns: agent_turns,
                 active_tasks: agent_tasks,
             }
@@ -3576,6 +3597,17 @@ struct TeamTaskJson {
 }
 
 #[derive(Serialize)]
+struct TeamAgentUsageJson {
+    day: String,
+    turns: u64,
+    tasks: u64,
+    tokens: u64,
+    quota_budget: Option<u64>,
+    used_budget: u64,
+    remaining_budget: Option<u64>,
+}
+
+#[derive(Serialize)]
 struct TeamAgentJson {
     name: String,
     role: String,
@@ -3584,6 +3616,7 @@ struct TeamAgentJson {
     allowed_tools: Vec<String>,
     quota_budget: Option<u64>,
     status: &'static str,
+    usage: TeamAgentUsageJson,
     active_turns: Vec<TeamTurnJson>,
     active_tasks: Vec<TeamTaskJson>,
 }
