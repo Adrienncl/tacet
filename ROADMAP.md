@@ -17,7 +17,7 @@ Effort indicatif en jours de travail effectif (4–6 h/j). Un lot n'est fini que
 - **Panneau web embarqué** (HTML/CSS/JS sans build) : chat SSE, sessions, tâches, équipe, planning, réglages, santé, audit (export/intégrité), permissions, quota, mémoire, archives & résumés, appairage/révocation de sessions, arrêt d'urgence ; PWA installable (manifest, icônes, `display: standalone`, shell hors-ligne sans cache API/SSE, raccourci « Nouvelle tâche » et `?action=new-task`). Dashboard Tauri lecture seule séparé.
 - `tacet task` : worktree/branche isolés, checks, boucle de retry bornée par `TACET_MAX_RETRIES`/`--max-retries`, commit, push/PR **opt-in**, ne fusionne jamais, rapport JSON ; verrou par branche (`.tacet/locks/`), cache Cargo partagé et jobs de compilation plafonnés.
 - Déclencheurs GitHub (`tacet triggers status|poll|run`) : polling `gh` ou snapshot, dédoublonnage, file bornée, règles `.tacet/triggers.json`, routage par profil `.tacet/agents/*.json` (driver/modèle) et session persistée (`--session-id`, repli historique consigné), exécution FIFO bornée avec timeouts et audit persistant ; `tacet queue` pour les issues `ready`.
-- Banc : `tacet eval` (21 tâches + 4 scénarios coding), `--mode compare`.
+- Banc : `tacet eval` (21 tâches + 4 scénarios coding + 4 tâches contexte/tokens), `--mode compare`, seuils verts par driver/modèle dans `config/eval-thresholds.json` ([docs/EVAL.md](docs/EVAL.md)).
 - Exploitation : `tacet init`, `scripts/install.sh`, service systemd utilisateur, guides INSTALL/OPERATIONS (FR/EN), sauvegardes SQLite vérifiées avant migration et avant restauration (5 récentes par base), restauration guidée atomique (`tacet restore`), rétention.
 - Gateways Telegram et Discord en lecture seule (crates présents ; sonde de santé seule, aucune écriture).
 
@@ -66,7 +66,7 @@ Objectif : `tacet` prend une issue, produit une PR, ne fusionne que sous contrô
 - [x] `tacet task <issue|prompt>` : plan, code, fmt/clippy/test, commit, PR, rapport, retry borné.
 - [x] Banc d'éval (`tacet eval`) ; comparaison à une baseline.
 - [x] Les tâches passent par un **driver** (Lot 0), pas par la clé API.
-- [ ] **C.0 — seuil vert écrit** : 3 à 5 tâches du sujet contexte/tokens, métriques (quota consommé par tâche, réussite, durée), seuil chiffré **par driver/modèle** ; le banc juge, tacet ne note pas son travail.
+- [x] **C.0 — seuil vert écrit** : 4 tâches du sujet contexte/tokens (`--suite context`), métriques (tokens/quota consommé par tâche, réussite, durée), seuil chiffré **par driver/modèle** dans `config/eval-thresholds.json` comparé par `tacet eval` (sortie lisible, code de sortie non nul si raté) ; le banc juge, tacet ne note pas son travail.
 - [x] **Relecture par un agent d'un autre modèle** (ex. auteur DeepSeek → relecteur Gemini), prompt fixe, CI verte obligatoire.
 - [x] Bouton **Valider** (accord humain) dans le panneau = seul chemin de fusion ; l'agent ne fusionne jamais seul.
 - [x] File d'issues `ready` : prise **une par une**, arrêt si quota/budget dépassé ou pas de progrès, reprise après crash/reboot (idempotence).

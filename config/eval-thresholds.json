@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "description": "Green thresholds for `tacet eval` per driver/model. Metrics are measured by the benchmark and compared outside the model loop: suite pass@1, per-task median consumed tokens (prompt + completion, the quota proxy for subscription/API drivers) and per-task median wall-clock duration. Update values only from recorded eval runs; never commit eval logs or JSON reports.",
+  "profiles": [
+    {
+      "driver": "api",
+      "model": "deepseek-v4.1-flash",
+      "suite": "context",
+      "mode": "tacet",
+      "min_pass_rate": 0.75,
+      "max_tokens_per_task": 25000,
+      "max_duration_ms_per_task": 120000,
+      "tasks": {
+        "X01_large_input_vault": {
+          "max_tokens_per_task": 25000,
+          "max_duration_ms_per_task": 120000
+        },
+        "X02_history_compaction": {
+          "max_tokens_per_task": 60000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X03_repeat_read_dedup": {
+          "max_tokens_per_task": 20000,
+          "max_duration_ms_per_task": 120000
+        },
+        "X04_tool_budget_cap": {
+          "max_tokens_per_task": 15000,
+          "max_duration_ms_per_task": 90000
+        }
+      }
+    },
+    {
+      "driver": "opencode",
+      "model": "deepseek-v4",
+      "suite": "context",
+      "mode": "tacet",
+      "min_pass_rate": 0.75,
+      "max_tokens_per_task": 25000,
+      "max_duration_ms_per_task": 180000,
+      "tasks": {
+        "X01_large_input_vault": {
+          "max_tokens_per_task": 25000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X02_history_compaction": {
+          "max_tokens_per_task": 60000,
+          "max_duration_ms_per_task": 240000
+        },
+        "X03_repeat_read_dedup": {
+          "max_tokens_per_task": 20000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X04_tool_budget_cap": {
+          "max_tokens_per_task": 15000,
+          "max_duration_ms_per_task": 120000
+        }
+      }
+    },
+    {
+      "driver": "agy",
+      "model": "gemini-2.5-pro",
+      "suite": "context",
+      "mode": "tacet",
+      "min_pass_rate": 0.75,
+      "max_tokens_per_task": 30000,
+      "max_duration_ms_per_task": 180000,
+      "tasks": {
+        "X01_large_input_vault": {
+          "max_tokens_per_task": 30000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X02_history_compaction": {
+          "max_tokens_per_task": 60000,
+          "max_duration_ms_per_task": 240000
+        },
+        "X03_repeat_read_dedup": {
+          "max_tokens_per_task": 20000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X04_tool_budget_cap": {
+          "max_tokens_per_task": 15000,
+          "max_duration_ms_per_task": 120000
+        }
+      }
+    },
+    {
+      "driver": "claude",
+      "model": "claude-sonnet",
+      "suite": "context",
+      "mode": "tacet",
+      "min_pass_rate": 0.75,
+      "max_tokens_per_task": 30000,
+      "max_duration_ms_per_task": 180000,
+      "tasks": {
+        "X01_large_input_vault": {
+          "max_tokens_per_task": 30000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X02_history_compaction": {
+          "max_tokens_per_task": 60000,
+          "max_duration_ms_per_task": 240000
+        },
+        "X03_repeat_read_dedup": {
+          "max_tokens_per_task": 20000,
+          "max_duration_ms_per_task": 180000
+        },
+        "X04_tool_budget_cap": {
+          "max_tokens_per_task": 15000,
+          "max_duration_ms_per_task": 120000
+        }
+      }
+    }
+  ]
+}

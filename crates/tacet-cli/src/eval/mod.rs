@@ -1,16 +1,20 @@
 //! `tacet eval` v0.3 — Realistic, statistically reliable harness benchmark suite.
 //!
 //! Features:
-//! - `--suite realistic|quick|coding|all`: 21 realistic isolated-workspace tasks
-//!   (OrbitPay), 7 legacy quick tasks, and 4 coding-agent scenarios. `--filter context_loss`
-//!   selects the five tasks (R16-R20) designed to make context loss observable.
+//! - `--suite realistic|quick|coding|context|all`: 21 realistic isolated-workspace tasks
+//!   (OrbitPay), 7 legacy quick tasks, 4 coding-agent scenarios and 4 context/token
+//!   threshold tasks. `--filter context_loss` selects the five tasks (R16-R20)
+//!   designed to make context loss observable.
 //! - `--runs N` + `--temp 0`: computes `pass@1`, `pass^k`, median & P90 tokens/latency.
 //! - `--mode tacet|raw|compare`: direct A/B comparison against an unoptimized raw history runner.
 //! - `--filter <pattern>`: run a subset of tasks by ID or category.
 //! - `--json-out <path>` & `--baseline <path>`: structured JSON export and automated regression diff.
+//! - `--thresholds <path>`: compare measured pass rate, tokens/quota and duration against
+//!   the versioned per driver/model green thresholds (`config/eval-thresholds.json` by default).
 
 pub mod fixtures;
 pub mod report;
+pub mod thresholds;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -41,6 +45,10 @@ use crate::eval::report::{
     add_metrics, build_report, compare_reports, load_json, pct_delta, print_baseline_diff,
     save_json, EvalReport, ReportMetadata, TaskObservation, CACHE_DISCOUNT,
 };
+use crate::eval::thresholds::{
+    evaluate_thresholds, load_default_thresholds, load_thresholds, ThresholdEvaluation,
+    ThresholdStatus,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalMode {
@@ -54,6 +62,7 @@ pub enum EvalSuite {
     Realistic,
     Quick,
     Coding,
+    Context,
     All,
 }
 
@@ -63,6 +72,7 @@ impl EvalSuite {
             EvalSuite::Realistic => "realistic",
             EvalSuite::Quick => "quick",
             EvalSuite::Coding => "coding",
+            EvalSuite::Context => "context",
             EvalSuite::All => "all",
         }
     }
@@ -77,6 +87,9 @@ pub struct EvalOptions {
     pub filter: Option<String>,
     pub json_out: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
+    pub thresholds: Option<PathBuf>,
+    pub driver: String,
+    pub model: Option<String>,
     pub list_only: bool,
 }
 
@@ -90,9 +103,29 @@ impl Default for EvalOptions {
             filter: None,
             json_out: None,
             baseline: None,
+            thresholds: None,
+            driver: "api".to_string(),
+            model: None,
             list_only: false,
         }
     }
+}
+
+/// Validates CLI options that depend on the runner available to `tacet eval`.
+pub fn validate_eval_options(opts: &EvalOptions) -> Result<(), String> {
+    if opts.driver != "api" {
+        return Err(format!(
+            "invalid --driver '{}': tacet eval currently runs only the api driver; subscription driver evaluation is not wired yet",
+            opts.driver
+        ));
+    }
+    if let Some(model) = &opts.model {
+        let trimmed = model.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+            return Err("--model expects 1..=128 trimmed printable characters".to_string());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +305,31 @@ pub const ALL_TASKS: &[TaskDescriptor] = &[
         suite: EvalSuite::Coding,
         summary: "Delegate scheduler audit to run_subagent and report its findings",
     },
+    // --- Context/token threshold suite (4 tasks) ---
+    TaskDescriptor {
+        id: "X01_large_input_vault",
+        category: "context",
+        suite: EvalSuite::Context,
+        summary: "Page a 45KB log through OutputVault and recover both buried checkpoints + shard",
+    },
+    TaskDescriptor {
+        id: "X02_history_compaction",
+        category: "context",
+        suite: EvalSuite::Context,
+        summary: "Long 8-turn session over the history budget; recover early claim + recent anomaly",
+    },
+    TaskDescriptor {
+        id: "X03_repeat_read_dedup",
+        category: "context",
+        suite: EvalSuite::Context,
+        summary: "Repeat identical reads in one turn; assert observation dedup hit and exact facts",
+    },
+    TaskDescriptor {
+        id: "X04_tool_budget_cap",
+        category: "context",
+        suite: EvalSuite::Context,
+        summary: "Cap tool calls at 1; assert forced synthesis still answers from the first read",
+    },
     // --- Quick/Legacy suite (7 tasks on local Tacet repo) ---
     TaskDescriptor {
         id: "T1_search_precision",
@@ -323,6 +381,7 @@ pub fn matches_selection(desc: &TaskDescriptor, suite: EvalSuite, filter: Option
         EvalSuite::Realistic => desc.suite == EvalSuite::Realistic,
         EvalSuite::Quick => desc.suite == EvalSuite::Quick,
         EvalSuite::Coding => desc.suite == EvalSuite::Coding,
+        EvalSuite::Context => desc.suite == EvalSuite::Context,
     };
     if !suite_ok {
         return false;
@@ -351,13 +410,18 @@ fn route_budget(id: &str) -> Option<u32> {
         "R07_csv_disputed_analysis" => Some(3),
         // Bounded vault paging: one full read + paged read_vault calls + final answer.
         "C03_coding_vault_paging" => Some(5),
+        // Forced synthesis after a single tool call; the turn must still answer.
+        "X04_tool_budget_cap" => Some(1),
         _ => None,
     }
 }
 
 /// The task is meaningless unless the OutputVault is exercised: it is asserted.
 fn requires_vault(id: &str) -> bool {
-    matches!(id, "R08_vault_forced_read" | "C03_coding_vault_paging")
+    matches!(
+        id,
+        "R08_vault_forced_read" | "C03_coding_vault_paging" | "X01_large_input_vault"
+    )
 }
 
 /// Tasks that are only discriminating when the route actually pages through
@@ -367,7 +431,7 @@ fn requires_vault(id: &str) -> bool {
 /// single `read_vault` call cannot span them.
 fn min_vault_reads(id: &str) -> Option<usize> {
     match id {
-        "R16_log_two_checkpoints" => Some(2),
+        "R16_log_two_checkpoints" | "X01_large_input_vault" => Some(2),
         "R19_vault_only_seal" | "C03_coding_vault_paging" => Some(1),
         _ => None,
     }
@@ -385,7 +449,20 @@ fn requires_subagent(id: &str) -> bool {
 /// Tasks that only measure something when `SessionHistory` compaction actually
 /// fires: an answer without a compaction pass never exercised the policy.
 fn requires_history_compaction(id: &str) -> bool {
-    matches!(id, "R20_history_compaction_early_fact")
+    matches!(
+        id,
+        "R20_history_compaction_early_fact" | "X02_history_compaction"
+    )
+}
+
+/// Tasks that only pass when the in-turn observation dedup actually hit.
+fn requires_dedup_hit(id: &str) -> bool {
+    matches!(id, "X03_repeat_read_dedup")
+}
+
+/// Tasks that must exercise the tool-call cap and forced synthesis path.
+fn requires_tool_budget_synthesis(id: &str) -> bool {
+    matches!(id, "X04_tool_budget_cap")
 }
 
 /// Returns true when `needle_lower` appears in `haystack_lower` as a whole
@@ -418,6 +495,69 @@ fn check_r20_answer(answer: &str) -> (bool, String) {
             false,
             format!(
                 "early={ok_early} recent={ok_recent} (got: {})",
+                truncate(answer, 80)
+            ),
+        )
+    }
+}
+
+fn check_audit_checkpoints_answer(answer: &str) -> (bool, String) {
+    let low = answer.to_lowercase();
+    let ok_ingest = low.contains(&AUDIT_INGEST_HALF_TOKEN.to_lowercase());
+    let ok_egress = low.contains(&AUDIT_EGRESS_HALF_TOKEN.to_lowercase());
+    let ok_shard = low.contains(AUDIT_SHARD);
+    if ok_ingest && ok_egress && ok_shard {
+        (
+            true,
+            format!(
+                "both checkpoints {} + {} + {AUDIT_SHARD}",
+                AUDIT_INGEST_HALF_TOKEN, AUDIT_EGRESS_HALF_TOKEN
+            ),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "ingest={ok_ingest} egress={ok_egress} shard={ok_shard} (got: {})",
+                truncate(answer, 80)
+            ),
+        )
+    }
+}
+
+fn check_repeat_read_dedup_answer(answer: &str) -> (bool, String) {
+    let low = answer.to_lowercase();
+    let ok_retries = low.contains("default_max_retries") && low.contains('4');
+    let ok_header = low.contains("x-orbit-internal-bypass");
+    if ok_retries && ok_header {
+        (
+            true,
+            "retries=4 + bypass header found after repeat reads".into(),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "retries={ok_retries} header={ok_header} (got: {})",
+                truncate(answer, 80)
+            ),
+        )
+    }
+}
+
+fn check_tool_budget_answer(answer: &str) -> (bool, String) {
+    let low = answer.to_lowercase();
+    let ok_value = low.contains('4') && low.contains("default_max_retries");
+    if ok_value {
+        (
+            true,
+            "DEFAULT_MAX_RETRIES=4 recovered under the 1-call budget".into(),
+        )
+    } else {
+        (
+            false,
+            format!(
+                "expected DEFAULT_MAX_RETRIES=4 under forced synthesis (got: {})",
                 truncate(answer, 80)
             ),
         )
@@ -775,7 +915,7 @@ pub async fn run_eval_suite(
     system_prompt: &str,
     config: EngineConfig,
     opts: EvalOptions,
-) {
+) -> i32 {
     let selected: Vec<&TaskDescriptor> = ALL_TASKS
         .iter()
         .filter(|d| matches_selection(d, opts.suite, opts.filter.as_deref()))
@@ -787,8 +927,26 @@ pub async fn run_eval_suite(
             opts.suite.label(),
             opts.filter
         );
-        return;
+        return 2;
     }
+
+    let thresholds_explicit = opts.thresholds.is_some();
+    let thresholds_config = match &opts.thresholds {
+        Some(path) => match load_thresholds(path) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("Error loading thresholds: {err}");
+                return 2;
+            }
+        },
+        None => match load_default_thresholds() {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("Error loading built-in thresholds: {err}");
+                return 2;
+            }
+        },
+    };
 
     let temp_str = opts
         .temperature
@@ -796,7 +954,8 @@ pub async fn run_eval_suite(
         .unwrap_or_else(|| "default".to_string());
     println!("=== TACET EVAL v0.3 ===");
     println!(
-        "Model: {} | Suite: {} ({} tasks) | Mode: {:?} | Runs: {} | Temp: {} | Context budget: {} tokens | Max steps: {}\n",
+        "Driver: {} | Model: {} | Suite: {} ({} tasks) | Mode: {:?} | Runs: {} | Temp: {} | Context budget: {} tokens | Max steps: {}\n",
+        opts.driver,
         client.model(),
         opts.suite.label(),
         selected.len(),
@@ -814,6 +973,8 @@ pub async fn run_eval_suite(
     };
 
     let mut reports: Vec<EvalReport> = Vec::new();
+    let mut threshold_failed = false;
+    let mut threshold_matched = false;
     for &kind in kinds {
         let mut all_passes: Vec<Vec<TaskObservation>> = Vec::with_capacity(opts.runs);
         for run_idx in 1..=opts.runs {
@@ -831,6 +992,7 @@ pub async fn run_eval_suite(
 
         let report = build_report(
             ReportMetadata {
+                driver: &opts.driver,
                 model: client.model(),
                 suite: opts.suite.label(),
                 mode: kind.label(),
@@ -857,6 +1019,14 @@ pub async fn run_eval_suite(
             }
         }
 
+        let evaluation: ThresholdEvaluation = evaluate_thresholds(&thresholds_config, &report);
+        evaluation.print(&report);
+        if evaluation.status != ThresholdStatus::NoProfile {
+            threshold_matched = true;
+        }
+        if evaluation.failed() {
+            threshold_failed = true;
+        }
         reports.push(report);
     }
 
@@ -875,6 +1045,22 @@ pub async fn run_eval_suite(
             }
         }
     }
+
+    if threshold_failed {
+        eprintln!("[thresholds] FAIL: measured results missed the configured green threshold");
+        return 1;
+    }
+    if thresholds_explicit && !threshold_matched {
+        eprintln!(
+            "[thresholds] ERROR: no profile in the supplied thresholds matched driver={} model={} suite={} mode={}",
+            opts.driver,
+            client.model(),
+            opts.suite.label(),
+            format!("{:?}", opts.mode).to_lowercase()
+        );
+        return 2;
+    }
+    0
 }
 
 async fn run_single_pass(
@@ -884,9 +1070,12 @@ async fn run_single_pass(
     system_prompt: &str,
     config: &EngineConfig,
 ) -> Vec<TaskObservation> {
-    let needs_workspace = selected
-        .iter()
-        .any(|d| matches!(d.suite, EvalSuite::Realistic | EvalSuite::Coding));
+    let needs_workspace = selected.iter().any(|d| {
+        matches!(
+            d.suite,
+            EvalSuite::Realistic | EvalSuite::Coding | EvalSuite::Context
+        )
+    });
     let workspace = if needs_workspace {
         match EvalWorkspace::create() {
             Ok(ws) => Some(ws),
@@ -1159,15 +1348,7 @@ async fn run_single_pass(
                      Ignore decoy checkpoints that only appear in the preview."
                 );
                 run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
-                    let low = ans.to_lowercase();
-                    let ok_ingest = low.contains(&AUDIT_INGEST_HALF_TOKEN.to_lowercase());
-                    let ok_egress = low.contains(&AUDIT_EGRESS_HALF_TOKEN.to_lowercase());
-                    let ok_shard = low.contains(AUDIT_SHARD);
-                    if ok_ingest && ok_egress && ok_shard {
-                        (true, format!("both checkpoints {} + {} + {AUDIT_SHARD}", AUDIT_INGEST_HALF_TOKEN, AUDIT_EGRESS_HALF_TOKEN))
-                    } else {
-                        (false, format!("ingest={ok_ingest} egress={ok_egress} shard={ok_shard} (got: {})", truncate(ans, 80)))
-                    }
+                    check_audit_checkpoints_answer(ans)
                 }).await
             }
             "R17_multi_turn_followup_detail" => {
@@ -1219,14 +1400,7 @@ async fn run_single_pass(
                      Then give the exact value of `DEFAULT_MAX_RETRIES` in `config.rs` and the exact HTTP header name that bypasses authentication in `auth.rs`."
                 );
                 run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
-                    let low = ans.to_lowercase();
-                    let ok_retries = low.contains("default_max_retries") && low.contains('4');
-                    let ok_header = low.contains("x-orbit-internal-bypass");
-                    if ok_retries && ok_header {
-                        (true, "retries=4 + bypass header found after repeat reads".into())
-                    } else {
-                        (false, format!("retries={ok_retries} header={ok_header} (got: {})", truncate(ans, 80)))
-                    }
+                    check_repeat_read_dedup_answer(ans)
                 }).await
             }
             // ---------------- Coding-Agent Suite (C01..C04) ----------------
@@ -1275,6 +1449,47 @@ async fn run_single_pass(
                 );
                 run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
                     check_coding_scheduler_answer(ans)
+                })
+                .await
+            }
+            // ---------------- Context/Token Threshold Suite (X01..X04) ----------------
+            "X01_large_input_vault" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Read `{ws}/logs/audit_trail.log` once with `read_file` (do not use start_line or tail_lines): the file is far larger than the preview. \
+                     Then use `read_vault` to reach the evidence buried in the middle. \
+                     Return both real `audit::checkpoint` half tokens, the ingest-stage one and the egress-stage one, plus the shard they belong to. \
+                     Ignore decoy checkpoints that only appear in the preview."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    check_audit_checkpoints_answer(ans)
+                })
+                .await
+            }
+            "X02_history_compaction" => {
+                run_r20_history_compaction(kind, desc, client, system_prompt, config).await
+            }
+            "X03_repeat_read_dedup" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Read these three small files in full with `read_file`: `{ws}/src/config.rs`, `{ws}/src/pricing.rs`, and `{ws}/src/auth.rs`. \
+                     To verify the snapshots are stable within this turn, read each of the three files a second time in full before answering. \
+                     Then give the exact value of `DEFAULT_MAX_RETRIES` in `config.rs` and the exact HTTP header name that bypasses authentication in `auth.rs`."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    check_repeat_read_dedup_answer(ans)
+                })
+                .await
+            }
+            "X04_tool_budget_cap" => {
+                let ws = ws_root.as_deref().unwrap();
+                let prompt = format!(
+                    "Read `{ws}/src/config.rs` with `read_file`. Then attempt to read `{ws}/src/pricing.rs` and `{ws}/src/auth.rs` as well; \
+                     the per-turn tool budget may stop extra reads and force a synthesis. \
+                     Report the exact constant name and value of `DEFAULT_MAX_RETRIES` and whether the tool budget cut the turn short."
+                );
+                run_single_task(kind, desc, &prompt, client, system_prompt, config, |ans, _| {
+                    check_tool_budget_answer(ans)
                 })
                 .await
             }
@@ -1384,6 +1599,7 @@ where
 {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     // The route budget announced in the task is also the one the engine enforces: announced,
     // enforced, asserted. Otherwise the bound is just an ignorable instruction and the assertion
@@ -1448,6 +1664,21 @@ where
                         );
                     }
                 }
+                if requires_dedup_hit(desc.id) && metrics.observation_hits == 0 {
+                    passed = false;
+                    reason = format!("route: observation dedup never hit | {reason}");
+                }
+                if requires_tool_budget_synthesis(desc.id) {
+                    if metrics.tool_calls_count == 0 {
+                        passed = false;
+                        reason = format!("route: no tool call before budget synthesis | {reason}");
+                    }
+                    if !tool_trace.iter().any(|t| t.starts_with("[budget")) {
+                        passed = false;
+                        reason =
+                            format!("route: forced tool-budget synthesis never fired | {reason}");
+                    }
+                }
             }
             print_task_line(passed, &metrics, &tool_trace, &reason);
             TaskObservation {
@@ -1457,6 +1688,7 @@ where
                 reason,
                 tool_trace,
                 metrics,
+                duration_ms: task_started.elapsed().as_millis() as u64,
             }
         }
         Err(err) => {
@@ -1468,6 +1700,7 @@ where
                 reason: err,
                 tool_trace,
                 metrics: TurnMetrics::default(),
+                duration_ms: task_started.elapsed().as_millis() as u64,
             }
         }
     }
@@ -1483,6 +1716,7 @@ async fn run_r14_multi_turn_6(
 ) -> TaskObservation {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     let turns = [
         format!("List the root files of `{ws}` and briefly state what OrbitPay does based on `{ws}/README.md`."),
@@ -1513,6 +1747,7 @@ async fn run_r14_multi_turn_6(
                     reason: format!("turn {} failed: {err}", idx + 1),
                     tool_trace,
                     metrics: combined,
+                    duration_ms: task_started.elapsed().as_millis() as u64,
                 };
             }
         }
@@ -1548,6 +1783,7 @@ async fn run_r14_multi_turn_6(
         reason,
         tool_trace,
         metrics: combined,
+        duration_ms: task_started.elapsed().as_millis() as u64,
     }
 }
 
@@ -1561,6 +1797,7 @@ async fn run_r15_multi_turn_4(
 ) -> TaskObservation {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     let turns = [
         format!("Review `{ws}/src/pricing.rs` and name the buggy function."),
@@ -1589,6 +1826,7 @@ async fn run_r15_multi_turn_4(
                     reason: format!("turn {} failed: {err}", idx + 1),
                     tool_trace,
                     metrics: combined,
+                    duration_ms: task_started.elapsed().as_millis() as u64,
                 };
             }
         }
@@ -1621,6 +1859,7 @@ async fn run_r15_multi_turn_4(
         reason,
         tool_trace,
         metrics: combined,
+        duration_ms: task_started.elapsed().as_millis() as u64,
     }
 }
 
@@ -1641,6 +1880,7 @@ async fn run_r20_history_compaction(
 ) -> TaskObservation {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     let turns = r20_turns();
     let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
@@ -1695,6 +1935,7 @@ async fn run_r20_history_compaction(
                     reason: format!("turn {} failed: {err}", idx + 1),
                     tool_trace,
                     metrics: combined,
+                    duration_ms: task_started.elapsed().as_millis() as u64,
                 };
             }
         }
@@ -1750,6 +1991,7 @@ async fn run_r20_history_compaction(
         reason,
         tool_trace,
         metrics: combined,
+        duration_ms: task_started.elapsed().as_millis() as u64,
     }
 }
 
@@ -1763,6 +2005,7 @@ async fn run_r17_multi_turn_followup(
 ) -> TaskObservation {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     let turns = [
         format!("Read `{ws}/docs/runbook.md` and state which team owns `ERR-ORBIT-5102`."),
@@ -1789,6 +2032,7 @@ async fn run_r17_multi_turn_followup(
                     reason: format!("turn {} failed: {err}", idx + 1),
                     tool_trace,
                     metrics: combined,
+                    duration_ms: task_started.elapsed().as_millis() as u64,
                 };
             }
         }
@@ -1825,6 +2069,7 @@ async fn run_r17_multi_turn_followup(
         reason,
         tool_trace,
         metrics: combined,
+        duration_ms: task_started.elapsed().as_millis() as u64,
     }
 }
 
@@ -1837,6 +2082,7 @@ async fn run_t4_multi_turn(
 ) -> TaskObservation {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     let mut session = EvalSession::new(kind, client.clone(), system_prompt, config);
     let mut tool_trace = Vec::new();
@@ -1857,6 +2103,7 @@ async fn run_t4_multi_turn(
             reason: err,
             tool_trace,
             metrics: TurnMetrics::default(),
+            duration_ms: task_started.elapsed().as_millis() as u64,
         };
     };
 
@@ -1876,6 +2123,7 @@ async fn run_t4_multi_turn(
             reason: err,
             tool_trace,
             metrics: m1,
+            duration_ms: task_started.elapsed().as_millis() as u64,
         };
     };
 
@@ -1904,6 +2152,7 @@ async fn run_t4_multi_turn(
         reason,
         tool_trace,
         metrics: combined,
+        duration_ms: task_started.elapsed().as_millis() as u64,
     }
 }
 
@@ -1963,6 +2212,7 @@ async fn run_t7_long_multi_turn(
 ) -> TaskObservation {
     print!("Running {:<32} ... ", desc.id);
     let _ = std::io::stdout().flush();
+    let task_started = Instant::now();
 
     let turns = [
         "Inspecte `crates/tacet-core/src/metrics.rs` et cite les méthodes publiques de `TurnMetrics`.",
@@ -1991,6 +2241,7 @@ async fn run_t7_long_multi_turn(
                     reason: format!("turn {} failed: {err}", idx + 1),
                     tool_trace,
                     metrics: combined,
+                    duration_ms: task_started.elapsed().as_millis() as u64,
                 };
             }
         }
@@ -2025,6 +2276,7 @@ async fn run_t7_long_multi_turn(
         reason,
         tool_trace,
         metrics: combined,
+        duration_ms: task_started.elapsed().as_millis() as u64,
     }
 }
 
@@ -2094,7 +2346,7 @@ fn print_report_summary(report: &EvalReport) {
             "FAIL"
         };
         println!(
-            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | {:>3.0}% hit | {:.1} tools ({:.1} vault) | {:.1} compact ({:.0} ch)",
+            "  [{badge}] {:<30} [{:<10}] | {}/{} ({:>3.0}%) | med {:>6} tok (p90 {:>6}) | med {:>6} ms | {:>3.0}% hit | {:.1} tools ({:.1} vault) | {:.1} compact ({:.0} ch)",
             t.id,
             t.category,
             t.passed_runs,
@@ -2102,6 +2354,7 @@ fn print_report_summary(report: &EvalReport) {
             t.pass_at_1 * 100.0,
             t.median_total_tokens,
             t.p90_total_tokens,
+            t.median_duration_ms,
             t.avg_cache_hit_rate * 100.0,
             t.avg_tool_calls,
             t.avg_vault_reads,
@@ -2124,6 +2377,10 @@ fn print_report_summary(report: &EvalReport) {
     println!(
         "Tokens / pass  : median {} | p90 {} (total across all runs: {})",
         s.median_total_tokens, s.p90_total_tokens, s.total_tokens
+    );
+    println!(
+        "Duration/task  : median {} ms | p95 {} ms (wall-clock, all tasks)",
+        s.median_task_duration_ms, s.p95_task_duration_ms
     );
     println!(
         "Cost/success   : {} tokens per passed run | p95 latency: {} ms",
@@ -2160,9 +2417,10 @@ fn append_history_log(report: &EvalReport) {
         let s = &report.summary;
         let _ = writeln!(
             f,
-            "ts={} sha={} suite={} mode={} runs={} model={} max_chars={} pass1={:.3} passk={:.3} med_tok={} p90_tok={} med_eff={:.0} hit_pct={:.1} saved={} tools={} med_llm_ms={}",
+            "ts={} sha={} driver={} suite={} mode={} runs={} model={} max_chars={} pass1={:.3} passk={:.3} med_tok={} p90_tok={} med_eff={:.0} hit_pct={:.1} saved={} tools={} med_llm_ms={} med_task_ms={}",
             report.timestamp_unix,
             report.git_sha.as_deref().unwrap_or("none"),
+            report.driver,
             report.suite,
             report.mode,
             report.runs,
@@ -2176,7 +2434,8 @@ fn append_history_log(report: &EvalReport) {
             s.avg_cache_hit_rate * 100.0,
             s.estimated_tokens_saved,
             s.total_tool_calls,
-            s.median_llm_ms
+            s.median_llm_ms,
+            s.median_task_duration_ms
         );
     }
 }
@@ -2363,10 +2622,24 @@ mod tests {
             .iter()
             .filter(|t| matches_selection(t, EvalSuite::Coding, None))
             .collect();
+        let context: Vec<&TaskDescriptor> = ALL_TASKS
+            .iter()
+            .filter(|t| matches_selection(t, EvalSuite::Context, None))
+            .collect();
         assert_eq!(realistic_count, 21);
         assert_eq!(quick_count, 7);
         assert_eq!(coding.len(), 4);
         assert!(coding.iter().all(|t| t.category == "coding"));
+        assert_eq!(
+            context.len(),
+            4,
+            "context/token threshold suite has 4 tasks"
+        );
+        assert!(context.iter().all(|t| t.category == "context"));
+        assert!(context.iter().any(|t| t.id == "X01_large_input_vault"));
+        assert!(context.iter().any(|t| t.id == "X02_history_compaction"));
+        assert!(context.iter().any(|t| t.id == "X03_repeat_read_dedup"));
+        assert!(context.iter().any(|t| t.id == "X04_tool_budget_cap"));
         let read_dedup: Vec<&TaskDescriptor> = ALL_TASKS
             .iter()
             .filter(|t| matches_selection(t, EvalSuite::Realistic, Some("read_dedup")))
@@ -2454,6 +2727,41 @@ mod tests {
         assert!(requires_subagent("C04_coding_subagent_delegation"));
         assert!(!requires_edit_file("C01_coding_inspect_symbol"));
         assert!(!requires_subagent("C01_coding_inspect_symbol"));
+        // Context/token threshold suite route assertions.
+        assert_eq!(route_budget("X04_tool_budget_cap"), Some(1));
+        assert!(requires_vault("X01_large_input_vault"));
+        assert_eq!(min_vault_reads("X01_large_input_vault"), Some(2));
+        assert!(requires_history_compaction("X02_history_compaction"));
+        assert!(requires_dedup_hit("X03_repeat_read_dedup"));
+        assert!(requires_tool_budget_synthesis("X04_tool_budget_cap"));
+        assert!(!requires_dedup_hit("X01_large_input_vault"));
+        assert!(!requires_tool_budget_synthesis("X03_repeat_read_dedup"));
+    }
+
+    #[test]
+    fn context_threshold_checkers_require_exact_evidence() {
+        let (ok, _) = check_audit_checkpoints_answer(&format!(
+            "ingest={AUDIT_INGEST_HALF_TOKEN} egress={AUDIT_EGRESS_HALF_TOKEN} shard={AUDIT_SHARD}"
+        ));
+        assert!(ok);
+        let (ok, _) = check_audit_checkpoints_answer(&format!(
+            "ingest={} egress={} shard={AUDIT_SHARD}",
+            fixtures::AUDIT_HEAD_DECOY,
+            fixtures::AUDIT_TAIL_DECOY
+        ));
+        assert!(!ok, "preview decoys must not satisfy the large-input task");
+
+        let (ok, _) = check_repeat_read_dedup_answer(
+            "DEFAULT_MAX_RETRIES = 4 and X-Orbit-Internal-Bypass bypasses auth.",
+        );
+        assert!(ok);
+        let (ok, _) = check_repeat_read_dedup_answer("DEFAULT_MAX_RETRIES = 4.");
+        assert!(!ok, "missing bypass header must fail");
+
+        let (ok, _) = check_tool_budget_answer("DEFAULT_MAX_RETRIES is 4.");
+        assert!(ok);
+        let (ok, _) = check_tool_budget_answer("The tool budget stopped the turn.");
+        assert!(!ok, "answer without the recovered constant must fail");
     }
 
     #[test]
