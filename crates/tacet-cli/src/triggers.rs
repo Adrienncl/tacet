@@ -12,6 +12,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tacet_drivers::agents::{AgentProfile, AgentRole as ProfileAgentRole, AgentsConfig};
+use tacet_drivers::DriverKind;
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -119,6 +121,138 @@ pub(crate) fn default_rules() -> Vec<TriggerRule> {
         rule(PrComment, "reviewer-agent", Reviewer, Comment, 0),
         rule(CiFailed, "dev-agent", Dev, OpenPr, DEFAULT_MAX_CI_RETRIES),
     ]
+}
+
+fn profile_driver_label(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::Claude => "claude",
+        DriverKind::Codex => "codex",
+        DriverKind::Agy => "agy",
+        DriverKind::Opencode => "opencode",
+        DriverKind::Api => "api",
+    }
+}
+
+fn profile_role_label(role: ProfileAgentRole) -> &'static str {
+    match role {
+        ProfileAgentRole::Dev => "dev",
+        ProfileAgentRole::Reviewer => "reviewer",
+        ProfileAgentRole::Ops => "ops",
+    }
+}
+
+/// Keeps profile-provided labels printable, bounded, and secret-free before
+/// they can reach a command line, report, or audit record.
+fn clean_route_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(truncate_chars(&redact_secrets(trimmed), 128))
+}
+
+fn load_agent_profiles(cwd: &Path) -> Result<AgentsConfig, String> {
+    let dir = cwd.join(".tacet/agents");
+    if !dir.exists() {
+        return Ok(AgentsConfig::default());
+    }
+    AgentsConfig::load_dir(&dir)
+        .map_err(|err| sanitize_detail(&format!("load agent profiles: {err}")))
+}
+
+/// How one queued trigger will be launched: a matched `.tacet/agents` profile
+/// or the legacy default launch path, plus an optional deterministic session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRoute {
+    profile: Option<String>,
+    driver: Option<String>,
+    model: Option<String>,
+    profile_role: Option<String>,
+    allowed_tools: Vec<String>,
+    session_id: Option<String>,
+    legacy_default: bool,
+}
+
+impl ResolvedRoute {
+    fn for_queued(queued: &QueuedTrigger, profiles: &AgentsConfig) -> Self {
+        match profiles.get(&queued.agent) {
+            Some(profile) => Self::for_profile(profile, queued.session_id.clone()),
+            None => Self {
+                profile: None,
+                driver: None,
+                model: None,
+                profile_role: None,
+                allowed_tools: Vec::new(),
+                session_id: queued.session_id.clone(),
+                legacy_default: true,
+            },
+        }
+    }
+
+    fn for_profile(profile: &AgentProfile, session_id: Option<String>) -> Self {
+        let allowed_tools = profile
+            .allowed_tools
+            .iter()
+            .take(32)
+            .filter_map(|tool| clean_route_value(tool))
+            .collect();
+        Self {
+            profile: clean_route_value(&profile.name),
+            driver: Some(profile_driver_label(profile.driver).to_string()),
+            model: profile.model.as_deref().and_then(clean_route_value),
+            profile_role: Some(profile_role_label(profile.role).to_string()),
+            allowed_tools,
+            session_id,
+            legacy_default: false,
+        }
+    }
+
+    fn routing(&self) -> &'static str {
+        if self.legacy_default {
+            "legacy_default"
+        } else {
+            "profile"
+        }
+    }
+
+    fn audit_label(&self) -> String {
+        let mut label = match (&self.profile, &self.driver) {
+            (Some(profile), Some(driver)) => {
+                let mut label = format!("route=profile profile={profile} driver={driver}");
+                if let Some(model) = &self.model {
+                    label.push_str(&format!(" model={model}"));
+                }
+                if let Some(role) = &self.profile_role {
+                    label.push_str(&format!(" profile_role={role}"));
+                }
+                if !self.allowed_tools.is_empty() {
+                    let tools = truncate_chars(&self.allowed_tools.join(","), 160);
+                    label.push_str(&format!(" allowed_tools={tools}"));
+                }
+                label
+            }
+            _ => "route=legacy_default (legacy default routing)".to_string(),
+        };
+        if let Some(session_id) = &self.session_id {
+            label.push_str(&format!(" session={session_id}"));
+        }
+        label
+    }
+
+    fn append_cli_flags(&self, args: &mut Vec<String>) {
+        if let Some(driver) = &self.driver {
+            args.push("--driver".to_string());
+            args.push(driver.clone());
+        }
+        if let Some(model) = &self.model {
+            args.push("--model".to_string());
+            args.push(model.clone());
+        }
+        if let Some(session_id) = &self.session_id {
+            args.push("--session-id".to_string());
+            args.push(session_id.clone());
+        }
+    }
 }
 
 /// Synthetic poll snapshot. Tuples are `(pr_number, comment_id)` for comments
@@ -249,10 +383,13 @@ fn validate_rule_text(field: &str, value: &str) -> Result<(), String> {
     if value.is_empty()
         || value.trim() != value
         || value.len() > 128
-        || value.chars().any(char::is_control)
+        || matches!(value, "." | "..")
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
     {
         return Err(format!(
-            "{field} must be 1..=128 trimmed printable characters"
+            "{field} must be 1..=128 trimmed printable characters without path separators"
         ));
     }
     Ok(())
@@ -486,6 +623,7 @@ fn validate_queue_entries(state: &TriggerState) -> Result<(), String> {
 }
 fn run_result(
     queued: &QueuedTrigger,
+    route: &ResolvedRoute,
     outcome: &str,
     detail: String,
     pr_url: Option<String>,
@@ -499,6 +637,13 @@ fn run_result(
         agent: queued.agent.clone(),
         role: queued.role,
         allowed_action: queued.allowed_action,
+        session_id: queued.session_id.clone(),
+        routing: route.routing().to_string(),
+        profile: route.profile.clone(),
+        driver: route.driver.clone(),
+        model: route.model.clone(),
+        profile_role: route.profile_role.clone(),
+        allowed_tools: route.allowed_tools.clone(),
         outcome: outcome.to_string(),
         detail,
         pr_url,
@@ -506,13 +651,13 @@ fn run_result(
     }
 }
 #[rustfmt::skip]
-fn push_run_result(report: &mut TriggerRunReport, queued: &QueuedTrigger, outcome: TriggerOutcome, detail: String, pr_url: Option<String>, error_code: Option<String>) {
+fn push_run_result(report: &mut TriggerRunReport, queued: &QueuedTrigger, route: &ResolvedRoute, outcome: TriggerOutcome, detail: String, pr_url: Option<String>, error_code: Option<String>) {
     match outcome {
         TriggerOutcome::Succeeded => report.succeeded += 1, TriggerOutcome::Failed => report.failed += 1,
         TriggerOutcome::PolicyDenied => report.policy_denied += 1, TriggerOutcome::QuotaPaused => report.quota_paused += 1,
         TriggerOutcome::BudgetExhausted => report.budget_exhausted += 1, _ => {}
     }
-    report.results.push(run_result(queued, outcome.label(), detail, pr_url, error_code));
+    report.results.push(run_result(queued, route, outcome.label(), detail, pr_url, error_code));
 }
 #[rustfmt::skip]
 fn check_run_budget(engine: &TriggerEngine, queued: &QueuedTrigger, rule: &TriggerRule) -> Result<(), String> {
@@ -528,6 +673,7 @@ fn check_run_budget(engine: &TriggerEngine, queued: &QueuedTrigger, rule: &Trigg
 }
 #[rustfmt::skip]
 async fn run_queue(engine: &mut TriggerEngine, cwd: &Path, options: &RunOptions) -> Result<TriggerRunReport, String> {
+    let profiles = load_agent_profiles(cwd)?;
     let queue_before = engine.state.queue.len();
     let max = options.max.clamp(1, MAX_RUN_MAX);
     let mut report = TriggerRunReport {
@@ -538,9 +684,10 @@ async fn run_queue(engine: &mut TriggerEngine, cwd: &Path, options: &RunOptions)
     };
     if options.dry_run {
         for queued in engine.state.queue.iter().take(max) {
-            let detail = format!("would run requested={} agent={} role={}", requested_action(queued.kind).label(), queued.agent, queued.role.label());
+            let route = ResolvedRoute::for_queued(queued, &profiles);
+            let detail = format!("would run requested={} agent={} role={} {}", requested_action(queued.kind).label(), queued.agent, queued.role.label(), route.audit_label());
             report.planned += 1;
-            report.results.push(run_result(queued, "planned", detail, None, None));
+            report.results.push(run_result(queued, &route, "planned", detail, None, None));
         }
         return Ok(report);
     }
@@ -549,11 +696,12 @@ async fn run_queue(engine: &mut TriggerEngine, cwd: &Path, options: &RunOptions)
         let Some(queued) = engine.state.queue.front().cloned() else { break; };
         engine.state.queue.pop_front();
         report.attempted += 1;
+        let route = ResolvedRoute::for_queued(&queued, &profiles);
         let event = TriggerEvent { kind: queued.kind, repo: queued.repo.clone(), target: queued.target, dedup_key: queued.dedup_key.clone() };
         let Some(rule) = engine.rules.iter().find(|r| r.kind == queued.kind).cloned() else {
             let detail = format!("no rule for {}", queued.kind.label());
             emit_and_save(engine, &event, TriggerOutcome::PolicyDenied, &detail, &mut emitted_audit)?;
-            push_run_result(&mut report, &queued, TriggerOutcome::PolicyDenied, detail, None, None);
+            push_run_result(&mut report, &queued, &route, TriggerOutcome::PolicyDenied, detail, None, None);
             continue;
         };
         let mut read_only = false;
@@ -567,24 +715,30 @@ async fn run_queue(engine: &mut TriggerEngine, cwd: &Path, options: &RunOptions)
             if let Some(reason) = denied {
                 let detail = sanitize_detail(&format!("requested={} {reason}", requested.label()));
                 emit_and_save(engine, &event, TriggerOutcome::PolicyDenied, &detail, &mut emitted_audit)?;
-                push_run_result(&mut report, &queued, TriggerOutcome::PolicyDenied, detail, None, None);
+                push_run_result(&mut report, &queued, &route, TriggerOutcome::PolicyDenied, detail, None, None);
                 continue;
             }
         }
         if let Err(detail) = check_run_budget(engine, &queued, &rule) {
             let detail = sanitize_detail(&detail);
             emit_and_save(engine, &event, TriggerOutcome::BudgetExhausted, &detail, &mut emitted_audit)?;
-            push_run_result(&mut report, &queued, TriggerOutcome::BudgetExhausted, detail, None, None);
+            push_run_result(&mut report, &queued, &route, TriggerOutcome::BudgetExhausted, detail, None, None);
             break;
         }
-        let started_detail = format!("agent={} role={} action={}", queued.agent, queued.role.label(), queued.allowed_action.label());
+        let started_detail = sanitize_detail(&format!(
+            "agent={} role={} action={} {}",
+            queued.agent,
+            queued.role.label(),
+            queued.allowed_action.label(),
+            route.audit_label()
+        ));
         emit_and_save(engine, &event, TriggerOutcome::Started, &started_detail, &mut emitted_audit)?;
         report.started += 1;
-        let result = execute_trigger(&queued, cwd, read_only).await;
-        let detail = sanitize_detail(&result.detail);
+        let result = execute_trigger(&queued, cwd, read_only, &route).await;
+        let detail = sanitize_detail(&format!("{} {}", route.audit_label(), result.detail));
         let error_code = result.error_code.map(|code| sanitize_detail(&code));
         emit_and_save(engine, &event, result.outcome, &detail, &mut emitted_audit)?;
-        push_run_result(&mut report, &queued, result.outcome, detail, result.pr_url, error_code);
+        push_run_result(&mut report, &queued, &route, result.outcome, detail, result.pr_url, error_code);
         if result.stop { break; }
     }
     report.queue_len = engine.state.queue.len();
@@ -593,11 +747,16 @@ async fn run_queue(engine: &mut TriggerEngine, cwd: &Path, options: &RunOptions)
     Ok(report)
 }
 
-async fn execute_trigger(queued: &QueuedTrigger, cwd: &Path, read_only: bool) -> ExecutionResult {
+async fn execute_trigger(
+    queued: &QueuedTrigger,
+    cwd: &Path,
+    read_only: bool,
+    route: &ResolvedRoute,
+) -> ExecutionResult {
     match queued.kind {
-        EventKind::IssueReady => launch_issue_task(queued, cwd).await,
-        EventKind::CiFailed => launch_ci_rerun(queued, cwd).await,
-        EventKind::PrComment => reply_to_pr_comment(queued, cwd, read_only).await,
+        EventKind::IssueReady => launch_issue_task(queued, cwd, route).await,
+        EventKind::CiFailed => launch_ci_rerun(queued, cwd, route).await,
+        EventKind::PrComment => reply_to_pr_comment(queued, cwd, read_only, route).await,
     }
 }
 fn failed_result(detail: String, error_code: &str, stop: bool) -> ExecutionResult {
@@ -735,14 +894,15 @@ async fn run_task_command(mut cmd: Command, label: &str, limit: Duration) -> Exe
         Err(BoundedError::Io(err)) => failed_result(format!("{label} I/O error: {err}"), "io_error", false),
     }
 }
-async fn launch_issue_task(queued: &QueuedTrigger, cwd: &Path) -> ExecutionResult {
+async fn launch_issue_task(
+    queued: &QueuedTrigger,
+    cwd: &Path,
+    route: &ResolvedRoute,
+) -> ExecutionResult {
     let bin = resolve_tacet_binary();
-    let args = vec![
-        "task".to_string(),
-        format!("#{}", queued.target),
-        "--pr".to_string(),
-        "--json".to_string(),
-    ];
+    let mut args = vec!["task".to_string(), format!("#{}", queued.target)];
+    route.append_cli_flags(&mut args);
+    args.extend(["--pr".to_string(), "--json".to_string()]);
     run_task_command(
         tacet_command(cwd, &bin, &args),
         "tacet task",
@@ -750,15 +910,16 @@ async fn launch_issue_task(queued: &QueuedTrigger, cwd: &Path) -> ExecutionResul
     )
     .await
 }
-async fn launch_ci_rerun(queued: &QueuedTrigger, cwd: &Path) -> ExecutionResult {
+async fn launch_ci_rerun(
+    queued: &QueuedTrigger,
+    cwd: &Path,
+    route: &ResolvedRoute,
+) -> ExecutionResult {
     let bin = resolve_tacet_binary();
     let prompt = format!("Fix the failing CI checks for PR #{} in {}. Make only the smallest correction needed and finish with a concise summary.", queued.target, queued.repo);
-    let args = vec![
-        "task".to_string(),
-        "--pr".to_string(),
-        "--json".to_string(),
-        prompt,
-    ];
+    let mut args = vec!["task".to_string()];
+    route.append_cli_flags(&mut args);
+    args.extend(["--pr".to_string(), "--json".to_string(), prompt]);
     run_task_command(
         tacet_command(cwd, &bin, &args),
         "tacet task ci rerun",
@@ -815,14 +976,16 @@ fn parse_reply_output(stdout: &[u8]) -> Result<String, String> {
     if sanitized.is_empty() { Err("agent returned an empty reply".to_string()) } else { Ok(sanitized) }
 }
 #[rustfmt::skip]
-async fn reply_to_pr_comment(queued: &QueuedTrigger, cwd: &Path, read_only: bool) -> ExecutionResult {
+async fn reply_to_pr_comment(queued: &QueuedTrigger, cwd: &Path, read_only: bool, route: &ResolvedRoute) -> ExecutionResult {
     if read_only {
         return ExecutionResult { outcome: TriggerOutcome::Succeeded, detail: "read_only rule: comment recorded without posting".to_string(), pr_url: None, error_code: None, stop: false };
     }
     let body = fetch_comment_body(cwd, queued).await;
     let prompt = build_reply_prompt(queued, body.as_deref());
     let bin = resolve_tacet_binary();
-    let args = vec!["ask".to_string(), prompt];
+    let mut args = vec!["ask".to_string()];
+    route.append_cli_flags(&mut args);
+    args.push(prompt);
     let mut cmd = tacet_command(cwd, &bin, &args);
     let limit = ask_timeout();
     let proc = match run_process_bounded(&mut cmd, limit, MAX_TASK_OUTPUT_BYTES).await {
@@ -891,6 +1054,9 @@ pub(crate) struct TriggerPollReport {
 pub(crate) struct TriggerRunResult {
     pub dedup_key: String, pub kind: EventKind, pub repo: String, pub target: u64,
     pub agent: String, pub role: AgentRole, pub allowed_action: TriggerAction,
+    pub session_id: Option<String>, pub routing: String,
+    pub profile: Option<String>, pub driver: Option<String>, pub model: Option<String>,
+    pub profile_role: Option<String>, pub allowed_tools: Vec<String>,
     pub outcome: String, pub detail: String,
     pub pr_url: Option<String>, pub error_code: Option<String>,
 }
@@ -1585,6 +1751,10 @@ mod tests {
             format!("[{{\"kind\":\"issue_ready\",{base},\"extra\":true}}]"),
             format!("[{{\"kind\":\"unknown\",{base}}}]"),
             format!("[{{\"kind\":\"issue_ready\",{base},\"session_id\":\"\"}}]"),
+            r#"[{"kind":"issue_ready","agent":"../escape","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1}]"#.to_string(),
+            r#"[{"kind":"issue_ready","agent":"a/b","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1}]"#.to_string(),
+            r#"[{"kind":"issue_ready","agent":"a","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1,"session_id":"../escape"}]"#.to_string(),
+            r#"[{"kind":"issue_ready","agent":"a","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1,"session_id":"st"}]"#.to_string(),
             "[{\"kind\":\"issue_ready\",\"agent\":\"a\",\"role\":\"dev\",\"allowed_action\":\"open_pr\",\"max_retries\":0,\"max_dispatches\":0}]".to_string(),
             "[{\"kind\":\"issue_ready\",\"agent\":\"\",\"role\":\"dev\",\"allowed_action\":\"open_pr\",\"max_retries\":0,\"max_dispatches\":1}]".to_string(),
             "{ broken".to_string(),
