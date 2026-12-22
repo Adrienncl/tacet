@@ -21,7 +21,7 @@ Most developers already pay for AI subscriptions (Claude Max, Gemini, ChatGPT, o
 - **Multi-model collaboration**: Run agents on different subscriptions side by side (for example, one model writes a patch and another reviews it) using structured artifacts and isolated worktrees, without polluting each other's context.
 - **Controlled autonomy by default**: Every task runs in an isolated git branch/worktree (never `main`, never force-push, never auto-merge), behind Linux `bwrap` sandboxing (including `--unshare-net` during checks), dry-run defaults, daily caps, an emergency stop, and a redacted SQLite audit log.
 - **Silent-context orchestration**: Deterministic prep and verification (`cargo fmt`, `clippy`, `test`, issue reads, output filtering) happen in Rust outside the LLM. Intermediate noise is archived and purged between turns.
-- **Zero-build local Web Panel & PWA**: Embedded HTML/CSS/JS control panel served on loopback (`127.0.0.1:7878`) with SSE streaming, task tracking, quota view, audit log, emergency stop, and human PR validation — no Node/npm required.
+- **Unified local Web Panel & PWA**: Embedded React/Vite control panel (shared with the Tauri desktop app) served on loopback (`127.0.0.1:7878`) with SSE streaming, task tracking, quota view, audit log, emergency stop, and human PR validation — no Node/npm required at runtime.
 
 ---
 

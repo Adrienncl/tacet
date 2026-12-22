@@ -782,6 +782,7 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "/v1/memory",
         "/v1/memory/purge",
         "/v1/prs/",
+        "new-task",
         "Mode Développeur",
         "Tâches & Routines",
         "Mémoire & Outils",

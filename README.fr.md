@@ -21,7 +21,7 @@ La plupart des développeurs paient déjà des abonnements IA (Claude Max, Gemin
 - **Collaboration multi-modèles** : faites tourner côte à côte des agents sur des abonnements différents (par exemple un modèle écrit le correctif et un autre le relit) via des artéfacts structurés et des worktrees isolés, sans polluer leurs contextes respectifs.
 - **Autonomie contrôlée par défaut** : chaque tâche tourne sur une branche/un worktree git isolé (jamais `main`, jamais de force-push, jamais de fusion automatique), dans une sandbox Linux `bwrap` (dont `--unshare-net` pendant les tests), en mode dry-run par défaut, avec plafonds journaliers, arrêt d'urgence et journal d'audit SQLite caviardé.
 - **Orchestration à contexte silencieux** : la préparation et les vérifications déterministes (`cargo fmt`, `clippy`, `test`, lecture d'issues, filtrage des sorties) tournent en Rust hors du LLM. Le bruit intermédiaire est archivé et purgé entre les tours.
-- **Panneau Web local & PWA sans build** : interface HTML/CSS/JS embarquée dans le daemon sur loopback (`127.0.0.1:7878`) avec streaming SSE, suivi des tâches, vue quota, journal d'audit, arrêt d'urgence et validation humaine des PR — sans Node/npm.
+- **Panneau Web local & PWA unifié** : interface React/Vite embarquée dans le daemon (partagée avec l'application desktop Tauri) servie sur loopback (`127.0.0.1:7878`) avec streaming SSE, suivi des tâches, vue quota, journal d'audit, arrêt d'urgence et validation humaine des PR — sans Node/npm au runtime.
 
 ---
 
