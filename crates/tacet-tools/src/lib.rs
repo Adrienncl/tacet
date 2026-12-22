@@ -16,14 +16,14 @@ use std::pin::Pin;
 pub use git::GitTool;
 pub use github::GithubTool;
 pub use mcp::{
-    load_mcp_config, load_mcp_tools, McpClient, McpConfig, McpServerConfig, McpToolAdapter,
-    McpToolInfo,
+    build_mcp_command, load_mcp_config, load_mcp_tools, McpClient, McpConfig, McpNetworkPolicy,
+    McpServerConfig, McpToolAdapter, McpToolInfo,
 };
 use serde_json::Value;
 pub use shell::RunShellTool;
 pub use skills::ReadSkillTool;
 pub use tacet_core::tool::{BoundedOutput, Tool, ToolSpec};
-pub use web::HttpFetchTool;
+pub use web::{HttpFetchTool, NetworkPolicy};
 
 /// Returns Tacet's native tool pack (files, search, filtered web, guarded shell).
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
