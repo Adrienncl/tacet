@@ -33,7 +33,8 @@ use serde_json::{json, Value};
 use tacet_core::llm::LlmProvider;
 use tacet_core::permissions::PermissionRulesConfig;
 use tacet_store::{
-    AuditEvent, MemoryCategory, MemoryEntry, Session, Store, TaskBudgetKind, TaskRunState,
+    AuditChainVerification, AuditEvent, AuditExportQuery, MemoryCategory, MemoryEntry, Session,
+    Store, TaskBudgetKind, TaskRunState,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -74,6 +75,14 @@ pub const MAX_TASKS_LIMIT: usize = 200;
 pub const DEFAULT_AUDIT_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/audit`; larger values are capped.
 pub const MAX_AUDIT_LIMIT: usize = 200;
+/// Default number of events returned by `GET /v1/audit/export`.
+pub const DEFAULT_AUDIT_EXPORT_LIMIT: usize = tacet_store::DEFAULT_AUDIT_EXPORT_LIMIT;
+/// Maximum number of events returned by `GET /v1/audit/export`; larger values are capped.
+pub const MAX_AUDIT_EXPORT_LIMIT: usize = tacet_store::MAX_AUDIT_EXPORT_LIMIT;
+/// Maximum serialized response bytes for `GET /v1/audit/export`.
+pub const MAX_AUDIT_EXPORT_BYTES: usize = tacet_store::MAX_AUDIT_EXPORT_BYTES;
+/// Maximum serialized response bytes for `GET /v1/audit/integrity`.
+pub const MAX_AUDIT_INTEGRITY_RESPONSE_BYTES: usize = 16 * 1024;
 /// Default page size for `GET /v1/memory`.
 pub const DEFAULT_MEMORY_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/memory`; larger values are capped.
@@ -426,6 +435,8 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "tasks"]
         | ["", "v1", "tasks", _]
         | ["", "v1", "audit"]
+        | ["", "v1", "audit", "integrity"]
+        | ["", "v1", "audit", "export"]
         | ["", "v1", "team"]
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
@@ -600,6 +611,8 @@ async fn handle_request<P: LlmProvider + 'static>(
             decode_segment(raw_id).and_then(|id| handle_task_detail(&state, &id))
         }
         ["", "v1", "audit"] => handle_audit(&state, &params),
+        ["", "v1", "audit", "integrity"] => handle_audit_integrity(&state),
+        ["", "v1", "audit", "export"] => handle_audit_export(&state, &params),
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
@@ -1576,6 +1589,99 @@ fn handle_audit<P: LlmProvider>(
         StatusCode::OK,
         &response,
         MAX_AUDIT_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_audit_integrity<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let verification = {
+        let store = lock_store(&state.store);
+        store
+            .verify_audit_chain()
+            .map_err(|_| store_failure("verify_audit_chain"))?
+    };
+    let response = AuditIntegrityResponse::from(verification);
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_AUDIT_INTEGRITY_RESPONSE_BYTES,
+    ))
+}
+
+fn parse_audit_export_timestamp(
+    params: &[(String, String)],
+    key: &'static str,
+) -> Result<Option<i64>, ApiFailure> {
+    match query_value(params, key) {
+        None => Ok(None),
+        Some(raw) => raw.parse::<i64>().map(Some).map_err(|_| {
+            ApiFailure::bad_request(
+                "invalid_query",
+                format!("'{key}' must be an integer Unix timestamp"),
+            )
+        }),
+    }
+}
+
+fn parse_audit_export_query(params: &[(String, String)]) -> Result<AuditExportQuery, ApiFailure> {
+    for (key, _) in params {
+        if !matches!(
+            key.as_str(),
+            "limit" | "before_id" | "timestamp_from" | "timestamp_to"
+        ) {
+            return Err(ApiFailure::bad_request(
+                "invalid_query",
+                "unsupported query parameter for audit export",
+            ));
+        }
+    }
+    let limit = parse_limit(params, DEFAULT_AUDIT_EXPORT_LIMIT, MAX_AUDIT_EXPORT_LIMIT)?;
+    let before_id = match query_value(params, "before_id") {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(value) if value > 0 => Some(value),
+            _ => {
+                return Err(ApiFailure::bad_request(
+                    "invalid_query",
+                    "'before_id' must be a positive event id",
+                ))
+            }
+        },
+    };
+    let timestamp_from = parse_audit_export_timestamp(params, "timestamp_from")?;
+    let timestamp_to = parse_audit_export_timestamp(params, "timestamp_to")?;
+    if let (Some(from), Some(to)) = (timestamp_from, timestamp_to) {
+        if from > to {
+            return Err(ApiFailure::bad_request(
+                "invalid_query",
+                "'timestamp_from' must not exceed 'timestamp_to'",
+            ));
+        }
+    }
+    Ok(AuditExportQuery {
+        limit,
+        before_id,
+        timestamp_from,
+        timestamp_to,
+    })
+}
+
+fn handle_audit_export<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let query = parse_audit_export_query(params)?;
+    let rendered = {
+        let store = lock_store(&state.store);
+        store
+            .export_audit_json(&query)
+            .map_err(|_| store_failure("export_audit_json"))?
+    };
+    if rendered.len() > MAX_AUDIT_EXPORT_BYTES {
+        return Err(response_too_large(MAX_AUDIT_EXPORT_BYTES));
+    }
+    Ok(attachment_json_response(
+        StatusCode::OK,
+        rendered.into_bytes(),
     ))
 }
 
@@ -3337,6 +3443,25 @@ struct AuditResponse {
 }
 
 #[derive(Serialize)]
+struct AuditIntegrityResponse {
+    valid: bool,
+    checked: usize,
+    first_bad_id: Option<i64>,
+    reason: Option<String>,
+}
+
+impl From<AuditChainVerification> for AuditIntegrityResponse {
+    fn from(verification: AuditChainVerification) -> Self {
+        Self {
+            valid: verification.valid,
+            checked: verification.checked,
+            first_bad_id: verification.first_bad_id,
+            reason: verification.reason,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct MemoryEntryJson {
     id: i64,
     category: String,
@@ -3493,6 +3618,15 @@ fn json_bytes_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn attachment_json_response(status: StatusCode, bytes: Vec<u8>) -> Response {
+    let mut response = json_bytes_response(status, bytes);
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"tacet-audit-export.json\""),
+    );
     response
 }
 

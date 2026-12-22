@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use tacet_core::engine::EngineConfig;
 use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
@@ -18,15 +19,19 @@ use tacet_core::tool::ToolSpec;
 use tacet_daemon::parse_api_public_url;
 use tacet_daemon::{
     parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError, TaskLimits,
-    API_SCHEMA_VERSION, DEFAULT_AUDIT_LIMIT, DEFAULT_MEMORY_LIMIT, DEFAULT_TASKS_LIMIT,
-    MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT,
-    MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
-    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES, MAX_METRICS_RESPONSE_BYTES,
-    MAX_PLANNING_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
-    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SETTINGS_RESPONSE_BYTES,
-    MAX_SSE_EVENT_BYTES, MAX_TEAM_RESPONSE_BYTES,
+    API_SCHEMA_VERSION, DEFAULT_AUDIT_EXPORT_LIMIT, DEFAULT_AUDIT_LIMIT, DEFAULT_MEMORY_LIMIT,
+    DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
+    MAX_ARCHIVE_LIMIT, MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES,
+    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_INTEGRITY_RESPONSE_BYTES,
+    MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES,
+    MAX_METRICS_RESPONSE_BYTES, MAX_PLANNING_RESPONSE_BYTES, MAX_SESSIONS_LIMIT,
+    MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
+    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SETTINGS_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+    MAX_TEAM_RESPONSE_BYTES,
 };
-use tacet_store::{MessageRole, RetentionPolicy, SchedulerRunUpdate, Store, TurnAccounting};
+use tacet_store::{
+    AuditEventInput, MessageRole, RetentionPolicy, SchedulerRunUpdate, Store, TurnAccounting,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -5140,6 +5145,344 @@ async fn http_planning_and_settings_routes_are_read_only() {
         let unknown = http_get(addr, &format!("{path}/extra")).await;
         assert_eq!(unknown.status, 404, "GET {path}/extra");
     }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+fn append_audit_event(store: &mut Store, timestamp: i64, session_id: &str, summary: &str) -> i64 {
+    store
+        .append_audit_event(&AuditEventInput {
+            timestamp,
+            actor: "api",
+            action: "session_create",
+            session_id: Some(session_id),
+            task_id: None,
+            outcome: "success",
+            summary,
+        })
+        .unwrap()
+        .id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_audit_integrity_and_export_validate_filter_redact_and_allow_only_get() {
+    let tmp = TempDir::new("audit_export_integrity");
+    let secret_summary = "token=verysecretauditvalue api_key=sk-synthetic-audit-1234567890abcdef";
+    let config = auth_config(&tmp, EngineConfig::default());
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        append_audit_event(&mut store, 1_000, "session-one", "first");
+        append_audit_event(&mut store, 2_000, "session-two", secret_summary);
+        append_audit_event(&mut store, 3_000, "session-three", "third");
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let db_before = fs::read(&config.database_path).unwrap();
+    let personal_path = tmp.path().to_string_lossy().into_owned();
+
+    let integrity = http_get(addr, "/v1/audit/integrity").await;
+    assert_eq!(integrity.status, 200, "{}", integrity.text());
+    assert_eq!(integrity.header("content-type"), Some("application/json"));
+    assert_eq!(integrity.header("cache-control"), Some("no-store"));
+    assert!(integrity.body.len() <= MAX_AUDIT_INTEGRITY_RESPONSE_BYTES);
+    let integrity_body = integrity.json();
+    assert_eq!(
+        keys(&integrity_body),
+        expected_keys(&["valid", "checked", "first_bad_id", "reason"])
+    );
+    assert_eq!(integrity_body["valid"], true);
+    assert_eq!(integrity_body["checked"], 3);
+    assert!(integrity_body["first_bad_id"].is_null());
+    assert!(integrity_body["reason"].is_null());
+    let raw_integrity = integrity.text();
+    for leaked in [
+        personal_path.as_str(),
+        TEST_API_TOKEN,
+        "verysecretauditvalue",
+        "sk-synthetic-audit",
+        "audit_events",
+        "sqlite",
+    ] {
+        assert!(
+            !raw_integrity.contains(leaked),
+            "integrity response leaked {leaked}"
+        );
+    }
+
+    let exported = http_get(addr, "/v1/audit/export").await;
+    assert_eq!(exported.status, 200, "{}", exported.text());
+    assert_eq!(exported.header("content-type"), Some("application/json"));
+    assert_eq!(exported.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        exported.header("content-disposition"),
+        Some("attachment; filename=\"tacet-audit-export.json\"")
+    );
+    assert!(exported.body.len() <= MAX_AUDIT_EXPORT_BYTES);
+    let export_body = exported.json();
+    assert_eq!(export_body["schema_version"], 1);
+    assert_eq!(export_body["filters"]["limit"], DEFAULT_AUDIT_EXPORT_LIMIT);
+    assert!(export_body["filters"]["before_id"].is_null());
+    assert!(export_body["filters"]["timestamp_from"].is_null());
+    assert!(export_body["filters"]["timestamp_to"].is_null());
+    assert_eq!(export_body["truncated"], false);
+    let events = export_body["events"].as_array().unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["id"], 3);
+    assert_eq!(events[1]["id"], 2);
+    assert_eq!(events[2]["id"], 1);
+    assert_eq!(export_body["integrity"]["valid"], true);
+    assert_eq!(export_body["integrity"]["checked"], 3);
+    assert!(export_body["integrity"]["first_bad_id"].is_null());
+    assert!(export_body["integrity"]["reason"].is_null());
+    let exported_again = http_get(addr, "/v1/audit/export").await;
+    assert_eq!(
+        exported.body, exported_again.body,
+        "audit export must be deterministic"
+    );
+    let raw_export = exported.text();
+    assert!(raw_export.contains("[redacted]"));
+    for leaked in [
+        personal_path.as_str(),
+        TEST_API_TOKEN,
+        "verysecretauditvalue",
+        "sk-synthetic-audit",
+    ] {
+        assert!(!raw_export.contains(leaked), "audit export leaked {leaked}");
+    }
+
+    let limited = http_get(addr, "/v1/audit/export?limit=2").await.json();
+    assert_eq!(limited["filters"]["limit"], 2);
+    assert_eq!(limited["truncated"], true);
+    let limited_events = limited["events"].as_array().unwrap();
+    assert_eq!(limited_events.len(), 2);
+    assert_eq!(limited_events[0]["id"], 3);
+    assert_eq!(limited_events[1]["id"], 2);
+    let capped = http_get(addr, "/v1/audit/export?limit=999").await.json();
+    assert_eq!(capped["filters"]["limit"], MAX_AUDIT_EXPORT_LIMIT);
+    assert_eq!(capped["events"].as_array().unwrap().len(), 3);
+
+    let before = http_get(addr, "/v1/audit/export?before_id=2&limit=10")
+        .await
+        .json();
+    assert_eq!(before["filters"]["before_id"], 2);
+    let before_events = before["events"].as_array().unwrap();
+    assert_eq!(before_events.len(), 1);
+    assert_eq!(before_events[0]["id"], 1);
+
+    let range = http_get(
+        addr,
+        "/v1/audit/export?timestamp_from=2000&timestamp_to=2000",
+    )
+    .await
+    .json();
+    assert_eq!(range["filters"]["timestamp_from"], 2_000);
+    assert_eq!(range["filters"]["timestamp_to"], 2_000);
+    let range_events = range["events"].as_array().unwrap();
+    assert_eq!(range_events.len(), 1);
+    assert_eq!(range_events[0]["id"], 2);
+
+    for query in [
+        "limit=0",
+        "limit=abc",
+        "before_id=0",
+        "before_id=-1",
+        "before_id=abc",
+        "timestamp_from=abc",
+        "timestamp_to=1.5",
+        "timestamp_from=3000&timestamp_to=1000",
+        "unknown=1",
+        "before=2",
+    ] {
+        let response = http_get(addr, &format!("/v1/audit/export?{query}")).await;
+        assert_eq!(response.status, 400, "GET export?{query}");
+        assert_eq!(
+            response.json()["error"]["code"],
+            "invalid_query",
+            "GET export?{query}"
+        );
+    }
+
+    for path in ["/v1/audit/integrity", "/v1/audit/export"] {
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            let response = http_method(addr, method, path).await;
+            assert_eq!(response.status, 405, "{method} {path}");
+            assert_eq!(response.header("allow"), Some("GET"));
+            assert_eq!(response.json()["error"]["code"], "method_not_allowed");
+        }
+        let authenticated = http_post_json(addr, path, Some(TEST_API_TOKEN), &json!({})).await;
+        assert_eq!(authenticated.status, 405, "authenticated POST {path}");
+        assert_eq!(authenticated.header("allow"), Some("GET"));
+        let unknown = http_get(addr, &format!("{path}/extra")).await;
+        assert_eq!(unknown.status, 404, "GET {path}/extra");
+        let bad_host = send_raw_http(
+            addr,
+            format!("GET {path} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_host.status, 403, "bad host {path}");
+        assert_eq!(bad_host.json()["error"]["code"], "forbidden_host");
+    }
+
+    let db_after = fs::read(&config.database_path).unwrap();
+    assert_eq!(
+        db_before, db_after,
+        "read-only audit routes and refused methods must not mutate SQLite"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_audit_integrity_reports_tampering_broken_chain_and_store_failures_safely() {
+    let tmp = TempDir::new("audit_integrity_tamper");
+    let config = auth_config(&tmp, EngineConfig::default());
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        append_audit_event(&mut store, 10, "session-one", "first");
+        append_audit_event(&mut store, 20, "session-two", "second");
+        append_audit_event(&mut store, 30, "session-three", "third");
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let personal_path = tmp.path().to_string_lossy().into_owned();
+
+    let valid = http_get(addr, "/v1/audit/integrity").await.json();
+    assert_eq!(valid["valid"], true);
+    assert_eq!(valid["checked"], 3);
+
+    {
+        let conn = Connection::open(&config.database_path).unwrap();
+        conn.execute(
+            "UPDATE audit_events SET summary = 'tampered' WHERE id = 2",
+            [],
+        )
+        .unwrap();
+    }
+    let tampered = http_get(addr, "/v1/audit/integrity").await;
+    assert_eq!(tampered.status, 200);
+    let tampered_body = tampered.json();
+    assert_eq!(
+        keys(&tampered_body),
+        expected_keys(&["valid", "checked", "first_bad_id", "reason"])
+    );
+    assert_eq!(tampered_body["valid"], false);
+    assert_eq!(tampered_body["checked"], 2);
+    assert_eq!(tampered_body["first_bad_id"], 2);
+    assert_eq!(tampered_body["reason"], "entry_hash_mismatch");
+    let exported_tampered = http_get(addr, "/v1/audit/export").await;
+    assert_eq!(exported_tampered.status, 200);
+    let exported_tampered_body = exported_tampered.json();
+    assert_eq!(exported_tampered_body["integrity"]["valid"], false);
+    assert_eq!(exported_tampered_body["integrity"]["first_bad_id"], 2);
+    assert_eq!(
+        exported_tampered_body["integrity"]["reason"],
+        "entry_hash_mismatch"
+    );
+    let tampered_text = tampered.text();
+    assert!(!tampered_text.contains(personal_path.as_str()));
+    assert!(!tampered_text.contains("sqlite"));
+
+    {
+        let conn = Connection::open(&config.database_path).unwrap();
+        conn.execute("DELETE FROM audit_events WHERE id = 2", [])
+            .unwrap();
+    }
+    let broken = http_get(addr, "/v1/audit/integrity").await.json();
+    assert_eq!(broken["valid"], false);
+    assert_eq!(broken["checked"], 2);
+    assert_eq!(broken["first_bad_id"], 3);
+    assert_eq!(broken["reason"], "prev_hash_mismatch");
+
+    {
+        let conn = Connection::open(&config.database_path).unwrap();
+        conn.execute("DROP TABLE audit_events", []).unwrap();
+    }
+    for path in ["/v1/audit/integrity", "/v1/audit/export"] {
+        let failed = http_get(addr, path).await;
+        assert_eq!(failed.status, 500, "GET {path}");
+        assert_eq!(failed.json()["error"]["code"], "internal_error");
+        let raw = failed.text();
+        assert!(
+            !raw.contains(personal_path.as_str()),
+            "leaked path on {path}"
+        );
+        for leaked in ["audit_events", "no such table", "sqlite", "SELECT"] {
+            assert!(!raw.contains(leaked), "{path} leaked {leaked}");
+        }
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_audit_export_enforces_serialized_byte_cap() {
+    let tmp = TempDir::new("audit_export_cap");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let long_session = "s".repeat(200);
+    let long_task = "t".repeat(200);
+    let long_summary = "x".repeat(200);
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        for index in 0..MAX_AUDIT_EXPORT_LIMIT {
+            store
+                .append_audit_event(&AuditEventInput {
+                    timestamp: index as i64,
+                    actor: "scheduler",
+                    action: "scheduled_turn",
+                    session_id: Some(&long_session),
+                    task_id: Some(&long_task),
+                    outcome: "success",
+                    summary: &long_summary,
+                })
+                .unwrap();
+        }
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let exported = http_get(
+        addr,
+        &format!("/v1/audit/export?limit={MAX_AUDIT_EXPORT_LIMIT}"),
+    )
+    .await;
+    assert_eq!(exported.status, 200, "{}", exported.text());
+    assert!(
+        exported.body.len() <= MAX_AUDIT_EXPORT_BYTES,
+        "export body {} exceeds cap {}",
+        exported.body.len(),
+        MAX_AUDIT_EXPORT_BYTES
+    );
+    assert_eq!(
+        exported.header("content-disposition"),
+        Some("attachment; filename=\"tacet-audit-export.json\"")
+    );
+    let body = exported.json();
+    assert_eq!(body["filters"]["limit"], MAX_AUDIT_EXPORT_LIMIT);
+    assert_eq!(body["truncated"], true);
+    let events = body["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    assert!(events.len() < MAX_AUDIT_EXPORT_LIMIT);
+    assert_eq!(body["integrity"]["valid"], true);
+    assert_eq!(body["integrity"]["checked"], MAX_AUDIT_EXPORT_LIMIT);
+
+    let integrity = http_get(addr, "/v1/audit/integrity").await;
+    assert_eq!(integrity.status, 200);
+    assert!(integrity.body.len() <= MAX_AUDIT_INTEGRITY_RESPONSE_BYTES);
+    assert_eq!(integrity.json()["checked"], MAX_AUDIT_EXPORT_LIMIT);
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
