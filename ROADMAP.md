@@ -33,8 +33,8 @@ Un **driver** = un CLI déjà authentifié sur la machine, piloté en mode headl
 - [x] **Détection d'authentification** : `tacet init` scanne ce qui est déjà connecté (claude, codex, agy, opencode) et propose « démarrer avec Claude Max » — **jamais de champ clé API en premier**.
 - [x] Plusieurs abonnements simultanés sur la même machine : un même utilisateur a Gemini + opencode Go → deux drivers actifs côte à côte, chacun sa config et son quota.
 - [x] **Erreurs de quota** : parsing de la limite remontée par le CLI (rate limit / usage limit) → arrêt propre de la tâche, marqueur « quota épuisé, reprise après reset », jamais de retry en boucle.
-- [~] Annulation : le bouton Arrêter tue le driver (processus enfant inclus), pas seulement le tour.
-- [ ] Les drivers sont aussi la base du **second chemin** : un driver `api` (le moteur Rust actuel, avec clé) reste utilisable pour du 24/7 sans quota d'abonnement.
+- [x] Annulation : le bouton Arrêter tue le driver (processus enfant inclus), pas seulement le tour.
+- [x] Les drivers sont aussi la base du **second chemin** : un driver `api` (le moteur Rust actuel, avec clé) reste utilisable pour du 24/7 sans quota d'abonnement.
 - **Sortie** : `tacet task` sur une issue réelle tourne via un abonnement, sans clé API, sur **au moins deux drivers différents** (ex. opencode Go/DeepSeek + Gemini) ; un quota épuisé échoue proprement et se reprend au reset.
 
 ---

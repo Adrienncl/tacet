@@ -9,7 +9,7 @@ use tacet_core::llm::LlmProvider;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
-    parse_api_bind, resolve_notification_config, resolve_subscription_driver, Daemon, DaemonConfig,
+    parse_api_bind, resolve_driver_config, resolve_notification_config, Daemon, DaemonConfig,
     DriverLlmProvider, NotificationConfigStatus, SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS,
     DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND,
     DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
@@ -17,6 +17,7 @@ use tacet_daemon::{
     DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
     DEFAULT_TASK_MAX_TOKENS_PER_DAY,
 };
+use tacet_drivers::{build_driver, ApiDriver, DriverKind};
 
 #[tokio::main]
 async fn main() {
@@ -36,15 +37,38 @@ async fn main() {
 
     let mut active_driver = "api".to_string();
     let mut active_model = Some(model.clone());
-    let provider: Arc<dyn LlmProvider> = match resolve_subscription_driver(
+    let provider: Arc<dyn LlmProvider> = match resolve_driver_config(
         explicit_driver.as_deref(),
         &drivers_config_path,
         driver_model.clone(),
     ) {
-        Ok(Some((name, driver))) => {
+        Ok(Some((name, config))) if config.kind == DriverKind::Api => {
+            let driver = match ApiDriver::from_config(&config) {
+                Ok(driver) => driver,
+                Err(err) => {
+                    log_failure_with_reason("invalid_driver", &err.to_string());
+                    std::process::exit(1);
+                }
+            };
+            active_driver = name;
+            active_model = Some(driver.model().to_string());
+            Arc::new(driver)
+        }
+        Ok(Some((name, config))) => {
+            let driver = match build_driver(&config) {
+                Ok(driver) => driver,
+                Err(err) => {
+                    log_failure_with_reason("invalid_driver", &err.to_string());
+                    std::process::exit(1);
+                }
+            };
             active_driver = name;
             active_model = driver_model.clone();
-            Arc::new(DriverLlmProvider::new(driver, workdir, driver_model))
+            Arc::new(DriverLlmProvider::new(
+                Arc::from(driver),
+                workdir,
+                driver_model,
+            ))
         }
         Ok(None) => match env::var("TACET_API_KEY") {
             Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {

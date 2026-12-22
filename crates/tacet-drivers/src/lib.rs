@@ -7,6 +7,7 @@
 
 pub mod agents;
 pub mod agy;
+pub mod api;
 pub mod claude;
 mod cli;
 mod cli_runner;
@@ -19,6 +20,7 @@ pub mod review;
 pub mod sandbox;
 
 pub use agy::AgyDriver;
+pub use api::ApiDriver;
 pub use codex::CodexDriver;
 pub use registry::{build_driver, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig};
 pub use review::{parse_review_verdict, run_cross_model_review, ReviewRequest, ReviewVerdict};
@@ -35,7 +37,8 @@ pub use claude::ClaudeDriver;
 pub use error::{is_quota_limit_message, parse_quota_error, DriverError};
 pub use opencode::OpencodeDriver;
 pub use process::{
-    configure_process_group, kill_process_group, terminate_child, ProcessGroupGuard,
+    configure_process_group, kill_process_group, kill_process_tree, terminate_child,
+    ProcessGroupGuard,
 };
 
 /// Supported driver backends.
@@ -115,4 +118,10 @@ pub trait Driver: Send + Sync {
     /// Cancels the active run and terminates its entire child process group.
     /// Calling cancel without an active run is a no-op.
     fn cancel<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>>;
+
+    /// Synchronous cancellation request used by drop guards when an awaited
+    /// run future is dropped. Implementations should mark the run cancelled
+    /// and signal the process group immediately; [`Driver::cancel`] remains
+    /// the async contract for explicit callers.
+    fn request_cancel(&self) {}
 }

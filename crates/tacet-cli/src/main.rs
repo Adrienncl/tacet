@@ -29,7 +29,7 @@ use tacet_core::permissions::PermissionRulesConfig;
 use tacet_core::startup::EffectiveSettings;
 use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::Tool;
-use tacet_drivers::DriverKind;
+use tacet_drivers::{ApiDriver, DriverKind};
 use tacet_store::Store;
 use tacet_tools::default_tools;
 
@@ -242,7 +242,7 @@ async fn main() {
         }
     };
 
-    let client = OpenAiCompatibleClient::new(base_url, api_key, effective_model);
+    let client = OpenAiCompatibleClient::new(base_url, api_key, effective_model.as_str());
     let model_name = client.model().to_string();
     let startup_summary = settings.render_summary_with_env_file(&loaded_env_keys);
 
@@ -269,7 +269,8 @@ async fn main() {
         Some("task") => {
             eprintln!("{startup_summary}");
             let options = task_options.expect("task options parsed before client setup");
-            let exit_code = task::run_task(client, engine_config, options, None).await;
+            let driver = ApiDriver::with_client(client, Some(effective_model.clone()));
+            let exit_code = task::run_task(driver, engine_config, options, None).await;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
@@ -287,7 +288,10 @@ async fn main() {
                 std::process::exit(1);
             }
             eprintln!("{startup_summary}");
-            let provider: Arc<dyn LlmProvider> = Arc::new(client);
+            let provider: Arc<dyn LlmProvider> = Arc::new(ApiDriver::with_client(
+                client,
+                Some(effective_model.clone()),
+            ));
             let code = run_ask(provider, engine_config, &options).await;
             if code != 0 {
                 std::process::exit(code);

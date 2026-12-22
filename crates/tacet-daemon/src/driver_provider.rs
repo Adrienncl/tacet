@@ -113,8 +113,13 @@ impl LlmProvider for DriverLlmProvider {
 
         Box::pin(async move {
             let (tx, mut rx) = mpsc::channel::<DriverEvent>(64);
-            let run_handle = tokio::spawn(async move { driver.run(request, tx).await });
-            let _abort_guard = AbortOnDrop(run_handle.abort_handle());
+            let run_driver = Arc::clone(&driver);
+            let run_handle = tokio::spawn(async move { run_driver.run(request, tx).await });
+            let mut _cancel_guard = CancelOnDrop {
+                driver: Arc::clone(&driver),
+                handle: run_handle.abort_handle(),
+                armed: true,
+            };
 
             let mut answer = String::new();
             let mut usage = TokenUsage::default();
@@ -152,9 +157,9 @@ impl LlmProvider for DriverLlmProvider {
                 }
             }
 
-            let run_result = run_handle
-                .await
-                .map_err(|err| format!("driver task panicked: {err}"))?;
+            let run_result = run_handle.await;
+            _cancel_guard.armed = false;
+            let run_result = run_result.map_err(|err| format!("driver task panicked: {err}"))?;
 
             match run_result {
                 Ok(()) => Ok(LlmResponse {
@@ -178,11 +183,20 @@ impl LlmProvider for DriverLlmProvider {
     }
 }
 
-struct AbortOnDrop(tokio::task::AbortHandle);
+struct CancelOnDrop {
+    driver: Arc<dyn Driver>,
+    handle: tokio::task::AbortHandle,
+    armed: bool,
+}
 
-impl Drop for AbortOnDrop {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if self.armed {
+            // Kill the driver process group synchronously before aborting the
+            // run task so cancellation never leaves an orphaned CLI tree.
+            self.driver.request_cancel();
+        }
+        self.handle.abort();
     }
 }
 
@@ -210,13 +224,14 @@ fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, S
     Ok(Some(config))
 }
 
-/// Parses a CLI driver name (`claude`, `codex`, `agy`, `opencode`).
+/// Parses a driver name (`claude`, `codex`, `agy`, `opencode`, `api`).
 pub fn parse_driver_kind(name: &str) -> Option<DriverKind> {
     match name.trim().to_ascii_lowercase().as_str() {
         "claude" => Some(DriverKind::Claude),
         "codex" => Some(DriverKind::Codex),
         "agy" => Some(DriverKind::Agy),
         "opencode" => Some(DriverKind::Opencode),
+        "api" => Some(DriverKind::Api),
         _ => None,
     }
 }
@@ -224,23 +239,28 @@ pub fn parse_driver_kind(name: &str) -> Option<DriverKind> {
 /// Resolved subscription driver name and backend instance.
 pub type ResolvedDriver = (String, Arc<dyn Driver>);
 
-/// Resolves a subscription CLI driver from an explicit name, `.tacet/drivers.toml`,
-/// or the first supported CLI available on `PATH`.
-pub fn resolve_subscription_driver(
+/// Resolves one driver configuration from an explicit name, a configured
+/// profile (`.tacet/drivers.toml`), or the first supported CLI on `PATH`.
+///
+/// Subscription profiles are preferred over an `api` profile in automatic
+/// selection; an explicit `api` name/profile always selects the API path.
+pub fn resolve_driver_config(
     explicit_driver: Option<&str>,
     drivers_config_path: &Path,
     model_override: Option<String>,
-) -> Result<Option<ResolvedDriver>, String> {
+) -> Result<Option<(String, DriverConfig)>, String> {
+    let config_from_profile = |name: &str, profile: &tacet_drivers::DriverProfile| {
+        let mut config = profile.driver_config();
+        if model_override.is_some() {
+            config.model.clone_from(&model_override);
+        }
+        config.sandbox = sandbox_config_for(config.kind)?;
+        Ok::<_, String>((name.to_string(), config))
+    };
     if let Some(name) = explicit_driver.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
             if let Some(profile) = registry.config().profiles.get(name) {
-                let mut config = profile.driver_config();
-                if model_override.is_some() {
-                    config.model.clone_from(&model_override);
-                }
-                config.sandbox = sandbox_config_for(config.kind)?;
-                let driver = build_driver(&config).map_err(|err| err.to_string())?;
-                return Ok(Some((name.to_string(), Arc::from(driver))));
+                return config_from_profile(name, profile).map(Some);
             }
         }
         let kind = parse_driver_kind(name)
@@ -253,25 +273,18 @@ pub fn resolve_subscription_driver(
             env: BTreeMap::new(),
             sandbox: sandbox_config_for(kind)?,
         };
-        let driver = build_driver(&config).map_err(|err| err.to_string())?;
-        return Ok(Some((name.to_string(), Arc::from(driver))));
+        return Ok(Some((name.to_string(), config)));
     }
 
     if drivers_config_path.exists() {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
-            if let Some((profile_name, profile)) = registry
-                .config()
-                .profiles
+            let profiles = &registry.config().profiles;
+            let selected = profiles
                 .iter()
                 .find(|(_, profile)| profile.kind != DriverKind::Api)
-            {
-                let mut config = profile.driver_config();
-                if model_override.is_some() {
-                    config.model.clone_from(&model_override);
-                }
-                config.sandbox = sandbox_config_for(config.kind)?;
-                let driver = build_driver(&config).map_err(|err| err.to_string())?;
-                return Ok(Some((profile_name.clone(), Arc::from(driver))));
+                .or_else(|| profiles.iter().next());
+            if let Some((profile_name, profile)) = selected {
+                return config_from_profile(profile_name, profile).map(Some);
             }
         }
     }
@@ -292,12 +305,27 @@ pub fn resolve_subscription_driver(
                 env: BTreeMap::new(),
                 sandbox: sandbox_config_for(kind)?,
             };
-            let driver = build_driver(&config).map_err(|err| err.to_string())?;
-            return Ok(Some((name.to_string(), Arc::from(driver))));
+            return Ok(Some((name.to_string(), config)));
         }
     }
 
     Ok(None)
+}
+
+/// Resolves a driver backend (subscription CLI or optional `api`) from an
+/// explicit name, configured profiles, or the first supported CLI on `PATH`.
+pub fn resolve_subscription_driver(
+    explicit_driver: Option<&str>,
+    drivers_config_path: &Path,
+    model_override: Option<String>,
+) -> Result<Option<ResolvedDriver>, String> {
+    let Some((name, config)) =
+        resolve_driver_config(explicit_driver, drivers_config_path, model_override)?
+    else {
+        return Ok(None);
+    };
+    let driver = build_driver(&config).map_err(|err| err.to_string())?;
+    Ok(Some((name, Arc::from(driver))))
 }
 
 fn default_executable(kind: DriverKind) -> &'static str {
@@ -564,5 +592,62 @@ mod tests {
             .expect("driver should be Some");
         assert_eq!(resolved.0, "claude");
         assert_eq!(resolved.1.kind(), DriverKind::Claude);
+    }
+
+    #[test]
+    fn resolves_api_driver_explicitly_and_from_config() {
+        assert_eq!(parse_driver_kind("api"), Some(DriverKind::Api));
+        let path = std::env::temp_dir().join(format!(
+            "tacet-daemon-api-drivers-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+                "profiles": {
+                    "api-backup": {
+                        "kind": "api",
+                        "model": "stub-model",
+                        "env": {
+                            "TACET_API_BASE_URL": "http://127.0.0.1:1/v1",
+                            "TACET_API_KEY": "synthetic-placeholder"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let configured = resolve_subscription_driver(None, &path, None)
+            .expect("configured api profile should resolve")
+            .expect("driver should be Some");
+        assert_eq!(configured.0, "api-backup");
+        assert_eq!(configured.1.kind(), DriverKind::Api);
+
+        let path_explicit = std::env::temp_dir().join(format!(
+            "tacet-daemon-api-explicit-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path_explicit,
+            r#"{
+                "profiles": {
+                    "api": {
+                        "kind": "api",
+                        "env": {
+                            "TACET_API_BASE_URL": "http://127.0.0.1:1/v1",
+                            "TACET_API_KEY": "synthetic-placeholder"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let explicit = resolve_subscription_driver(Some("api"), &path_explicit, None)
+            .expect("explicit api driver should resolve")
+            .expect("driver should be Some");
+        assert_eq!(explicit.0, "api");
+        assert_eq!(explicit.1.kind(), DriverKind::Api);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path_explicit);
     }
 }

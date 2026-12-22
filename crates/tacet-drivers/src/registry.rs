@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgyDriver, ClaudeDriver, CodexDriver, Driver, DriverConfig, DriverError, DriverKind,
+    AgyDriver, ApiDriver, ClaudeDriver, CodexDriver, Driver, DriverConfig, DriverError, DriverKind,
     OpencodeDriver,
 };
 
@@ -229,17 +229,18 @@ impl DriverRegistry {
 
 /// Factory building the concrete driver backend for one static config.
 ///
-/// The optional API-key engine is not a subscription CLI, so `DriverKind::Api`
-/// is rejected here.
+/// Subscription CLIs and the optional API-key engine are both valid drivers
+/// behind the same trait; the API driver requires `TACET_API_KEY` (or a
+/// profile env override) and fails cleanly when the key is missing.
 pub fn build_driver(config: &DriverConfig) -> Result<Box<dyn Driver>, DriverError> {
     match config.kind {
         DriverKind::Claude => Ok(Box::new(ClaudeDriver::new(config.clone()))),
         DriverKind::Codex => Ok(Box::new(CodexDriver::new(config.clone()))),
         DriverKind::Agy => Ok(Box::new(AgyDriver::new(config.clone()))),
         DriverKind::Opencode => Ok(Box::new(OpencodeDriver::new(config.clone()))),
-        DriverKind::Api => Err(DriverError::Io(
-            "driver kind 'api' is not a subscription CLI driver".to_string(),
-        )),
+        DriverKind::Api => {
+            ApiDriver::from_config(config).map(|driver| Box::new(driver) as Box<dyn Driver>)
+        }
     }
 }
 
@@ -318,13 +319,22 @@ mod tests {
         }
         let api = DriverConfig {
             kind: DriverKind::Api,
-            executable: "tacet".to_string(),
-            model: None,
+            executable: "api".to_string(),
+            model: Some("stub-model".to_string()),
             extra_args: Vec::new(),
-            env: BTreeMap::new(),
+            env: BTreeMap::from([
+                (
+                    "TACET_API_BASE_URL".to_string(),
+                    "http://127.0.0.1:1/v1".to_string(),
+                ),
+                (
+                    "TACET_API_KEY".to_string(),
+                    "synthetic-placeholder".to_string(),
+                ),
+            ]),
             sandbox: None,
         };
-        assert!(build_driver(&api).is_err());
+        assert_eq!(build_driver(&api).unwrap().kind(), DriverKind::Api);
     }
 
     #[test]
