@@ -20,7 +20,9 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
 use tacet_core::cancellation::CancellationToken;
-use tacet_core::engine::{TacetEngine, TURN_CANCELLED};
+use tacet_core::engine::{
+    is_budget_exceeded_error, TacetEngine, BUDGET_EXCEEDED_MARKER, TURN_CANCELLED,
+};
 use tacet_core::instructions::{system_prompt_char_budget, SKILLS_CATALOG_HEADER};
 use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
@@ -2072,6 +2074,9 @@ impl<P: LlmProvider + 'static> State<P> {
                 }
                 let mut fields = turn_log_fields(&request.session_id, scheduled);
                 fields["code"] = json!(failure.code);
+                if failure.code == "budget_exceeded" {
+                    fields["marker"] = json!(BUDGET_EXCEEDED_MARKER);
+                }
                 log_event("warn", "turn_failed", fields);
                 if failure.code == "interrupted"
                     && !events
@@ -2082,6 +2087,11 @@ impl<P: LlmProvider + 'static> State<P> {
                     self.events.publish(&request.session_id, record.clone());
                     events.push(record);
                 }
+                let summary = if failure.code == "budget_exceeded" {
+                    format!("code={} marker={BUDGET_EXCEEDED_MARKER}", failure.code)
+                } else {
+                    format!("code={}", failure.code)
+                };
                 self.audit(
                     actor,
                     "turn_fail",
@@ -2092,7 +2102,7 @@ impl<P: LlmProvider + 'static> State<P> {
                     },
                     Some(&request.session_id),
                     None,
-                    &format!("code={}", failure.code),
+                    &summary,
                 )
                 .await;
                 (Err(failure), events)
@@ -2218,6 +2228,8 @@ impl<P: LlmProvider + 'static> State<P> {
             .map_err(|err| {
                 if err == TURN_CANCELLED || active.cancelled() {
                     TurnFailure::new("interrupted", "turn interrupted")
+                } else if is_budget_exceeded_error(&err) {
+                    TurnFailure::new("budget_exceeded", err)
                 } else {
                     TurnFailure::new("provider_error", err)
                 }

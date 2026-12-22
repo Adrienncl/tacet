@@ -101,7 +101,7 @@ Le daemon n'écoute qu'en loopback. Il faut l'utiliser vraiment depuis un télé
 - [x] Scheduler cron UTC + limites journalières par session (existant).
 - [x] **Événements GitHub par polling** (`gh`/API en tâche de fond) : issues `ready`, commentaires sur PR, état CI — **pas de webhook** (le daemon est en loopback + Tailnet, GitHub ne peut pas l'atteindre sans ouvrir un port).
 - [x] Dédoublonnage des événements, file bornée, budget par déclencheur, journal des déclenchements.
-- [~] Règles : quel agent/quelle session réagit à quel événement, et **ce que l'agent peut faire** (lire seule / commenter / ouvrir une PR) — règles `.tacet/triggers.json` et politique d'action appliquées ; `agent`/`session_id` restent des métadonnées consignées, non utilisées pour router l'exécution.
+- [x] Règles : quel agent/quelle session réagit à quel événement, et **ce que l'agent peut faire** (lire seule / commenter / ouvrir une PR) — règles `.tacet/triggers.json` et politique d'action appliquées ; `agent`/`session_id` routent l'exécution via les profils `.tacet/agents/*.json` et la session persistée (repli historique consigné dans l'audit).
 - [x] Réveils : nouvelle issue `ready` → tâche lancée ; CI grillée → relance bornée ; PR commentée → réponse ; tout tracé dans l'audit (`tacet triggers run`).
 - **Sortie** : une issue `ready` déclenche une tâche sans intervention ; une CI rouge relance au plus N fois ; aucun doublon.
 

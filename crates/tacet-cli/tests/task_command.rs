@@ -1297,6 +1297,7 @@ fn task_max_retries_zero_fails_immediately_without_repair_turn() {
     let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
     assert_eq!(report["status"], "failed");
     assert_eq!(report["error_step"], "checks");
+    assert_eq!(report["error_code"], "budget_exceeded");
     assert_eq!(report["retries_used"], 0);
     assert_eq!(report["max_retries"], 0);
     assert!(report["commit"].is_null());
@@ -1315,6 +1316,14 @@ fn task_max_retries_zero_fails_immediately_without_repair_turn() {
         "only system + initial user + initial assistant messages expected"
     );
     drop(conn);
+    let store = Store::open(&db_path).unwrap();
+    let audit = store.list_audit_events(20, None).unwrap();
+    assert!(
+        audit.iter().any(|event| event.action == "task_fail"
+            && event.summary.contains("error_code=budget_exceeded")
+            && event.summary.contains("marker=TACET_BUDGET_EXCEEDED")),
+        "missing budget audit marker: {audit:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

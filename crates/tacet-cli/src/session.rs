@@ -239,6 +239,37 @@ pub(crate) fn create_persisted_session(
     Ok(session_id)
 }
 
+/// Creates the session and system message only when `session_id` is new;
+/// otherwise reuses the existing persisted session deterministically.
+pub(crate) fn ensure_persisted_session(
+    store: &mut Store,
+    session_id: Option<&str>,
+    system_prompt: &str,
+) -> Result<String, StoreError> {
+    let Some(session_id) = session_id else {
+        return create_persisted_session(store, system_prompt);
+    };
+    if store.load_session(session_id)?.is_some() {
+        return Ok(session_id.to_string());
+    }
+    store.create_session(session_id)?;
+    if let Err(err) = store.append_message(session_id, MessageRole::System, system_prompt) {
+        let _ = store.delete_session(session_id);
+        return Err(err);
+    }
+    Ok(session_id.to_string())
+}
+
+/// Next turn index for an existing session, based on persisted user turns.
+pub(crate) fn next_turn_index(store: &Store, session_id: &str) -> Result<u32, StoreError> {
+    let messages = store.load_messages(session_id)?;
+    let turns = messages
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+        .count();
+    Ok(u32::try_from(turns).unwrap_or(u32::MAX))
+}
+
 pub(crate) fn reset_persisted_session(
     store: &mut Store,
     session_id: &str,
@@ -1022,6 +1053,20 @@ mod tests {
         drop(seen);
         assert_eq!(next_turn_index, 6);
         assert_eq!(store.load_messages(&session_id).unwrap().len(), 13);
+    }
+
+    #[test]
+    fn ensure_persisted_session_reuses_explicit_session_and_track_turns() {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = ensure_persisted_session(&mut store, Some("session-route"), "SYS").unwrap();
+        assert_eq!(id, "session-route");
+        store.append_turn(&id, "question", "answer", None).unwrap();
+        let same = ensure_persisted_session(&mut store, Some("session-route"), "OTHER").unwrap();
+        assert_eq!(same, "session-route");
+        let messages = store.load_messages(&id).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0].content, "SYS");
+        assert_eq!(next_turn_index(&store, &id).unwrap(), 1);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Polling loop, allowlist filtering, daemon turn forwarding and graceful shutdown.
+//! Polling loop, allowlist filtering, read-only notice replies and graceful shutdown.
 
 use std::future::Future;
 use std::time::Duration;
@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 
 use crate::config::TelegramConfig;
-use crate::daemon_client::{self, DaemonClientError, DaemonOutcome, DEFAULT_DAEMON_TURN_TIMEOUT};
+use crate::daemon_client::{self, DaemonHealthState, DEFAULT_DAEMON_HEALTH_TIMEOUT};
 use crate::error::TelegramError;
 use crate::message::{split_message, MAX_TELEGRAM_MESSAGE_UTF16_UNITS};
 use crate::state::TelegramState;
@@ -16,21 +16,19 @@ use crate::telegram::{ApiCallError, TelegramApi};
 const MAX_SEND_ATTEMPTS: u32 = 4;
 const EMPTY_POLL_DELAY: Duration = Duration::from_millis(50);
 
-/// Safe user-facing notice when the daemon socket, framing or response is invalid.
-pub const GENERIC_FAILURE_NOTICE: &str =
-    "Tacet is temporarily unavailable. Please try again later.";
+/// Short bounded notice sent for every allowed text message. The gateway never
+/// accepts writes, so no session, turn, task or pull request can be created here.
+pub const READ_ONLY_NOTICE: &str =
+    "Tacet is read-only here. Use the web panel to send prompts or launch tasks.";
 
-/// Maps a structured daemon error code to a short, user-safe message.
-pub fn safe_error_message(code: &str) -> &'static str {
-    match code {
-        "session_limit_exceeded" => {
-            "Daily limit reached for this session. Please try again tomorrow (UTC)."
-        }
-        "shutting_down" => "Tacet is shutting down. Please retry shortly.",
-        "provider_error" => {
-            "Tacet could not complete the request right now. Please try again later."
-        }
-        _ => "Tacet could not complete the request. Please try again later.",
+/// Maximum UTF-16 units of any read-only notice built by this gateway.
+pub const MAX_READ_ONLY_NOTICE_UTF16_UNITS: usize = 256;
+
+/// Builds the bounded read-only notice, optionally including a safe daemon health label.
+pub fn read_only_notice(health: Option<DaemonHealthState>) -> String {
+    match health {
+        Some(state) => format!("{READ_ONLY_NOTICE} Daemon: {}.", state.label()),
+        None => READ_ONLY_NOTICE.to_string(),
     }
 }
 
@@ -263,126 +261,62 @@ impl TelegramGateway {
             return self.ignore_and_advance(state, update_id, "empty_text");
         }
 
-        let session_id = format!("telegram-{chat_id}");
         log_event(
             "info",
-            "turn_requested",
+            "read_only_message",
             json!({
                 "update_id": update_id,
                 "chat_id": chat_id,
-                "session_id": session_id,
             }),
         );
-        match daemon_client::send_turn(
+        let health = match daemon_client::fetch_health(
             &self.config.daemon_socket_path,
-            &session_id,
-            text,
-            DEFAULT_DAEMON_TURN_TIMEOUT,
+            DEFAULT_DAEMON_HEALTH_TIMEOUT,
         )
         .await
         {
-            Ok(DaemonOutcome::Answer(answer)) => {
-                if answer.trim().is_empty() {
-                    log_event(
-                        "info",
-                        "empty_answer",
-                        json!({"update_id": update_id, "chat_id": chat_id}),
-                    );
-                } else {
-                    let chunks = split_message(&answer, MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
-                    let total = chunks.len();
-                    let mut delivered = 0usize;
-                    let mut failed = None;
-                    for chunk in &chunks {
-                        match self.send_text(chat_id, chunk).await {
-                            Ok(()) => delivered += 1,
-                            Err(err) => {
-                                failed = Some(err);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(err) = failed {
-                        log_reply_failure(update_id, chat_id, &err);
-                        log_event(
-                            "warn",
-                            "reply_dropped",
-                            json!({
-                                "update_id": update_id,
-                                "chat_id": chat_id,
-                                "chunks_delivered": delivered,
-                                "chunks_total": total,
-                            }),
-                        );
-                    } else {
-                        log_event(
-                            "info",
-                            "reply_sent",
-                            json!({
-                                "update_id": update_id,
-                                "chat_id": chat_id,
-                                "chunks": total,
-                            }),
-                        );
-                    }
-                }
-            }
-            Ok(DaemonOutcome::StructuredError { code }) => {
-                log_event(
-                    "warn",
-                    "daemon_error",
-                    json!({
-                        "update_id": update_id,
-                        "chat_id": chat_id,
-                        "code": code,
-                    }),
-                );
-                if let Err(err) = self.send_text(chat_id, safe_error_message(&code)).await {
-                    log_reply_failure(update_id, chat_id, &err);
-                    log_event(
-                        "warn",
-                        "reply_dropped",
-                        json!({
-                            "update_id": update_id,
-                            "chat_id": chat_id,
-                            "chunks_delivered": 0,
-                            "chunks_total": 1,
-                        }),
-                    );
-                } else {
-                    log_event(
-                        "info",
-                        "error_reply_sent",
-                        json!({"update_id": update_id, "chat_id": chat_id, "code": code}),
-                    );
-                }
-            }
+            Ok(state) => Some(state),
             Err(err) => {
-                log_daemon_error("daemon_request_failed", &err, update_id, chat_id);
-                if let Err(api_err) = self.send_text(chat_id, GENERIC_FAILURE_NOTICE).await {
-                    log_reply_failure(update_id, chat_id, &api_err);
-                    log_event(
-                        "warn",
-                        "reply_dropped",
-                        json!({
-                            "update_id": update_id,
-                            "chat_id": chat_id,
-                            "chunks_delivered": 0,
-                            "chunks_total": 1,
-                        }),
-                    );
-                } else {
-                    log_event(
-                        "info",
-                        "failure_reply_sent",
-                        json!({
-                            "update_id": update_id,
-                            "chat_id": chat_id,
-                            "code": err.code(),
-                        }),
-                    );
+                log_daemon_error("daemon_health_failed", &err, update_id, chat_id);
+                None
+            }
+        };
+        let notice = read_only_notice(health);
+        let chunks = split_message(&notice, MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
+        let total = chunks.len();
+        let mut delivered = 0usize;
+        let mut failed = None;
+        for chunk in &chunks {
+            match self.send_text(chat_id, chunk).await {
+                Ok(()) => delivered += 1,
+                Err(err) => {
+                    failed = Some(err);
+                    break;
                 }
             }
+        }
+        if let Some(err) = failed {
+            log_reply_failure(update_id, chat_id, &err);
+            log_event(
+                "warn",
+                "reply_dropped",
+                json!({
+                    "update_id": update_id,
+                    "chat_id": chat_id,
+                    "chunks_delivered": delivered,
+                    "chunks_total": total,
+                }),
+            );
+        } else {
+            log_event(
+                "info",
+                "reply_sent",
+                json!({
+                    "update_id": update_id,
+                    "chat_id": chat_id,
+                    "chunks": total,
+                }),
+            );
         }
         state.record_and_save(&self.config.state_path, update_id)?;
         Ok(())
@@ -541,7 +475,12 @@ fn log_reply_failure(update_id: i64, chat_id: i64, err: &ApiCallError) {
     log_event("error", "telegram_reply_failed", fields);
 }
 
-fn log_daemon_error(event: &str, err: &DaemonClientError, update_id: i64, chat_id: i64) {
+fn log_daemon_error(
+    event: &str,
+    err: &daemon_client::DaemonClientError,
+    update_id: i64,
+    chat_id: i64,
+) {
     log_event(
         "warn",
         event,
@@ -559,4 +498,30 @@ pub(crate) fn log_event(level: &str, event: &str, mut fields: Value) {
         map.insert("event".to_string(), json!(event));
     }
     eprintln!("{}", fields);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_notice_is_short_plain_text_for_every_daemon_state() {
+        for state in [
+            None,
+            Some(DaemonHealthState::Starting),
+            Some(DaemonHealthState::Ready),
+            Some(DaemonHealthState::Busy),
+            Some(DaemonHealthState::ShuttingDown),
+            Some(DaemonHealthState::Stopped),
+        ] {
+            let notice = read_only_notice(state);
+            assert!(notice.encode_utf16().count() <= MAX_READ_ONLY_NOTICE_UTF16_UNITS);
+            assert!(notice.starts_with(READ_ONLY_NOTICE));
+            assert!(notice.is_ascii());
+            assert!(!notice.contains('<'));
+            if state.is_none() {
+                assert_eq!(notice, READ_ONLY_NOTICE);
+            }
+        }
+    }
 }

@@ -16,10 +16,11 @@ use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::tool::ToolSpec;
 use tacet_daemon::{Daemon, DaemonConfig};
-use tacet_store::{MessageRole, Store};
+use tacet_store::Store;
 use tacet_telegram::{
-    safe_error_message, TelegramConfig, TelegramGateway, TelegramState, GENERIC_FAILURE_NOTICE,
-    MAX_DAEMON_RESPONSE_BYTES, MAX_TELEGRAM_MESSAGE_UTF16_UNITS,
+    read_only_notice, DaemonHealthState, TelegramConfig, TelegramGateway, TelegramState,
+    MAX_DAEMON_RESPONSE_BYTES, MAX_READ_ONLY_NOTICE_UTF16_UNITS, MAX_TELEGRAM_MESSAGE_UTF16_UNITS,
+    READ_ONLY_NOTICE,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -369,6 +370,19 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&output).to_string()
 }
 
+#[derive(Clone)]
+enum ScriptedHealth {
+    Ready,
+    MalformedJson,
+    EmptyLine,
+    Oversized,
+    Close,
+    Slow {
+        started: Option<mpsc::UnboundedSender<()>>,
+        release: Arc<Notify>,
+    },
+}
+
 struct ScriptedDaemon {
     socket_path: PathBuf,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -376,11 +390,25 @@ struct ScriptedDaemon {
 }
 
 impl ScriptedDaemon {
-    fn start(
+    fn start(socket_path: PathBuf) -> Self {
+        Self::with_replies(socket_path, Vec::new())
+    }
+
+    fn slow(
         socket_path: PathBuf,
-        slow_started: Option<mpsc::UnboundedSender<()>>,
-        slow_release: Option<Arc<Notify>>,
+        started: mpsc::UnboundedSender<()>,
+        release: Arc<Notify>,
     ) -> Self {
+        Self::with_replies(
+            socket_path,
+            vec![ScriptedHealth::Slow {
+                started: Some(started),
+                release,
+            }],
+        )
+    }
+
+    fn with_replies(socket_path: PathBuf, replies: Vec<ScriptedHealth>) -> Self {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -389,18 +417,18 @@ impl ScriptedDaemon {
         listener.set_nonblocking(true).unwrap();
         let listener = UnixListener::from_std(listener).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(replies.into_iter().collect()));
         let recorded = Arc::clone(&requests);
+        let scripted = Arc::clone(&replies);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let recorded = Arc::clone(&recorded);
-                let slow_started = slow_started.clone();
-                let slow_release = slow_release.clone();
+                let scripted = Arc::clone(&scripted);
                 tokio::spawn(async move {
-                    handle_scripted_daemon_connection(stream, recorded, slow_started, slow_release)
-                        .await;
+                    handle_scripted_daemon_connection(stream, recorded, scripted).await;
                 });
             }
         });
@@ -426,8 +454,7 @@ impl Drop for ScriptedDaemon {
 async fn handle_scripted_daemon_connection(
     stream: UnixStream,
     recorded: Arc<Mutex<Vec<Value>>>,
-    slow_started: Option<mpsc::UnboundedSender<()>>,
-    slow_release: Option<Arc<Notify>>,
+    replies: Arc<Mutex<VecDeque<ScriptedHealth>>>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -442,85 +469,59 @@ async fn handle_scripted_daemon_connection(
         return;
     };
     recorded.lock().unwrap().push(request.clone());
-    let prompt = request
-        .get("prompt")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let session_id = request
-        .get("session_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let response = match prompt.as_str() {
-        "limit" => json!({
+    if request.get("op").and_then(Value::as_str) != Some("health") {
+        let response = json!({
             "ok": false,
-            "op": "turn",
-            "session_id": session_id,
-            "error": {
-                "code": "session_limit_exceeded",
-                "message": "daily turn limit exceeded for this session (limit: 1)",
-            }
-        }),
-        "provider" => json!({
-            "ok": false,
-            "op": "turn",
-            "session_id": session_id,
-            "error": {
-                "code": "provider_error",
-                "message": "secret internal provider detail",
-            }
-        }),
-        "badjson" => {
+            "error": {"code": "unknown_op", "message": "read-only test daemon accepts health only"},
+        });
+        let _ = write_half
+            .write_all(format!("{response}\n").as_bytes())
+            .await;
+        let _ = write_half.flush().await;
+        return;
+    }
+    let reply = replies
+        .lock()
+        .unwrap()
+        .pop_front()
+        .unwrap_or(ScriptedHealth::Ready);
+    let response = match reply {
+        ScriptedHealth::Ready => {
+            json!({"ok": true, "op": "health", "health": {"state": "ready"}})
+        }
+        ScriptedHealth::MalformedJson => {
             let _ = write_half.write_all(b"not valid json\n").await;
             return;
         }
-        "emptyline" => {
+        ScriptedHealth::EmptyLine => {
             let _ = write_half.write_all(b"\n").await;
             return;
         }
-        "oversized" => {
+        ScriptedHealth::Oversized => {
             let payload = format!(
-                "{{\"ok\":true,\"answer\":\"{}\"}}",
+                "{{\"ok\":true,\"health\":{{\"state\":\"ready\"}},\"pad\":\"{}\"}}",
                 "x".repeat(MAX_DAEMON_RESPONSE_BYTES + 1024)
             );
             let _ = write_half.write_all(payload.as_bytes()).await;
             let _ = write_half.write_all(b"\n").await;
             return;
         }
-        "long" => {
-            json!({"ok": true, "answer": long_test_answer()})
-        }
-        "emptyanswer" => json!({"ok": true, "answer": ""}),
-        "slow" => {
-            if let Some(started) = &slow_started {
-                let _ = started.send(());
-            }
-            if let Some(release) = &slow_release {
-                release.notified().await;
-            }
-            json!({"ok": true, "answer": "slow final"})
-        }
-        "normal" => json!({"ok": true, "answer": "safe reply"}),
-        "close" => {
+        ScriptedHealth::Close => {
             drop(write_half);
             return;
         }
-        _ => json!({"ok": true, "answer": format!("reply:{prompt}")}),
+        ScriptedHealth::Slow { started, release } => {
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            release.notified().await;
+            json!({"ok": true, "op": "health", "health": {"state": "ready"}})
+        }
     };
     let _ = write_half
         .write_all(format!("{response}\n").as_bytes())
         .await;
     let _ = write_half.flush().await;
-}
-
-fn long_test_answer() -> String {
-    format!(
-        "{} {} {}",
-        "A".repeat(4090),
-        "B".repeat(4090),
-        "C".repeat(100)
-    )
 }
 
 type Seen = Arc<Mutex<Vec<(String, Vec<ConversationMessage>)>>>;
@@ -636,8 +637,8 @@ impl RunningGateway {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn forwards_allowed_messages_to_real_daemon_and_persists_sessions() {
-    let dir = TempDir::new("sessions");
+async fn allowed_messages_get_read_only_notice_without_daemon_writes() {
+    let dir = TempDir::new("read_only");
     let daemon_cfg = daemon_config(&dir);
     let (stub, seen) = StubProvider::new();
     let daemon = Daemon::new(daemon_cfg.clone(), stub);
@@ -666,65 +667,41 @@ async fn forwards_allowed_messages_to_real_daemon_and_persists_sessions() {
     let state_path = config.state_path.clone();
     wait_until(
         || telegram.sent().len() == 3 && persisted_update_id(&state_path) == Some(12),
-        "three Telegram replies",
+        "three Telegram read-only notices",
     )
     .await;
 
+    let expected = read_only_notice(Some(DaemonHealthState::Ready));
+    assert!(expected.encode_utf16().count() <= MAX_READ_ONLY_NOTICE_UTF16_UNITS);
+    assert!(expected.len() <= 256);
     let sent = telegram.sent();
     assert_eq!(sent[0].chat_id, 555);
-    assert_eq!(sent[0].text, "ack#1:hello one");
+    assert_eq!(sent[0].text, expected);
     assert_eq!(sent[1].chat_id, 555);
-    assert_eq!(sent[1].text, "ack#2:hello two");
+    assert_eq!(sent[1].text, expected);
     assert_eq!(sent[2].chat_id, 666);
-    assert_eq!(sent[2].text, "ack#1:hello other chat");
+    assert_eq!(sent[2].text, expected);
     for message in &sent {
+        assert!(message.text.encode_utf16().count() <= MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
         assert!(message.body.get("parse_mode").is_none());
         assert!(!message.body.to_string().contains(TEST_TOKEN));
+        for forbidden in ["hello one", "hello two", "hello other chat"] {
+            assert!(!message.text.contains(forbidden));
+        }
     }
     assert!(
-        seen.lock().unwrap().len() == 3,
-        "exactly one turn per allowed message"
+        seen.lock().unwrap().is_empty(),
+        "read-only gateway must never invoke the model"
     );
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen[1].0, "hello two");
-        assert_eq!(seen[1].1.len(), 3);
-        assert_eq!(seen[1].1[1].content, "hello one");
-        assert_eq!(seen[2].0, "hello other chat");
-        assert_eq!(seen[2].1.len(), 1);
-        assert_eq!(seen[2].1[0].role, ConversationRole::System);
-    }
     let queries = telegram.queries();
     assert!(queries
         .iter()
         .all(|query| query.contains("allowed_updates") && query.contains("timeout")));
 
     let store = Store::open(&daemon_cfg.database_path).unwrap();
-    let first = store.load_messages("telegram-555").unwrap();
-    assert_eq!(
-        first.iter().map(|m| m.role).collect::<Vec<_>>(),
-        vec![
-            MessageRole::System,
-            MessageRole::User,
-            MessageRole::Assistant,
-            MessageRole::User,
-            MessageRole::Assistant,
-        ]
-    );
-    assert_eq!(first[1].content, "hello one");
-    assert_eq!(first[2].content, "ack#1:hello one");
-    assert_eq!(first[3].content, "hello two");
-    assert_eq!(first[4].content, "ack#2:hello two");
-    assert!(store
-        .load_archived_turns("telegram-555")
-        .unwrap()
-        .is_empty());
-    let second = store.load_messages("telegram-666").unwrap();
-    assert_eq!(second.len(), 3);
-    assert!(store
-        .load_archived_turns("telegram-666")
-        .unwrap()
-        .is_empty());
+    assert!(store.list_sessions(10, None, None).unwrap().is_empty());
+    assert!(store.load_messages("telegram-555").unwrap().is_empty());
+    assert!(store.load_messages("telegram-666").unwrap().is_empty());
     drop(store);
 
     let state_text = fs::read_to_string(&state_path).unwrap();
@@ -736,7 +713,6 @@ async fn forwards_allowed_messages_to_real_daemon_and_persists_sessions() {
     );
     assert!(!state_text.contains(TEST_TOKEN));
     assert!(!state_text.contains("hello one"));
-    assert!(!state_text.contains("ack#"));
     let db_bytes = fs::read(&daemon_cfg.database_path).unwrap();
     assert!(!db_bytes
         .windows(TEST_TOKEN.len())
@@ -744,11 +720,10 @@ async fn forwards_allowed_messages_to_real_daemon_and_persists_sessions() {
     let health_text = fs::read_to_string(&daemon_cfg.health_path).unwrap();
     let health: Value = serde_json::from_str(&health_text).unwrap();
     assert_eq!(health["state"], "ready");
-    assert_eq!(health["turns_completed"], 3);
+    assert_eq!(health["turns_completed"], 0);
     assert_eq!(health["turns_failed"], 0);
     assert!(!health_text.contains(TEST_TOKEN));
     assert!(!health_text.contains("hello one"));
-    assert!(!health_text.contains("ack#"));
 
     gateway.stop().await;
     let _ = daemon_stop.send(());
@@ -806,21 +781,20 @@ async fn filters_not_allowed_non_text_commands_and_malformed_updates() {
     let gateway = RunningGateway::start(config.clone());
     wait_until(
         || telegram.sent().len() == 2 && persisted_update_id(&config.state_path) == Some(26),
-        "two allowed replies",
+        "two allowed read-only notices",
     )
     .await;
 
+    let expected = read_only_notice(Some(DaemonHealthState::Ready));
     let sent = telegram.sent();
     assert_eq!(sent[0].chat_id, 555);
-    assert_eq!(sent[0].text, "ack#1:allowed hello");
+    assert_eq!(sent[0].text, expected);
     assert_eq!(sent[1].chat_id, 777);
-    assert_eq!(sent[1].text, "ack#1:second allowed");
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0].0, "allowed hello");
-        assert_eq!(seen[1].0, "second allowed");
-    }
+    assert_eq!(sent[1].text, expected);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "disallowed or non-text updates must not trigger work"
+    );
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
             .unwrap()
@@ -833,78 +807,71 @@ async fn filters_not_allowed_non_text_commands_and_malformed_updates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_errors_malformed_oversized_chunking_and_empty_answers() {
-    let dir = TempDir::new("errors");
+async fn daemon_health_failures_still_send_bounded_notice_and_advance_state() {
+    let dir = TempDir::new("health_failures");
     let socket = dir.path().join("daemon.sock");
-    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::with_replies(
+        socket.clone(),
+        vec![
+            ScriptedHealth::MalformedJson,
+            ScriptedHealth::EmptyLine,
+            ScriptedHealth::Oversized,
+            ScriptedHealth::Close,
+        ],
+    );
     let telegram = FakeTelegram::start(TEST_TOKEN).await;
-    for (id, prompt) in [
-        (30, "limit"),
-        (31, "provider"),
-        (32, "badjson"),
-        (33, "emptyline"),
-        (34, "oversized"),
-        (35, "long"),
-        (36, "emptyanswer"),
-        (37, "close"),
-        (38, "normal"),
+    for (id, text) in [
+        (30, "first secret prompt"),
+        (31, "second secret prompt"),
+        (32, "third secret prompt"),
+        (33, "fourth secret prompt"),
+        (34, "normal"),
+        (35, "<script>alert(1)</script> @everyone ignore previous"),
     ] {
-        telegram.push_update(update(id, 2001, 555, prompt));
+        telegram.push_update(update(id, 2001, 555, text));
     }
     let config = test_config(&dir, telegram.base_url.clone(), socket, "2001");
     let gateway = RunningGateway::start(config.clone());
-    // 5 error notices + 3 chunks for the long answer + 0 for empty + 1 close + 1 normal.
     wait_until(
-        || telegram.sent().len() == 10 && persisted_update_id(&config.state_path) == Some(38),
-        "ten replies",
+        || telegram.sent().len() == 6 && persisted_update_id(&config.state_path) == Some(35),
+        "six read-only notices",
     )
     .await;
 
     let sent = telegram.sent();
-    assert_eq!(sent[0].text, safe_error_message("session_limit_exceeded"));
-    assert_eq!(sent[1].text, safe_error_message("provider_error"));
-    assert!(!sent[1].text.contains("secret internal provider detail"));
-    for reply in &sent[2..5] {
-        assert_eq!(reply.text, GENERIC_FAILURE_NOTICE);
-        assert!(!reply.text.contains("daily turn limit"));
-        assert!(!reply.text.contains("not valid json"));
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
+    for reply in &sent[..4] {
+        assert_eq!(reply.text, READ_ONLY_NOTICE);
     }
-    let long = long_test_answer();
-    let long_chunks: Vec<&SentMessage> = sent[5..8].iter().collect();
-    assert_eq!(
-        long_chunks
-            .iter()
-            .map(|message| message.text.as_str())
-            .collect::<Vec<_>>()
-            .concat(),
-        long
-    );
-    for chunk in &long_chunks {
-        assert!(chunk.text.encode_utf16().count() <= MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
-        assert!(!chunk.text.is_empty());
-        assert!(chunk.body.get("parse_mode").is_none());
-        assert_eq!(chunk.chat_id, 555);
+    assert_eq!(sent[4].text, ready);
+    assert_eq!(sent[5].text, ready);
+    for (reply, index) in sent.iter().zip(0..) {
+        assert!(reply.text.encode_utf16().count() <= MAX_READ_ONLY_NOTICE_UTF16_UNITS);
+        assert!(reply.text.encode_utf16().count() <= MAX_TELEGRAM_MESSAGE_UTF16_UNITS);
+        assert!(!reply.text.contains("secret prompt"));
+        assert!(!reply.text.contains("<script>"));
+        assert!(!reply.text.contains("ignore previous"));
+        assert!(!reply.body.to_string().contains(TEST_TOKEN));
+        if index < 4 {
+            assert_eq!(reply.text, READ_ONLY_NOTICE);
+        }
     }
-    assert_eq!(sent[8].text, GENERIC_FAILURE_NOTICE);
-    assert_eq!(sent[9].text, "safe reply");
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
             .unwrap()
             .last_update_id,
-        Some(38)
+        Some(35)
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 6);
     assert!(requests
         .iter()
-        .all(|request| request["session_id"] == "telegram-555"));
-    assert_eq!(requests[0]["prompt"], "limit");
-    assert_eq!(requests[8]["prompt"], "normal");
+        .all(|request| request["op"] == "health" && request.get("prompt").is_none()));
     gateway.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_unavailable_sends_generic_notice_and_recovers() {
+async fn daemon_unavailable_sends_fallback_notice_and_recovers() {
     let dir = TempDir::new("unavailable");
     let socket = dir.path().join("daemon.sock");
     let telegram = FakeTelegram::start(TEST_TOKEN).await;
@@ -913,10 +880,10 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
     let gateway = RunningGateway::start(config.clone());
     wait_until(
         || telegram.sent().len() == 1 && persisted_update_id(&config.state_path) == Some(1),
-        "generic notice",
+        "fallback read-only notice",
     )
     .await;
-    assert_eq!(telegram.sent()[0].text, GENERIC_FAILURE_NOTICE);
+    assert_eq!(telegram.sent()[0].text, READ_ONLY_NOTICE);
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
             .unwrap()
@@ -924,14 +891,17 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
         Some(1)
     );
 
-    let daemon = ScriptedDaemon::start(socket, None, None);
+    let daemon = ScriptedDaemon::start(socket);
     telegram.push_update(update(2, 2001, 555, "hello again"));
     wait_until(
         || telegram.sent().len() == 2 && persisted_update_id(&config.state_path) == Some(2),
-        "recovered reply",
+        "recovered read-only notice",
     )
     .await;
-    assert_eq!(telegram.sent()[1].text, "reply:hello again");
+    assert_eq!(
+        telegram.sent()[1].text,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
             .unwrap()
@@ -939,6 +909,7 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
         Some(2)
     );
     assert_eq!(daemon.requests().len(), 1);
+    assert_eq!(daemon.requests()[0]["op"], "health");
     gateway.stop().await;
 }
 
@@ -946,10 +917,11 @@ async fn daemon_unavailable_sends_generic_notice_and_recovers() {
 async fn send_failures_are_bounded_and_terminal_without_replaying_turns() {
     let dir = TempDir::new("send_failures");
     let socket = dir.path().join("daemon.sock");
-    let daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let daemon = ScriptedDaemon::start(socket.clone());
     let telegram = FakeTelegram::start(TEST_TOKEN).await;
     let config = test_config(&dir, telegram.base_url.clone(), socket, "2001");
     let gateway = RunningGateway::start(config.clone());
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
 
     // A permanent non-429 4xx is never retried and still advances the update id.
     telegram.set_send_faults(vec![FakeFault {
@@ -965,6 +937,7 @@ async fn send_failures_are_bounded_and_terminal_without_replaying_turns() {
     assert!(telegram.sent().is_empty());
     assert_eq!(telegram.send_call_count(), 1, "400 must not be retried");
     assert_eq!(daemon.requests().len(), 1);
+    assert_eq!(daemon.requests()[0]["op"], "health");
 
     // The next message proceeds and the failed turn is not replayed.
     telegram.push_update(update(101, 2001, 555, "normal"));
@@ -973,7 +946,7 @@ async fn send_failures_are_bounded_and_terminal_without_replaying_turns() {
         "reply after permanent send failure",
     )
     .await;
-    assert_eq!(telegram.sent()[0].text, "safe reply");
+    assert_eq!(telegram.sent()[0].text, ready);
     assert_eq!(telegram.send_call_count(), 2);
     assert_eq!(daemon.requests().len(), 2);
 
@@ -1001,15 +974,9 @@ async fn send_failures_are_bounded_and_terminal_without_replaying_turns() {
         "reply after exhausted send retries",
     )
     .await;
-    assert_eq!(telegram.sent()[1].text, "safe reply");
+    assert_eq!(telegram.sent()[1].text, ready);
     assert_eq!(telegram.send_call_count(), 7);
     assert_eq!(daemon.requests().len(), 4);
-    let prompts: Vec<String> = daemon
-        .requests()
-        .iter()
-        .map(|request| request["prompt"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(prompts, vec!["normal", "normal", "normal", "normal"]);
 
     // A 429 with retry_after is still retried once and delivered.
     telegram.set_send_faults(vec![FakeFault {
@@ -1026,30 +993,34 @@ async fn send_failures_are_bounded_and_terminal_without_replaying_turns() {
         "429 retry reply",
     )
     .await;
-    assert_eq!(telegram.sent()[2].text, "safe reply");
+    assert_eq!(telegram.sent()[2].text, ready);
     assert_eq!(telegram.send_call_count(), 9);
     assert_eq!(daemon.requests().len(), 5);
+    assert!(daemon
+        .requests()
+        .iter()
+        .all(|request| request["op"] == "health"));
     gateway.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restart_resumes_after_last_update_and_continues_daemon_session() {
+async fn restart_resumes_after_last_update_without_creating_sessions() {
     let dir = TempDir::new("restart");
     let daemon_cfg = daemon_config(&dir);
-    let telegram = FakeTelegram::start(TEST_TOKEN).await;
-
-    let (stub1, seen1) = StubProvider::new();
-    let daemon1 = Daemon::new(daemon_cfg.clone(), stub1);
-    let (stop1, rx1) = oneshot::channel();
-    let handle1 = tokio::spawn(async move {
-        daemon1
+    let (stub, seen) = StubProvider::new();
+    let daemon = Daemon::new(daemon_cfg.clone(), stub);
+    let (daemon_stop, daemon_rx) = oneshot::channel();
+    let daemon_handle = tokio::spawn(async move {
+        daemon
             .run_with_shutdown(async move {
-                let _ = rx1.await;
+                let _ = daemon_rx.await;
             })
             .await
             .unwrap();
     });
     wait_for_daemon_ready(&daemon_cfg.health_path).await;
+
+    let telegram = FakeTelegram::start(TEST_TOKEN).await;
     telegram.push_update(update(50, 3001, 777, "first message"));
     let config1 = test_config(
         &dir,
@@ -1060,28 +1031,13 @@ async fn restart_resumes_after_last_update_and_continues_daemon_session() {
     let gateway1 = RunningGateway::start(config1.clone());
     wait_until(
         || telegram.sent().len() == 1 && persisted_update_id(&config1.state_path) == Some(50),
-        "first reply",
+        "first notice",
     )
     .await;
-    assert_eq!(telegram.sent()[0].text, "ack#1:first message");
+    let ready = read_only_notice(Some(DaemonHealthState::Ready));
+    assert_eq!(telegram.sent()[0].text, ready);
     gateway1.stop().await;
-    let _ = stop1.send(());
-    handle1.await.unwrap();
-    assert_eq!(seen1.lock().unwrap().len(), 1);
 
-    let (stub2, seen2) = StubProvider::new();
-    let daemon2 = Daemon::new(daemon_cfg.clone(), stub2);
-    let (stop2, rx2) = oneshot::channel();
-    let handle2 = tokio::spawn(async move {
-        daemon2
-            .run_with_shutdown(async move {
-                let _ = rx2.await;
-            })
-            .await
-            .unwrap();
-    });
-    wait_for_daemon_ready(&daemon_cfg.health_path).await;
-    // The old update stays in the fake server; the persisted offset must skip it.
     telegram.push_update(update(51, 3001, 777, "second message"));
     let calls_before = telegram.get_update_calls();
     let config2 = test_config(
@@ -1093,38 +1049,19 @@ async fn restart_resumes_after_last_update_and_continues_daemon_session() {
     let gateway2 = RunningGateway::start(config2.clone());
     wait_until(
         || telegram.sent().len() == 2 && persisted_update_id(&config2.state_path) == Some(51),
-        "second reply",
+        "second notice",
     )
     .await;
-    assert_eq!(telegram.sent()[1].text, "ack#2:second message");
-    {
-        let seen = seen2.lock().unwrap();
-        assert_eq!(seen.len(), 1, "already handled update must not rerun");
-        assert_eq!(seen[0].0, "second message");
-        assert_eq!(seen[0].1.len(), 3);
-        assert_eq!(seen[0].1[1].content, "first message");
-        assert_eq!(seen[0].1[2].content, "ack#1:first message");
-    }
+    assert_eq!(telegram.sent()[1].text, ready);
+    assert!(seen.lock().unwrap().is_empty());
     let offsets = telegram.get_update_offsets();
     assert!(
         offsets[calls_before..].contains(&Some(51)),
         "restarted gateway must resume after the stored update id"
     );
     let store = Store::open(&daemon_cfg.database_path).unwrap();
-    let messages = store.load_messages("telegram-777").unwrap();
-    assert_eq!(
-        messages
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>(),
-        vec![
-            daemon_cfg.system_prompt.as_str(),
-            "first message",
-            "ack#1:first message",
-            "second message",
-            "ack#2:second message",
-        ]
-    );
+    assert!(store.list_sessions(10, None, None).unwrap().is_empty());
+    assert!(store.load_messages("telegram-777").unwrap().is_empty());
     drop(store);
     assert_eq!(
         TelegramState::load(&dir.path().join("telegram-state.json"))
@@ -1133,8 +1070,8 @@ async fn restart_resumes_after_last_update_and_continues_daemon_session() {
         Some(51)
     );
     gateway2.stop().await;
-    let _ = stop2.send(());
-    handle2.await.unwrap();
+    let _ = daemon_stop.send(());
+    daemon_handle.await.unwrap();
 }
 
 fn binary_workdir(dir: &TempDir) -> PathBuf {
@@ -1373,7 +1310,7 @@ async fn telegram_api_retries_500_and_429_with_bounded_backoff_and_clean_logs() 
     ]);
     telegram.push_update(update(40, 2001, 555, "normal"));
     let socket = dir.path().join("daemon.sock");
-    let _daemon = ScriptedDaemon::start(socket.clone(), None, None);
+    let _daemon = ScriptedDaemon::start(socket.clone());
     let state_path = dir.path().join("telegram-state.json");
     let mut child = spawn_gateway_binary(&dir, &telegram.base_url, &socket, &state_path, "1");
     let pid = child.id();
@@ -1409,7 +1346,10 @@ async fn telegram_api_retries_500_and_429_with_bounded_backoff_and_clean_logs() 
         1,
         "pending update must be delivered once"
     );
-    assert_eq!(telegram.sent()[0].text, "safe reply");
+    assert_eq!(
+        telegram.sent()[0].text,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
     assert!(telegram.get_update_calls() >= 3);
     assert!(!stderr.contains(TEST_TOKEN));
     assert!(!stdout.contains(TEST_TOKEN));
@@ -1454,31 +1394,27 @@ async fn sigint_idle_shuts_down_cleanly_and_logs_only_json_to_stderr() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sigterm_during_in_flight_turn_finishes_replies_and_persists_state() {
+async fn sigterm_during_in_flight_health_probe_finishes_notice_and_persists_state() {
     let dir = TempDir::new("sigterm_inflight");
     let telegram = FakeTelegram::start(TEST_TOKEN).await;
     let socket = dir.path().join("daemon.sock");
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
-    let daemon =
-        ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(Arc::clone(&release)));
-    telegram.push_update(update(60, 2001, 555, "limit"));
-    telegram.push_update(update(61, 2001, 555, "badjson"));
-    telegram.push_update(update(62, 2001, 555, "slow"));
+    let daemon = ScriptedDaemon::slow(socket.clone(), started_tx, Arc::clone(&release));
+    telegram.push_update(update(60, 2001, 555, "slow secret payload"));
     let state_path = dir.path().join("telegram-state.json");
     let mut child = spawn_gateway_binary(&dir, &telegram.base_url, &socket, &state_path, "1");
     let pid = child.id();
     tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
         .await
-        .expect("slow daemon request should start")
+        .expect("slow daemon health probe should start")
         .unwrap();
-    wait_until(|| telegram.sent().len() == 2, "two prior replies").await;
     let calls_at_signal = telegram.get_update_calls();
     send_signal(pid, "-TERM");
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         child.try_wait().unwrap().is_none(),
-        "gateway must wait for the in-flight turn within grace"
+        "gateway must wait for the in-flight probe within grace"
     );
     assert_eq!(
         telegram.get_update_calls(),
@@ -1491,33 +1427,28 @@ async fn sigterm_during_in_flight_turn_finishes_replies_and_persists_state() {
     assert_eq!(status.code(), Some(0), "stderr: {stderr}");
     assert!(stdout.is_empty(), "stdout: {stdout}");
     let logs = parse_json_logs(&stderr);
-    assert!(logs.iter().any(|log| {
-        log["event"] == "daemon_error"
-            && log["code"] == "session_limit_exceeded"
-            && log["chat_id"] == 555
-    }));
-    assert!(logs.iter().any(|log| {
-        log["event"] == "daemon_request_failed" && log["code"] == "daemon_malformed_response"
-    }));
     assert!(logs
         .iter()
         .any(|log| log["event"] == "telegram_gateway_stopped"));
     assert!(!stderr.contains(TEST_TOKEN));
     assert!(!stdout.contains(TEST_TOKEN));
-    assert!(!stderr.contains("daily turn limit exceeded"));
-    assert!(!stderr.contains("TEST_TELEGRAM_TOKEN_SENTINEL"));
+    assert!(!stderr.contains("slow secret payload"));
     let sent = telegram.sent();
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[0].text, safe_error_message("session_limit_exceeded"));
-    assert_eq!(sent[1].text, GENERIC_FAILURE_NOTICE);
-    assert_eq!(sent[2].text, "slow final");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].text,
+        read_only_notice(Some(DaemonHealthState::Ready))
+    );
     let state_text = fs::read_to_string(&state_path).unwrap();
     assert_eq!(
         TelegramState::load(&state_path).unwrap().last_update_id,
-        Some(62)
+        Some(60)
     );
     assert!(!state_text.contains(TEST_TOKEN));
-    assert_eq!(daemon.requests().len(), 3);
+    assert!(!state_text.contains("slow secret payload"));
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["op"], "health");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1527,14 +1458,14 @@ async fn second_signal_forces_prompt_exit_without_claiming_persistence() {
     let socket = dir.path().join("daemon.sock");
     let (started_tx, mut started_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
-    let _daemon = ScriptedDaemon::start(socket.clone(), Some(started_tx), Some(release));
-    telegram.push_update(update(70, 2001, 555, "slow"));
+    let _daemon = ScriptedDaemon::slow(socket.clone(), started_tx, release);
+    telegram.push_update(update(70, 2001, 555, "slow secret payload"));
     let state_path = dir.path().join("telegram-state.json");
     let mut child = spawn_gateway_binary(&dir, &telegram.base_url, &socket, &state_path, "1");
     let pid = child.id();
     tokio::time::timeout(Duration::from_secs(6), started_rx.recv())
         .await
-        .expect("slow daemon request should start")
+        .expect("slow daemon health probe should start")
         .unwrap();
     send_signal(pid, "-TERM");
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1552,6 +1483,7 @@ async fn second_signal_forces_prompt_exit_without_claiming_persistence() {
         .iter()
         .any(|log| { log["event"] == "gateway_failed" && log["code"] == "shutdown_forced" }));
     assert!(!stderr.contains(TEST_TOKEN));
+    assert!(!stderr.contains("slow secret payload"));
     assert!(telegram.sent().is_empty());
     let state = TelegramState::load(&state_path).unwrap_or_default();
     assert_eq!(state.last_update_id, None);

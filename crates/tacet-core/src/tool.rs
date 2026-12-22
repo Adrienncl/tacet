@@ -25,6 +25,11 @@ pub struct BoundedOutput {
 /// Async contract implemented by every Rust tool in `tacet-tools`.
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// Whether a call performs external network access and must count against
+    /// the per-turn network-call quota (`http_fetch`, network-enabled MCP).
+    fn is_network_tool(&self) -> bool {
+        false
+    }
     fn execute_raw<'a>(
         &'a self,
         arguments_json: &'a str,

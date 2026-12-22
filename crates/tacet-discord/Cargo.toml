@@ -3,7 +3,7 @@ name = "tacet-discord"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Discord gateway forwarding allowlisted users to the local Tacet daemon."
+description = "Read-only Discord gateway replying with bounded notices over the local Tacet daemon."
 
 [lib]
 name = "tacet_discord"

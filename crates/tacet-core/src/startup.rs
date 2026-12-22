@@ -14,6 +14,9 @@ pub const ENV_HISTORY_MAX_CHARS: &str = "TACET_HISTORY_MAX_CHARS";
 pub const ENV_HISTORY_KEEP_RECENT_TURNS: &str = "TACET_HISTORY_KEEP_RECENT_TURNS";
 pub const ENV_MAX_STEPS: &str = "TACET_MAX_STEPS";
 pub const ENV_MAX_TOOL_CALLS: &str = "TACET_MAX_TOOL_CALLS";
+pub const ENV_MAX_TURN_SECS: &str = "TACET_MAX_TURN_SECS";
+pub const ENV_MAX_NETWORK_CALLS: &str = "TACET_MAX_NETWORK_CALLS";
+pub const ENV_MAX_RETRIES: &str = "TACET_MAX_RETRIES";
 
 /// Recognized non-secret override variable names displayed in the summary.
 pub const DISPLAYED_OVERRIDES: &[&str] = &[
@@ -23,6 +26,9 @@ pub const DISPLAYED_OVERRIDES: &[&str] = &[
     ENV_HISTORY_KEEP_RECENT_TURNS,
     ENV_MAX_STEPS,
     ENV_MAX_TOOL_CALLS,
+    ENV_MAX_TURN_SECS,
+    ENV_MAX_NETWORK_CALLS,
+    ENV_MAX_RETRIES,
 ];
 
 /// Effective model and engine configuration plus the environment variables that
@@ -112,10 +118,56 @@ impl EffectiveSettings {
                 }
                 None => None,
             };
+        let max_turn_secs =
+            match lookup(ENV_MAX_TURN_SECS).and_then(|value| value.trim().parse::<u64>().ok()) {
+                Some(0) => {
+                    if defaults.max_turn_secs.is_some() {
+                        env_overrides.push(ENV_MAX_TURN_SECS);
+                    }
+                    None
+                }
+                Some(value) => {
+                    if Some(value) != defaults.max_turn_secs {
+                        env_overrides.push(ENV_MAX_TURN_SECS);
+                    }
+                    Some(value)
+                }
+                None => defaults.max_turn_secs,
+            };
+        let max_network_calls = match lookup(ENV_MAX_NETWORK_CALLS)
+            .and_then(|value| value.trim().parse::<usize>().ok())
+        {
+            Some(0) => {
+                if defaults.max_network_calls.is_some() {
+                    env_overrides.push(ENV_MAX_NETWORK_CALLS);
+                }
+                None
+            }
+            Some(value) => {
+                if Some(value) != defaults.max_network_calls {
+                    env_overrides.push(ENV_MAX_NETWORK_CALLS);
+                }
+                Some(value)
+            }
+            None => defaults.max_network_calls,
+        };
+        let max_retries =
+            match lookup(ENV_MAX_RETRIES).and_then(|value| value.trim().parse::<usize>().ok()) {
+                Some(value) => {
+                    if value != defaults.max_retries {
+                        env_overrides.push(ENV_MAX_RETRIES);
+                    }
+                    value
+                }
+                None => defaults.max_retries,
+            };
 
         let config = EngineConfig {
             max_steps,
             max_tool_calls,
+            max_turn_secs,
+            max_network_calls,
+            max_retries,
             context_token_budget,
             history_max_chars,
             history_keep_recent_turns,
@@ -155,8 +207,18 @@ impl EffectiveSettings {
             .max_tool_calls
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unset".to_string());
+        let max_turn_secs = self
+            .config
+            .max_turn_secs
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "disabled".to_string());
+        let max_network_calls = self
+            .config
+            .max_network_calls
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "disabled".to_string());
         format!(
-            "Configuration Tacet : {}, {}, {}, {}, {}, {}",
+            "Configuration Tacet : {}, {}, {}, {}, {}, {}, {}, {}, {}",
             self.render_entry("model", self.model.clone(), ENV_MODEL),
             self.render_entry(
                 "context_token_budget",
@@ -179,6 +241,17 @@ impl EffectiveSettings {
                 ENV_MAX_STEPS,
             ),
             self.render_entry("max_tool_calls", max_tool_calls, ENV_MAX_TOOL_CALLS),
+            self.render_entry("max_turn_secs", max_turn_secs, ENV_MAX_TURN_SECS),
+            self.render_entry(
+                "max_network_calls",
+                max_network_calls,
+                ENV_MAX_NETWORK_CALLS,
+            ),
+            self.render_entry(
+                "max_retries",
+                self.config.max_retries.to_string(),
+                ENV_MAX_RETRIES,
+            ),
         )
     }
 
@@ -218,7 +291,13 @@ mod tests {
         assert!(summary.contains("history_keep_recent_turns=2 (default)"));
         assert!(summary.contains("max_steps=25 (default)"));
         assert!(summary.contains("max_tool_calls=unset (default)"));
+        assert!(summary.contains("max_turn_secs=300 (default)"));
+        assert!(summary.contains("max_network_calls=10 (default)"));
+        assert!(summary.contains("max_retries=1 (default)"));
         assert_eq!(settings.config.max_tool_calls, None);
+        assert_eq!(settings.config.max_turn_secs, Some(300));
+        assert_eq!(settings.config.max_network_calls, Some(10));
+        assert_eq!(settings.config.max_retries, 1);
     }
 
     #[test]
@@ -230,6 +309,9 @@ mod tests {
             (ENV_HISTORY_KEEP_RECENT_TURNS, "4"),
             (ENV_MAX_STEPS, "12"),
             (ENV_MAX_TOOL_CALLS, "7"),
+            (ENV_MAX_TURN_SECS, "45"),
+            (ENV_MAX_NETWORK_CALLS, "3"),
+            (ENV_MAX_RETRIES, "2"),
         ]));
         let summary = settings.render_summary();
         assert!(summary.contains("model=other-model (TACET_MODEL)"));
@@ -238,8 +320,14 @@ mod tests {
         assert!(summary.contains("history_keep_recent_turns=4 (TACET_HISTORY_KEEP_RECENT_TURNS)"));
         assert!(summary.contains("max_steps=12 (TACET_MAX_STEPS)"));
         assert!(summary.contains("max_tool_calls=7 (TACET_MAX_TOOL_CALLS)"));
+        assert!(summary.contains("max_turn_secs=45 (TACET_MAX_TURN_SECS)"));
+        assert!(summary.contains("max_network_calls=3 (TACET_MAX_NETWORK_CALLS)"));
+        assert!(summary.contains("max_retries=2 (TACET_MAX_RETRIES)"));
         assert!(!summary.contains("unset"));
         assert_eq!(settings.config.max_tool_calls, Some(7));
+        assert_eq!(settings.config.max_turn_secs, Some(45));
+        assert_eq!(settings.config.max_network_calls, Some(3));
+        assert_eq!(settings.config.max_retries, 2);
     }
 
     #[test]
@@ -249,12 +337,34 @@ mod tests {
             (ENV_HISTORY_MAX_CHARS, "not-a-number"),
             (ENV_MAX_STEPS, "0"),
             (ENV_MAX_TOOL_CALLS, "invalid"),
+            (ENV_MAX_TURN_SECS, "invalid"),
+            (ENV_MAX_NETWORK_CALLS, "not-a-number"),
+            (ENV_MAX_RETRIES, "invalid"),
         ]));
         let summary = settings.render_summary();
         assert!(summary.contains("context_token_budget=8192 (default)"));
         assert!(summary.contains("history_max_chars=40000 (default)"));
         assert!(summary.contains("max_steps=25 (default)"));
         assert!(summary.contains("max_tool_calls=unset (default)"));
+        assert!(summary.contains("max_turn_secs=300 (default)"));
+        assert!(summary.contains("max_network_calls=10 (default)"));
+        assert!(summary.contains("max_retries=1 (default)"));
+    }
+
+    #[test]
+    fn zero_disables_turn_and_network_caps_and_allows_zero_retries() {
+        let settings = EffectiveSettings::resolve(lookup(&[
+            (ENV_MAX_TURN_SECS, "0"),
+            (ENV_MAX_NETWORK_CALLS, "0"),
+            (ENV_MAX_RETRIES, "0"),
+        ]));
+        let summary = settings.render_summary();
+        assert!(summary.contains("max_turn_secs=disabled (TACET_MAX_TURN_SECS)"));
+        assert!(summary.contains("max_network_calls=disabled (TACET_MAX_NETWORK_CALLS)"));
+        assert!(summary.contains("max_retries=0 (TACET_MAX_RETRIES)"));
+        assert_eq!(settings.config.max_turn_secs, None);
+        assert_eq!(settings.config.max_network_calls, None);
+        assert_eq!(settings.config.max_retries, 0);
     }
 
     #[test]

@@ -112,12 +112,13 @@ Servi directement par `tacet-daemon` sur `http://127.0.0.1:7878/` (loopback uniq
 - **PWA mobile** : installable sur iOS et Android via un Tailnet privé (`Tailscale Serve`).
 
 ### Déclencheurs & garde-fous d'outils
-- **Réveils GitHub** (`tacet triggers status|poll|run`) : sonde les issues `ready`, commentaires de PR et CI en échec via `gh` (ou un snapshot hors ligne), déduplique dans une file bornée, applique les règles et la politique d'action de `.tacet/triggers.json`, puis draine en FIFO avec timeouts par étape, nettoyage des groupes de processus, conservation des déclencheurs restants et audit caviardé dans `.tacet/triggers-state.json`.
+- **Réveils GitHub** (`tacet triggers status|poll|run`) : sonde les issues `ready`, commentaires de PR et CI en échec via `gh` (ou un snapshot hors ligne), déduplique dans une file bornée, applique les règles et la politique d'action de `.tacet/triggers.json`, route les réveils via les profils `.tacet/agents/*.json` correspondants (driver/modèle) et le `session_id` déterministe optionnel (le lancement par défaut historique est consigné dans l'audit si aucun profil ne correspond), puis draine en FIFO avec timeouts par étape, nettoyage des groupes de processus, conservation des déclencheurs restants et audit caviardé dans `.tacet/triggers-state.json`.
 - **Restrictions réseau et limites par appel** : `http_fetch` n'autorise par défaut que les adresses publiques (loopback, privé, link-local/métadonnées, multicast et réservé refusés), configurables via `.tacet/tool-network.json` ou `TACET_TOOL_NETWORK_POLICY`, avec timeout 10 s, 5 redirections et réponse plafonnée à 256 Kio. Les serveurs MCP de `.tacet/mcp.json` utilisent par défaut `network: "none"` sous `bwrap --unshare-net` et appliquent `timeout_ms` et `max_response_bytes` (256 Kio par défaut, 4 Mio maximum).
+- **Quotas anti-boucle & coupure automatique** : des plafonds stricts par tour bornent le temps réel (`TACET_MAX_TURN_SECS`, défaut 300), les appels réseau (`TACET_MAX_NETWORK_CALLS`, comptant `http_fetch` et les outils MCP `network: "host"`, défaut 10) et les retries automatiques (`TACET_MAX_RETRIES`, défaut 1 ; `0` désactive les plafonds temps/réseau comme documenté). Atteindre un plafond annule proprement le travail en cours, arrête tout nouvel appel outil/modèle, inscrit un marqueur d'audit `TACET_BUDGET_EXCEEDED` et renvoie une erreur typée `budget_exceeded` bornée au lieu de boucler. Les plafonds effectifs figurent dans le résumé de configuration de démarrage sans secret et dans `GET /v1/settings`.
 
 ### Passerelles & Dashboard Desktop
 - **Dashboard desktop Tauri 2** (`tacet-dashboard`) : client desktop en lecture seule connecté à l'API HTTP/SSE loopback du daemon.
-- **Passerelles Telegram & Discord** (`tacet-telegram`, `tacet-discord`) : ponts de messagerie sur liste blanche via la socket Unix du daemon avec persistance atomique.
+- **Passerelles Telegram & Discord** (`tacet-telegram`, `tacet-discord`) : ponts de messagerie **en lecture seule** sur liste blanche via la socket Unix du daemon. Chaque message texte autorisé reçoit un court avis borné en lecture seule et une vérification de santé du daemon en lecture seule ; les bots ne créent jamais de session, de tour, de tâche ni de PR, n'exigent aucun jeton d'écriture de l'API du daemon et conservent la persistance atomique de l'état/offset. Toute écriture passe par le panneau web derrière son jeton Bearer.
 
 ---
 
@@ -147,8 +148,8 @@ Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalemen
 | `crates/tacet-daemon` | Daemon headless : socket Unix, API HTTP/SSE loopback, Panneau Web/PWA embarqué, planificateur cron UTC, poller GitHub et arrêt d'urgence. |
 | `crates/tacet-store` | Persistance SQLite synchrone pour sessions, messages, archives, métriques, tâches, checkpoints, mémoire long terme et journal d'audit. |
 | `crates/tacet-dashboard` | Dashboard desktop Tauri 2 en lecture seule connecté à l'API HTTP/SSE loopback du daemon. |
-| `crates/tacet-telegram` | Passerelle Telegram long-polling sur liste blanche via la socket Unix du daemon. |
-| `crates/tacet-discord` | Passerelle Discord Gateway v10 WebSocket sur liste blanche via la socket Unix du daemon. |
+| `crates/tacet-telegram` | Passerelle Telegram long-polling en lecture seule sur liste blanche via la socket Unix du daemon. |
+| `crates/tacet-discord` | Passerelle Discord Gateway v10 WebSocket en lecture seule sur liste blanche via la socket Unix du daemon. |
 
 ---
 
