@@ -598,6 +598,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 runs_limit: config.task_limits.max_runs_per_day,
                 tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
                 tokens_limit: config.task_limits.max_tokens_per_day,
+                tokens_per_task_limit: config.task_limits.max_tokens_per_task,
             }
         };
         {
@@ -928,6 +929,7 @@ impl<P: LlmProvider + 'static> State<P> {
             runs_limit: self.config.task_limits.max_runs_per_day,
             tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
             tokens_limit: self.config.task_limits.max_tokens_per_day,
+            tokens_per_task_limit: self.config.task_limits.max_tokens_per_task,
         });
         health.set_emergency_stop(EmergencyStopHealth {
             active: self.emergency_stop_active(),
@@ -1524,6 +1526,10 @@ impl<P: LlmProvider + 'static> State<P> {
             .env(
                 "TACET_TASK_MAX_TOKENS_PER_DAY",
                 self.config.task_limits.max_tokens_per_day.to_string(),
+            )
+            .env(
+                "TACET_TASK_MAX_TOKENS_PER_TASK",
+                self.config.task_limits.max_tokens_per_task.to_string(),
             );
         command
             .stdin(Stdio::null())

@@ -68,12 +68,15 @@ pub const DEFAULT_SESSION_MAX_TOKENS_PER_DAY: u64 = 1_000_000;
 pub const DEFAULT_TASK_MAX_RUNS_PER_DAY: u64 = tacet_store::DEFAULT_TASK_MAX_RUNS_PER_DAY;
 /// Default maximum `tacet task` tokens per UTC day (`0` disables the cap).
 pub const DEFAULT_TASK_MAX_TOKENS_PER_DAY: u64 = tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_DAY;
+/// Default maximum `tacet task` tokens per single task run (`0` disables the cap).
+pub const DEFAULT_TASK_MAX_TOKENS_PER_TASK: u64 = tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_TASK;
 
-/// Daily per-task caps shared by CLI and API-launched task runs; zero disables a cap.
+/// Task caps shared by CLI and API-launched task runs; zero disables a cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskLimits {
     pub max_runs_per_day: u64,
     pub max_tokens_per_day: u64,
+    pub max_tokens_per_task: u64,
 }
 
 impl Default for TaskLimits {
@@ -81,6 +84,7 @@ impl Default for TaskLimits {
         Self {
             max_runs_per_day: DEFAULT_TASK_MAX_RUNS_PER_DAY,
             max_tokens_per_day: DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+            max_tokens_per_task: DEFAULT_TASK_MAX_TOKENS_PER_TASK,
         }
     }
 }
@@ -448,12 +452,22 @@ impl Default for DaemonConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::DEFAULT_SYSTEM_PROMPT;
+    use super::{TaskLimits, DEFAULT_SYSTEM_PROMPT};
 
     #[test]
     fn default_system_prompt_steers_early_write_and_budget_reservation() {
         assert!(DEFAULT_SYSTEM_PROMPT.contains("write_file"));
         assert!(DEFAULT_SYSTEM_PROMPT.contains("dès que la modification est claire"));
         assert!(DEFAULT_SYSTEM_PROMPT.contains("au lieu de relire"));
+    }
+
+    #[test]
+    fn task_limits_default_includes_per_task_token_cap() {
+        let limits = TaskLimits::default();
+        assert_eq!(
+            limits.max_tokens_per_task,
+            tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_TASK
+        );
+        assert!(limits.max_tokens_per_task > 0);
     }
 }

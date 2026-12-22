@@ -2415,6 +2415,8 @@ fn handle_health<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Respon
     snapshot.task_budget.tokens_used = usage.as_ref().map_or(0, |usage| usage.tokens);
     snapshot.task_budget.runs_limit = state.daemon.config.task_limits.max_runs_per_day;
     snapshot.task_budget.tokens_limit = state.daemon.config.task_limits.max_tokens_per_day;
+    snapshot.task_budget.tokens_per_task_limit =
+        state.daemon.config.task_limits.max_tokens_per_task;
     snapshot.emergency_stop.active = state.daemon.emergency_stop_active();
     snapshot.emergency_stop.stopped_at = state.daemon.emergency_stop_timestamp();
     Ok(respond_json(
@@ -2473,6 +2475,7 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
             runs_limit: state.daemon.config.task_limits.max_runs_per_day,
             tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
             tokens_limit: state.daemon.config.task_limits.max_tokens_per_day,
+            tokens_per_task_limit: state.daemon.config.task_limits.max_tokens_per_task,
         };
         let mut agent_usages = Vec::with_capacity(loaded.profiles.len());
         for profile in &loaded.profiles {
@@ -2689,6 +2692,7 @@ fn handle_planning<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             runs_limit: state.daemon.config.task_limits.max_runs_per_day,
             tokens_used: task_usage.as_ref().map_or(0, |usage| usage.tokens),
             tokens_limit: state.daemon.config.task_limits.max_tokens_per_day,
+            tokens_per_task_limit: state.daemon.config.task_limits.max_tokens_per_task,
         };
         (session_usage, task_budget)
     };
@@ -2710,6 +2714,7 @@ fn handle_planning<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
         task_limits: TaskLimitsJson {
             max_runs_per_day: state.daemon.config.task_limits.max_runs_per_day,
             max_tokens_per_day: state.daemon.config.task_limits.max_tokens_per_day,
+            max_tokens_per_task: state.daemon.config.task_limits.max_tokens_per_task,
         },
         task_budget,
     };
@@ -2767,6 +2772,7 @@ fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
         task_limits: TaskLimitsJson {
             max_runs_per_day: config.task_limits.max_runs_per_day,
             max_tokens_per_day: config.task_limits.max_tokens_per_day,
+            max_tokens_per_task: config.task_limits.max_tokens_per_task,
         },
         api: SettingsApiJson {
             bind: config.api_bind.to_string(),
@@ -3886,6 +3892,7 @@ struct SessionLimitsJson {
 struct TaskLimitsJson {
     max_runs_per_day: u64,
     max_tokens_per_day: u64,
+    max_tokens_per_task: u64,
 }
 
 #[derive(Serialize)]

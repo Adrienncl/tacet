@@ -42,6 +42,7 @@ pub struct TaskBudgetHealth {
     pub runs_limit: u64,
     pub tokens_used: u64,
     pub tokens_limit: u64,
+    pub tokens_per_task_limit: u64,
 }
 
 /// Persisted emergency-stop indicator exposed in health snapshots.

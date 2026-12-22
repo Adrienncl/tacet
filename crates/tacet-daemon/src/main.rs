@@ -15,7 +15,7 @@ use tacet_daemon::{
     DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
     DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
     DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
-    DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+    DEFAULT_TASK_MAX_TOKENS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
 use tacet_drivers::{build_driver, ApiDriver, DriverKind};
 
@@ -161,6 +161,10 @@ async fn main() {
             max_tokens_per_day: env_u64(
                 "TACET_TASK_MAX_TOKENS_PER_DAY",
                 DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+            ),
+            max_tokens_per_task: env_u64(
+                "TACET_TASK_MAX_TOKENS_PER_TASK",
+                DEFAULT_TASK_MAX_TOKENS_PER_TASK,
             ),
         },
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),

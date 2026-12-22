@@ -245,6 +245,25 @@ fn with_env_override(mut command: Command, overrides: &[(&str, String)]) -> Comm
     command
 }
 
+fn current_utc_day() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = now.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 fn run_task(
     repo: &Path,
     db_path: &Path,
@@ -920,6 +939,98 @@ fn task_over_budget_response_persists_tokens_before_tools_run() {
     let store = Store::open(&db_path).unwrap();
     let usage = store.load_task_daily_usage(&day).unwrap().unwrap();
     assert_eq!(usage.tokens, 25);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_per_task_token_budget_fails_before_tools_run_and_persists_tokens() {
+    let dir = unique_dir("task_per_task_budget");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let stub = StubLlm::start(vec![
+        tool_call_response("src/blocked.rs", "pub fn blocked() {}\n"),
+        final_response("should never be requested"),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let output = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Cross", "per-task", "cap"],
+        &[
+            ("TACET_TASK_MAX_TOKENS_PER_TASK", "20".to_string()),
+            ("TACET_TASK_MAX_TOKENS_PER_DAY", "1000".to_string()),
+            ("TACET_TASK_MAX_RUNS_PER_DAY", "5".to_string()),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&output.stdout)).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "agent");
+    assert_eq!(report["error_code"], "task_budget_exceeded");
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("per-task"), "error: {error}");
+    assert!(error.contains("limit: 20"), "error: {error}");
+    assert_eq!(report["tokens"]["total"], 25);
+    assert!(report["commit"].is_null());
+    assert!(
+        !repo.join("src/blocked.rs").exists(),
+        "over-budget tool calls must not run"
+    );
+    let log = git_ok(&repo, &["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 1, "over-budget task must not commit");
+    let store = Store::open(&db_path).unwrap();
+    let usage = store
+        .load_task_daily_usage(&current_utc_day())
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.runs, 1);
+    assert_eq!(usage.tokens, 25);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_per_task_token_budget_resets_for_next_task() {
+    let dir = unique_dir("task_per_task_reset");
+    let repo = dir.join("repo");
+    init_repo(&repo);
+    let stub = StubLlm::start(vec![
+        final_response("first task done"),
+        final_response("second task done"),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let caps = [
+        ("TACET_TASK_MAX_TOKENS_PER_TASK", "50".to_string()),
+        ("TACET_TASK_MAX_TOKENS_PER_DAY", "1000".to_string()),
+        ("TACET_TASK_MAX_RUNS_PER_DAY", "5".to_string()),
+    ];
+    for (label, args) in [
+        ("first", ["task", "--json", "First", "task"]),
+        ("second", ["task", "--json", "Second", "task"]),
+    ] {
+        let output = run_task(&repo, &db_path, &stub.base_url(), &target_dir, &args, &caps);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{label} task failed\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        let report: Value = serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+        assert_eq!(report["status"], "success");
+        assert_eq!(report["tokens"]["total"], 37);
+    }
+    let store = Store::open(&db_path).unwrap();
+    let usage = store
+        .load_task_daily_usage(&current_utc_day())
+        .unwrap()
+        .unwrap();
+    assert_eq!(usage.runs, 2);
+    assert_eq!(usage.tokens, 74);
     drop(store);
     let _ = fs::remove_dir_all(&dir);
 }

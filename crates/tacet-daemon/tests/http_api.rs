@@ -731,8 +731,13 @@ async fn http_api_serves_read_only_endpoints_and_pins_json_contract() {
             "runs_used",
             "runs_limit",
             "tokens_used",
-            "tokens_limit"
+            "tokens_limit",
+            "tokens_per_task_limit"
         ])
+    );
+    assert_eq!(
+        health_body["task_budget"]["tokens_per_task_limit"],
+        tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_TASK
     );
     assert_eq!(health_body["state"], "ready");
     assert_eq!(health_body["turns_completed"], 3);
@@ -4069,6 +4074,7 @@ async fn http_task_daily_budget_is_shared_and_survives_restart() {
     config.task_limits = TaskLimits {
         max_runs_per_day: 2,
         max_tokens_per_day: 100,
+        max_tokens_per_task: 50,
     };
     let script = write_test_script(
         tmp.path(),
@@ -4145,6 +4151,7 @@ async fn http_task_daily_budget_is_shared_and_survives_restart() {
     restart_config.task_limits = TaskLimits {
         max_runs_per_day: 2,
         max_tokens_per_day: 1000,
+        max_tokens_per_task: 500,
     };
     let daemon = Daemon::new(
         restart_config.clone(),
@@ -4166,6 +4173,55 @@ async fn http_task_daily_budget_is_shared_and_survives_restart() {
     let health = http_get(addr, "/v1/health").await.json();
     assert_eq!(health["task_budget"]["runs_used"], 2);
     assert_eq!(health["task_budget"]["tokens_used"], 150);
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_tasks_passes_task_limits_and_pre_reserved_budget_to_child() {
+    let tmp = TempDir::new("task_env_passthrough");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.task_limits = TaskLimits {
+        max_runs_per_day: 7,
+        max_tokens_per_day: 7_000,
+        max_tokens_per_task: 700,
+    };
+    let env_log = tmp.path().join("task-env.txt");
+    let script = write_test_script(
+        tmp.path(),
+        "env-task.sh",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$TACET_TASK_MAX_RUNS_PER_DAY\" \"$TACET_TASK_MAX_TOKENS_PER_DAY\" \"$TACET_TASK_MAX_TOKENS_PER_TASK\" \"$TACET_TASK_BUDGET_PRE_RESERVED\" > '{}'\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+            env_log.display()
+        ),
+    );
+    config.task_cli_path = Some(script);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "check env passthrough"}),
+    )
+    .await;
+    assert_eq!(launched.status, 202);
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_task_status(addr, &task_id, "success").await;
+    let lines: Vec<String> = fs::read_to_string(&env_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["7", "7000", "700", "1"]);
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["task_budget"]["tokens_per_task_limit"], 700);
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
@@ -5310,6 +5366,7 @@ async fn http_planning_view_reports_jobs_limits_usage_and_redacts_prompts() {
     config.task_limits = TaskLimits {
         max_runs_per_day: 11,
         max_tokens_per_day: 11_000,
+        max_tokens_per_task: 1_100,
     };
     let prompt_sentinel = "prompt-sentinel-planning-secret";
     let long_id = format!("long-{}", "x".repeat(300));
@@ -5410,11 +5467,13 @@ async fn http_planning_view_reports_jobs_limits_usage_and_redacts_prompts() {
     assert_eq!(body["session_limits"]["max_tokens_per_day"], 7_000);
     assert_eq!(body["task_limits"]["max_runs_per_day"], 11);
     assert_eq!(body["task_limits"]["max_tokens_per_day"], 11_000);
+    assert_eq!(body["task_limits"]["max_tokens_per_task"], 1_100);
     assert_eq!(body["task_budget"]["day"], PLANNING_DAY);
     assert_eq!(body["task_budget"]["runs_used"], 1);
     assert_eq!(body["task_budget"]["runs_limit"], 11);
     assert_eq!(body["task_budget"]["tokens_used"], 123);
     assert_eq!(body["task_budget"]["tokens_limit"], 11_000);
+    assert_eq!(body["task_budget"]["tokens_per_task_limit"], 1_100);
     let usage = body["session_usage"].as_array().unwrap();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0]["session_id"], "sess-plan");
@@ -5514,6 +5573,7 @@ async fn http_settings_view_reports_effective_config_without_secrets_or_paths() 
     config.task_limits = TaskLimits {
         max_runs_per_day: 13,
         max_tokens_per_day: 13_000,
+        max_tokens_per_task: 1_300,
     };
     config.api_public_url = Some(parse_api_public_url("https://example.com").unwrap());
     let telegram_secret = "synthetic-telegram-bot-token-settings";
@@ -5546,6 +5606,7 @@ async fn http_settings_view_reports_effective_config_without_secrets_or_paths() 
     assert_eq!(body["session_limits"]["max_tokens_per_day"], 9_000);
     assert_eq!(body["task_limits"]["max_runs_per_day"], 13);
     assert_eq!(body["task_limits"]["max_tokens_per_day"], 13_000);
+    assert_eq!(body["task_limits"]["max_tokens_per_task"], 1_300);
     assert_eq!(body["api"]["bind"], config.api_bind.to_string());
     assert_eq!(body["api"]["public_url_configured"], true);
     assert_eq!(body["notifications"]["enabled"], true);
