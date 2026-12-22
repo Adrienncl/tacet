@@ -23,7 +23,7 @@ use tacet_daemon::{
     MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES, MAX_METRICS_RESPONSE_BYTES,
     MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
-    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES, MAX_TEAM_RESPONSE_BYTES,
 };
 use tacet_store::{MessageRole, RetentionPolicy, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -4172,6 +4172,648 @@ async fn http_memory_crud_search_auth_audit_validation_purge_and_restart() {
         .as_array()
         .unwrap()
         .is_empty());
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+fn write_team_profiles(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("01-dev.json"),
+        r#"{
+            "name": "dev-agent",
+            "role": "dev",
+            "driver": "opencode",
+            "model": "deepseek-v4",
+            "allowed_tools": ["read_file", "write_file"],
+            "quota_budget": 5,
+            "token": "profile-secret-token",
+            "headers": {"Authorization": "Bearer profile-secret-header"}
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("02-reviewer.json"),
+        r#"{
+            "name": "reviewer-agent",
+            "role": "reviewer",
+            "driver": "agy",
+            "model": "gemini-2.5-pro",
+            "allowed_tools": ["read_file"],
+            "path": "private/example/config"
+        }"#,
+    )
+    .unwrap();
+    fs::write(dir.join("03-broken.json"), "{not valid json").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_team_view_reports_profiles_active_work_and_redacts_state() {
+    let tmp = TempDir::new("team_view");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    let agents_dir = tmp.path().join("agents");
+    write_team_profiles(&agents_dir);
+    config.agents_dir = agents_dir;
+    let script = write_test_script(tmp.path(), "slow-team.sh", "#!/bin/sh\nsleep 30\n");
+    config.task_cli_path = Some(script);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let team = http_get(addr, "/v1/team").await;
+    assert_eq!(team.status, 200);
+    assert!(team.body.len() <= MAX_TEAM_RESPONSE_BYTES);
+    let body = team.json();
+    for key in [
+        "schema_version",
+        "generated_at",
+        "agents",
+        "active_turns",
+        "active_tasks",
+        "usage",
+        "task_budget",
+        "emergency_stop",
+    ] {
+        assert!(body.get(key).is_some(), "missing team field {key}");
+    }
+    let agents = body["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0]["name"], "dev-agent");
+    assert_eq!(agents[0]["role"], "dev");
+    assert_eq!(agents[0]["driver"], "opencode");
+    assert_eq!(agents[0]["model"], "deepseek-v4");
+    assert_eq!(
+        agents[0]["allowed_tools"],
+        json!(["read_file", "write_file"])
+    );
+    assert_eq!(agents[0]["quota_budget"], 5);
+    assert_eq!(agents[0]["status"], "idle");
+    assert_eq!(agents[1]["name"], "reviewer-agent");
+    assert_eq!(agents[1]["quota_budget"], Value::Null);
+    assert_eq!(body["usage"]["skipped_profiles"], 1);
+    assert_eq!(body["usage"]["agents"], 2);
+    assert_eq!(body["emergency_stop"]["active"], false);
+    let raw_text = String::from_utf8_lossy(&team.body);
+    for secret in [
+        "profile-secret-token",
+        "profile-secret-header",
+        "private/example/config",
+        tmp.path().to_str().unwrap(),
+    ] {
+        assert!(!raw_text.contains(secret), "team view leaked {secret}");
+    }
+
+    let unknown_agent = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "task", "agent": "ghost-agent"}),
+    )
+    .await;
+    assert_eq!(unknown_agent.status, 400);
+    assert_eq!(unknown_agent.json()["error"]["code"], "unknown_agent");
+    let control_agent = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "task", "agent": "dev\nagent"}),
+    )
+    .await;
+    assert_eq!(control_agent.status, 400);
+    assert_eq!(control_agent.json()["error"]["code"], "invalid_agent");
+
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "secret task input", "agent": " dev-agent "}),
+    )
+    .await;
+    assert_eq!(launched.status, 202);
+    let launched_body = launched.json();
+    assert_eq!(launched_body["task"]["agent"], "dev-agent");
+    assert_eq!(launched_body["task"]["report"]["agent"], "dev-agent");
+    let task_id = launched_body["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let team = http_get(addr, "/v1/team").await;
+    assert_eq!(team.status, 200);
+    let body = team.json();
+    let active_tasks = body["active_tasks"].as_array().unwrap();
+    assert!(active_tasks
+        .iter()
+        .any(|task| task["task_id"] == task_id.as_str() && task["agent"] == "dev-agent"));
+    assert_eq!(body["agents"][0]["status"], "working");
+    assert_eq!(
+        body["agents"][0]["active_tasks"][0]["task_id"],
+        task_id.as_str()
+    );
+    assert_eq!(body["task_budget"]["runs_used"], 1);
+    assert_eq!(
+        body["task_budget"]["runs_limit"],
+        config.task_limits.max_runs_per_day
+    );
+    let raw_text = String::from_utf8_lossy(&team.body);
+    for secret in ["secret task input", "profile-secret-token", "Authorization"] {
+        assert!(!raw_text.contains(secret), "team view leaked {secret}");
+    }
+
+    let stopped = http_post_json(
+        addr,
+        "/v1/team/stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(stopped.status, 200);
+    assert!(stopped.json()["interrupted_tasks"].as_u64().unwrap() >= 1);
+    let interrupted = wait_for_task_status(addr, &task_id, "interrupted").await;
+    assert_eq!(interrupted["task"]["report"]["agent"], "dev-agent");
+    assert_eq!(interrupted["task"]["report"]["error_step"], "team_stop");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_agent_stop_cancels_only_matching_turns_and_tasks() {
+    let tmp = TempDir::new("agent_stop_scope");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    let agents_dir = tmp.path().join("agents");
+    write_team_profiles(&agents_dir);
+    config.agents_dir = agents_dir;
+    config.api_max_active_turns = 2;
+    config.api_max_task_processes = 2;
+    config.api_task_timeout = Duration::from_secs(10);
+    let pid_dir = tmp.path().join("pids");
+    fs::create_dir_all(&pid_dir).unwrap();
+    let release_path = tmp.path().join("release-task");
+    let script = write_test_script(
+        tmp.path(),
+        "agent-stop-task.sh",
+        &format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > '{}/'\"$TACET_TASK_ID\"\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+            pid_dir.display(),
+            release_path.display()
+        ),
+    );
+    config.task_cli_path = Some(script);
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let dev_addr = addr;
+    let dev_turn = tokio::spawn(async move {
+        http_post_json(
+            dev_addr,
+            "/v1/sessions/dev-session/turns",
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow dev turn", "agent": "dev-agent"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let reviewer_addr = addr;
+    let reviewer_turn = tokio::spawn(async move {
+        http_post_json(
+            reviewer_addr,
+            "/v1/sessions/reviewer-session/turns",
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow reviewer turn", "agent": "reviewer-agent"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let dev_task = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "dev task", "agent": "dev-agent"}),
+    )
+    .await;
+    assert_eq!(dev_task.status, 202);
+    let dev_task_id = dev_task.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dev_pid = wait_for_pid_file(&pid_dir.join(&dev_task_id)).await;
+    let reviewer_task = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "reviewer task", "agent": "reviewer-agent"}),
+    )
+    .await;
+    assert_eq!(reviewer_task.status, 202);
+    let reviewer_task_id = reviewer_task.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reviewer_pid = wait_for_pid_file(&pid_dir.join(&reviewer_task_id)).await;
+
+    let team = http_get(addr, "/v1/team").await.json();
+    assert_eq!(team["active_turns"].as_array().unwrap().len(), 2);
+    assert_eq!(team["active_tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(team["agents"][0]["status"], "working");
+    assert_eq!(team["agents"][1]["status"], "working");
+
+    let unknown = http_post_json(
+        addr,
+        "/v1/agents/missing-agent/stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.json()["error"]["code"], "agent_not_found");
+
+    let stopped = http_post_json(
+        addr,
+        "/v1/agents/dev-agent/stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(stopped.status, 200);
+    assert_eq!(stopped.json()["ok"], true);
+    assert_eq!(stopped.json()["agent"], "dev-agent");
+    assert_eq!(stopped.json()["interrupted_turns"], 1);
+    assert_eq!(stopped.json()["interrupted_tasks"], 1);
+
+    let dev_turn_response = tokio::time::timeout(Duration::from_secs(2), dev_turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dev_turn_response.status, 409);
+    assert_eq!(dev_turn_response.json()["error"]["code"], "interrupted");
+    let dev_task_state = wait_for_task_status(addr, &dev_task_id, "interrupted").await;
+    assert_eq!(dev_task_state["task"]["report"]["error_step"], "agent_stop");
+    assert_eq!(dev_task_state["task"]["report"]["agent"], "dev-agent");
+    wait_until_process_gone(dev_pid).await;
+    assert!(process_running(reviewer_pid));
+
+    let reviewer_detail = http_get(addr, &format!("/v1/tasks/{reviewer_task_id}")).await;
+    assert_eq!(reviewer_detail.json()["task"]["status"], "running");
+    let team = http_get(addr, "/v1/team").await.json();
+    let active_turns = team["active_turns"].as_array().unwrap();
+    assert_eq!(active_turns.len(), 1);
+    assert_eq!(active_turns[0]["session_id"], "reviewer-session");
+    let active_tasks = team["active_tasks"].as_array().unwrap();
+    assert_eq!(active_tasks.len(), 1);
+    assert_eq!(active_tasks[0]["task_id"], reviewer_task_id.as_str());
+    assert_eq!(team["agents"][0]["status"], "idle");
+    assert_eq!(team["agents"][1]["status"], "working");
+
+    let events = collect_sse_until(&mut sse, |events| {
+        let turn_interrupted = events.iter().any(|event| {
+            event["type"] == "turn_interrupted" && event["session_id"] == "dev-session"
+        });
+        let task_interrupted = events.iter().any(|event| {
+            event["type"] == "task_status_changed"
+                && event["task_id"] == dev_task_id.as_str()
+                && event["status"] == "interrupted"
+        });
+        turn_interrupted && task_interrupted
+    })
+    .await;
+    assert!(!events.iter().any(|event| {
+        event["type"] == "turn_interrupted" && event["session_id"] == "reviewer-session"
+    }));
+    assert!(!events.iter().any(|event| {
+        event["type"] == "task_status_changed"
+            && event["task_id"] == reviewer_task_id.as_str()
+            && event["status"] == "interrupted"
+    }));
+
+    let idle = http_post_json(
+        addr,
+        "/v1/agents/dev-agent/stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(idle.status, 200);
+    assert_eq!(idle.json()["interrupted_turns"], 0);
+    assert_eq!(idle.json()["interrupted_tasks"], 0);
+
+    let audit = http_get(addr, "/v1/audit?limit=50").await.json();
+    let events = audit["events"].as_array().unwrap();
+    let stop_event = events
+        .iter()
+        .find(|event| event["action"] == "agent_stop")
+        .unwrap();
+    assert_eq!(stop_event["actor"], "ui");
+    assert_eq!(stop_event["outcome"], "success");
+    let raw_audit = String::from_utf8_lossy(&serde_json::to_vec(&audit).unwrap()).into_owned();
+    assert!(!raw_audit.contains("slow dev turn"));
+    assert!(!raw_audit.contains("slow reviewer turn"));
+
+    release.notify_waiters();
+    let reviewer_response = tokio::time::timeout(Duration::from_secs(2), reviewer_turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reviewer_response.status, 200);
+    fs::write(&release_path, "go").unwrap();
+    let done = wait_for_task_status(addr, &reviewer_task_id, "success").await;
+    assert_eq!(done["task"]["report"]["agent"], "reviewer-agent");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_team_stop_cancels_all_work_without_persistent_emergency_stop() {
+    let tmp = TempDir::new("team_stop");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    let agents_dir = tmp.path().join("agents");
+    write_team_profiles(&agents_dir);
+    config.agents_dir = agents_dir;
+    config.api_max_active_turns = 2;
+    config.api_max_task_processes = 2;
+    config.api_task_timeout = Duration::from_secs(10);
+    let release_path = tmp.path().join("release-task");
+    let script = write_test_script(
+        tmp.path(),
+        "team-stop-task.sh",
+        &format!(
+            "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '{{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"task-session\",\"status\":\"success\"}}\\n' \"$TACET_TASK_ID\"\n",
+            release_path.display()
+        ),
+    );
+    config.task_cli_path = Some(script);
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::slow(started_tx, Arc::clone(&release)),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let turn_addr = addr;
+    let turn = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            "/v1/sessions/unattributed-session/turns",
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow unattributed turn"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let task = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "unattributed task"}),
+    )
+    .await;
+    assert_eq!(task.status, 202);
+    let task_id = task.json()["task"]["task_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let stopped = http_post_json(
+        addr,
+        "/v1/team/stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "ui"}),
+    )
+    .await;
+    assert_eq!(stopped.status, 200);
+    assert_eq!(stopped.json()["ok"], true);
+    assert_eq!(stopped.json()["interrupted_turns"], 1);
+    assert_eq!(stopped.json()["interrupted_tasks"], 1);
+
+    let turn_response = tokio::time::timeout(Duration::from_secs(2), turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+    let interrupted = wait_for_task_status(addr, &task_id, "interrupted").await;
+    assert_eq!(interrupted["task"]["report"]["error_step"], "team_stop");
+
+    let events = collect_sse_until(&mut sse, |events| {
+        let turn_interrupted = events.iter().any(|event| {
+            event["type"] == "turn_interrupted" && event["session_id"] == "unattributed-session"
+        });
+        let task_interrupted = events.iter().any(|event| {
+            event["type"] == "task_status_changed"
+                && event["task_id"] == task_id.as_str()
+                && event["status"] == "interrupted"
+        });
+        turn_interrupted && task_interrupted
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "task_status_changed"
+            && event["task_id"] == task_id.as_str()
+            && event["error_code"] == "team_stop"
+    }));
+
+    let health = http_get(addr, "/v1/health").await.json();
+    assert_eq!(health["emergency_stop"]["active"], false);
+    let team = http_get(addr, "/v1/team").await.json();
+    assert_eq!(team["emergency_stop"]["active"], false);
+    assert!(team["active_turns"].as_array().unwrap().is_empty());
+    assert!(team["active_tasks"].as_array().unwrap().is_empty());
+
+    // Team stop is not the persistent emergency stop: new work stays allowed.
+    let after_turn = http_post_json(
+        addr,
+        "/v1/sessions/after-team-stop/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "works after team stop"}),
+    )
+    .await;
+    assert_eq!(after_turn.status, 200);
+    fs::write(&release_path, "go").unwrap();
+    let after_task = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "task after team stop"}),
+    )
+    .await;
+    assert_eq!(after_task.status, 202);
+    let after_task_id = after_task.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = wait_for_task_status(addr, &after_task_id, "success").await;
+    assert_eq!(done["task"]["status"], "success");
+
+    let audit = http_get(addr, "/v1/audit?limit=50").await.json();
+    let stop_event = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["action"] == "team_stop")
+        .unwrap();
+    assert_eq!(stop_event["actor"], "ui");
+    assert_eq!(stop_event["outcome"], "success");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_team_stop_routes_enforce_host_origin_auth_and_body_guards() {
+    let tmp = TempDir::new("team_guards");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    let agents_dir = tmp.path().join("agents");
+    write_team_profiles(&agents_dir);
+    config.agents_dir = agents_dir;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let bad_host = send_raw_http(
+        addr,
+        b"GET /v1/team HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_host.status, 403);
+    assert_eq!(bad_host.json()["error"]["code"], "forbidden_host");
+    assert_eq!(http_get(addr, "/v1/team").await.status, 200);
+
+    let paths = ["/v1/team/stop", "/v1/agents/dev-agent/stop"];
+    for path in paths {
+        let missing = http_post_json(addr, path, None, &json!({"source": "ui"})).await;
+        assert_eq!(missing.status, 401, "{path}");
+        assert_eq!(missing.json()["error"]["code"], "unauthorized");
+        let wrong = http_post_json(addr, path, Some("wrong-token"), &json!({})).await;
+        assert_eq!(wrong.status, 401, "{path}");
+
+        let bad_origin = http_post_custom(
+            addr,
+            path,
+            &[
+                ("Origin", "http://evil.example"),
+                ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+                ("Content-Type", "application/json"),
+                ("Content-Length", "2"),
+            ],
+            b"{}",
+        )
+        .await;
+        assert_eq!(bad_origin.status, 403, "{path}");
+        assert_eq!(bad_origin.json()["error"]["code"], "forbidden_origin");
+
+        let bad_host = send_raw_http(
+            addr,
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer {TEST_API_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_host.status, 403, "{path}");
+
+        let query = http_post_json(
+            addr,
+            &format!("{path}?token={TEST_API_TOKEN}"),
+            Some(TEST_API_TOKEN),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(query.status, 400, "{path}");
+        assert_eq!(query.json()["error"]["code"], "query_not_allowed");
+
+        let bad_media = http_post_custom(
+            addr,
+            path,
+            &[
+                ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+                ("Content-Type", "text/plain"),
+                ("Content-Length", "2"),
+            ],
+            b"{}",
+        )
+        .await;
+        assert_eq!(bad_media.status, 415, "{path}");
+        let missing_length = http_post_custom(
+            addr,
+            path,
+            &[
+                ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+                ("Content-Type", "application/json"),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(missing_length.status, 411, "{path}");
+        let oversized = http_post_custom(
+            addr,
+            path,
+            &[
+                ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &(MAX_API_BODY_BYTES + 1).to_string()),
+            ],
+            b"",
+        )
+        .await;
+        assert_eq!(oversized.status, 413, "{path}");
+        assert_eq!(oversized.json()["error"]["code"], "request_too_large");
+
+        let invalid_source = http_post_json(
+            addr,
+            path,
+            Some(TEST_API_TOKEN),
+            &json!({"source": "unknown"}),
+        )
+        .await;
+        assert_eq!(invalid_source.status, 400, "{path}");
+        assert_eq!(invalid_source.json()["error"]["code"], "invalid_request");
+
+        let invalid_json = http_post_custom(
+            addr,
+            path,
+            &[
+                ("Authorization", &format!("Bearer {TEST_API_TOKEN}")),
+                ("Content-Type", "application/json"),
+                ("Content-Length", "3"),
+            ],
+            b"{no",
+        )
+        .await;
+        assert_eq!(invalid_json.status, 400, "{path}");
+        assert_eq!(invalid_json.json()["error"]["code"], "invalid_json");
+    }
+
+    for path in ["/v1/team/stop", "/v1/agents/dev-agent/stop"] {
+        let get = http_get(addr, path).await;
+        assert_eq!(get.status, 405, "GET {path}");
+        assert_eq!(get.header("allow"), Some("POST"));
+    }
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

@@ -29,6 +29,7 @@
       <nav class="view-tabs" role="tablist" aria-label="Vues du panneau">
         <button id="tab-chat" type="button" role="tab" aria-selected="true" aria-controls="view-chat" data-view="chat">Chat &amp; sessions</button>
         <button id="tab-tasks" type="button" role="tab" aria-selected="false" aria-controls="view-tasks" data-view="tasks" tabindex="-1">Tâches</button>
+        <button id="tab-team" type="button" role="tab" aria-selected="false" aria-controls="view-team" data-view="team" tabindex="-1">Équipe</button>
         <button id="tab-health" type="button" role="tab" aria-selected="false" aria-controls="view-health" data-view="health" tabindex="-1">Santé &amp; activité</button>
         <button id="tab-permissions" type="button" role="tab" aria-selected="false" aria-controls="view-permissions" data-view="permissions" tabindex="-1">Permissions</button>
         <button id="tab-quota" type="button" role="tab" aria-selected="false" aria-controls="view-quota" data-view="quota" tabindex="-1">Quota</button>
@@ -162,6 +163,35 @@
               </div>
             </section>
           </div>
+        </section>
+
+        <section id="view-team" class="view" role="tabpanel" aria-labelledby="tab-team" hidden>
+          <section class="panel" aria-labelledby="team-title">
+            <div class="panel-head">
+              <h2 id="team-title">Équipe</h2>
+              <div class="form-actions">
+                <button id="team-refresh" type="button" class="secondary small">Actualiser l'équipe</button>
+                <button id="team-stop" type="button" class="danger" aria-label="Arrêter toute l'équipe (confirmation requise)">Arrêter toute l'équipe (confirmation requise)</button>
+              </div>
+            </div>
+            <p class="muted small">Agents configurés dans <code>.tacet/agents/*.json</code> et travail actif (tours et tâches). Les lectures sont ouvertes ; Arrêter exige le jeton d'API et une confirmation pour l'arrêt global. L'arrêt d'équipe n'active pas l'arrêt d'urgence persistant.</p>
+            <p id="team-summary" class="status-line" role="status" aria-live="polite">Chargement de l'équipe…</p>
+            <p id="team-notice" class="notice" role="status" aria-live="polite" hidden></p>
+            <div class="stack">
+              <section aria-labelledby="team-agents-title">
+                <h3 id="team-agents-title">Agents configurés</h3>
+                <div id="team-agents" class="team-list" role="list" aria-live="polite">
+                  <p class="muted">Chargement…</p>
+                </div>
+              </section>
+              <section aria-labelledby="team-active-title">
+                <h3 id="team-active-title">Travail actif</h3>
+                <div id="team-active" class="team-list" role="list" aria-live="polite">
+                  <p class="muted">Chargement…</p>
+                </div>
+              </section>
+            </div>
+          </section>
         </section>
 
         <section id="view-permissions" class="view" role="tabpanel" aria-labelledby="tab-permissions" hidden>

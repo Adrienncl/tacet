@@ -115,10 +115,24 @@ pub(crate) enum TurnStartError {
     TooManyActive,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveTurnEntry {
+    token: CancellationToken,
+    agent: Option<String>,
+    started_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveTurnSnapshot {
+    pub session_id: String,
+    pub agent: Option<String>,
+    pub started_at: i64,
+}
+
 /// Registry of currently active turns keyed by session id, with one
-/// cooperative cancellation token per active turn.
+/// cooperative cancellation token and optional agent attribution per turn.
 struct ActiveTurns {
-    entries: StdMutex<HashMap<String, CancellationToken>>,
+    entries: StdMutex<HashMap<String, ActiveTurnEntry>>,
 }
 
 impl ActiveTurns {
@@ -131,6 +145,8 @@ impl ActiveTurns {
     fn register(
         self: &Arc<Self>,
         session_id: &str,
+        agent: Option<String>,
+        started_at: i64,
         max_active: usize,
     ) -> Result<ActiveTurnGuard, TurnStartError> {
         let mut entries = self
@@ -144,7 +160,14 @@ impl ActiveTurns {
             return Err(TurnStartError::TooManyActive);
         }
         let token = CancellationToken::new();
-        entries.insert(session_id.to_string(), token.clone());
+        entries.insert(
+            session_id.to_string(),
+            ActiveTurnEntry {
+                token: token.clone(),
+                agent,
+                started_at,
+            },
+        );
         Ok(ActiveTurnGuard {
             registry: Arc::clone(self),
             session_id: session_id.to_string(),
@@ -158,8 +181,8 @@ impl ActiveTurns {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match entries.get(session_id) {
-            Some(token) => {
-                token.cancel();
+            Some(entry) => {
+                entry.token.cancel();
                 true
             }
             None => false,
@@ -172,11 +195,52 @@ impl ActiveTurns {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut cancelled = Vec::with_capacity(entries.len());
-        for (session_id, token) in entries.iter() {
-            token.cancel();
+        for (session_id, entry) in entries.iter() {
+            entry.token.cancel();
             cancelled.push(session_id.clone());
         }
         cancelled
+    }
+
+    fn interrupt_agent(&self, agent: &str) -> Vec<String> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cancelled = Vec::new();
+        for (session_id, entry) in entries.iter() {
+            if entry.agent.as_deref() == Some(agent) {
+                entry.token.cancel();
+                cancelled.push(session_id.clone());
+            }
+        }
+        cancelled
+    }
+
+    fn count_for_agent(&self, agent: &str) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|entry| entry.agent.as_deref() == Some(agent))
+            .count()
+    }
+
+    fn snapshot(&self) -> Vec<ActiveTurnSnapshot> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rows: Vec<ActiveTurnSnapshot> = entries
+            .iter()
+            .map(|(session_id, entry)| ActiveTurnSnapshot {
+                session_id: session_id.clone(),
+                agent: entry.agent.clone(),
+                started_at: entry.started_at,
+            })
+            .collect();
+        rows.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        rows
     }
 
     fn len(&self) -> usize {
@@ -187,8 +251,20 @@ impl ActiveTurns {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct TaskStopSignal {
+    actor: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveTaskEntry {
+    stop: watch::Sender<TaskStopSignal>,
+    agent: Option<String>,
+}
+
 struct ActiveTaskGuard {
-    tasks: Arc<StdMutex<HashMap<String, watch::Sender<String>>>>,
+    tasks: Arc<StdMutex<HashMap<String, ActiveTaskEntry>>>,
     task_id: String,
 }
 
@@ -741,7 +817,7 @@ pub(crate) struct State<P: LlmProvider> {
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
-    active_tasks: Arc<StdMutex<HashMap<String, watch::Sender<String>>>>,
+    active_tasks: Arc<StdMutex<HashMap<String, ActiveTaskEntry>>>,
     launch_gate: AsyncMutex<()>,
 }
 
@@ -750,6 +826,17 @@ pub(crate) struct EmergencyStopOutcome {
     pub stopped_at: Option<i64>,
     pub interrupted_turns: usize,
     pub interrupted_tasks: usize,
+}
+
+pub(crate) struct StopOutcome {
+    pub interrupted_turns: usize,
+    pub interrupted_tasks: usize,
+}
+
+#[derive(Clone, Copy)]
+enum StopScope<'a> {
+    All,
+    Agent(&'a str),
 }
 
 impl<P: LlmProvider + 'static> State<P> {
@@ -763,6 +850,24 @@ impl<P: LlmProvider + 'static> State<P> {
         }
         let timestamp = self.emergency_stopped_at.load(Ordering::SeqCst);
         (timestamp > 0).then_some(timestamp)
+    }
+
+    pub(crate) fn active_turn_snapshot(&self) -> Vec<ActiveTurnSnapshot> {
+        self.active_turns.snapshot()
+    }
+
+    /// Returns `(task_id, agent)` for active task child processes, sorted by id.
+    pub(crate) fn active_task_attributions(&self) -> Vec<(String, Option<String>)> {
+        let tasks = self
+            .active_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rows: Vec<(String, Option<String>)> = tasks
+            .iter()
+            .map(|(task_id, entry)| (task_id.clone(), entry.agent.clone()))
+            .collect();
+        rows.sort_by(|left, right| left.0.cmp(&right.0));
+        rows
     }
 
     async fn audit(
@@ -842,8 +947,11 @@ impl<P: LlmProvider + 'static> State<P> {
                 .active_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for sender in tasks.values() {
-                let _ = sender.send(actor.to_string());
+            for entry in tasks.values() {
+                let _ = entry.stop.send(TaskStopSignal {
+                    actor: actor.to_string(),
+                    reason: "emergency_stop".to_string(),
+                });
             }
             cancelled
         };
@@ -931,6 +1039,102 @@ impl<P: LlmProvider + 'static> State<P> {
             },
         );
         Ok(())
+    }
+
+    /// Cancels active turns and tasks attributed to one configured agent.
+    /// Unattributed work and other agents keep running.
+    pub(crate) async fn stop_agent(&self, actor: &str, agent: &str) -> StopOutcome {
+        self.stop_work(actor, StopScope::Agent(agent)).await
+    }
+
+    /// Cancels every active turn and task without touching persistent emergency stop.
+    pub(crate) async fn stop_team(&self, actor: &str) -> StopOutcome {
+        self.stop_work(actor, StopScope::All).await
+    }
+
+    async fn stop_work(&self, actor: &str, scope: StopScope<'_>) -> StopOutcome {
+        let reason = match scope {
+            StopScope::All => "team_stop",
+            StopScope::Agent(_) => "agent_stop",
+        };
+        // Serialize with task launches so a task accepted before this call is
+        // registered and signalled instead of slipping through the stop window.
+        let _gate = self.launch_gate.lock().await;
+        let cancelled_turns = match scope {
+            StopScope::All => self.active_turns.interrupt_all(),
+            StopScope::Agent(agent) => self.active_turns.interrupt_agent(agent),
+        };
+        let interrupted_tasks = {
+            let tasks = self
+                .active_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut matched = 0;
+            for entry in tasks.values() {
+                let in_scope = match scope {
+                    StopScope::All => true,
+                    StopScope::Agent(agent) => entry.agent.as_deref() == Some(agent),
+                };
+                if in_scope {
+                    let _ = entry.stop.send(TaskStopSignal {
+                        actor: actor.to_string(),
+                        reason: reason.to_string(),
+                    });
+                    matched += 1;
+                }
+            }
+            matched
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining_turns = match scope {
+                StopScope::All => self.active_turns.len(),
+                StopScope::Agent(agent) => self.active_turns.count_for_agent(agent),
+            };
+            let remaining_tasks = {
+                let tasks = self
+                    .active_tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match scope {
+                    StopScope::All => tasks.len(),
+                    StopScope::Agent(agent) => tasks
+                        .values()
+                        .filter(|entry| entry.agent.as_deref() == Some(agent))
+                        .count(),
+                }
+            };
+            if remaining_turns == 0 && remaining_tasks == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let outcome = StopOutcome {
+            interrupted_turns: cancelled_turns.len(),
+            interrupted_tasks,
+        };
+        let (action, summary) = match scope {
+            StopScope::All => (
+                "team_stop",
+                format!(
+                    "interrupted_turns={} interrupted_tasks={}",
+                    outcome.interrupted_turns, outcome.interrupted_tasks
+                ),
+            ),
+            StopScope::Agent(agent) => (
+                "agent_stop",
+                format!(
+                    "agent={agent} interrupted_turns={} interrupted_tasks={}",
+                    outcome.interrupted_turns, outcome.interrupted_tasks
+                ),
+            ),
+        };
+        self.audit(actor, action, "success", None, None, &summary)
+            .await;
+        outcome
     }
 
     /// Audits one explicit human PR validation and, only when configured,
@@ -1078,10 +1282,12 @@ impl<P: LlmProvider + 'static> State<P> {
         &self,
         session_id: &str,
         prompt: &str,
+        agent: Option<String>,
     ) -> (Result<TurnSuccess, TurnFailure>, Vec<EventRecord>) {
         let request = TurnRequest {
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
+            agent,
         };
         self.run_turn_pipeline(&request, None).await
     }
@@ -1211,6 +1417,7 @@ impl<P: LlmProvider + 'static> State<P> {
         input: &str,
         push: bool,
         pr: bool,
+        agent: Option<String>,
     ) -> Result<TaskRunState, TaskLaunchError> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(TaskLaunchError::ShuttingDown);
@@ -1229,7 +1436,7 @@ impl<P: LlmProvider + 'static> State<P> {
             max: self.config.api_max_task_processes,
         })?;
         let task_id = generate_task_id();
-        let initial_payload = initial_task_payload(&task_id);
+        let initial_payload = initial_task_payload(&task_id, agent.as_deref());
         let day = utc_day_string((self.clock)());
         let state = {
             let mut store = self.store.lock().await;
@@ -1254,6 +1461,10 @@ impl<P: LlmProvider + 'static> State<P> {
                     &initial_payload,
                 )
                 .map_err(|_| TaskLaunchError::Store)?;
+            let summary = match agent.as_deref() {
+                Some(agent) => format!("push={push} pr={pr} agent={agent}"),
+                None => format!("push={push} pr={pr}"),
+            };
             if let Err(err) = store.append_audit_event(&AuditEventInput {
                 timestamp: (self.clock)(),
                 actor: "api",
@@ -1261,7 +1472,7 @@ impl<P: LlmProvider + 'static> State<P> {
                 session_id: None,
                 task_id: Some(&task_id),
                 outcome: "success",
-                summary: &format!("push={push} pr={pr}"),
+                summary: &summary,
             }) {
                 let _ = err;
             }
@@ -1315,13 +1526,19 @@ impl<P: LlmProvider + 'static> State<P> {
         let group = ProcessGroupGuard::new(child.id());
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let (stop_tx, stop_rx) = watch::channel(String::new());
+        let (stop_tx, stop_rx) = watch::channel(TaskStopSignal::default());
         {
             let mut tasks = self
                 .active_tasks
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tasks.insert(task_id.clone(), stop_tx);
+            tasks.insert(
+                task_id.clone(),
+                ActiveTaskEntry {
+                    stop: stop_tx,
+                    agent,
+                },
+            );
         }
         let task_guard = ActiveTaskGuard {
             tasks: Arc::clone(&self.active_tasks),
@@ -1395,6 +1612,17 @@ impl<P: LlmProvider + 'static> State<P> {
         let session_id = {
             let mut store = self.store.lock().await;
             let existing = store.load_task_run(task_id)?;
+            let mut payload = payload.clone();
+            if let Some(existing_agent) = existing
+                .as_ref()
+                .and_then(|state| state.payload.get("agent"))
+                .and_then(Value::as_str)
+                .filter(|agent| !agent.trim().is_empty())
+            {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert("agent".to_string(), json!(existing_agent));
+                }
+            }
             let session_id = report_session_id
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| {
@@ -1404,7 +1632,7 @@ impl<P: LlmProvider + 'static> State<P> {
                         .filter(|value| value != PENDING_TASK_SESSION_ID)
                 })
                 .unwrap_or_else(|| PENDING_TASK_SESSION_ID.to_string());
-            store.save_task_run(task_id, &session_id, status, payload)?;
+            store.save_task_run(task_id, &session_id, status, &payload)?;
             if let Err(err) = store.append_audit_event(&AuditEventInput {
                 timestamp: (self.clock)(),
                 actor: "api",
@@ -1454,7 +1682,7 @@ impl<P: LlmProvider + 'static> State<P> {
             Some(state) => (state.session_id, state.payload),
             None => (
                 PENDING_TASK_SESSION_ID.to_string(),
-                initial_task_payload(task_id),
+                initial_task_payload(task_id, None),
             ),
         };
         if let Some(object) = payload.as_object_mut() {
@@ -1499,29 +1727,35 @@ impl<P: LlmProvider + 'static> State<P> {
         &self,
         task_id: &str,
         actor: &str,
+        reason: &str,
     ) -> Result<(), StoreError> {
+        let (error_step, phrase) = match reason {
+            "emergency_stop" => ("emergency_stop", "emergency stop"),
+            "agent_stop" => ("agent_stop", "agent stop"),
+            _ => ("team_stop", "team stop"),
+        };
         let mut store = self.store.lock().await;
         let existing = store.load_task_run(task_id)?;
         let (session_id, mut payload) = match existing {
             Some(state) => (state.session_id, state.payload),
             None => (
                 PENDING_TASK_SESSION_ID.to_string(),
-                initial_task_payload(task_id),
+                initial_task_payload(task_id, None),
             ),
         };
         if let Some(object) = payload.as_object_mut() {
             object.insert("task_id".to_string(), json!(task_id));
             object.insert("status".to_string(), json!("interrupted"));
-            object.insert("error_step".to_string(), json!("emergency_stop"));
+            object.insert("error_step".to_string(), json!(error_step));
             object.insert(
                 "error".to_string(),
-                json!("task interrupted by emergency stop"),
+                json!(format!("task interrupted by {phrase}")),
             );
             if let Some(steps) = object.get_mut("steps").and_then(Value::as_array_mut) {
                 for step in steps {
                     if step.get("status").and_then(Value::as_str) == Some("running") {
                         step["status"] = json!("failed");
-                        step["detail"] = json!("interrupted by emergency stop");
+                        step["detail"] = json!(format!("interrupted by {phrase}"));
                     }
                 }
             }
@@ -1538,7 +1772,7 @@ impl<P: LlmProvider + 'static> State<P> {
             session_id: (session_id != PENDING_TASK_SESSION_ID).then_some(session_id.as_str()),
             task_id: Some(task_id),
             outcome: "stopped",
-            summary: "emergency stop cancelled task process group",
+            summary: &format!("{phrase} cancelled task process group"),
         }) {
             let _ = err;
         }
@@ -1553,7 +1787,7 @@ impl<P: LlmProvider + 'static> State<P> {
             EventRecord::TaskStatusChanged {
                 task_id: task_id.to_string(),
                 status: "interrupted".to_string(),
-                error_code: Some("emergency_stop".to_string()),
+                error_code: Some(error_step.to_string()),
             },
         );
         Ok(())
@@ -1641,10 +1875,17 @@ impl<P: LlmProvider + 'static> State<P> {
             );
         }
 
-        let mut active = match self
-            .active_turns
-            .register(&request.session_id, self.config.api_max_active_turns)
-        {
+        let mut active = match self.active_turns.register(
+            &request.session_id,
+            request
+                .agent
+                .as_deref()
+                .map(str::trim)
+                .filter(|agent| !agent.is_empty())
+                .map(str::to_string),
+            (self.clock)(),
+            self.config.api_max_active_turns,
+        ) {
             Ok(active) => active,
             Err(TurnStartError::AlreadyActive) => {
                 return (
@@ -2068,12 +2309,13 @@ fn generate_task_id() -> String {
     format!("task-{}-{}-{seq}", current_millis(), std::process::id())
 }
 
-fn initial_task_payload(task_id: &str) -> Value {
+fn initial_task_payload(task_id: &str, agent: Option<&str>) -> Value {
     json!({
         "schema_version": 1,
         "task_id": task_id,
         "session_id": "",
         "status": "running",
+        "agent": agent,
         "steps": [],
         "tokens": {"prompt": 0, "completion": 0, "cached": 0, "total": 0},
         "duration_ms": 0,
@@ -2087,12 +2329,12 @@ fn initial_task_payload(task_id: &str) -> Value {
     })
 }
 
-async fn wait_task_stop(stop: &mut watch::Receiver<String>) {
-    if !stop.borrow().is_empty() {
+async fn wait_task_stop(stop: &mut watch::Receiver<TaskStopSignal>) {
+    if !stop.borrow().reason.is_empty() {
         return;
     }
     while stop.changed().await.is_ok() {
-        if !stop.borrow().is_empty() {
+        if !stop.borrow().reason.is_empty() {
             return;
         }
     }
@@ -2108,7 +2350,7 @@ async fn monitor_task<P: LlmProvider + 'static>(
     group: ProcessGroupGuard,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
-    stop: watch::Receiver<String>,
+    stop: watch::Receiver<TaskStopSignal>,
     task_guard: ActiveTaskGuard,
 ) {
     monitor_task_inner(
@@ -2138,7 +2380,7 @@ async fn monitor_task_inner<P: LlmProvider + 'static>(
     mut group: ProcessGroupGuard,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
-    mut stop: watch::Receiver<String>,
+    mut stop: watch::Receiver<TaskStopSignal>,
     _task_guard: ActiveTaskGuard,
 ) {
     let mut stdout_handle = tokio::spawn(read_bounded_output(stdout, MAX_API_TASK_STDOUT_BYTES));
@@ -2166,9 +2408,14 @@ async fn monitor_task_inner<P: LlmProvider + 'static>(
         let _ = child.wait().await;
         stdout_handle.abort();
         stderr_handle.abort();
-        let actor = stop.borrow().clone();
+        let signal = stop.borrow().clone();
+        let actor = if signal.actor.trim().is_empty() {
+            "api".to_string()
+        } else {
+            signal.actor
+        };
         if state
-            .finalize_task_interrupted(&task_id, &actor)
+            .finalize_task_interrupted(&task_id, &actor, &signal.reason)
             .await
             .is_err()
         {
@@ -2587,6 +2834,7 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                 let request = TurnRequest {
                     session_id: job.session_id.clone(),
                     prompt: job.prompt.clone(),
+                    agent: None,
                 };
                 let context = ScheduledRunContext {
                     job_id: job.id.clone(),
