@@ -117,7 +117,7 @@ Servi directement par `tacet-daemon` sur `http://127.0.0.1:7878/` (loopback uniq
 
 ### Passerelles & Dashboard Desktop
 - **Dashboard desktop Tauri 2** (`tacet-dashboard`) : client desktop en lecture seule connecté à l'API HTTP/SSE loopback du daemon.
-- **Passerelles Telegram & Discord** (`tacet-telegram`, `tacet-discord`) : ponts de messagerie sur liste blanche via la socket Unix du daemon avec persistance atomique.
+- **Passerelles Telegram & Discord** (`tacet-telegram`, `tacet-discord`) : ponts de messagerie **en lecture seule** sur liste blanche via la socket Unix du daemon. Chaque message texte autorisé reçoit un court avis borné en lecture seule et une vérification de santé du daemon en lecture seule ; les bots ne créent jamais de session, de tour, de tâche ni de PR, n'exigent aucun jeton d'écriture de l'API du daemon et conservent la persistance atomique de l'état/offset. Toute écriture passe par le panneau web derrière son jeton Bearer.
 
 ---
 
@@ -147,8 +147,8 @@ Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalemen
 | `crates/tacet-daemon` | Daemon headless : socket Unix, API HTTP/SSE loopback, Panneau Web/PWA embarqué, planificateur cron UTC, poller GitHub et arrêt d'urgence. |
 | `crates/tacet-store` | Persistance SQLite synchrone pour sessions, messages, archives, métriques, tâches, checkpoints, mémoire long terme et journal d'audit. |
 | `crates/tacet-dashboard` | Dashboard desktop Tauri 2 en lecture seule connecté à l'API HTTP/SSE loopback du daemon. |
-| `crates/tacet-telegram` | Passerelle Telegram long-polling sur liste blanche via la socket Unix du daemon. |
-| `crates/tacet-discord` | Passerelle Discord Gateway v10 WebSocket sur liste blanche via la socket Unix du daemon. |
+| `crates/tacet-telegram` | Passerelle Telegram long-polling en lecture seule sur liste blanche via la socket Unix du daemon. |
+| `crates/tacet-discord` | Passerelle Discord Gateway v10 WebSocket en lecture seule sur liste blanche via la socket Unix du daemon. |
 
 ---
 

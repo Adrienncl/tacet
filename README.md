@@ -117,7 +117,7 @@ Served directly by `tacet-daemon` on `http://127.0.0.1:7878/` (loopback-only, st
 
 ### Gateways & Desktop Dashboard
 - **Tauri 2 desktop dashboard** (`tacet-dashboard`): read-only desktop client over the daemon's loopback HTTP/SSE API.
-- **Telegram & Discord gateways** (`tacet-telegram`, `tacet-discord`): allowlisted messaging bridges over the daemon Unix socket with atomic offset persistence.
+- **Telegram & Discord gateways** (`tacet-telegram`, `tacet-discord`): allowlisted **read-only** messaging bridges over the daemon Unix socket. Allowed text messages receive a short bounded read-only notice and a read-only daemon health check; bots never create sessions, turns, tasks or PRs, need no daemon API write token, and keep atomic offset/message state persistence. Every write goes through the web panel behind its Bearer token.
 
 ---
 
@@ -147,8 +147,8 @@ See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability re
 | `crates/tacet-daemon` | Headless daemon: Unix socket, loopback HTTP/SSE API, embedded Web Panel/PWA, UTC cron scheduler, GitHub poller, and emergency stop. |
 | `crates/tacet-store` | Synchronous SQLite persistence for sessions, messages, archives, metrics, task runs, checkpoints, long-term memory, and audit events. |
 | `crates/tacet-dashboard` | Read-only Tauri 2 desktop dashboard over the daemon's loopback HTTP/SSE API. |
-| `crates/tacet-telegram` | Allowlisted Telegram long-polling gateway over the daemon Unix socket. |
-| `crates/tacet-discord` | Allowlisted Discord Gateway v10 WebSocket bridge over the daemon Unix socket. |
+| `crates/tacet-telegram` | Allowlisted read-only Telegram long-polling gateway over the daemon Unix socket. |
+| `crates/tacet-discord` | Allowlisted read-only Discord Gateway v10 WebSocket bridge over the daemon Unix socket. |
 
 ---
 
