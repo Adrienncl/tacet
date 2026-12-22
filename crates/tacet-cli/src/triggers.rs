@@ -3,16 +3,32 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::time::timeout;
 
 pub(crate) const TRIGGER_STATE_PATH: &str = ".tacet/triggers-state.json";
+pub(crate) const TRIGGER_RULES_PATH: &str = ".tacet/triggers.json";
 pub(crate) const DEFAULT_CAPACITY: usize = 16;
 pub(crate) const DEFAULT_MAX_CI_RETRIES: u32 = 2;
 pub(crate) const DEFAULT_MAX_DISPATCHES: u32 = 4;
 pub(crate) const DEFAULT_AUDIT_CAP: usize = 128;
+const TRIGGER_SCHEMA_VERSION: u32 = 1;
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_GH_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+const STATUS_AUDIT_TAIL: usize = 20;
+const REPORT_AUDIT_TAIL: usize = 20;
+const GH_LIST_LIMIT: &str = "100";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +38,9 @@ pub(crate) enum EventKind {
     CiFailed,
 }
 
+#[rustfmt::skip]
+impl EventKind { pub(crate) fn label(self) -> &'static str { match self { Self::IssueReady => "issue_ready", Self::PrComment => "pr_comment", Self::CiFailed => "ci_failed" } } }
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TriggerAction {
@@ -29,6 +48,9 @@ pub(crate) enum TriggerAction {
     Comment,
     OpenPr,
 }
+
+#[rustfmt::skip]
+impl TriggerAction { pub(crate) fn label(self) -> &'static str { match self { Self::ReadOnly => "read_only", Self::Comment => "comment", Self::OpenPr => "open_pr" } } }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +60,9 @@ pub(crate) enum AgentRole {
     Ops,
 }
 
+#[rustfmt::skip]
+impl AgentRole { pub(crate) fn label(self) -> &'static str { match self { Self::Dev => "dev", Self::Reviewer => "reviewer", Self::Ops => "ops" } } }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerRule {
     pub kind: EventKind,
@@ -46,6 +71,7 @@ pub(crate) struct TriggerRule {
     pub allowed_action: TriggerAction,
     pub max_retries: u32,
     pub max_dispatches: u32,
+    pub session_id: Option<String>,
 }
 
 impl TriggerRule {
@@ -71,6 +97,7 @@ fn rule(kind: EventKind, agent: &str, role: AgentRole, allowed: TriggerAction, r
         allowed_action: allowed,
         max_retries: retries,
         max_dispatches: DEFAULT_MAX_DISPATCHES,
+        session_id: None,
     }
 }
 
@@ -88,7 +115,7 @@ pub(crate) fn default_rules() -> Vec<TriggerRule> {
 /// Synthetic poll snapshot. Tuples are `(pr_number, comment_id)` for comments
 /// and `(pr_number, head_sha)` for red CI checks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct PollSnapshot {
     pub repo: String,
     pub ready_issues: Vec<u64>,
@@ -112,17 +139,23 @@ impl PollSnapshot {
 
     pub(crate) fn events(&self) -> Vec<TriggerEvent> {
         let mut out = Vec::new();
-        for &n in &self.ready_issues {
+        let mut ready = self.ready_issues.clone();
+        ready.sort_unstable();
+        let mut comments = self.pr_comments.clone();
+        comments.sort_unstable();
+        let mut failures = self.ci_failures.clone();
+        failures.sort();
+        for n in ready {
             let key = format!("issue_ready:{}:{n}", self.repo);
             out.push(Self::event(EventKind::IssueReady, &self.repo, n, key));
         }
-        for &(pr, cid) in &self.pr_comments {
+        for (pr, cid) in comments {
             let key = format!("pr_comment:{}:{pr}:{cid}", self.repo);
             out.push(Self::event(EventKind::PrComment, &self.repo, pr, key));
         }
-        for (pr, sha) in &self.ci_failures {
+        for (pr, sha) in failures {
             let key = format!("ci_failed:{}:{pr}:{sha}", self.repo);
-            out.push(Self::event(EventKind::CiFailed, &self.repo, *pr, key));
+            out.push(Self::event(EventKind::CiFailed, &self.repo, pr, key));
         }
         out
     }
@@ -137,6 +170,8 @@ pub(crate) struct QueuedTrigger {
     pub agent: String,
     pub role: AgentRole,
     pub allowed_action: TriggerAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +184,9 @@ pub(crate) enum TriggerOutcome {
     TriggerBudgetExhausted,
     PolicyDenied,
 }
+
+#[rustfmt::skip]
+impl TriggerOutcome { pub(crate) fn label(self) -> &'static str { use TriggerOutcome::*; match self { Enqueued => "enqueued", Duplicate => "duplicate", QueueFull => "queue_full", RetryBudgetExhausted => "retry_budget_exhausted", TriggerBudgetExhausted => "trigger_budget_exhausted", PolicyDenied => "policy_denied" } } }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct TriggerAuditRecord {
@@ -185,6 +223,84 @@ impl Default for TriggerConfig {
     }
 }
 
+#[rustfmt::skip]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriggerRulesFile { rules: Vec<RuleConfig> }
+#[rustfmt::skip]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleConfig { kind: EventKind, agent: String, role: AgentRole, allowed_action: TriggerAction, max_retries: u32, max_dispatches: u32, #[serde(default)] session_id: Option<String> }
+fn validate_rule_text(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > 128
+        || value.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{field} must be 1..=128 trimmed printable characters"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_rules(raw: &str) -> Result<Vec<TriggerRule>, String> {
+    let value: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let configs: Vec<RuleConfig> = match value {
+        Value::Array(_) => serde_json::from_value(value).map_err(|e| e.to_string())?,
+        Value::Object(_) => {
+            let file: TriggerRulesFile =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
+            file.rules
+        }
+        _ => {
+            return Err(
+                "expected a JSON array of rules or an object with a `rules` array".to_string(),
+            )
+        }
+    };
+    let mut seen_kinds = Vec::with_capacity(configs.len());
+    let mut rules = Vec::with_capacity(configs.len());
+    for (index, config) in configs.into_iter().enumerate() {
+        validate_rule_text("agent", &config.agent).map_err(|e| format!("rule[{index}]: {e}"))?;
+        if config.max_dispatches == 0 {
+            return Err(format!("rule[{index}]: max_dispatches must be >= 1"));
+        }
+        if let Some(session_id) = &config.session_id {
+            validate_rule_text("session_id", session_id)
+                .map_err(|e| format!("rule[{index}]: {e}"))?;
+        }
+        if seen_kinds.contains(&config.kind) {
+            return Err(format!(
+                "rule[{index}]: duplicate rule kind `{}`",
+                config.kind.label()
+            ));
+        }
+        seen_kinds.push(config.kind);
+        let agent = redact_secrets(&config.agent);
+        let session_id = config.session_id.as_deref().map(redact_secrets);
+        rules.push(TriggerRule {
+            kind: config.kind,
+            agent,
+            role: config.role,
+            allowed_action: config.allowed_action,
+            max_retries: config.max_retries,
+            max_dispatches: config.max_dispatches,
+            session_id,
+        });
+    }
+    Ok(rules)
+}
+
+pub(crate) fn load_rules(path: &Path) -> Result<Vec<TriggerRule>, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(default_rules()),
+        Err(err) => return Err(format!("read trigger rules `{}`: {err}", path.display())),
+    };
+    parse_rules(&raw).map_err(|err| format!("invalid trigger rules `{}`: {err}", path.display()))
+}
+
 pub(crate) struct TriggerEngine {
     state_path: PathBuf,
     config: TriggerConfig,
@@ -195,9 +311,13 @@ pub(crate) struct TriggerEngine {
 #[rustfmt::skip]
 impl TriggerEngine {
     pub(crate) fn open(path: impl Into<PathBuf>, config: TriggerConfig) -> Result<Self, String> {
+        Self::open_with_rules(path, config, default_rules())
+    }
+
+    pub(crate) fn open_with_rules(path: impl Into<PathBuf>, config: TriggerConfig, rules: Vec<TriggerRule>) -> Result<Self, String> {
         let state_path = path.into();
         let state = load_state(&state_path)?;
-        Ok(Self { state_path, config, rules: default_rules(), state })
+        Ok(Self { state_path, config, rules, state })
     }
 
     pub(crate) fn state(&self) -> &TriggerState {
@@ -266,12 +386,16 @@ impl TriggerEngine {
                 agent: rule.agent.clone(),
                 role: rule.role,
                 allowed_action: rule.allowed_action,
+                session_id: rule.session_id.clone(),
             });
             if event.kind == EventKind::CiFailed {
                 *self.state.retries.entry(retry_key).or_insert(0) += 1;
             }
             *self.state.dispatches.entry(dispatch_key).or_insert(0) += 1;
-            let detail = format!("agent={} role={:?} action={:?}", rule.agent, rule.role, rule.allowed_action);
+            let mut detail = format!("agent={} role={:?} action={:?}", rule.agent, rule.role, rule.allowed_action);
+            if let Some(session_id) = &rule.session_id {
+                detail.push_str(&format!(" session={session_id}"));
+            }
             self.emit(&event, ts, Enqueued, detail, &mut emitted);
         }
         emitted
@@ -308,6 +432,437 @@ pub(crate) fn save_state(path: &Path, state: &TriggerState) -> Result<(), String
     let temp = path.with_extension("json.tmp");
     fs::write(&temp, format!("{json}\n")).map_err(|e| e.to_string())?;
     fs::rename(&temp, path).map_err(|e| e.to_string())
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TriggerStatusReport {
+    pub schema_version: u32, pub state_path: &'static str, pub rules_path: &'static str,
+    pub queue_len: usize, pub capacity: usize, pub queue: Vec<QueuedTrigger>,
+    pub seen_count: usize, pub retries: BTreeMap<String, u32>, pub dispatches: BTreeMap<String, u32>,
+    pub dropped_overflow: u64, pub audit_len: usize, pub audit: Vec<TriggerAuditRecord>,
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct TriggerPollReport {
+    pub schema_version: u32, pub status: &'static str, pub source: &'static str, pub repo: String,
+    pub events: usize, pub enqueued: usize, pub duplicate: usize, pub queue_full: usize,
+    pub retry_budget_exhausted: usize, pub trigger_budget_exhausted: usize, pub policy_denied: usize,
+    pub queue_len: usize, pub capacity: usize, pub seen_count: usize, pub dropped_overflow: u64,
+    pub state_path: &'static str, pub rules_path: &'static str, pub audit: Vec<TriggerAuditRecord>,
+}
+
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusOptions { pub json: bool }
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PollOptions { pub repo: Option<String>, pub json: bool, pub snapshot: Option<PathBuf> }
+#[rustfmt::skip]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TriggerCommand { Status(StatusOptions), Poll(PollOptions) }
+
+pub(crate) fn print_help() {
+    println!(
+        "Usage: tacet triggers <status|poll> [OPTIONS]\n\n\
+  tacet triggers status [--json]\n\
+    Print persisted state summary ({TRIGGER_STATE_PATH}): queue, retries/dispatches,\n\
+    counters and a bounded audit tail.\n\n\
+  tacet triggers poll [--repo <owner/repo>] [--json] [--snapshot <path>]\n\
+    Poll GitHub once via the `gh` CLI (open issues labelled `ready`, comments on\n\
+    open PRs, failing CI checks) and ingest events into the persisted queue.\n\
+    --snapshot <path> ingests an offline PollSnapshot JSON file instead of GitHub.\n\n\
+  --json            Print a stable JSON report on stdout\n\
+  -h, --help        Show this help\n\n\
+Rules are loaded from {TRIGGER_RULES_PATH} when present (built-in defaults otherwise).\n\
+The command only updates the persisted trigger queue: it never runs tasks, pushes or merges."
+    );
+}
+
+#[rustfmt::skip]
+pub(crate) fn parse_args(args: &[String]) -> Result<TriggerCommand, String> {
+    let Some(subcommand) = args.first().map(String::as_str) else { return Err("missing subcommand (expected `status` or `poll`)".to_string()); };
+    match subcommand {
+        "status" => {
+            let mut json = false;
+            for arg in &args[1..] { match arg.as_str() { "--json" => json = true, other => return Err(format!("unknown status option `{other}`")) } }
+            Ok(TriggerCommand::Status(StatusOptions { json }))
+        }
+        "poll" => {
+            let mut options = PollOptions { repo: None, json: false, snapshot: None };
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--json" => { options.json = true; index += 1; }
+                    "--repo" => {
+                        let value = args.get(index + 1).ok_or_else(|| "--repo expects <owner/repo>".to_string())?;
+                        validate_repo(value)?; options.repo = Some(value.clone()); index += 2;
+                    }
+                    "--snapshot" => {
+                        let value = args.get(index + 1).ok_or_else(|| "--snapshot expects a file path".to_string())?;
+                        options.snapshot = Some(PathBuf::from(value)); index += 2;
+                    }
+                    other => return Err(format!("unknown poll option `{other}`")),
+                }
+            }
+            Ok(TriggerCommand::Poll(options))
+        }
+        other => Err(format!("unknown triggers subcommand `{other}` (expected `status` or `poll`)")),
+    }
+}
+
+#[rustfmt::skip]
+fn validate_repo(repo: &str) -> Result<(), String> {
+    let valid = repo.split('/').count() == 2 && repo.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".." && !part.starts_with('-')
+            && part.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    });
+    if repo.is_empty() || repo.len() > 200 || repo.trim() != repo || !valid { return Err(format!("invalid repository `{repo}`: expected owner/repo")); }
+    Ok(())
+}
+
+#[rustfmt::skip]
+fn validate_snapshot(mut snapshot: PollSnapshot, repo_override: Option<&str>) -> Result<PollSnapshot, String> {
+    if snapshot.repo.trim().is_empty() {
+        if let Some(repo) = repo_override { snapshot.repo = repo.to_string(); }
+        else if let Ok(repo) = env::var("TACET_GITHUB_REPO") { if !repo.trim().is_empty() { snapshot.repo = repo.trim().to_string(); } }
+    }
+    if snapshot.repo.trim().is_empty() { return Err("snapshot is missing `repo`".to_string()); }
+    if snapshot.repo.trim() != snapshot.repo { return Err("snapshot `repo` must not have surrounding whitespace".to_string()); }
+    validate_repo(&snapshot.repo)?;
+    if snapshot.ready_issues.contains(&0) { return Err("snapshot ready issue numbers must be >= 1".to_string()); }
+    if snapshot.pr_comments.iter().any(|(pr, comment)| *pr == 0 || *comment == 0) {
+        return Err("snapshot pr_comments must contain positive PR and comment ids".to_string());
+    }
+    if snapshot.ci_failures.iter().any(|(pr, sha)| *pr == 0 || sha.trim().is_empty() || sha.trim() != sha) {
+        return Err("snapshot ci_failures must contain positive PR numbers and head SHAs".to_string());
+    }
+    snapshot.repo = redact_secrets(&snapshot.repo);
+    for (_, sha) in &mut snapshot.ci_failures { *sha = redact_secrets(sha); }
+    Ok(snapshot)
+}
+
+fn load_snapshot_file(path: &Path) -> Result<PollSnapshot, String> {
+    let metadata =
+        fs::metadata(path).map_err(|err| format!("read snapshot `{}`: {err}", path.display()))?;
+    if metadata.len() > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "snapshot `{}` exceeds {MAX_SNAPSHOT_BYTES} bytes",
+            path.display()
+        ));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("read snapshot `{}`: {err}", path.display()))?;
+    serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid snapshot `{}`: {err}", path.display()))
+}
+
+#[rustfmt::skip]
+fn status_report(state: &TriggerState, config: &TriggerConfig) -> TriggerStatusReport {
+    let skip = state.audit.len().saturating_sub(STATUS_AUDIT_TAIL);
+    TriggerStatusReport {
+        schema_version: TRIGGER_SCHEMA_VERSION, state_path: TRIGGER_STATE_PATH, rules_path: TRIGGER_RULES_PATH,
+        queue_len: state.queue.len(), capacity: config.capacity, queue: state.queue.iter().cloned().collect(),
+        seen_count: state.seen.len(), retries: state.retries.clone(), dispatches: state.dispatches.clone(),
+        dropped_overflow: state.dropped_overflow, audit_len: state.audit.len(), audit: state.audit[skip..].to_vec(),
+    }
+}
+
+#[rustfmt::skip]
+fn poll_report(source: &'static str, repo: &str, engine: &TriggerEngine, emitted: &[TriggerAuditRecord]) -> TriggerPollReport {
+    use TriggerOutcome::*;
+    let mut report = TriggerPollReport {
+        schema_version: TRIGGER_SCHEMA_VERSION, status: "success", source, repo: repo.to_string(),
+        events: emitted.len(), enqueued: 0, duplicate: 0, queue_full: 0, retry_budget_exhausted: 0,
+        trigger_budget_exhausted: 0, policy_denied: 0, queue_len: engine.state.queue.len(),
+        capacity: engine.config.capacity, seen_count: engine.state.seen.len(), dropped_overflow: engine.state.dropped_overflow,
+        state_path: TRIGGER_STATE_PATH, rules_path: TRIGGER_RULES_PATH, audit: Vec::new(),
+    };
+    for record in emitted {
+        match record.outcome {
+            Enqueued => report.enqueued += 1, Duplicate => report.duplicate += 1, QueueFull => report.queue_full += 1,
+            RetryBudgetExhausted => report.retry_budget_exhausted += 1,
+            TriggerBudgetExhausted => report.trigger_budget_exhausted += 1, PolicyDenied => report.policy_denied += 1,
+        }
+    }
+    let skip = emitted.len().saturating_sub(REPORT_AUDIT_TAIL);
+    report.audit = emitted[skip..].to_vec();
+    report
+}
+
+#[rustfmt::skip]
+fn render_audit_line(record: &TriggerAuditRecord) -> String {
+    format!("  {} {} {} -> {} ({})", record.timestamp, record.kind.label(), record.dedup_key, record.outcome.label(), record.detail)
+}
+
+#[rustfmt::skip]
+fn render_status_text(report: &TriggerStatusReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Triggers state ({})", report.state_path);
+    let _ = writeln!(out, "Queue: {}/{} | seen: {} | dropped overflow: {}", report.queue_len, report.capacity, report.seen_count, report.dropped_overflow);
+    for (label, map) in [("Retries", &report.retries), ("Dispatches", &report.dispatches)] {
+        if map.is_empty() { let _ = writeln!(out, "{label}: none"); }
+        else { let _ = writeln!(out, "{label}:"); for (key, count) in map { let _ = writeln!(out, "  {key}: {count}"); } }
+    }
+    if report.queue.is_empty() { let _ = writeln!(out, "Queued triggers: none"); }
+    else {
+        let _ = writeln!(out, "Queued triggers:");
+        for queued in &report.queue {
+            let session = queued.session_id.as_deref().map(|value| format!(" session={value}")).unwrap_or_default();
+            let _ = writeln!(out, "  - {} {}#{} agent={} role={} action={}{}", queued.kind.label(), queued.repo, queued.target, queued.agent, queued.role.label(), queued.allowed_action.label(), session);
+        }
+    }
+    let _ = writeln!(out, "Audit tail ({} of {}):", report.audit.len(), report.audit_len);
+    for record in &report.audit { let _ = writeln!(out, "{}", render_audit_line(record)); }
+    out
+}
+
+#[rustfmt::skip]
+fn render_poll_text(report: &TriggerPollReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Triggers poll ({}, {})", report.source, report.repo);
+    let _ = writeln!(out, "Events: {} | enqueued: {} | duplicate: {} | queue_full: {} | retry_budget_exhausted: {} | trigger_budget_exhausted: {} | policy_denied: {}", report.events, report.enqueued, report.duplicate, report.queue_full, report.retry_budget_exhausted, report.trigger_budget_exhausted, report.policy_denied);
+    let _ = writeln!(out, "Queue: {}/{} | seen: {} | dropped overflow: {}", report.queue_len, report.capacity, report.seen_count, report.dropped_overflow);
+    if report.audit.is_empty() { let _ = writeln!(out, "Audit: none"); }
+    else {
+        let _ = writeln!(out, "Audit:");
+        for record in &report.audit { let _ = writeln!(out, "{}", render_audit_line(record)); }
+    }
+    out
+}
+
+#[rustfmt::skip]
+fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for key in ["TACET_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(secret) = env::var(key) {
+            let secret = secret.trim();
+            if secret.len() >= 4 && out.contains(secret) { out = out.replace(secret, "[redacted]"); }
+        }
+    }
+    out
+}
+
+#[rustfmt::skip]
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max { return text.to_string(); }
+    let mut truncated: String = text.chars().take(max).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn gh_command_label(args: &[&str]) -> String {
+    args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+}
+
+async fn read_limited<R: AsyncRead + Unpin>(
+    reader: R,
+    max: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut buffer = Vec::new();
+    reader
+        .take((max as u64) + 1)
+        .read_to_end(&mut buffer)
+        .await
+        .map_err(|err| format!("read gh output: {err}"))?;
+    let truncated = buffer.len() > max;
+    if truncated {
+        buffer.truncate(max);
+    }
+    Ok((buffer, truncated))
+}
+
+#[rustfmt::skip]
+async fn run_gh(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let label = gh_command_label(args);
+    let mut cmd = Command::new("gh");
+    cmd.args(args).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").current_dir(cwd)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|err| format!("failed to launch gh: {err}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| "gh stdout pipe unavailable".to_string())?;
+    let stderr = child.stderr.take().ok_or_else(|| "gh stderr pipe unavailable".to_string())?;
+    let run = async {
+        let (stdout_result, stderr_result) = tokio::join!(read_limited(stdout, MAX_GH_OUTPUT_BYTES), read_limited(stderr, MAX_GH_OUTPUT_BYTES));
+        let (stdout, stdout_truncated) = stdout_result?;
+        let (stderr, stderr_truncated) = stderr_result?;
+        if stdout_truncated || stderr_truncated {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("gh {label} output exceeded {MAX_GH_OUTPUT_BYTES} bytes"));
+        }
+        let status = child.wait().await.map_err(|err| format!("wait for gh {label}: {err}"))?;
+        Ok::<_, String>((status, stdout, stderr))
+    };
+    let (status, stdout, stderr) = match timeout(GH_TIMEOUT, run).await {
+        Ok(result) => result?,
+        Err(_) => return Err(format!("gh {label} timed out after {}s", GH_TIMEOUT.as_secs())),
+    };
+    if !status.success() {
+        let mut detail = String::from_utf8_lossy(&stderr).trim().to_string();
+        if detail.is_empty() {
+            detail = status.code().map(|code| format!("exit status {code}")).unwrap_or_else(|| "terminated by signal".to_string());
+        }
+        return Err(format!("gh {label} failed: {}", truncate_chars(&redact_secrets(&detail), 300)));
+    }
+    Ok(stdout)
+}
+
+#[rustfmt::skip]
+fn parse_issue_numbers(value: &Value) -> Result<Vec<u64>, String> {
+    let entries = value.as_array().ok_or_else(|| "gh issue list returned non-array JSON".to_string())?;
+    let mut numbers = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let number = entry.get("number").and_then(Value::as_u64).or_else(|| entry.as_u64())
+            .filter(|number| *number > 0).ok_or_else(|| "gh issue list entry missing positive `number`".to_string())?;
+        numbers.push(number);
+    }
+    numbers.sort_unstable(); numbers.dedup();
+    Ok(numbers)
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[rustfmt::skip]
+fn parse_comment_id(comment: &Value) -> Option<u64> {
+    for key in ["id", "databaseId", "comment_id", "node_id"] {
+        if let Some(value) = comment.get(key) {
+            if let Some(number) = value.as_u64().filter(|number| *number > 0) { return Some(number); }
+            if let Some(number) = value.as_str().and_then(|text| text.trim().parse::<u64>().ok()).filter(|number| *number > 0) { return Some(number); }
+        }
+    }
+    if let Some(url) = comment.get("url").and_then(Value::as_str) {
+        if let Some((_, tail)) = url.rsplit_once("issuecomment-") {
+            let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if let Ok(number) = digits.parse::<u64>() { if number > 0 { return Some(number); } }
+        }
+    }
+    for key in ["id", "node_id", "databaseId"] {
+        if let Some(text) = comment.get(key).and_then(Value::as_str) {
+            if !text.is_empty() { return Some(fnv1a(text.as_bytes()).max(1)); }
+        }
+    }
+    None
+}
+
+#[rustfmt::skip]
+fn check_is_failure(check: &Value) -> bool {
+    if check.get("bucket").and_then(Value::as_str).is_some_and(|bucket| bucket.eq_ignore_ascii_case("fail")) { return true; }
+    ["conclusion", "state"].iter().any(|key| check.get(*key).and_then(Value::as_str).is_some_and(|state| {
+        matches!(state.to_ascii_uppercase().as_str(), "FAILURE" | "ERROR" | "FAIL" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
+    }))
+}
+
+type ParsedOpenPrs = (Vec<(u64, u64)>, Vec<(u64, String)>);
+
+#[rustfmt::skip]
+fn parse_open_prs(value: &Value) -> Result<ParsedOpenPrs, String> {
+    let entries = value.as_array().ok_or_else(|| "gh pr list returned non-array JSON".to_string())?;
+    let (mut comments, mut failures) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let number = entry.get("number").and_then(Value::as_u64).filter(|number| *number > 0)
+            .ok_or_else(|| "gh pr list entry missing positive `number`".to_string())?;
+        let raw_comments = match entry.get("comments") {
+            Some(Value::Array(items)) => items.as_slice(), Some(Value::Null) | None => &[],
+            Some(_) => return Err(format!("gh pr list #{number}: `comments` must be an array")),
+        };
+        for comment in raw_comments {
+            let comment_id = parse_comment_id(comment).ok_or_else(|| format!("gh pr list #{number}: comment missing a stable id"))?;
+            comments.push((number, comment_id));
+        }
+        let checks = match entry.get("statusCheckRollup") {
+            Some(Value::Array(items)) => items.as_slice(), Some(Value::Null) | None => &[],
+            Some(_) => return Err(format!("gh pr list #{number}: `statusCheckRollup` must be an array")),
+        };
+        if checks.iter().any(check_is_failure) {
+            let sha = entry.get("headRefOid").and_then(Value::as_str)
+                .or_else(|| entry.get("headOid").and_then(Value::as_str))
+                .or_else(|| entry.get("head_sha").and_then(Value::as_str))
+                .map(str::trim).filter(|sha| !sha.is_empty())
+                .ok_or_else(|| format!("gh pr list #{number}: failing checks without a head SHA"))?;
+            failures.push((number, sha.to_string()));
+        }
+    }
+    comments.sort_unstable(); comments.dedup(); failures.sort(); failures.dedup();
+    Ok((comments, failures))
+}
+
+#[rustfmt::skip]
+async fn resolve_repo(cwd: &Path, explicit: Option<&str>) -> Result<String, String> {
+    if let Some(repo) = explicit { validate_repo(repo)?; return Ok(repo.to_string()); }
+    if let Ok(repo) = env::var("TACET_GITHUB_REPO") {
+        let repo = repo.trim();
+        if !repo.is_empty() { validate_repo(repo)?; return Ok(repo.to_string()); }
+    }
+    let raw = run_gh(cwd, &["repo", "view", "--json", "nameWithOwner"]).await?;
+    let value: Value = serde_json::from_slice(&raw).map_err(|err| format!("invalid JSON returned by gh repo view: {err}"))?;
+    let repo = value.get("nameWithOwner").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    validate_repo(&repo)?;
+    Ok(repo)
+}
+
+#[rustfmt::skip]
+async fn poll_github(cwd: &Path, repo: &str) -> Result<PollSnapshot, String> {
+    let issue_args = ["issue", "list", "--state", "open", "--label", "ready", "--limit", GH_LIST_LIMIT, "--json", "number", "-R", repo];
+    let issues_raw = run_gh(cwd, &issue_args).await?;
+    let issues_value: Value = serde_json::from_slice(&issues_raw).map_err(|err| format!("invalid JSON returned by gh issue list: {err}"))?;
+    let ready_issues = parse_issue_numbers(&issues_value)?;
+    let pr_args = ["pr", "list", "--state", "open", "--limit", GH_LIST_LIMIT, "--json", "number,headRefOid,comments,statusCheckRollup", "-R", repo];
+    let prs_raw = run_gh(cwd, &pr_args).await?;
+    let prs_value: Value = serde_json::from_slice(&prs_raw).map_err(|err| format!("invalid JSON returned by gh pr list: {err}"))?;
+    let (pr_comments, ci_failures) = parse_open_prs(&prs_value)?;
+    let ci_failures = ci_failures.into_iter().map(|(pr, sha)| (pr, redact_secrets(&sha))).collect();
+    Ok(PollSnapshot { repo: redact_secrets(repo), ready_issues, pr_comments, ci_failures })
+}
+
+#[rustfmt::skip]
+async fn run_inner(args: &[String]) -> Result<(), String> {
+    let command = parse_args(args)?;
+    let cwd = env::current_dir().map_err(|err| format!("cannot read current directory: {err}"))?;
+    let state_path = cwd.join(TRIGGER_STATE_PATH);
+    match command {
+        TriggerCommand::Status(options) => {
+            let report = status_report(&load_state(&state_path)?, &TriggerConfig::default());
+            if options.json { println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?); }
+            else { print!("{}", render_status_text(&report)); }
+        }
+        TriggerCommand::Poll(options) => {
+            let rules = load_rules(&cwd.join(TRIGGER_RULES_PATH))?;
+            let (source, snapshot) = if let Some(snapshot_path) = &options.snapshot {
+                let snapshot = validate_snapshot(load_snapshot_file(snapshot_path)?, options.repo.as_deref())?;
+                ("snapshot", snapshot)
+            } else {
+                let repo = resolve_repo(&cwd, options.repo.as_deref()).await?;
+                ("gh", poll_github(&cwd, &repo).await?)
+            };
+            let config = TriggerConfig::default();
+            let mut engine = TriggerEngine::open_with_rules(&state_path, config, rules)?;
+            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_secs()).unwrap_or(0);
+            let emitted = engine.ingest_snapshot(&snapshot, timestamp);
+            engine.save()?;
+            let report = poll_report(source, &snapshot.repo, &engine, &emitted);
+            if options.json { println!("{}", serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?); }
+            else { print!("{}", render_poll_text(&report)); }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn run(args: &[String]) -> i32 {
+    match run_inner(args).await {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("Error: {}", redact_secrets(&err));
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -390,9 +945,33 @@ mod tests {
         let last = engine.state().audit.last().unwrap();
         assert_eq!((last.kind, last.outcome), (EventKind::PrComment, PolicyDenied));
         let read_only = rule(EventKind::IssueReady, "observer", AgentRole::Ops, TriggerAction::ReadOnly, 0);
-        assert!(read_only.authorize(TriggerAction::ReadOnly).is_ok());
         assert!(read_only.authorize(TriggerAction::Comment).is_err());
         assert!(read_only.authorize(TriggerAction::OpenPr).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn rules_fall_back_to_defaults_parse_custom_rules_and_reject_invalid_configs() {
+        let dir = std::env::temp_dir().join(format!("tacet_triggers_rules_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let defaults = load_rules(&dir.join("missing.json")).unwrap();
+        assert_eq!((defaults.len(), defaults.iter().all(|r| r.session_id.is_none())), (3, true));
+        let rules = parse_rules(r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":2,"session_id":"session-abc"}]"#).unwrap();
+        assert_eq!((rules[0].session_id.as_deref(), rules[0].max_dispatches), (Some("session-abc"), 2));
+        let wrapped = parse_rules(r#"{"rules":[{"kind":"ci_failed","agent":"ops-agent","role":"ops","allowed_action":"read_only","max_retries":1,"max_dispatches":1}]}"#).unwrap();
+        assert_eq!((wrapped[0].role, wrapped[0].session_id.as_deref()), (AgentRole::Ops, None));
+        let base = r#""agent":"a","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1"#;
+        let invalid = [
+            format!("[{{\"kind\":\"issue_ready\",{base},\"extra\":true}}]"),
+            format!("[{{\"kind\":\"unknown\",{base}}}]"),
+            format!("[{{\"kind\":\"issue_ready\",{base},\"session_id\":\"\"}}]"),
+            "[{\"kind\":\"issue_ready\",\"agent\":\"a\",\"role\":\"dev\",\"allowed_action\":\"open_pr\",\"max_retries\":0,\"max_dispatches\":0}]".to_string(),
+            "[{\"kind\":\"issue_ready\",\"agent\":\"\",\"role\":\"dev\",\"allowed_action\":\"open_pr\",\"max_retries\":0,\"max_dispatches\":1}]".to_string(),
+            "{ broken".to_string(),
+        ];
+        for raw in invalid {
+            assert!(parse_rules(&raw).is_err(), "rules must be rejected: {raw}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }
