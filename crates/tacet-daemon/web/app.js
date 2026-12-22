@@ -60,6 +60,10 @@ const state = {
   memory: { entries: [], loading: false, error: null, editingId: null },
   team: null,
   teamError: null,
+  planning: null,
+  planningError: null,
+  settings: null,
+  settingsError: null,
 };
 
 let detailRequestSeq = 0;
@@ -85,6 +89,8 @@ const els = {
     chat: document.getElementById("view-chat"),
     tasks: document.getElementById("view-tasks"),
     team: document.getElementById("view-team"),
+    planning: document.getElementById("view-planning"),
+    settings: document.getElementById("view-settings"),
     health: document.getElementById("view-health"),
     permissions: document.getElementById("view-permissions"),
     quota: document.getElementById("view-quota"),
@@ -170,6 +176,14 @@ const els = {
   teamSummary: document.getElementById("team-summary"),
   teamAgents: document.getElementById("team-agents"),
   teamActive: document.getElementById("team-active"),
+  planningRefresh: document.getElementById("planning-refresh"),
+  planningSummary: document.getElementById("planning-summary"),
+  planningNotice: document.getElementById("planning-notice"),
+  planningContent: document.getElementById("planning-content"),
+  settingsRefresh: document.getElementById("settings-refresh"),
+  settingsSummary: document.getElementById("settings-summary"),
+  settingsNotice: document.getElementById("settings-notice"),
+  settingsContent: document.getElementById("settings-content"),
 };
 
 /* Small DOM helpers: text nodes only, never markup. */
@@ -484,6 +498,10 @@ function setView(view) {
     loadAudit();
   } else if (view === "team") {
     loadTeam();
+  } else if (view === "planning") {
+    loadPlanning();
+  } else if (view === "settings") {
+    loadSettings();
   } else if (view === "permissions") {
     loadPermissions();
   } else if (view === "quota") {
@@ -1996,6 +2014,203 @@ function scheduleTeamRefresh() {
   }, TASK_REFRESH_DEBOUNCE_MS);
 }
 
+/* Read-only planning and settings views */
+
+function formatOptionalTime(value) {
+  return typeof value === "number" && Number.isFinite(value) ? formatTime(value) : "—";
+}
+
+function formatLimit(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return "—";
+  }
+  return value === 0 ? "illimité" : String(value);
+}
+
+function formatBoolean(value) {
+  return value ? "oui" : "non";
+}
+
+async function loadPlanning() {
+  try {
+    const data = await apiGet("/v1/planning");
+    state.planning = data;
+    state.planningError = null;
+  } catch (error) {
+    state.planningError = formatApiError(error);
+  }
+  renderPlanning();
+}
+
+function renderPlanning() {
+  clear(els.planningContent);
+  if (state.planningError) {
+    els.planningSummary.textContent = "Planning indisponible";
+    els.planningContent.appendChild(el("p", "error-box", "Erreur de chargement : " + state.planningError));
+    return;
+  }
+  const data = state.planning;
+  if (!data || typeof data !== "object") {
+    els.planningSummary.textContent = "Chargement du planning…";
+    return;
+  }
+  const schedules = data.schedules && typeof data.schedules === "object" ? data.schedules : {};
+  const jobs = Array.isArray(schedules.jobs) ? schedules.jobs : [];
+  const total = typeof schedules.total === "number" ? schedules.total : jobs.length;
+  const enabled = typeof schedules.enabled === "number" ? schedules.enabled : 0;
+  els.planningSummary.textContent = "Jour UTC " + String(data.day || "—") + " · " + String(total) + " job(s) planifié(s) · " + String(enabled) + " activé(s)";
+
+  const jobsSection = el("section", "step-item");
+  jobsSection.appendChild(el("h3", "", "Jobs planifiés"));
+  if (!jobs.length) {
+    jobsSection.appendChild(el("p", "muted", "Aucun job planifié."));
+  } else {
+    const list = el("div", "stack");
+    list.setAttribute("role", "list");
+    list.setAttribute("aria-label", "Jobs planifiés");
+    for (const job of jobs) {
+      const item = el("article", "step-item");
+      item.setAttribute("role", "listitem");
+      const head = el("div", "step-head");
+      head.appendChild(el("span", "", String(job.id || "job")));
+      head.appendChild(el("span", "badge " + (job.enabled ? "status-ok" : "status-warn"), job.enabled ? "activé" : "désactivé"));
+      item.appendChild(head);
+      const grid = el("dl", "kv-grid");
+      appendKv(grid, "Cron (UTC)", job.schedule);
+      appendKv(grid, "Session", job.session_id);
+      appendKv(grid, "Prochaine exécution", formatOptionalTime(job.next_run_at));
+      appendKv(grid, "Dernière exécution", formatOptionalTime(job.last_run_at));
+      appendKv(grid, "Dernier résultat", job.last_outcome);
+      appendKv(grid, "Tokens du dernier run", job.last_tokens);
+      item.appendChild(grid);
+      list.appendChild(item);
+    }
+    jobsSection.appendChild(list);
+  }
+  els.planningContent.appendChild(jobsSection);
+
+  const limitsSection = el("section", "step-item");
+  limitsSection.appendChild(el("h3", "", "Limites et consommation du jour"));
+  const limitsGrid = el("dl", "kv-grid");
+  const sessionLimits = data.session_limits && typeof data.session_limits === "object" ? data.session_limits : {};
+  const taskLimits = data.task_limits && typeof data.task_limits === "object" ? data.task_limits : {};
+  const taskBudget = data.task_budget && typeof data.task_budget === "object" ? data.task_budget : {};
+  appendKv(limitsGrid, "Tours par session / jour (limite)", formatLimit(sessionLimits.max_turns_per_day));
+  appendKv(limitsGrid, "Tokens par session / jour (limite)", formatLimit(sessionLimits.max_tokens_per_day));
+  appendKv(limitsGrid, "Lancements de tâches / jour (limite)", formatLimit(taskLimits.max_runs_per_day));
+  appendKv(limitsGrid, "Tokens de tâches / jour (limite)", formatLimit(taskLimits.max_tokens_per_day));
+  appendKv(limitsGrid, "Tâches lancées aujourd'hui", String(taskBudget.runs_used === undefined ? 0 : taskBudget.runs_used) + " / " + formatLimit(taskBudget.runs_limit));
+  appendKv(limitsGrid, "Tokens de tâches aujourd'hui", String(taskBudget.tokens_used === undefined ? 0 : taskBudget.tokens_used) + " / " + formatLimit(taskBudget.tokens_limit));
+  limitsSection.appendChild(limitsGrid);
+  const usage = Array.isArray(data.session_usage) ? data.session_usage : [];
+  limitsSection.appendChild(el("h4", "", "Consommation des sessions"));
+  if (!usage.length) {
+    limitsSection.appendChild(el("p", "muted", "Aucune consommation de session enregistrée aujourd'hui."));
+  } else {
+    const usageList = el("ul", "work-list");
+    for (const row of usage) {
+      usageList.appendChild(el("li", "", "Session " + String(row.session_id || "—") + " · " + String(row.turns_used === undefined ? 0 : row.turns_used) + " tour(s) · " + String(row.tokens_used === undefined ? 0 : row.tokens_used) + " token(s)"));
+    }
+    limitsSection.appendChild(usageList);
+  }
+  els.planningContent.appendChild(limitsSection);
+}
+
+async function loadSettings() {
+  try {
+    const data = await apiGet("/v1/settings");
+    state.settings = data;
+    state.settingsError = null;
+  } catch (error) {
+    state.settingsError = formatApiError(error);
+  }
+  renderSettings();
+}
+
+function appendSettingsSection(container, title, rows) {
+  const section = el("section", "step-item");
+  section.appendChild(el("h3", "", title));
+  const grid = el("dl", "kv-grid");
+  for (const row of rows) {
+    appendKv(grid, row[0], row[1]);
+  }
+  section.appendChild(grid);
+  container.appendChild(section);
+}
+
+function renderSettings() {
+  clear(els.settingsContent);
+  if (state.settingsError) {
+    els.settingsSummary.textContent = "Réglages indisponibles";
+    els.settingsContent.appendChild(el("p", "error-box", "Erreur de chargement : " + state.settingsError));
+    return;
+  }
+  const data = state.settings;
+  if (!data || typeof data !== "object") {
+    els.settingsSummary.textContent = "Chargement des réglages…";
+    return;
+  }
+  const driver = data.driver && typeof data.driver === "object" ? data.driver : {};
+  const engine = data.engine && typeof data.engine === "object" ? data.engine : {};
+  const sessionLimits = data.session_limits && typeof data.session_limits === "object" ? data.session_limits : {};
+  const taskLimits = data.task_limits && typeof data.task_limits === "object" ? data.task_limits : {};
+  const api = data.api && typeof data.api === "object" ? data.api : {};
+  const notifications = data.notifications && typeof data.notifications === "object" ? data.notifications : {};
+  const timeouts = data.timeouts && typeof data.timeouts === "object" ? data.timeouts : {};
+  const retention = data.retention && typeof data.retention === "object" ? data.retention : {};
+  els.settingsSummary.textContent = "Configuration effective · driver " + String(driver.active || "—") + " · modèle " + String(driver.model || "—");
+
+  appendSettingsSection(els.settingsContent, "Driver et modèle", [
+    ["Driver actif", driver.active || "—"],
+    ["Modèle actif", driver.model || "—"],
+  ]);
+  appendSettingsSection(els.settingsContent, "Moteur et contexte", [
+    ["Budget de contexte (tokens)", engine.context_token_budget],
+    ["Étapes max par tour", engine.max_steps],
+    ["Appels d'outils max par tour", engine.max_tool_calls === null || engine.max_tool_calls === undefined ? "illimité" : engine.max_tool_calls],
+    ["Historique max (caractères)", engine.history_max_chars],
+    ["Tours récents conservés", engine.history_keep_recent_turns],
+    ["Entrées vault max", engine.max_vault_entries],
+    ["Octets vault max", engine.max_vault_bytes],
+    ["Tours archivés max", engine.max_archived_turns],
+    ["Octets archivés max", engine.max_archived_bytes],
+  ]);
+  appendSettingsSection(els.settingsContent, "Plafonds quotidiens", [
+    ["Tours par session / jour", formatLimit(sessionLimits.max_turns_per_day)],
+    ["Tokens par session / jour", formatLimit(sessionLimits.max_tokens_per_day)],
+    ["Lancements de tâches / jour", formatLimit(taskLimits.max_runs_per_day)],
+    ["Tokens de tâches / jour", formatLimit(taskLimits.max_tokens_per_day)],
+  ]);
+  appendSettingsSection(els.settingsContent, "API locale", [
+    ["Adresse d'écoute", api.bind || "—"],
+    ["URL publique configurée", formatBoolean(api.public_url_configured)],
+    ["Tours actifs max", api.max_active_turns],
+    ["Processus de tâche max", api.max_task_processes],
+    ["Capacité de file d'événements", api.event_queue_capacity],
+  ]);
+  appendSettingsSection(els.settingsContent, "Notifications", [
+    ["Activées", formatBoolean(notifications.enabled)],
+    ["Telegram configuré", formatBoolean(notifications.telegram_configured)],
+    ["Discord configuré", formatBoolean(notifications.discord_configured)],
+    ["Timeout (s)", notifications.timeout_secs],
+  ]);
+  appendSettingsSection(els.settingsContent, "Timeouts (secondes)", [
+    ["Arrêt gracieux", timeouts.shutdown_grace_secs],
+    ["Tâche API", timeouts.api_task_timeout_secs],
+    ["Keepalive SSE", timeouts.sse_keepalive_secs],
+    ["Notification", timeouts.notification_timeout_secs],
+  ]);
+  appendSettingsSection(els.settingsContent, "Rétention", [
+    ["Sessions max", retention.max_sessions],
+    ["Tours archivés max par session", retention.max_archived_turns_per_session],
+    ["Octets archivés max par session", retention.max_archived_bytes_per_session],
+    ["Métriques max par session", retention.max_turn_metrics_per_session],
+    ["Octets métriques max par session", retention.max_turn_metrics_bytes_per_session],
+    ["Événements d'audit max", retention.max_audit_events],
+    ["Octets d'audit max", retention.max_audit_bytes],
+  ]);
+}
+
 /* Health and live activity views */
 
 async function loadHealth() {
@@ -2361,6 +2576,8 @@ function wireEvents() {
   els.emergencyReset.addEventListener("click", resetEmergencyStop);
   els.teamRefresh.addEventListener("click", loadTeam);
   els.teamStop.addEventListener("click", stopTeam);
+  els.planningRefresh.addEventListener("click", loadPlanning);
+  els.settingsRefresh.addEventListener("click", loadSettings);
   els.auditRefresh.addEventListener("click", loadAudit);
   els.activityClear.addEventListener("click", function () {
     state.activity = [];

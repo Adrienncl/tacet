@@ -57,6 +57,8 @@ pub struct ScheduleJob {
     pub session_id: String,
     pub prompt: String,
     pub enabled: bool,
+    /// Trimmed raw 5-field cron expression as configured by the operator.
+    pub expression: String,
     pub schedule: CronSchedule,
 }
 
@@ -381,6 +383,7 @@ pub(crate) fn load_schedules(path: &Path) -> Result<Vec<ScheduleJob>, DaemonErro
             session_id: raw.session_id,
             prompt: raw.prompt,
             enabled: raw.enabled,
+            expression: raw.schedule.trim().to_string(),
             schedule,
         });
     }

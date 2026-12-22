@@ -2375,7 +2375,7 @@ async fn monitor_task<P: LlmProvider + 'static>(
 async fn monitor_task_inner<P: LlmProvider + 'static>(
     state: Arc<State<P>>,
     task_id: String,
-    _slot: TaskSlot,
+    slot: TaskSlot,
     mut child: tokio::process::Child,
     mut group: ProcessGroupGuard,
     stdout: Option<tokio::process::ChildStdout>,
@@ -2408,6 +2408,7 @@ async fn monitor_task_inner<P: LlmProvider + 'static>(
         let _ = child.wait().await;
         stdout_handle.abort();
         stderr_handle.abort();
+        drop(slot);
         let signal = stop.borrow().clone();
         let actor = if signal.actor.trim().is_empty() {
             "api".to_string()
@@ -2432,6 +2433,7 @@ async fn monitor_task_inner<P: LlmProvider + 'static>(
         let _ = child.wait().await;
         stdout_handle.abort();
         stderr_handle.abort();
+        drop(slot);
         let message = if timeout_duration.as_secs() == 0 {
             format!("task timed out after {} ms", timeout_duration.as_millis())
         } else {
@@ -2473,6 +2475,7 @@ async fn monitor_task_inner<P: LlmProvider + 'static>(
         WaitOutcome::Exited(Ok(status)) => status,
         WaitOutcome::Exited(Err(err)) => {
             let message = format!("could not wait for task process: {err}");
+            drop(slot);
             if state
                 .finalize_task_failure(&task_id, "spawn", &message, Some("task_wait_failed"))
                 .await
@@ -2488,6 +2491,10 @@ async fn monitor_task_inner<P: LlmProvider + 'static>(
         }
         WaitOutcome::TimedOut | WaitOutcome::Stopped => unreachable!("handled above"),
     };
+    // The child process is gone; release the concurrency slot before persisting
+    // the terminal status so a caller that observes completion can launch the
+    // next task immediately without racing the slot release.
+    drop(slot);
 
     if stdout_truncated {
         let message = format!("task output exceeded {} bytes", MAX_API_TASK_STDOUT_BYTES);

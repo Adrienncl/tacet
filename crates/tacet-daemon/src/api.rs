@@ -116,7 +116,16 @@ pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
 /// Maximum serialized response bytes for `GET /v1/team`.
 pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum serialized response bytes for `GET /v1/planning`.
+pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum serialized response bytes for `GET /v1/settings`.
+pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
+const MAX_PLANNING_JOBS: usize = 100;
+const MAX_PLANNING_SESSIONS: usize = 100;
+const MAX_PLANNING_LABEL_BYTES: usize = 128;
+const MAX_CRON_EXPRESSION_BYTES: usize = 256;
+const MAX_SCHEDULER_OUTCOME_BYTES: usize = 64;
 const MAX_METRIC_SUMMARY_BYTES: usize = 64 * 1024;
 const MAX_WRITE_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TASKS_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -418,6 +427,8 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "tasks", _]
         | ["", "v1", "audit"]
         | ["", "v1", "team"]
+        | ["", "v1", "planning"]
+        | ["", "v1", "settings"]
         | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
         _ => false,
@@ -590,6 +601,8 @@ async fn handle_request<P: LlmProvider + 'static>(
         }
         ["", "v1", "audit"] => handle_audit(&state, &params),
         ["", "v1", "team"] => handle_team(&state),
+        ["", "v1", "planning"] => handle_planning(&state),
+        ["", "v1", "settings"] => handle_settings(&state),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
@@ -2099,6 +2112,218 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
     ))
 }
 
+fn handle_planning<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    let day = crate::scheduler::utc_day_string(generated_at);
+    let jobs = match crate::scheduler::load_schedules(&state.daemon.config.schedules_path) {
+        Ok(jobs) => jobs,
+        Err(err) => {
+            log_event(
+                "error",
+                "api_planning_schedule_error",
+                json!({"code": err.code()}),
+            );
+            return Err(ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid_schedule_config",
+                "schedule configuration could not be loaded",
+            ));
+        }
+    };
+    let total_jobs = jobs.len();
+    let enabled_jobs = jobs.iter().filter(|job| job.enabled).count();
+    let mut job_rows = Vec::with_capacity(total_jobs.min(MAX_PLANNING_JOBS));
+    let mut job_session_ids = Vec::with_capacity(total_jobs.min(MAX_PLANNING_JOBS));
+    let (session_usage, task_budget) = {
+        let store = lock_store(&state.store);
+        for job in jobs.iter().take(MAX_PLANNING_JOBS) {
+            let persisted = store
+                .load_scheduler_job(&job.id)
+                .map_err(|_| store_failure("load_scheduler_job"))?;
+            let next_run_at = if job.enabled {
+                persisted
+                    .as_ref()
+                    .map(|row| row.next_run_at)
+                    .or_else(|| job.schedule.next_after(generated_at))
+            } else {
+                None
+            };
+            let last_run_at = persisted.as_ref().and_then(|row| row.last_run_at);
+            let last_outcome = persisted
+                .as_ref()
+                .and_then(|row| row.last_outcome.as_deref())
+                .map(|value| bound_label(value, MAX_SCHEDULER_OUTCOME_BYTES))
+                .filter(|value| !value.is_empty());
+            let last_tokens = persisted.as_ref().map_or(0, |row| row.last_tokens);
+            job_session_ids.push(job.session_id.clone());
+            job_rows.push(PlanningJobJson {
+                id: bound_label(&job.id, MAX_PLANNING_LABEL_BYTES),
+                schedule: bound_label(&job.expression, MAX_CRON_EXPRESSION_BYTES),
+                session_id: bound_label(&job.session_id, MAX_PLANNING_LABEL_BYTES),
+                enabled: job.enabled,
+                next_run_at,
+                last_run_at,
+                last_outcome,
+                last_tokens,
+            });
+        }
+        let mut session_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for row in store
+            .list_sessions(MAX_PLANNING_SESSIONS, None, None)
+            .map_err(|_| store_failure("list_sessions"))?
+        {
+            if seen.insert(row.id.clone()) {
+                session_ids.push(row.id);
+            }
+        }
+        for session_id in job_session_ids {
+            if session_ids.len() >= MAX_PLANNING_SESSIONS {
+                break;
+            }
+            if seen.insert(session_id.clone()) {
+                session_ids.push(session_id);
+            }
+        }
+        let mut session_usage = Vec::new();
+        for session_id in session_ids {
+            let Some(usage) = store
+                .load_daily_usage(&session_id, &day)
+                .map_err(|_| store_failure("load_daily_usage"))?
+            else {
+                continue;
+            };
+            if usage.turns == 0 && usage.tokens == 0 {
+                continue;
+            }
+            session_usage.push(PlanningSessionUsageJson {
+                session_id: bound_label(&usage.session_id, MAX_PLANNING_LABEL_BYTES),
+                turns_used: usage.turns,
+                tokens_used: usage.tokens,
+            });
+        }
+        session_usage.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        let task_usage = store
+            .load_task_daily_usage(&day)
+            .map_err(|_| store_failure("load_task_daily_usage"))?;
+        let task_budget = TaskBudgetHealth {
+            day: day.clone(),
+            runs_used: task_usage.as_ref().map_or(0, |usage| usage.runs),
+            runs_limit: state.daemon.config.task_limits.max_runs_per_day,
+            tokens_used: task_usage.as_ref().map_or(0, |usage| usage.tokens),
+            tokens_limit: state.daemon.config.task_limits.max_tokens_per_day,
+        };
+        (session_usage, task_budget)
+    };
+    let response = PlanningResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at,
+        day,
+        schedules: PlanningSchedulesJson {
+            jobs: job_rows,
+            total: total_jobs,
+            enabled: enabled_jobs,
+            truncated: total_jobs > MAX_PLANNING_JOBS,
+        },
+        session_limits: SessionLimitsJson {
+            max_turns_per_day: state.daemon.config.session_limits.max_turns_per_day,
+            max_tokens_per_day: state.daemon.config.session_limits.max_tokens_per_day,
+        },
+        session_usage,
+        task_limits: TaskLimitsJson {
+            max_runs_per_day: state.daemon.config.task_limits.max_runs_per_day,
+            max_tokens_per_day: state.daemon.config.task_limits.max_tokens_per_day,
+        },
+        task_budget,
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_PLANNING_RESPONSE_BYTES,
+    ))
+}
+
+fn safe_setting_label(raw: Option<&str>, max_bytes: usize) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('~')
+        || trimmed.contains('\\')
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+    Some(bound_label(trimmed, max_bytes))
+}
+
+fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let config = &state.daemon.config;
+    let engine = &config.engine_config;
+    let retention = &config.retention_policy;
+    let notifications = &config.notifications;
+    let response = SettingsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        driver: SettingsDriverJson {
+            active: safe_setting_label(config.active_driver.as_deref(), MAX_PLANNING_LABEL_BYTES),
+            model: safe_setting_label(config.active_model.as_deref(), MAX_PLANNING_LABEL_BYTES),
+        },
+        engine: SettingsEngineJson {
+            context_token_budget: engine.context_token_budget,
+            max_steps: engine.max_steps,
+            max_tool_calls: engine.max_tool_calls,
+            history_max_chars: engine.history_max_chars,
+            history_keep_recent_turns: engine.history_keep_recent_turns,
+            max_vault_entries: engine.max_vault_entries,
+            max_vault_bytes: engine.max_vault_bytes,
+            max_archived_turns: engine.max_archived_turns,
+            max_archived_bytes: engine.max_archived_bytes,
+        },
+        session_limits: SessionLimitsJson {
+            max_turns_per_day: config.session_limits.max_turns_per_day,
+            max_tokens_per_day: config.session_limits.max_tokens_per_day,
+        },
+        task_limits: TaskLimitsJson {
+            max_runs_per_day: config.task_limits.max_runs_per_day,
+            max_tokens_per_day: config.task_limits.max_tokens_per_day,
+        },
+        api: SettingsApiJson {
+            bind: config.api_bind.to_string(),
+            public_url_configured: config.api_public_url.is_some(),
+            max_active_turns: config.api_max_active_turns,
+            max_task_processes: config.api_max_task_processes,
+            event_queue_capacity: config.api_event_queue_capacity,
+        },
+        notifications: SettingsNotificationsJson {
+            enabled: !notifications.is_disabled(),
+            telegram_configured: notifications.telegram.is_some(),
+            discord_configured: notifications.discord.is_some(),
+            timeout_secs: notifications.timeout.as_secs(),
+        },
+        timeouts: SettingsTimeoutsJson {
+            shutdown_grace_secs: config.shutdown_grace.as_secs(),
+            api_task_timeout_secs: config.api_task_timeout.as_secs(),
+            sse_keepalive_secs: config.api_sse_keepalive.as_secs(),
+            notification_timeout_secs: notifications.timeout.as_secs(),
+        },
+        retention: SettingsRetentionJson {
+            max_sessions: retention.max_sessions,
+            max_archived_turns_per_session: retention.max_archived_turns_per_session,
+            max_archived_bytes_per_session: retention.max_archived_bytes_per_session,
+            max_turn_metrics_per_session: retention.max_turn_metrics_per_session,
+            max_turn_metrics_bytes_per_session: retention.max_turn_metrics_bytes_per_session,
+            max_audit_events: retention.max_audit_events,
+            max_audit_bytes: retention.max_audit_bytes,
+        },
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_SETTINGS_RESPONSE_BYTES,
+    ))
+}
+
 fn handle_permissions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
     let rules = crate::daemon::load_permission_rules(&state.daemon.config.permissions_path)
         .map_err(|_| permissions_failure("permissions_read_failed"))?;
@@ -2948,6 +3173,126 @@ struct TeamResponse {
     usage: TeamUsageJson,
     task_budget: TaskBudgetHealth,
     emergency_stop: EmergencyStopHealth,
+}
+
+#[derive(Serialize)]
+struct PlanningJobJson {
+    id: String,
+    schedule: String,
+    session_id: String,
+    enabled: bool,
+    next_run_at: Option<i64>,
+    last_run_at: Option<i64>,
+    last_outcome: Option<String>,
+    last_tokens: u64,
+}
+
+#[derive(Serialize)]
+struct PlanningSchedulesJson {
+    jobs: Vec<PlanningJobJson>,
+    total: usize,
+    enabled: usize,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SessionLimitsJson {
+    max_turns_per_day: u64,
+    max_tokens_per_day: u64,
+}
+
+#[derive(Serialize)]
+struct TaskLimitsJson {
+    max_runs_per_day: u64,
+    max_tokens_per_day: u64,
+}
+
+#[derive(Serialize)]
+struct PlanningSessionUsageJson {
+    session_id: String,
+    turns_used: u64,
+    tokens_used: u64,
+}
+
+#[derive(Serialize)]
+struct PlanningResponse {
+    schema_version: u32,
+    generated_at: i64,
+    day: String,
+    schedules: PlanningSchedulesJson,
+    session_limits: SessionLimitsJson,
+    session_usage: Vec<PlanningSessionUsageJson>,
+    task_limits: TaskLimitsJson,
+    task_budget: TaskBudgetHealth,
+}
+
+#[derive(Serialize)]
+struct SettingsDriverJson {
+    active: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SettingsEngineJson {
+    context_token_budget: usize,
+    max_steps: usize,
+    max_tool_calls: Option<usize>,
+    history_max_chars: usize,
+    history_keep_recent_turns: usize,
+    max_vault_entries: usize,
+    max_vault_bytes: usize,
+    max_archived_turns: usize,
+    max_archived_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct SettingsApiJson {
+    bind: String,
+    public_url_configured: bool,
+    max_active_turns: usize,
+    max_task_processes: usize,
+    event_queue_capacity: usize,
+}
+
+#[derive(Serialize)]
+struct SettingsNotificationsJson {
+    enabled: bool,
+    telegram_configured: bool,
+    discord_configured: bool,
+    timeout_secs: u64,
+}
+
+#[derive(Serialize)]
+struct SettingsTimeoutsJson {
+    shutdown_grace_secs: u64,
+    api_task_timeout_secs: u64,
+    sse_keepalive_secs: u64,
+    notification_timeout_secs: u64,
+}
+
+#[derive(Serialize)]
+struct SettingsRetentionJson {
+    max_sessions: usize,
+    max_archived_turns_per_session: usize,
+    max_archived_bytes_per_session: usize,
+    max_turn_metrics_per_session: usize,
+    max_turn_metrics_bytes_per_session: usize,
+    max_audit_events: usize,
+    max_audit_bytes: usize,
+}
+
+#[derive(Serialize)]
+struct SettingsResponse {
+    schema_version: u32,
+    generated_at: i64,
+    driver: SettingsDriverJson,
+    engine: SettingsEngineJson,
+    session_limits: SessionLimitsJson,
+    task_limits: TaskLimitsJson,
+    api: SettingsApiJson,
+    notifications: SettingsNotificationsJson,
+    timeouts: SettingsTimeoutsJson,
+    retention: SettingsRetentionJson,
 }
 
 #[derive(Serialize)]

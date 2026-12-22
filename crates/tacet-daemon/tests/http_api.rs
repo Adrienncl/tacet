@@ -22,10 +22,11 @@ use tacet_daemon::{
     MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT,
     MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES, MAX_METRICS_RESPONSE_BYTES,
-    MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
-    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES, MAX_TEAM_RESPONSE_BYTES,
+    MAX_PLANNING_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
+    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SETTINGS_RESPONSE_BYTES,
+    MAX_SSE_EVENT_BYTES, MAX_TEAM_RESPONSE_BYTES,
 };
-use tacet_store::{MessageRole, RetentionPolicy, Store};
+use tacet_store::{MessageRole, RetentionPolicy, SchedulerRunUpdate, Store, TurnAccounting};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -4813,6 +4814,331 @@ async fn http_team_stop_routes_enforce_host_origin_auth_and_body_guards() {
         let get = http_get(addr, path).await;
         assert_eq!(get.status, 405, "GET {path}");
         assert_eq!(get.header("allow"), Some("POST"));
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+const PLANNING_NOW: i64 = 1_767_355_200; // 2026-01-02T12:00:00Z
+const PLANNING_DAY: &str = "2026-01-02";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_planning_view_reports_jobs_limits_usage_and_redacts_prompts() {
+    let tmp = TempDir::new("planning_view");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.session_limits = tacet_daemon::SessionLimits {
+        max_turns_per_day: 7,
+        max_tokens_per_day: 7_000,
+    };
+    config.task_limits = TaskLimits {
+        max_runs_per_day: 11,
+        max_tokens_per_day: 11_000,
+    };
+    let prompt_sentinel = "prompt-sentinel-planning-secret";
+    let long_id = format!("long-{}", "x".repeat(300));
+    let long_session = format!("long-session-{}", "y".repeat(300));
+    fs::write(
+        &config.schedules_path,
+        serde_json::to_string_pretty(&json!({"schedules": [
+            {
+                "id": "nightly",
+                "schedule": "0 3 * * *",
+                "session_id": "sess-plan",
+                "prompt": prompt_sentinel,
+                "enabled": true
+            },
+            {
+                "id": "disabled-job",
+                "schedule": "*/5 * * * *",
+                "session_id": "sess-off",
+                "prompt": "disabled-prompt-sentinel",
+                "enabled": false
+            },
+            {
+                "id": long_id,
+                "schedule": "* * * * *",
+                "session_id": long_session,
+                "prompt": "long-prompt-sentinel",
+                "enabled": true
+            }
+        ]}))
+        .unwrap(),
+    )
+    .unwrap();
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        let accounting = TurnAccounting {
+            day: PLANNING_DAY,
+            tokens: 42,
+            scheduler: Some(SchedulerRunUpdate {
+                job_id: "nightly",
+                session_id: "sess-plan",
+                due_at: PLANNING_NOW - 60,
+                next_run_at: PLANNING_NOW + 3_600,
+                outcome: "success",
+                tokens: 42,
+                error_code: None,
+            }),
+        };
+        store
+            .create_session_with_turn_accounted(
+                "sess-plan",
+                "SYS",
+                "question",
+                "answer",
+                None,
+                &accounting,
+            )
+            .unwrap();
+        store.reserve_task_run(PLANNING_DAY, 0, 0).unwrap();
+        store.add_task_tokens(PLANNING_DAY, 123, 0).unwrap();
+    }
+    let clock_now = PLANNING_NOW;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_clock(Arc::new(move || clock_now));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let planning = http_get(addr, "/v1/planning").await;
+    assert_eq!(planning.status, 200, "{}", planning.text());
+    assert!(planning.body.len() <= MAX_PLANNING_RESPONSE_BYTES);
+    let body = planning.json();
+    assert_eq!(body["schema_version"], API_SCHEMA_VERSION);
+    assert_eq!(body["generated_at"], PLANNING_NOW);
+    assert_eq!(body["day"], PLANNING_DAY);
+    assert_eq!(body["schedules"]["total"], 3);
+    assert_eq!(body["schedules"]["enabled"], 2);
+    assert_eq!(body["schedules"]["truncated"], false);
+    let jobs = body["schedules"]["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[0]["id"], "nightly");
+    assert_eq!(jobs[0]["schedule"], "0 3 * * *");
+    assert_eq!(jobs[0]["session_id"], "sess-plan");
+    assert_eq!(jobs[0]["enabled"], true);
+    assert_eq!(jobs[0]["next_run_at"], PLANNING_NOW + 3_600);
+    assert!(jobs[0]["last_run_at"].is_number());
+    assert_eq!(jobs[0]["last_outcome"], "success");
+    assert_eq!(jobs[0]["last_tokens"], 42);
+    assert!(jobs[0].get("prompt").is_none());
+    assert_eq!(jobs[1]["id"], "disabled-job");
+    assert_eq!(jobs[1]["enabled"], false);
+    assert!(jobs[1]["next_run_at"].is_null());
+    assert!(jobs[1]["last_run_at"].is_null());
+    assert_eq!(jobs[1]["last_tokens"], 0);
+    assert!(jobs[2]["id"].as_str().unwrap().len() <= 128);
+    assert!(jobs[2]["session_id"].as_str().unwrap().len() <= 128);
+    assert_eq!(body["session_limits"]["max_turns_per_day"], 7);
+    assert_eq!(body["session_limits"]["max_tokens_per_day"], 7_000);
+    assert_eq!(body["task_limits"]["max_runs_per_day"], 11);
+    assert_eq!(body["task_limits"]["max_tokens_per_day"], 11_000);
+    assert_eq!(body["task_budget"]["day"], PLANNING_DAY);
+    assert_eq!(body["task_budget"]["runs_used"], 1);
+    assert_eq!(body["task_budget"]["runs_limit"], 11);
+    assert_eq!(body["task_budget"]["tokens_used"], 123);
+    assert_eq!(body["task_budget"]["tokens_limit"], 11_000);
+    let usage = body["session_usage"].as_array().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["session_id"], "sess-plan");
+    assert_eq!(usage[0]["turns_used"], 1);
+    assert_eq!(usage[0]["tokens_used"], 42);
+    let raw_text = String::from_utf8_lossy(&planning.body);
+    for leaked in [
+        prompt_sentinel,
+        "disabled-prompt-sentinel",
+        "long-prompt-sentinel",
+        tmp.path().to_str().unwrap(),
+    ] {
+        assert!(!raw_text.contains(leaked), "planning view leaked {leaked}");
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_planning_view_handles_missing_invalid_and_unreadable_schedules_safely() {
+    let tmp = TempDir::new("planning_bad_schedule");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let missing = http_get(addr, "/v1/planning").await;
+    assert_eq!(missing.status, 200);
+    assert_eq!(missing.json()["schedules"]["jobs"], json!([]));
+
+    let invalid_json = format!(
+        "{{\"schedules\": [ {{not json in {}}}",
+        tmp.path().display()
+    );
+    fs::write(&config.schedules_path, &invalid_json).unwrap();
+    let response = http_get(addr, "/v1/planning").await;
+    assert_eq!(response.status, 500);
+    assert_eq!(response.json()["error"]["code"], "invalid_schedule_config");
+    let raw = response.text();
+    assert!(!raw.contains(tmp.path().to_str().unwrap()));
+    assert!(!raw.contains("not json"));
+
+    fs::write(
+        &config.schedules_path,
+        r#"{"schedules":[{"id":"bad","schedule":"not-a-cron","session_id":"s","prompt":"bad-prompt-sentinel"}]}"#,
+    )
+    .unwrap();
+    let invalid_cron = http_get(addr, "/v1/planning").await;
+    assert_eq!(invalid_cron.status, 500);
+    assert_eq!(
+        invalid_cron.json()["error"]["code"],
+        "invalid_schedule_config"
+    );
+    assert!(!invalid_cron.text().contains("bad-prompt-sentinel"));
+    assert!(!invalid_cron.text().contains(tmp.path().to_str().unwrap()));
+
+    fs::remove_file(&config.schedules_path).unwrap();
+    fs::create_dir(&config.schedules_path).unwrap();
+    let unreadable = http_get(addr, "/v1/planning").await;
+    assert_eq!(unreadable.status, 500);
+    assert_eq!(
+        unreadable.json()["error"]["code"],
+        "invalid_schedule_config"
+    );
+    assert!(!unreadable.text().contains(tmp.path().to_str().unwrap()));
+
+    let health = http_get(addr, "/v1/health").await;
+    assert_eq!(health.status, 200);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_view_reports_effective_config_without_secrets_or_paths() {
+    let tmp = TempDir::new("settings_view");
+    let mut config = auth_config(
+        &tmp,
+        EngineConfig {
+            context_token_budget: 4_096,
+            max_steps: 12,
+            max_tool_calls: Some(7),
+            history_max_chars: 20_000,
+            history_keep_recent_turns: 4,
+            ..EngineConfig::default()
+        },
+    );
+    config.active_driver = Some("opencode".to_string());
+    config.active_model = Some("deepseek-v4.1-flash".to_string());
+    config.session_limits = tacet_daemon::SessionLimits {
+        max_turns_per_day: 9,
+        max_tokens_per_day: 9_000,
+    };
+    config.task_limits = TaskLimits {
+        max_runs_per_day: 13,
+        max_tokens_per_day: 13_000,
+    };
+    config.api_public_url = Some(parse_api_public_url("https://example.com").unwrap());
+    let telegram_secret = "synthetic-telegram-bot-token-settings";
+    let (notifications, _) = tacet_daemon::resolve_notification_config(|name| match name {
+        "TACET_TELEGRAM_BOT_TOKEN" => Some(telegram_secret.to_string()),
+        "TACET_TELEGRAM_NOTIFY_CHAT_IDS" => Some("1001".to_string()),
+        _ => None,
+    });
+    config.notifications = notifications;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200, "{}", settings.text());
+    assert!(settings.body.len() <= MAX_SETTINGS_RESPONSE_BYTES);
+    let body = settings.json();
+    assert_eq!(body["schema_version"], API_SCHEMA_VERSION);
+    assert!(body["generated_at"].is_number());
+    assert_eq!(body["driver"]["active"], "opencode");
+    assert_eq!(body["driver"]["model"], "deepseek-v4.1-flash");
+    assert_eq!(body["engine"]["context_token_budget"], 4_096);
+    assert_eq!(body["engine"]["max_steps"], 12);
+    assert_eq!(body["engine"]["max_tool_calls"], 7);
+    assert_eq!(body["engine"]["history_max_chars"], 20_000);
+    assert_eq!(body["engine"]["history_keep_recent_turns"], 4);
+    assert_eq!(body["session_limits"]["max_turns_per_day"], 9);
+    assert_eq!(body["session_limits"]["max_tokens_per_day"], 9_000);
+    assert_eq!(body["task_limits"]["max_runs_per_day"], 13);
+    assert_eq!(body["task_limits"]["max_tokens_per_day"], 13_000);
+    assert_eq!(body["api"]["bind"], config.api_bind.to_string());
+    assert_eq!(body["api"]["public_url_configured"], true);
+    assert_eq!(body["notifications"]["enabled"], true);
+    assert_eq!(body["notifications"]["telegram_configured"], true);
+    assert_eq!(body["notifications"]["discord_configured"], false);
+    assert!(body["timeouts"]["shutdown_grace_secs"].is_number());
+    assert!(body["timeouts"]["api_task_timeout_secs"].is_number());
+    assert!(body["timeouts"]["sse_keepalive_secs"].is_number());
+    assert!(body["retention"]["max_sessions"].is_number());
+    let raw_text = String::from_utf8_lossy(&settings.body);
+    for leaked in [
+        TEST_API_TOKEN,
+        telegram_secret,
+        tmp.path().to_str().unwrap(),
+        "api-token",
+        "Authorization",
+        "TACET_",
+    ] {
+        assert!(!raw_text.contains(leaked), "settings view leaked {leaked}");
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+
+    let tmp2 = TempDir::new("settings_unsafe_labels");
+    let mut unsafe_config = auth_config(&tmp2, EngineConfig::default());
+    unsafe_config.active_driver = Some("/synthetic/private-driver".to_string());
+    unsafe_config.active_model = Some("https://example.com/token-value".to_string());
+    let daemon = Daemon::new(
+        unsafe_config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(unsafe_config, daemon).await;
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    let body = settings.json();
+    assert!(body["driver"]["active"].is_null());
+    assert!(body["driver"]["model"].is_null());
+    let raw_text = String::from_utf8_lossy(&settings.body);
+    assert!(!raw_text.contains("private-driver"));
+    assert!(!raw_text.contains("token-value"));
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_planning_and_settings_routes_are_read_only() {
+    let tmp = TempDir::new("planning_settings_readonly");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    for path in ["/v1/planning", "/v1/settings"] {
+        let get = http_get(addr, path).await;
+        assert_eq!(get.status, 200, "GET {path}");
+        for method in ["POST", "PUT", "DELETE"] {
+            let response = http_method(addr, method, path).await;
+            assert_eq!(response.status, 405, "{method} {path}");
+            assert_eq!(response.header("allow"), Some("GET"));
+            assert_eq!(response.json()["error"]["code"], "method_not_allowed");
+        }
+        let authenticated = http_post_json(addr, path, Some(TEST_API_TOKEN), &json!({})).await;
+        assert_eq!(authenticated.status, 405, "authenticated POST {path}");
+        assert_eq!(authenticated.header("allow"), Some("GET"));
+        let unknown = http_get(addr, &format!("{path}/extra")).await;
+        assert_eq!(unknown.status, 404, "GET {path}/extra");
     }
 
     shutdown_tx.send(()).unwrap();
