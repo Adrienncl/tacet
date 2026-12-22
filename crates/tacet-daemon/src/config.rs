@@ -70,6 +70,24 @@ pub const DEFAULT_TASK_MAX_RUNS_PER_DAY: u64 = tacet_store::DEFAULT_TASK_MAX_RUN
 pub const DEFAULT_TASK_MAX_TOKENS_PER_DAY: u64 = tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_DAY;
 /// Default maximum `tacet task` tokens per single task run (`0` disables the cap).
 pub const DEFAULT_TASK_MAX_TOKENS_PER_TASK: u64 = tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_TASK;
+/// Default timeout for interactive daemon tool approvals from the web panel.
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
+/// Upper bound applied to an env-configured interactive approval timeout.
+pub const MAX_APPROVAL_TIMEOUT_SECS: u64 = 3600;
+
+/// Parses `TACET_DAEMON_APPROVAL_TIMEOUT_SECS`: absent/invalid falls back to
+/// the default enabled timeout, `0` disables interactive approvals for
+/// automation/tests, and positive values are capped at the hard maximum.
+pub fn parse_approval_timeout(raw: Option<&str>) -> Option<Duration> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS));
+    };
+    match raw.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs.min(MAX_APPROVAL_TIMEOUT_SECS))),
+        Err(_) => Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS)),
+    }
+}
 
 /// Task caps shared by CLI and API-launched task runs; zero disables a cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +390,9 @@ pub struct DaemonConfig {
     pub api_pairing_code_ttl: Duration,
     /// Maximum outstanding single-use pairing codes held at once.
     pub api_pairing_code_max_outstanding: usize,
+    /// Bounded timeout for interactive approval of gated tools; `None` disables
+    /// interactive approval (automation/tests).
+    pub approval_timeout: Option<Duration>,
     pub task_cli_path: Option<PathBuf>,
     /// Optional merge executable invoked only by an explicit human PR
     /// validation request; it receives the PR number as its only argument.
@@ -429,6 +450,7 @@ impl DaemonConfig {
             api_task_timeout: DEFAULT_API_TASK_TIMEOUT,
             api_pairing_code_ttl: Duration::from_secs(DEFAULT_API_PAIRING_CODE_TTL_SECS),
             api_pairing_code_max_outstanding: DEFAULT_API_PAIRING_MAX_OUTSTANDING,
+            approval_timeout: Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS)),
             task_cli_path: None,
             merge_command: None,
             notifications: NotificationConfig::default(),
@@ -452,7 +474,11 @@ impl Default for DaemonConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskLimits, DEFAULT_SYSTEM_PROMPT};
+    use super::{
+        parse_approval_timeout, TaskLimits, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT,
+        MAX_APPROVAL_TIMEOUT_SECS,
+    };
+    use std::time::Duration;
 
     #[test]
     fn default_system_prompt_steers_early_write_and_budget_reservation() {
@@ -469,5 +495,30 @@ mod tests {
             tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_TASK
         );
         assert!(limits.max_tokens_per_task > 0);
+    }
+
+    #[test]
+    fn approval_timeout_env_is_bounded_and_zero_disables() {
+        assert_eq!(
+            parse_approval_timeout(None),
+            Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            parse_approval_timeout(Some("")),
+            Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+        );
+        assert_eq!(parse_approval_timeout(Some("0")), None);
+        assert_eq!(
+            parse_approval_timeout(Some("45")),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_approval_timeout(Some("999999")),
+            Some(Duration::from_secs(MAX_APPROVAL_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            parse_approval_timeout(Some("not-a-number")),
+            Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+        );
     }
 }

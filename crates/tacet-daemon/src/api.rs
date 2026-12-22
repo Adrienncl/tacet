@@ -40,6 +40,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
+use crate::approval::{ApprovalResolveError, MAX_APPROVAL_ID_BYTES};
 use crate::config::{
     ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES,
     MAX_API_PAIRING_CODE_TTL_SECS, MAX_API_PAIRING_MAX_OUTSTANDING, MAX_API_PROMPT_BYTES,
@@ -149,6 +150,8 @@ pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/settings`.
 pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
+/// Maximum serialized response bytes for `GET /v1/approvals`.
+pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 128 * 1024;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
 const MAX_PLANNING_SESSIONS: usize = 100;
@@ -406,7 +409,7 @@ fn lock_auth(auth: &Arc<StdMutex<AuthState>>) -> StdMutexGuard<'_, AuthState> {
     auth.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn generate_hex_bytes(len: usize) -> Result<String, ()> {
+pub(crate) fn generate_hex_bytes(len: usize) -> Result<String, ()> {
     let mut bytes = vec![0u8; len];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
@@ -592,6 +595,7 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "team"]
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
+        | ["", "v1", "approvals"]
         | ["", "v1", "auth", "sessions"]
         | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics" | "summary"),
@@ -634,6 +638,7 @@ async fn handle_request<P: LlmProvider + 'static>(
                 | ["", "v1", "agents", _, "stop"]
                 | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
                 | ["", "v1", "auth", "sessions", "revoke"]
+                | ["", "v1", "approvals", _, "approve" | "deny"]
         ) {
             return post_only_response();
         }
@@ -663,6 +668,7 @@ async fn handle_request<P: LlmProvider + 'static>(
                 | ["", "v1", "agents", _, "stop"]
                 | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
                 | ["", "v1", "auth", "sessions", "revoke"]
+                | ["", "v1", "approvals", _, "approve" | "deny"]
         ) {
             return post_only_response();
         }
@@ -715,6 +721,10 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "auth", "sessions", "revoke"] => {
                 return handle_post_auth_sessions_revoke(state, request).await;
+            }
+            ["", "v1", "approvals", raw_id, action] if matches!(*action, "approve" | "deny") => {
+                return handle_post_approval_decision(state, request, raw_id, *action == "approve")
+                    .await;
             }
             _ => {
                 if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
@@ -783,10 +793,12 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
+        ["", "v1", "approvals"] => handle_approvals(&state).await,
         ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
+        ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -2792,6 +2804,9 @@ fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             api_task_timeout_secs: config.api_task_timeout.as_secs(),
             sse_keepalive_secs: config.api_sse_keepalive.as_secs(),
             notification_timeout_secs: notifications.timeout.as_secs(),
+            tool_approval_timeout_secs: config
+                .approval_timeout
+                .map_or(0, |timeout| timeout.as_secs()),
         },
         retention: SettingsRetentionJson {
             max_sessions: retention.max_sessions,
@@ -2808,6 +2823,113 @@ fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
         &response,
         MAX_SETTINGS_RESPONSE_BYTES,
     ))
+}
+
+async fn handle_approvals<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    let approvals = state.daemon.approvals.list().await;
+    let response = ApprovalsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at,
+        max_pending: state.daemon.approvals.max_pending(),
+        timeout_secs: state.daemon.approvals.timeout_secs(),
+        approvals,
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_APPROVALS_RESPONSE_BYTES,
+    ))
+}
+
+fn require_paired_session_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let Some(token) = session_cookie_token(headers) else {
+        return Err(unauthorized_response(
+            "a paired panel session cookie is required for approval decisions",
+        ));
+    };
+    let now = (state.daemon.clock)();
+    match lock_auth(&state.auth).validate_session_cookie(token, now) {
+        Some(session_id) => Ok(session_id),
+        None => Err(unauthorized_response(
+            "a paired panel session cookie is required for approval decisions",
+        )),
+    }
+}
+
+async fn handle_post_approval_decision<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+    approve: bool,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    let panel_session_id = match require_paired_session_cookie(&state, request.headers()) {
+        Ok(session_id) => session_id,
+        Err(response) => return response,
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    let id = match decode_segment(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if id.is_empty()
+        || id.len() > MAX_APPROVAL_ID_BYTES
+        || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return failure_response(ApprovalResolveError::NotFound.into_response());
+    }
+    match state
+        .daemon
+        .approvals
+        .resolve(&id, approve, "panel", Some(panel_session_id))
+        .await
+    {
+        Ok(resolved) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "id": resolved.approval.id,
+                "session_id": resolved.approval.session_id,
+                "tool_name": resolved.approval.tool_name,
+                "decision": resolved.resolution.decision.as_str(),
+                "resolved_at": resolved.resolution.resolved_at,
+            }),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(error.into_response()),
+    }
+}
+
+impl ApprovalResolveError {
+    fn into_response(self) -> ApiFailure {
+        match self {
+            Self::NotFound => ApiFailure::new(
+                StatusCode::NOT_FOUND,
+                "approval_not_found",
+                "unknown approval request",
+            ),
+            Self::AlreadyResolved => ApiFailure::new(
+                StatusCode::CONFLICT,
+                "approval_already_resolved",
+                "approval request was already resolved or expired",
+            ),
+            Self::Expired => ApiFailure::new(
+                StatusCode::CONFLICT,
+                "approval_expired",
+                "approval request has expired",
+            ),
+        }
+    }
 }
 
 fn handle_permissions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
@@ -3959,6 +4081,7 @@ struct SettingsTimeoutsJson {
     api_task_timeout_secs: u64,
     sse_keepalive_secs: u64,
     notification_timeout_secs: u64,
+    tool_approval_timeout_secs: u64,
 }
 
 #[derive(Serialize)]
@@ -3984,6 +4107,15 @@ struct SettingsResponse {
     notifications: SettingsNotificationsJson,
     timeouts: SettingsTimeoutsJson,
     retention: SettingsRetentionJson,
+}
+
+#[derive(Serialize)]
+struct ApprovalsResponse {
+    schema_version: u32,
+    generated_at: i64,
+    max_pending: usize,
+    timeout_secs: u64,
+    approvals: Vec<crate::approval::PendingApproval>,
 }
 
 #[derive(Serialize)]

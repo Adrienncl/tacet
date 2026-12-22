@@ -124,6 +124,21 @@ pub enum EventRecord {
         stopped_at: Option<i64>,
         actor: String,
     },
+    ToolApprovalRequested {
+        approval_id: String,
+        tool_name: String,
+        arguments_json: String,
+        created_at: i64,
+        expires_at: i64,
+    },
+    ToolApprovalResolved {
+        approval_id: String,
+        tool_name: String,
+        decision: String,
+        reason: String,
+        actor: String,
+        resolved_at: i64,
+    },
 }
 
 /// Redacts credential patterns from event text, then applies the shared bound.
@@ -185,6 +200,30 @@ impl EventRecord {
                 }
             }
             Self::EmergencyStopChanged { actor, .. } => {
+                *actor = redact_event_text(actor);
+            }
+            Self::ToolApprovalRequested {
+                approval_id,
+                tool_name,
+                arguments_json,
+                ..
+            } => {
+                *approval_id = redact_event_text(approval_id);
+                *tool_name = redact_event_text(tool_name);
+                *arguments_json = redact_event_text(arguments_json);
+            }
+            Self::ToolApprovalResolved {
+                approval_id,
+                tool_name,
+                decision,
+                reason,
+                actor,
+                ..
+            } => {
+                *approval_id = redact_event_text(approval_id);
+                *tool_name = redact_event_text(tool_name);
+                *decision = redact_event_text(decision);
+                *reason = redact_event_text(reason);
                 *actor = redact_event_text(actor);
             }
             Self::TurnStarted

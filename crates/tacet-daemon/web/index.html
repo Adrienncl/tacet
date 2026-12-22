@@ -47,6 +47,19 @@
 
       <main>
         <section id="view-chat" class="view" role="tabpanel" aria-labelledby="tab-chat">
+          <section id="approvals-panel" class="panel approvals-panel" aria-labelledby="approvals-title">
+            <div class="panel-head">
+              <h2 id="approvals-title">Approbations d'outils</h2>
+              <button id="approvals-refresh" type="button" class="secondary small" aria-label="Actualiser les approbations en attente">Actualiser</button>
+            </div>
+            <p class="muted small">Demandes en attente pour les outils mutants (écriture, édition, shell, git, github). Refus par défaut à l'expiration, à l'annulation ou à l'arrêt du daemon. Les décisions exigent une session appairée et sont auditées ; aucun secret n'est affiché.</p>
+            <p id="approvals-summary" class="status-line" role="status" aria-live="polite">Chargement des approbations…</p>
+            <p id="approvals-notice" class="notice" role="status" aria-live="polite" hidden></p>
+            <div id="approvals-list" class="approval-list" aria-live="polite">
+              <p class="muted">Chargement…</p>
+            </div>
+          </section>
+
           <div class="chat-layout">
             <aside class="panel sessions-panel" aria-labelledby="sessions-title">
               <div class="panel-head">

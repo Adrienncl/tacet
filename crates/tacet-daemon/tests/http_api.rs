@@ -214,6 +214,29 @@ impl LlmProvider for StubProvider {
                 });
             }
         }
+        if let Some(path) = current_user_input.strip_prefix("write-tool ") {
+            if scratchpad.entries().is_empty() {
+                let arguments_json = serde_json::to_string(&json!({
+                    "path": path.trim(),
+                    "content": "approved-content"
+                }))
+                .unwrap();
+                return Box::pin(async move {
+                    Ok(LlmResponse {
+                        output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                            id: "call_write".to_string(),
+                            name: "write_file".to_string(),
+                            arguments_json,
+                        }]),
+                        usage: TokenUsage {
+                            prompt_tokens: 10,
+                            completion_tokens: 2,
+                            cached_tokens: 0,
+                        },
+                    })
+                });
+            }
+        }
         if current_user_input.starts_with("big-answer") {
             let answer = format!("{}TAIL", "y".repeat(MAX_EVENT_TEXT_BYTES * 2));
             return Box::pin(async move { Ok(final_response(&answer, TokenUsage::default())) });
@@ -2262,6 +2285,62 @@ async fn http_post_json(
     send_raw_http(addr, &bytes).await.unwrap()
 }
 
+async fn paired_panel_cookie(addr: SocketAddr) -> String {
+    let mint = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(mint.status, 200, "mint: {}", mint.text());
+    let code = mint.json()["code"].as_str().unwrap().to_string();
+    let pair = http_post_json(addr, "/v1/auth/pair", None, &json!({"code": code})).await;
+    assert_eq!(pair.status, 200, "pair: {}", pair.text());
+    let set_cookie = pair
+        .header("set-cookie")
+        .expect("pair must set a cookie")
+        .to_string();
+    set_cookie.split(';').next().unwrap_or_default().to_string()
+}
+
+async fn http_post_cookie_json(
+    addr: SocketAddr,
+    path: &str,
+    cookie: &str,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let length = body.len().to_string();
+    let headers = [
+        ("Cookie", cookie),
+        ("Content-Type", "application/json"),
+        ("Content-Length", length.as_str()),
+    ];
+    http_post_custom(addr, path, &headers, &body).await
+}
+
+async fn wait_for_pending_approval(addr: SocketAddr, session_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let response = http_get(addr, "/v1/approvals").await;
+        assert_eq!(response.status, 200);
+        let body = response.json();
+        if let Some(found) = body["approvals"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|row| row["session_id"] == session_id)
+                .cloned()
+        }) {
+            return found;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending approval"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn http_put_json(
     addr: SocketAddr,
     path: &str,
@@ -3098,7 +3177,10 @@ async fn http_interrupt_kills_running_shell_tool_process_group() {
     std::env::set_var("TACET_SHELL_SANDBOX", "off");
     let _guard = SandboxOffGuard;
     let tmp = TempDir::new("interrupt_shell");
-    let config = auth_config(&tmp, EngineConfig::default());
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    // Interactive approval is covered by dedicated approval tests; this test
+    // asserts cancellation kills the running shell process group.
+    config.approval_timeout = None;
     let daemon = Daemon::new(
         config.clone(),
         StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
@@ -6404,6 +6486,464 @@ async fn secrets_are_absent_from_sse_events_and_json_responses() {
     let export = http_get(addr, "/v1/audit/export").await;
     assert_eq!(export.status, 200);
     assert!(!export.text().contains(&secret));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_tool_approval_flow_requires_paired_cookie_executes_tool_and_audits() {
+    let tmp = TempDir::new("approval_flow");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(5));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let cookie = paired_panel_cookie(addr).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let settings = http_get(addr, "/v1/settings").await.json();
+    assert_eq!(settings["timeouts"]["tool_approval_timeout_secs"], 5);
+
+    let path = tmp.path().join("approved.txt");
+    let prompt = format!("write-tool {}", path.display());
+    let session_id = "approval-approve";
+    let turn_addr = addr;
+    let turn_prompt = prompt.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{session_id}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": turn_prompt}),
+        )
+        .await
+    });
+    let pending = wait_for_pending_approval(addr, session_id).await;
+    let list = http_get(addr, "/v1/approvals").await.json();
+    assert_eq!(list["schema_version"], API_SCHEMA_VERSION);
+    assert_eq!(list["max_pending"], 32);
+    assert_eq!(list["timeout_secs"], 5);
+    assert_eq!(list["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["tool_name"], "write_file");
+    assert_eq!(pending["session_id"], session_id);
+    assert!(pending["arguments_json"]
+        .as_str()
+        .unwrap()
+        .contains("approved.txt"));
+    let id = pending["id"].as_str().unwrap().to_string();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    // Bearer-only and anonymous decisions are rejected; the pending request stays.
+    for token in [Some(TEST_API_TOKEN), None] {
+        let rejected = http_post_json(
+            addr,
+            &format!("/v1/approvals/{id}/approve"),
+            token,
+            &json!({}),
+        )
+        .await;
+        assert_eq!(rejected.status, 401);
+        assert_eq!(rejected.json()["error"]["code"], "unauthorized");
+    }
+    let bad_origin = http_post_custom(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Origin", "http://evil.example"),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(bad_origin.status, 403);
+    assert_eq!(bad_origin.json()["error"]["code"], "forbidden_origin");
+    let query = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve?token=leak"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(query.status, 400);
+    assert_eq!(query.json()["error"]["code"], "query_not_allowed");
+    let bad_media = http_post_custom(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        &[
+            ("Cookie", cookie.as_str()),
+            ("Content-Type", "text/plain"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(bad_media.status, 415);
+    assert_eq!(
+        http_get(addr, "/v1/approvals").await.json()["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let approved = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(approved.status, 200, "{}", approved.text());
+    let approved_body = approved.json();
+    assert_eq!(approved_body["ok"], true);
+    assert_eq!(approved_body["decision"], "approved");
+    assert_eq!(approved_body["tool_name"], "write_file");
+    assert_eq!(approved_body["session_id"], session_id);
+    let replay = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(replay.status, 409);
+    assert_eq!(replay.json()["error"]["code"], "approval_already_resolved");
+    let unknown = http_post_cookie_json(
+        addr,
+        "/v1/approvals/00000000000000000000000000000000/deny",
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.json()["error"]["code"], "approval_not_found");
+
+    let turn_response = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("approved turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 200, "{}", turn_response.text());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "approved-content",
+        "approved tool must execute"
+    );
+    let turn_json = turn_response.json();
+    let turn_events = turn_json["events"].as_array().unwrap();
+    assert!(turn_events
+        .iter()
+        .any(|event| event["type"] == "tool_started"));
+    assert!(turn_events
+        .iter()
+        .any(|event| event["type"] == "tool_completed"));
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == session_id)
+    })
+    .await;
+    let requested = events
+        .iter()
+        .find(|event| event["type"] == "tool_approval_requested")
+        .expect("missing requested SSE event");
+    assert_eq!(requested["session_id"], session_id);
+    assert_eq!(requested["tool_name"], "write_file");
+    assert_eq!(
+        keys(requested),
+        expected_keys(&[
+            "schema_version",
+            "cursor",
+            "timestamp",
+            "session_id",
+            "type",
+            "approval_id",
+            "tool_name",
+            "arguments_json",
+            "created_at",
+            "expires_at"
+        ])
+    );
+    let resolved = events
+        .iter()
+        .find(|event| event["type"] == "tool_approval_resolved")
+        .expect("missing resolved SSE event");
+    assert_eq!(resolved["decision"], "approved");
+    assert_eq!(resolved["actor"], "panel");
+    assert_eq!(
+        keys(resolved),
+        expected_keys(&[
+            "schema_version",
+            "cursor",
+            "timestamp",
+            "session_id",
+            "type",
+            "approval_id",
+            "tool_name",
+            "decision",
+            "reason",
+            "actor",
+            "resolved_at"
+        ])
+    );
+
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let audit_events = audit["events"].as_array().unwrap();
+    assert!(audit_events.iter().any(|event| {
+        event["action"] == "tool_approval_requested" && event["session_id"] == session_id
+    }));
+    let approved_audit = audit_events
+        .iter()
+        .find(|event| event["action"] == "tool_approval_approved")
+        .expect("missing approved audit row");
+    assert_eq!(approved_audit["actor"], "panel");
+    assert_eq!(approved_audit["outcome"], "approved");
+    assert_eq!(approved_audit["session_id"], session_id);
+    assert!(audit_events.iter().all(|event| {
+        let summary = event["summary"].as_str().unwrap_or("");
+        !summary.contains("approved-content") && !summary.contains("approved.txt")
+    }));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_tool_approval_deny_blocks_execution_and_audits() {
+    let tmp = TempDir::new("approval_deny");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(5));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let cookie = paired_panel_cookie(addr).await;
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let path = tmp.path().join("denied.txt");
+    let session_id = "approval-deny";
+    let turn_addr = addr;
+    let prompt = format!("write-tool {}", path.display());
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{session_id}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": prompt}),
+        )
+        .await
+    });
+    let pending = wait_for_pending_approval(addr, session_id).await;
+    let id = pending["id"].as_str().unwrap().to_string();
+    let denied = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/deny"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(denied.status, 200, "{}", denied.text());
+    assert_eq!(denied.json()["decision"], "denied");
+
+    let turn_response = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("denied turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 200, "{}", turn_response.text());
+    assert!(!path.exists(), "denied tool must not execute");
+    let turn_json = turn_response.json();
+    assert!(turn_json["events"].as_array().unwrap().iter().any(|event| {
+        event["type"] == "tool_permission_denied"
+            && event["tool_name"] == "write_file"
+            && event["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("denied via paired panel session")
+    }));
+    assert!(!turn_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "tool_started"));
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == session_id)
+    })
+    .await;
+    assert!(events.iter().any(|event| {
+        event["type"] == "tool_approval_resolved" && event["decision"] == "denied"
+    }));
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let denied_audit = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["action"] == "tool_approval_denied")
+        .expect("missing denied audit row");
+    assert_eq!(denied_audit["actor"], "panel");
+    assert_eq!(denied_audit["outcome"], "denied");
+    assert_eq!(denied_audit["session_id"], session_id);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_tool_approval_timeout_defaults_to_deny_and_rejects_late_decision() {
+    let tmp = TempDir::new("approval_timeout");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(2));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let cookie = paired_panel_cookie(addr).await;
+
+    let path = tmp.path().join("timed-out.txt");
+    let session_id = "approval-timeout";
+    let turn_addr = addr;
+    let prompt = format!("write-tool {}", path.display());
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{session_id}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": prompt}),
+        )
+        .await
+    });
+    let pending = wait_for_pending_approval(addr, session_id).await;
+    let id = pending["id"].as_str().unwrap().to_string();
+    let turn_response = tokio::time::timeout(Duration::from_secs(4), turn_task)
+        .await
+        .expect("timed out approval turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 200, "{}", turn_response.text());
+    assert!(!path.exists(), "expired approval must not execute the tool");
+    let turn_json = turn_response.json();
+    assert!(turn_json["events"].as_array().unwrap().iter().any(|event| {
+        event["type"] == "tool_permission_denied"
+            && event["reason"].as_str().unwrap_or("").contains("timed out")
+    }));
+    assert!(http_get(addr, "/v1/approvals").await.json()["approvals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let late = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(late.status, 409);
+    let code = late.json()["error"]["code"].as_str().unwrap().to_string();
+    assert!(
+        code == "approval_already_resolved" || code == "approval_expired",
+        "unexpected late decision code: {code}"
+    );
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    assert!(audit["events"].as_array().unwrap().iter().any(|event| {
+        event["action"] == "tool_approval_expired"
+            && event["outcome"] == "expired"
+            && event["session_id"] == session_id
+            && event["actor"] == "system"
+    }));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_tool_approval_wait_is_cancelled_by_turn_interrupt() {
+    let tmp = TempDir::new("approval_cancel");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(10));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Approval cancel"}),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = tmp.path().join("cancelled.txt");
+    let turn_addr = addr;
+    let prompt = format!("write-tool {}", path.display());
+    let turn_session_id = session_id.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            turn_addr,
+            &format!("/v1/sessions/{turn_session_id}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": prompt}),
+        )
+        .await
+    });
+    wait_for_pending_approval(addr, &session_id).await;
+    let interrupt = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/interrupt"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(interrupt.status, 200);
+    assert_eq!(interrupt.json()["interrupted"], true);
+    let turn_response = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("interrupted approval turn did not return")
+        .unwrap();
+    assert_eq!(turn_response.status, 409);
+    assert_eq!(turn_response.json()["error"]["code"], "interrupted");
+    assert!(!path.exists());
+    assert!(http_get(addr, "/v1/approvals").await.json()["approvals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+        let found = audit["events"].as_array().unwrap().iter().any(|event| {
+            let summary = event["summary"].as_str().unwrap_or("");
+            event["action"] == "tool_approval_denied"
+                && event["outcome"] == "denied"
+                && event["session_id"] == session_id
+                && (summary.contains("cancelled")
+                    || summary.contains("interrupted")
+                    || summary.contains("waiter_dropped"))
+        });
+        if found {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for cancelled approval audit row: {audit}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

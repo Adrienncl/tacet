@@ -72,6 +72,8 @@ const state = {
   planningError: null,
   settings: null,
   settingsError: null,
+  approvals: { items: [], maxPending: null, timeoutSecs: null, loading: false, loaded: false, error: null },
+  approvalsDeciding: new Set(),
 };
 
 let detailRequestSeq = 0;
@@ -152,6 +154,10 @@ const els = {
   validatePrSubmit: document.getElementById("validate-pr-submit"),
   tasksList: document.getElementById("tasks-list"),
   taskDetail: document.getElementById("task-detail"),
+  approvalsRefresh: document.getElementById("approvals-refresh"),
+  approvalsSummary: document.getElementById("approvals-summary"),
+  approvalsNotice: document.getElementById("approvals-notice"),
+  approvalsList: document.getElementById("approvals-list"),
   healthRefresh: document.getElementById("health-refresh"),
   healthContent: document.getElementById("health-content"),
   emergencyBadge: document.getElementById("emergency-badge"),
@@ -333,6 +339,7 @@ function renderAuthBadge() {
   clear(els.authBadge);
   els.authBadge.className = "badge " + (state.paired ? "status-ok" : "status-warn");
   els.authBadge.textContent = state.paired ? "Session appairée" : "Session non appairée";
+  renderApprovals();
 }
 
 function showPairError(message) {
@@ -631,6 +638,232 @@ function handleUnauthorized(error) {
 function setGlobalStatus(message, kind) {
   els.globalStatus.textContent = message;
   els.globalStatus.className = "banner" + (kind === "error" ? " banner-error" : kind === "ok" ? " banner-ok" : "");
+}
+
+/* Bounded interactive tool approvals */
+
+function showApprovalsNotice(kind, text) {
+  if (!text) {
+    els.approvalsNotice.className = "notice";
+    els.approvalsNotice.textContent = "";
+    setHidden(els.approvalsNotice, true);
+    return;
+  }
+  els.approvalsNotice.className = "notice" + (kind === "ok" ? " notice-ok" : kind === "error" ? " notice-error" : "");
+  els.approvalsNotice.textContent = text;
+  setHidden(els.approvalsNotice, false);
+}
+
+function formatApprovalCountdown(expiresAt) {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) {
+    return "expiration inconnue";
+  }
+  const remaining = Math.max(0, Math.floor(expiresAt - Date.now() / 1000));
+  if (remaining <= 0) {
+    return "expire maintenant";
+  }
+  const minutes = Math.floor(remaining / 60);
+  const seconds = remaining % 60;
+  if (minutes > 0) {
+    return "expire dans " + String(minutes) + " min " + String(seconds) + " s";
+  }
+  return "expire dans " + String(seconds) + " s";
+}
+
+function approvalDecisionLabel(decision) {
+  if (decision === "approved") {
+    return "approuvée";
+  }
+  if (decision === "expired") {
+    return "expirée";
+  }
+  if (decision === "denied") {
+    return "refusée";
+  }
+  return String(decision || "résolue");
+}
+
+function updateApprovalCountdowns() {
+  const nodes = els.approvalsList.querySelectorAll("[data-expires-at]");
+  for (const node of nodes) {
+    const expiresAt = Number(node.dataset.expiresAt);
+    if (Number.isFinite(expiresAt)) {
+      node.textContent = formatApprovalCountdown(expiresAt);
+    }
+  }
+}
+
+function renderApprovals() {
+  if (!els.approvalsList || !els.approvalsSummary) {
+    return;
+  }
+  clear(els.approvalsList);
+  const approvals = state.approvals;
+  if (approvals.error) {
+    els.approvalsSummary.textContent = "Approbations en attente indisponibles.";
+  } else if (approvals.loaded) {
+    const limit = approvals.maxPending ? " / max " + String(approvals.maxPending) : "";
+    els.approvalsSummary.textContent = approvals.items.length
+      ? String(approvals.items.length) + " demande(s) en attente" + limit + "."
+      : "Aucune approbation en attente.";
+  } else {
+    els.approvalsSummary.textContent = "Chargement des approbations…";
+  }
+  if (approvals.error) {
+    appendNotice(els.approvalsList, approvals.error, "error-box");
+    return;
+  }
+  if (!approvals.loaded && approvals.loading) {
+    appendNotice(els.approvalsList, "Chargement des approbations…", "muted");
+    return;
+  }
+  if (!approvals.items.length) {
+    appendNotice(els.approvalsList, "Aucune demande d'approbation en attente.", "muted");
+    return;
+  }
+  for (const item of approvals.items) {
+    const card = el("article", "approval-card");
+    const head = el("div", "approval-card-head");
+    const toolName = typeof item.tool_name === "string" && item.tool_name ? item.tool_name : "?";
+    head.appendChild(el("h3", "", "Outil « " + toolName + " »"));
+    head.appendChild(el("span", "badge status-warn", "En attente"));
+    card.appendChild(head);
+    card.appendChild(el("p", "approval-meta", "Session : " + (typeof item.session_id === "string" && item.session_id ? item.session_id : "—")));
+    const rawArgs = typeof item.arguments_json === "string" ? item.arguments_json : stringifyValue(item.arguments_json);
+    card.appendChild(el("pre", "text-block approval-args", truncate(rawArgs, 600)));
+    const meta = el("p", "approval-meta");
+    meta.appendChild(document.createTextNode("Créée " + formatTime(item.created_at) + " · "));
+    const countdown = el("span", "approval-countdown", formatApprovalCountdown(item.expires_at));
+    countdown.dataset.expiresAt = String(item.expires_at);
+    meta.appendChild(countdown);
+    card.appendChild(meta);
+    const actions = el("div", "form-actions approval-actions");
+    const deciding = state.approvalsDeciding.has(item.id);
+    const approveButton = el("button", "", "Approuver");
+    approveButton.type = "button";
+    approveButton.disabled = !state.paired || deciding;
+    approveButton.setAttribute("aria-label", "Approuver l'outil " + toolName);
+    approveButton.addEventListener("click", function () {
+      decideApproval(item.id, "approve");
+    });
+    const denyButton = el("button", "danger", "Refuser");
+    denyButton.type = "button";
+    denyButton.disabled = !state.paired || deciding;
+    denyButton.setAttribute("aria-label", "Refuser l'outil " + toolName);
+    denyButton.addEventListener("click", function () {
+      decideApproval(item.id, "deny");
+    });
+    actions.appendChild(approveButton);
+    actions.appendChild(denyButton);
+    card.appendChild(actions);
+    if (!state.paired) {
+      card.appendChild(el("p", "muted small", "Appairage requis pour approuver ou refuser."));
+    }
+    els.approvalsList.appendChild(card);
+  }
+  updateApprovalCountdowns();
+}
+
+async function loadApprovals(quiet) {
+  state.approvals.loading = true;
+  renderApprovals();
+  try {
+    const data = await apiGet("/v1/approvals");
+    const rows = Array.isArray(data.approvals) ? data.approvals : [];
+    state.approvals.items = rows.filter(function (item) {
+      return item && typeof item.id === "string";
+    });
+    state.approvals.maxPending = typeof data.max_pending === "number" ? data.max_pending : null;
+    state.approvals.timeoutSecs = typeof data.timeout_secs === "number" ? data.timeout_secs : null;
+    state.approvals.loading = false;
+    state.approvals.loaded = true;
+    state.approvals.error = null;
+    renderApprovals();
+    if (!quiet && !state.approvals.items.length) {
+      showApprovalsNotice("", "");
+    }
+  } catch (error) {
+    state.approvals.loading = false;
+    state.approvals.loaded = true;
+    state.approvals.error = formatApiError(error);
+    renderApprovals();
+    if (!quiet) {
+      showApprovalsNotice("error", "Chargement des approbations impossible : " + state.approvals.error);
+    }
+  }
+}
+
+async function decideApproval(id, decision) {
+  if (!id) {
+    return;
+  }
+  if (!state.paired) {
+    showApprovalsNotice("error", "Une session appairée est requise pour approuver ou refuser un outil.");
+    renderApprovals();
+    return;
+  }
+  if (state.approvalsDeciding.has(id)) {
+    return;
+  }
+  const item = state.approvals.items.find(function (entry) { return entry.id === id; });
+  const toolName = item && typeof item.tool_name === "string" && item.tool_name ? item.tool_name : "outil";
+  const action = decision === "approve" ? "approve" : "deny";
+  state.approvalsDeciding.add(id);
+  renderApprovals();
+  try {
+    const result = await apiPost("/v1/approvals/" + encodeURIComponent(id) + "/" + action, {});
+    const label = result && result.decision === "approved" ? "approuvée" : "refusée";
+    state.approvals.items = state.approvals.items.filter(function (entry) { return entry.id !== id; });
+    showApprovalsNotice("ok", "Demande pour « " + toolName + " » " + label + ".");
+  } catch (error) {
+    showApprovalsNotice("error", "Décision impossible : " + formatApiError(error));
+    await loadApprovals(true);
+  } finally {
+    state.approvalsDeciding.delete(id);
+    renderApprovals();
+  }
+}
+
+function handleApprovalStreamEvent(event) {
+  if (event.type === "tool_approval_requested") {
+    const id = typeof event.approval_id === "string" ? event.approval_id : "";
+    if (!id) {
+      return;
+    }
+    const exists = state.approvals.items.some(function (item) { return item.id === id; });
+    if (!exists) {
+      state.approvals.items.push({
+        id,
+        session_id: typeof event.session_id === "string" ? event.session_id : "",
+        tool_name: typeof event.tool_name === "string" ? event.tool_name : "",
+        arguments_json: typeof event.arguments_json === "string" ? event.arguments_json : "",
+        created_at: typeof event.created_at === "number" ? event.created_at : Math.floor(Date.now() / 1000),
+        expires_at: typeof event.expires_at === "number" ? event.expires_at : Math.floor(Date.now() / 1000) + 120,
+      });
+      state.approvals.items.sort(function (left, right) {
+        return (left.created_at || 0) - (right.created_at || 0) || String(left.id).localeCompare(String(right.id));
+      });
+    }
+    state.approvals.loaded = true;
+    state.approvals.error = null;
+    renderApprovals();
+    return;
+  }
+  if (event.type === "tool_approval_resolved") {
+    const id = typeof event.approval_id === "string" ? event.approval_id : "";
+    if (!id) {
+      return;
+    }
+    const item = state.approvals.items.find(function (entry) { return entry.id === id; });
+    state.approvals.items = state.approvals.items.filter(function (entry) { return entry.id !== id; });
+    state.approvalsDeciding.delete(id);
+    const toolName = item && typeof item.tool_name === "string" && item.tool_name
+      ? item.tool_name
+      : (typeof event.tool_name === "string" && event.tool_name ? event.tool_name : "outil");
+    const decision = typeof event.decision === "string" ? event.decision : "denied";
+    showApprovalsNotice(decision === "approved" ? "ok" : "", "Demande pour « " + toolName + " » " + approvalDecisionLabel(decision) + ".");
+    renderApprovals();
+  }
 }
 
 /* View and session tab switching */
@@ -1016,6 +1249,14 @@ function applyTurnEvent(turn, event) {
       turn.interrupted = true;
       turn.status = "Tour interrompu.";
       appendTurnEvent(turn, "Tour interrompu");
+      break;
+    case "tool_approval_requested":
+      turn.status = "Approbation requise pour « " + toolName + " »…";
+      appendTurnEvent(turn, "Approbation demandée pour « " + toolName + " » · arguments : " + truncate(event.arguments_json, 200));
+      break;
+    case "tool_approval_resolved":
+      turn.status = "Approbation « " + toolName + " » " + approvalDecisionLabel(event.decision) + "";
+      appendTurnEvent(turn, "Approbation « " + toolName + " » " + approvalDecisionLabel(event.decision) + (event.reason ? " · " + truncate(event.reason, 160) : ""));
       break;
     default:
       appendTurnEvent(turn, "Événement : " + String(event.type));
@@ -2530,6 +2771,7 @@ function renderSettings() {
     ["Tâche API", timeouts.api_task_timeout_secs],
     ["Keepalive SSE", timeouts.sse_keepalive_secs],
     ["Notification", timeouts.notification_timeout_secs],
+    ["Approbation outils", timeouts.tool_approval_timeout_secs === 0 ? "désactivée (0)" : timeouts.tool_approval_timeout_secs],
   ]);
   appendSettingsSection(els.settingsContent, "Rétention", [
     ["Sessions max", retention.max_sessions],
@@ -2827,6 +3069,10 @@ function renderActivity() {
       line += " · session créée" + (event.title ? " : " + truncate(event.title, 120) : "");
     } else if (event.type === "emergency_stop_changed") {
       line += " · " + (event.stopped ? "arrêt d'urgence ACTIVÉ" : "arrêt d'urgence réinitialisé") + " par " + String(event.actor || "?");
+    } else if (event.type === "tool_approval_requested") {
+      line += " · approbation demandée pour " + String(event.tool_name || "?") + " · " + truncate(event.arguments_json, 160);
+    } else if (event.type === "tool_approval_resolved") {
+      line += " · approbation " + String(event.tool_name || "?") + " → " + approvalDecisionLabel(event.decision) + " par " + String(event.actor || "?");
     }
     els.activityList.appendChild(el("li", "", line));
   }
@@ -2852,6 +3098,9 @@ function handleStreamEvent(event) {
   const turn = state.activeTurns.get(event.session_id);
   if (turn) {
     applyTurnEvent(turn, event);
+  }
+  if (event.type === "tool_approval_requested" || event.type === "tool_approval_resolved") {
+    handleApprovalStreamEvent(event);
   }
   if (event.type === "session_created") {
     loadSessions(false, true);
@@ -2973,6 +3222,9 @@ function wireEvents() {
     }
   });
   els.healthRefresh.addEventListener("click", loadHealth);
+  els.approvalsRefresh.addEventListener("click", function () {
+    loadApprovals(false);
+  });
   els.permissionsRefresh.addEventListener("click", loadPermissions);
   els.permissionsForm.addEventListener("submit", savePermissions);
   els.quotaRefresh.addEventListener("click", loadDrivers);
@@ -3052,6 +3304,7 @@ function init() {
   }
   setSessionTab("messages");
   loadAuthSessions();
+  loadApprovals(true);
   loadSessions(true, false);
   loadTasks();
   loadHealth();
@@ -3063,6 +3316,11 @@ function init() {
       loadHealth();
     }
   }, HEALTH_REFRESH_MS);
+  window.setInterval(function () {
+    if (document.visibilityState !== "hidden") {
+      updateApprovalCountdowns();
+    }
+  }, 1000);
 }
 
 init();

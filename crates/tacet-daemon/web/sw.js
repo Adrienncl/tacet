@@ -3,7 +3,7 @@
 // Static app-shell cache only. API (`/v1/*`) and SSE responses are never
 // intercepted, cached, or served offline: the panel always needs the live
 // daemon for data and writes. Offline launch serves the shell only.
-const CACHE_NAME = "tacet-shell-v2";
+const CACHE_NAME = "tacet-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/app/styles.css",
