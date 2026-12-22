@@ -281,6 +281,7 @@ async fn main() {
                 driver_bin: None,
                 model: None,
                 session_id: None,
+                agent: None,
             });
             if options.prompt.trim().is_empty() {
                 eprintln!("Usage : tacet ask \"ta question\"");
@@ -296,15 +297,34 @@ async fn main() {
         Some("resume") => {
             let mut confirm_writes = false;
             let mut session_id_arg: Option<&str> = None;
-            for arg in &args[1..] {
+            let mut agent_arg: Option<String> = None;
+            let mut index = 1;
+            while index < args.len() {
+                let arg = &args[index];
                 if arg == "--confirm-writes" {
                     confirm_writes = true;
+                } else if arg == "--agent" {
+                    let raw = args.get(index + 1).unwrap_or_else(|| {
+                        eprintln!("Erreur : --agent expects a profile name");
+                        std::process::exit(1);
+                    });
+                    agent_arg = match task::validate_agent_value(raw) {
+                        Ok(value) => Some(value),
+                        Err(err) => {
+                            eprintln!("Erreur : {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    index += 1;
                 } else if session_id_arg.is_none() && !arg.trim().is_empty() {
                     session_id_arg = Some(arg.as_str());
                 }
+                index += 1;
             }
             let Some(session_id) = session_id_arg else {
-                eprintln!("Usage : tacet resume <session-id> [--confirm-writes]");
+                eprintln!(
+                    "Usage : tacet resume <session-id> [--confirm-writes] [--agent <profile>]"
+                );
                 std::process::exit(1);
             };
             let path = session::database_path();
@@ -367,11 +387,31 @@ async fn main() {
                 &mut store,
                 &session_id,
                 &mut next_turn_index,
+                agent_arg,
             )
             .await;
         }
         _ => {
             let confirm_writes = args.iter().any(|arg| arg == "--confirm-writes");
+            let mut agent_arg: Option<String> = None;
+            let mut index = 0;
+            while index < args.len() {
+                if args[index] == "--agent" {
+                    let raw = args.get(index + 1).unwrap_or_else(|| {
+                        eprintln!("Erreur : --agent expects a profile name");
+                        std::process::exit(1);
+                    });
+                    agent_arg = match task::validate_agent_value(raw) {
+                        Ok(value) => Some(value),
+                        Err(err) => {
+                            eprintln!("Erreur : {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                    index += 1;
+                }
+                index += 1;
+            }
             let path = session::database_path();
             let mut store = match session::open_session_store(&path) {
                 Ok(store) => store,
@@ -413,6 +453,7 @@ async fn main() {
                 &mut store,
                 &session_id,
                 &mut next_turn_index,
+                agent_arg,
             )
             .await;
         }
@@ -465,6 +506,7 @@ struct ChatLoopContext {
     engine_config: EngineConfig,
     confirm_writes: bool,
     permission_rules: Option<PermissionRulesConfig>,
+    agent: Option<(String, Option<String>)>,
 }
 
 async fn build_chat_engine(
@@ -472,8 +514,14 @@ async fn build_chat_engine(
     history: Option<SessionHistory>,
 ) -> Result<TacetEngine<Arc<dyn LlmProvider>>, String> {
     let tools = cli_tools(Arc::clone(&context.provider), &context.engine_config).await;
-    let gate =
-        session::build_permission_gate(context.confirm_writes, context.permission_rules.clone());
+    let gate = session::build_permission_gate_for_agent(
+        context.confirm_writes,
+        context.permission_rules.clone(),
+        context
+            .agent
+            .as_ref()
+            .map(|(name, role)| (name.as_str(), role.as_deref())),
+    );
     match history {
         Some(history) => TacetEngine::with_history(
             Arc::clone(&context.provider),
@@ -503,18 +551,21 @@ async fn run_interactive(
     store: &mut Store,
     session_id: &str,
     next_turn_index: &mut u32,
+    agent: Option<String>,
 ) {
     let provider: Arc<dyn LlmProvider> = Arc::new(client);
     let rules = session::load_workspace_permission_rules().unwrap_or_else(|err| {
         eprintln!("Erreur : {err}");
         std::process::exit(1)
     });
+    let agent = agent.map(|name| session::resolve_agent_identity(Path::new("."), &name));
     let context = ChatLoopContext {
         provider,
         system_prompt,
         engine_config,
         confirm_writes,
         permission_rules: rules,
+        agent,
     };
     let mut engine = build_chat_engine(&context, history)
         .await
@@ -688,6 +739,7 @@ struct AskOptions {
     driver_bin: Option<PathBuf>,
     model: Option<String>,
     session_id: Option<String>,
+    agent: Option<String>,
 }
 
 fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
@@ -696,6 +748,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
     let mut driver_bin = None;
     let mut model = None;
     let mut session_id = None;
+    let mut agent = None;
     let mut literal = false;
     let mut index = 0;
     while index < args.len() {
@@ -742,6 +795,14 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
                     session_id = Some(task::validate_session_id_value(raw)?);
                     continue;
                 }
+                "--agent" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--agent expects a profile name".to_string())?;
+                    index += 1;
+                    agent = Some(task::validate_agent_value(raw)?);
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -760,6 +821,7 @@ fn parse_ask_options(args: &[String]) -> Result<AskOptions, String> {
         driver_bin,
         model,
         session_id,
+        agent,
     })
 }
 
@@ -775,7 +837,24 @@ async fn run_ask(
         engine_config.context_token_budget,
     );
     let tools = cli_tools(Arc::clone(&provider), &engine_config).await;
-    let mut engine = TacetEngine::new(provider, system_prompt.clone(), tools, engine_config);
+    let rules = session::load_permission_rules(Path::new(session::WORKSPACE_PERMISSIONS_PATH))
+        .unwrap_or_else(|err| {
+            eprintln!("Erreur : {err}");
+            std::process::exit(1)
+        });
+    let agent_identity = options
+        .agent
+        .as_deref()
+        .map(|agent| session::resolve_agent_identity(&workspace_root, agent));
+    let gate = session::build_permission_gate_for_agent(
+        false,
+        rules,
+        agent_identity
+            .as_ref()
+            .map(|(name, role)| (name.as_str(), role.as_deref())),
+    );
+    let mut engine = TacetEngine::new(provider, system_prompt.clone(), tools, engine_config)
+        .with_permission_gate(gate);
     let Some(session_id) = options.session_id.as_deref() else {
         run_and_print(&mut engine, &options.prompt).await;
         return 0;

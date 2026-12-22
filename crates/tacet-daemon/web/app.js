@@ -1735,14 +1735,27 @@ function permissionsFrom(data) {
     exists: Boolean(data && data.exists),
     allow: Array.isArray(data && data.allow) ? data.allow : [],
     deny: Array.isArray(data && data.deny) ? data.deny : [],
+    agents: data && data.agents && typeof data.agents === "object" && !Array.isArray(data.agents) ? data.agents : {},
+    roles: data && data.roles && typeof data.roles === "object" && !Array.isArray(data.roles) ? data.roles : {},
   };
+}
+
+function permissionsDocument(permissions) {
+  const doc = { allow: permissions.allow, deny: permissions.deny };
+  if (Object.keys(permissions.agents || {}).length > 0) {
+    doc.agents = permissions.agents;
+  }
+  if (Object.keys(permissions.roles || {}).length > 0) {
+    doc.roles = permissions.roles;
+  }
+  return doc;
 }
 
 async function loadPermissions() {
   els.permissionsSave.disabled = true;
   try {
     state.permissions = permissionsFrom(await apiGet("/v1/permissions"));
-    els.permissionsEditor.value = JSON.stringify({ allow: state.permissions.allow, deny: state.permissions.deny }, null, 2);
+    els.permissionsEditor.value = JSON.stringify(permissionsDocument(state.permissions), null, 2);
     showPermissionsNotice("ok", state.permissions.exists ? "Règles chargées." : "Aucun fichier : valeurs vides par défaut.");
   } catch (error) {
     showPermissionsNotice("error", "Chargement impossible : " + formatApiError(error));
@@ -1767,7 +1780,7 @@ async function savePermissions(event) {
   els.permissionsSave.disabled = true;
   try {
     state.permissions = permissionsFrom(await apiRequest("/v1/permissions", { method: "PUT", body: parsed, auth: true }));
-    els.permissionsEditor.value = JSON.stringify({ allow: state.permissions.allow, deny: state.permissions.deny }, null, 2);
+    els.permissionsEditor.value = JSON.stringify(permissionsDocument(state.permissions), null, 2);
     showPermissionsNotice("ok", "Règles de permissions enregistrées.");
   } catch (error) {
     showPermissionsNotice("error", "Enregistrement impossible : " + formatApiError(error));

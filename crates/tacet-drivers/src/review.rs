@@ -50,13 +50,45 @@ fn normalized_model(model: Option<&str>) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+/// Refuses a reviewer that shares the author's driver or model.
+///
+/// A reviewer must run on both a different driver and a different model; an
+/// empty/unspecified model is only comparable when both sides provide one, but
+/// using the same driver is always refused.
+pub fn validate_reviewer_distinct(
+    author_driver: DriverKind,
+    author_model: Option<&str>,
+    reviewer_driver: DriverKind,
+    reviewer_model: Option<&str>,
+) -> Result<(), DriverError> {
+    let same_driver = reviewer_driver == author_driver;
+    let same_model = matches!(
+        (
+            normalized_model(author_model),
+            normalized_model(reviewer_model)
+        ),
+        (Some(author), Some(reviewer)) if author == reviewer
+    );
+    if same_driver || same_model {
+        return Err(DriverError::Refused(
+            "review refused: reviewer must differ from author driver and model".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn is_self_review(
     reviewer: &dyn Driver,
     reviewer_model: Option<&str>,
     req: &ReviewRequest,
 ) -> bool {
-    reviewer.kind() == req.author_driver
-        && normalized_model(reviewer_model) == normalized_model(req.author_model.as_deref())
+    validate_reviewer_distinct(
+        req.author_driver,
+        req.author_model.as_deref(),
+        reviewer.kind(),
+        reviewer_model,
+    )
+    .is_err()
 }
 
 /// Parses the first JSON review verdict object found in reviewer output.
@@ -93,9 +125,12 @@ pub async fn run_cross_model_review(
         ));
     }
     if is_self_review(reviewer, reviewer_model, req) {
-        return Err(DriverError::Refused(
-            "review refused: reviewer must differ from author driver and model".to_string(),
-        ));
+        validate_reviewer_distinct(
+            req.author_driver,
+            req.author_model.as_deref(),
+            reviewer.kind(),
+            reviewer_model,
+        )?;
     }
 
     let prompt = build_review_prompt(req, reviewer.kind());
@@ -246,6 +281,54 @@ EOF"#;
         let result = run_cross_model_review(
             &reviewer,
             Some("claude-sonnet"),
+            &request(DriverKind::Claude, Some("claude-sonnet")),
+        )
+        .await;
+        assert!(matches!(result, Err(DriverError::Refused(_))));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_same_model_with_different_driver_without_running_cli() {
+        let marker = std::env::temp_dir().join(format!(
+            "tacet-review-ran-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let body = format!(
+            "touch '{}'\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'",
+            marker.display()
+        );
+        let (dir, executable) = write_script("same-model", &body);
+        let reviewer = claude_reviewer(executable);
+        let result = run_cross_model_review(
+            &reviewer,
+            Some("deepseek-v4"),
+            &request(DriverKind::Opencode, Some("deepseek-v4")),
+        )
+        .await;
+        assert!(matches!(result, Err(DriverError::Refused(_))));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_same_driver_with_different_model_without_running_cli() {
+        let marker = std::env::temp_dir().join(format!(
+            "tacet-review-ran-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let body = format!(
+            "touch '{}'\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}'",
+            marker.display()
+        );
+        let (dir, executable) = write_script("same-driver", &body);
+        let reviewer = claude_reviewer(executable);
+        let result = run_cross_model_review(
+            &reviewer,
+            Some("claude-opus"),
             &request(DriverKind::Claude, Some("claude-sonnet")),
         )
         .await;

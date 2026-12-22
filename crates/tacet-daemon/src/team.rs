@@ -162,6 +162,15 @@ fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
     })
 }
 
+/// Returns the configured role label for an agent profile name, if present.
+pub(crate) fn load_agent_role(dir: &Path, name: &str) -> Option<String> {
+    load_team_profiles(dir)
+        .profiles
+        .into_iter()
+        .find(|profile| profile.name == name)
+        .map(|profile| profile.role.to_string())
+}
+
 /// Keeps identifiers returned by the team view printable and bounded.
 pub(crate) fn bound_label(raw: &str, max_bytes: usize) -> String {
     let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();

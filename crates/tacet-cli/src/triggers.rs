@@ -240,6 +240,10 @@ impl ResolvedRoute {
     }
 
     fn append_cli_flags(&self, args: &mut Vec<String>) {
+        if let Some(profile) = &self.profile {
+            args.push("--agent".to_string());
+            args.push(profile.clone());
+        }
         if let Some(driver) = &self.driver {
             args.push("--driver".to_string());
             args.push(driver.clone());
@@ -1308,14 +1312,7 @@ fn render_run_text(report: &TriggerRunReport) -> String {
 
 #[rustfmt::skip]
 fn redact_secrets(text: &str) -> String {
-    let mut out = text.to_string();
-    for key in ["TACET_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"] {
-        if let Ok(secret) = env::var(key) {
-            let secret = secret.trim();
-            if secret.len() >= 4 && out.contains(secret) { out = out.replace(secret, "[redacted]"); }
-        }
-    }
-    out
+    tacet_core::redact::redact_secrets(text)
 }
 
 #[rustfmt::skip]

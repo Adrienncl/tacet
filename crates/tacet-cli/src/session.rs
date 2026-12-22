@@ -22,9 +22,10 @@ use tacet_core::memory::{
 };
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::permissions::{
-    AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate, ToolPermissionDecision,
-    ToolPermissionGate,
+    AgentPermissionGate, AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate,
+    ToolPermissionDecision, ToolPermissionGate,
 };
+use tacet_drivers::agents::{AgentRole, AgentsConfig};
 use tacet_store::{MessageRole, RetentionPolicy, Store, StoreError};
 
 /// Mutating or shell tools gated when `--confirm-writes` is enabled.
@@ -57,20 +58,48 @@ pub(crate) fn load_workspace_permission_rules() -> Result<Option<PermissionRules
     load_permission_rules(Path::new(WORKSPACE_PERMISSIONS_PATH))
 }
 
-/// Builds the active CLI permission gate, wrapping it with workspace rules
-/// when present.
-pub(crate) fn build_permission_gate(
+/// Resolves an agent profile name to its configured role for strict
+/// per-agent permission lookups.
+pub(crate) fn resolve_agent_identity(cwd: &Path, agent: &str) -> (String, Option<String>) {
+    let role = AgentsConfig::load_dir(&cwd.join(".tacet/agents"))
+        .ok()
+        .and_then(|config| {
+            config.get(agent).map(|profile| {
+                match profile.role {
+                    AgentRole::Dev => "dev",
+                    AgentRole::Reviewer => "reviewer",
+                    AgentRole::Ops => "ops",
+                }
+                .to_string()
+            })
+        });
+    (agent.to_string(), role)
+}
+
+/// Builds the CLI permission gate for an optional agent identity. A named
+/// agent always gets strict per-agent/per-role rules enforced before the
+/// interactive approval gate; undefined agent permissions deny every call.
+pub(crate) fn build_permission_gate_for_agent(
     confirm_writes: bool,
     rules: Option<PermissionRulesConfig>,
+    agent: Option<(&str, Option<&str>)>,
 ) -> Arc<dyn ToolPermissionGate> {
     let inner: Arc<dyn ToolPermissionGate> = if confirm_writes {
         Arc::new(InteractivePermissionGate::new())
     } else {
         Arc::new(AllowAllGate)
     };
-    match rules {
-        Some(rules) => Arc::new(RuleBasedPermissionGate::new(rules, inner)),
-        None => inner,
+    match agent {
+        Some((name, role)) => Arc::new(AgentPermissionGate::new(
+            rules.unwrap_or_default(),
+            name,
+            role.map(str::to_string),
+            inner,
+        )),
+        None => match rules {
+            Some(rules) => Arc::new(RuleBasedPermissionGate::new(rules, inner)),
+            None => inner,
+        },
     }
 }
 
@@ -641,7 +670,7 @@ mod tests {
             r#"{"allow":[{"tool":"read_file"}],"deny":[{"tool":"run_shell","prefix":"rm -rf"}]}"#,
         )
         .unwrap();
-        let gate = build_permission_gate(false, Some(rules));
+        let gate = build_permission_gate_for_agent(false, Some(rules), None);
         assert_eq!(
             gate.check("read_file", r#"{"path":"a.txt"}"#).await,
             ToolPermissionDecision::Allow
@@ -651,11 +680,90 @@ mod tests {
             ToolPermissionDecision::Deny(_)
         ));
 
-        let open = build_permission_gate(false, None);
+        let open = build_permission_gate_for_agent(false, None, None);
         assert_eq!(
             open.check("run_shell", r#"{"command":"rm -rf /"}"#).await,
             ToolPermissionDecision::Allow
         );
+    }
+
+    #[tokio::test]
+    async fn agent_permissions_apply_to_interactive_gate_and_refuse_when_undefined() {
+        let rules = PermissionRulesConfig::from_json(
+            r#"{
+                "allow": [{"tool": "run_shell"}],
+                "agents": {
+                    "dev-agent": {
+                        "allow": [{"tool": "read_file"}, {"tool": "write_file"}],
+                        "deny": [{"tool": "write_file", "prefix": "secrets/"}]
+                    }
+                },
+                "roles": {
+                    "reviewer": {"allow": [{"tool": "read_file"}]}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // With interactive confirmation enabled, explicit per-agent deny rules
+        // refuse before any prompt, and allowed non-gated tools stay allowed.
+        let gate = build_permission_gate_for_agent(
+            true,
+            Some(rules.clone()),
+            Some(("dev-agent", Some("dev"))),
+        );
+        assert_eq!(
+            gate.check("read_file", r#"{"path":"src/lib.rs"}"#).await,
+            ToolPermissionDecision::Allow
+        );
+        assert!(matches!(
+            gate.check("write_file", r#"{"path":"secrets/key","content":"x"}"#)
+                .await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("dev-agent")
+        ));
+        assert!(matches!(
+            gate.check("run_shell", r#"{"command":"echo hi"}"#).await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("not allowed")
+        ));
+
+        // Role rules apply to a reviewer profile without an agent entry.
+        let role_gate = build_permission_gate_for_agent(
+            true,
+            Some(rules.clone()),
+            Some(("gemini-reviewer", Some("reviewer"))),
+        );
+        assert_eq!(
+            role_gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Allow
+        );
+        assert!(matches!(
+            role_gate.check("write_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Deny(_)
+        ));
+
+        // No entry for the agent/role: explicit refusal, no allow-all fallback.
+        for (rules, agent, role) in [
+            (
+                Some(rules.clone()),
+                Some(("ghost", Some("ops"))),
+                "undefined agent with rules",
+            ),
+            (None, Some(("ghost", None)), "undefined agent without file"),
+            (
+                None,
+                Some(("dev-agent", Some("dev"))),
+                "no permissions file",
+            ),
+        ] {
+            let gate = build_permission_gate_for_agent(false, rules, agent);
+            assert!(
+                matches!(
+                    gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+                    ToolPermissionDecision::Deny(reason) if reason.contains("no permissions configured")
+                ),
+                "expected explicit refusal for {role}"
+            );
+        }
     }
 
     #[test]

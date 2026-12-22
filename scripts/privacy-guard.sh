@@ -56,16 +56,26 @@ report_matches "Hardcoded personal home directory path detected" \
 # 3. Common leaked API keys, tokens and private key headers.
 # shellcheck disable=SC2086
 report_matches "Potential API key or secret token detected" \
-    '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,})' \
+    '(sk-[A-Za-z0-9]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xai-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|dop_v1_[A-Fa-f0-9]{32,}|sbp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,})' \
     $PATTERN_FILES
 
-# 4. Private IPv4 addresses.
+# 4. Hardcoded bearer/authorization credentials or session cookies in code/docs.
+# shellcheck disable=SC2086
+report_matches "Hardcoded authorization credential detected" \
+    '(Authorization[[:space:]]*:[[:space:]]*(Bearer|Basic|Token)[[:space:]]+[A-Za-z0-9._~+/=-]{24,}|[Bb]earer[[:space:]]+[A-Za-z0-9._~+/=-]{24,})' \
+    $PATTERN_FILES
+# shellcheck disable=SC2086
+report_matches "Session cookie or cookie token detected" \
+    '(tacet_session=[A-Za-z0-9._~+/=-]{16,}|(Set-Cookie|Cookie):[[:space:]]*[A-Za-z0-9_-]+=[A-Za-z0-9._~+/=-]{16,})' \
+    $PATTERN_FILES
+
+# 5. Private IPv4 addresses.
 # shellcheck disable=SC2086
 report_matches "Private IPv4 address detected" \
     '\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3})\b' \
     $PATTERN_FILES
 
-# 5. Email addresses outside documented synthetic/reserved domains.
+# 6. Email addresses outside documented synthetic/reserved domains.
 # shellcheck disable=SC2086
 bad_emails=$(git grep -n -I -E --null -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- ':!Cargo.lock' $PATTERN_FILES 2>/dev/null | awk '
 function allowed(domain) {

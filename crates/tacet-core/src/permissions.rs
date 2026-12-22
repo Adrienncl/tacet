@@ -3,6 +3,7 @@
 //! Frontends (CLI, daemon, Tauri) may inject a [`ToolPermissionGate`] into
 //! `TacetEngine` to approve or deny tool calls before execution.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -66,7 +67,55 @@ impl PermissionRule {
     }
 }
 
+/// Allow/deny rules for one agent or one role. Unlike the daemon-wide rules,
+/// these are an explicit allowlist: a tool that matches no allow rule is
+/// denied, never delegated to a permissive fallback gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPermissionRules {
+    /// Rules that permit matching tool calls.
+    #[serde(default)]
+    pub allow: Vec<PermissionRule>,
+    /// Rules that block matching tool calls; deny always wins over allow.
+    #[serde(default)]
+    pub deny: Vec<PermissionRule>,
+}
+
+impl AgentPermissionRules {
+    fn validate(&self, scope: &str) -> Result<(), String> {
+        if self
+            .allow
+            .iter()
+            .chain(self.deny.iter())
+            .any(|rule| rule.tool.trim().is_empty())
+        {
+            return Err(format!(
+                "permission rule for {scope} has an empty tool name"
+            ));
+        }
+        Ok(())
+    }
+
+    fn matching_deny<'a>(
+        &'a self,
+        tool_name: &str,
+        arguments_json: &str,
+    ) -> Option<&'a PermissionRule> {
+        self.deny
+            .iter()
+            .find(|rule| rule.matches(tool_name, arguments_json))
+    }
+
+    fn allows(&self, tool_name: &str, arguments_json: &str) -> bool {
+        self.allow
+            .iter()
+            .any(|rule| rule.matches(tool_name, arguments_json))
+    }
+}
+
 /// Workspace-level allow/deny rule lists loaded from `.tacet/permissions.json`.
+/// Optional `agents` and `roles` maps hold strict per-agent/per-role tool
+/// permissions that are independent from the daemon-wide allow/deny lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionRulesConfig {
@@ -76,6 +125,12 @@ pub struct PermissionRulesConfig {
     /// Rules that block matching tool calls; deny always wins over allow.
     #[serde(default)]
     pub deny: Vec<PermissionRule>,
+    /// Optional strict permissions keyed by agent profile name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, AgentPermissionRules>,
+    /// Optional strict permissions keyed by role (`dev`, `reviewer`, `ops`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, AgentPermissionRules>,
 }
 
 impl PermissionRulesConfig {
@@ -89,6 +144,17 @@ impl PermissionRulesConfig {
             .any(|rule| rule.tool.trim().is_empty())
         {
             return Err("permission rule has an empty tool name".to_string());
+        }
+        for (scope, entries) in [("agent", &config.agents), ("role", &config.roles)] {
+            for (name, rules) in entries {
+                if name.trim().is_empty()
+                    || name != name.trim()
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(format!("invalid {scope} key for permission rules"));
+                }
+                rules.validate(&format!("{scope} `{name}`"))?;
+            }
         }
         Ok(config)
     }
@@ -107,6 +173,25 @@ impl PermissionRulesConfig {
         self.allow
             .iter()
             .any(|rule| rule.matches(tool_name, arguments_json))
+    }
+
+    /// Returns the agent-specific strict rules, falling back to the role rules
+    /// when the agent has no dedicated entry. Returns `None` when neither is
+    /// defined so callers can fail closed explicitly.
+    pub fn agent_rules(
+        &self,
+        agent: &str,
+        role: Option<&str>,
+    ) -> Option<(&AgentPermissionRules, String)> {
+        if let Some(rules) = self.agents.get(agent) {
+            return Some((rules, format!("agent `{agent}`")));
+        }
+        if let Some(role) = role {
+            if let Some(rules) = self.roles.get(role) {
+                return Some((rules, format!("role `{role}` (agent `{agent}`)")));
+            }
+        }
+        None
     }
 }
 
@@ -160,6 +245,77 @@ impl ToolPermissionGate for RuleBasedPermissionGate {
             return Box::pin(async { ToolPermissionDecision::Allow });
         }
         self.inner.check(tool_name, arguments_json)
+    }
+}
+
+/// Strict permission gate for a named agent/profile. The daemon-wide rules do
+/// not apply to the agent: its dedicated entry (or its role entry) is an
+/// explicit allowlist, and a missing entry denies every tool call explicitly
+/// instead of silently falling back to allow-all.
+pub struct AgentPermissionGate {
+    rules: PermissionRulesConfig,
+    agent: String,
+    role: Option<String>,
+    inner: Arc<dyn ToolPermissionGate>,
+}
+
+impl AgentPermissionGate {
+    pub fn new(
+        rules: PermissionRulesConfig,
+        agent: impl Into<String>,
+        role: Option<String>,
+        inner: Arc<dyn ToolPermissionGate>,
+    ) -> Self {
+        Self {
+            rules,
+            agent: agent.into(),
+            role,
+            inner,
+        }
+    }
+
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    pub fn role(&self) -> Option<&str> {
+        self.role.as_deref()
+    }
+}
+
+impl ToolPermissionGate for AgentPermissionGate {
+    fn check<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
+        let Some((rules, scope)) = self.rules.agent_rules(&self.agent, self.role.as_deref()) else {
+            let reason = match &self.role {
+                Some(role) => format!(
+                    "denied: no permissions configured for agent `{}` or role `{role}` in .tacet/permissions.json",
+                    self.agent
+                ),
+                None => format!(
+                    "denied: no permissions configured for agent `{}` in .tacet/permissions.json",
+                    self.agent
+                ),
+            };
+            return Box::pin(async move { ToolPermissionDecision::Deny(reason) });
+        };
+        if let Some(rule) = rules.matching_deny(tool_name, arguments_json) {
+            let reason = match &rule.prefix {
+                Some(prefix) => {
+                    format!("denied by {scope} rule for `{tool_name}` (prefix `{prefix}`)")
+                }
+                None => format!("denied by {scope} rule for `{tool_name}`"),
+            };
+            return Box::pin(async move { ToolPermissionDecision::Deny(reason) });
+        }
+        if rules.allows(tool_name, arguments_json) {
+            return self.inner.check(tool_name, arguments_json);
+        }
+        let reason = format!("denied: tool `{tool_name}` is not allowed for {scope}");
+        Box::pin(async move { ToolPermissionDecision::Deny(reason) })
     }
 }
 
@@ -392,5 +548,101 @@ mod tests {
             })
             .expect("denied tool must record a bounded result");
         assert!(preview.contains("permission denied") && preview.contains("blocked by policy"));
+    }
+
+    #[tokio::test]
+    async fn agent_permission_gate_is_strict_and_fails_closed_when_undefined() {
+        let rules = PermissionRulesConfig::from_json(
+            r#"{
+                "allow": [{"tool": "run_shell"}],
+                "agents": {
+                    "dev-agent": {
+                        "allow": [{"tool": "read_file"}, {"tool": "write_file", "prefix": "src/"}],
+                        "deny": [{"tool": "write_file", "prefix": "src/secret"}]
+                    }
+                },
+                "roles": {
+                    "reviewer": {"allow": [{"tool": "read_file"}]}
+                }
+            }"#,
+        )
+        .unwrap();
+        let inner_calls = Arc::new(AtomicUsize::new(0));
+        let inner: Arc<dyn ToolPermissionGate> =
+            Arc::new(CountingDenyGate(Arc::clone(&inner_calls)));
+
+        let agent_gate = AgentPermissionGate::new(
+            rules.clone(),
+            "dev-agent",
+            Some("dev".to_string()),
+            Arc::clone(&inner),
+        );
+        // Agent rules are distinct from the daemon allow list: an agent that
+        // is not explicitly allowed to run_shell is denied even though the
+        // workspace rules allow it.
+        assert!(matches!(
+            agent_gate.check("run_shell", r#"{"command":"echo hi"}"#).await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("not allowed")
+        ));
+        assert_eq!(
+            agent_gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Deny("fallback gate".to_string())
+        );
+        assert_eq!(inner_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            agent_gate
+                .check("write_file", r#"{"path":"src/secret.rs"}"#)
+                .await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("dev-agent")
+        ));
+
+        // Role fallback applies when the agent has no dedicated entry.
+        let role_gate = AgentPermissionGate::new(
+            rules.clone(),
+            "gemini-reviewer",
+            Some("reviewer".to_string()),
+            Arc::clone(&inner),
+        );
+        assert_eq!(
+            role_gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Deny("fallback gate".to_string())
+        );
+        assert!(matches!(
+            role_gate.check("write_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("not allowed")
+        ));
+
+        // Undefined agent/role refuses explicitly, never falls back to
+        // workspace allow-all or the inner gate.
+        let undefined_gate =
+            AgentPermissionGate::new(rules, "ghost", Some("ops".to_string()), inner);
+        assert!(matches!(
+            undefined_gate
+                .check("read_file", r#"{"path":"a.txt"}"#)
+                .await,
+            ToolPermissionDecision::Deny(reason)
+                if reason.contains("no permissions configured") && reason.contains("ghost")
+        ));
+    }
+
+    #[test]
+    fn permission_rules_config_validates_agent_and_role_maps() {
+        let parsed = PermissionRulesConfig::from_json(
+            r#"{"agents":{"a":{"allow":[{"tool":"read_file"}]}},"roles":{"ops":{"deny":[{"tool":"run_shell"}]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.agents.len(), 1);
+        assert_eq!(parsed.roles.len(), 1);
+        for invalid in [
+            r#"{"agents":{"":{"allow":[{"tool":"read_file"}]}}}"#,
+            r#"{"agents":{" a":{"allow":[{"tool":"read_file"}]}}}"#,
+            r#"{"roles":{"dev":{"allow":[{"tool":" "}]}}}"#,
+            r#"{"agents":{"a":{"unknown":[]}}}"#,
+        ] {
+            assert!(
+                PermissionRulesConfig::from_json(invalid).is_err(),
+                "expected invalid config: {invalid}"
+            );
+        }
     }
 }

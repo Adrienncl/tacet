@@ -1182,7 +1182,7 @@ exit 0"#,
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),
-        vec!["task #42 --driver opencode --model deepseek-v4 --session-id session-trigger --pr --json"]
+        vec!["task #42 --agent deepseek-dev --driver opencode --model deepseek-v4 --session-id session-trigger --pr --json"]
     );
     let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
     let started = state["audit"]
@@ -1333,7 +1333,7 @@ exit 1"#,
     let tacet_calls = fs::read_to_string(&tacet_log).unwrap();
     assert!(
         tacet_calls
-            .starts_with("ask --driver agy --model gemini-2.5-pro --session-id session-review "),
+            .starts_with("ask --agent gemini-reviewer --driver agy --model gemini-2.5-pro --session-id session-review "),
         "calls: {tacet_calls}"
     );
     assert!(tacet_calls.contains("TACET_UNTRUSTED_GITHUB_COMMENT"));

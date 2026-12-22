@@ -133,9 +133,11 @@ pub(crate) fn render_permissions(
         )),
         Some(r) => {
             out.push_str(&format!(
-                "\nRègles workspace ({WORKSPACE_PERMISSIONS_PATH}) : {} allow, {} deny",
+                "\nRègles workspace ({WORKSPACE_PERMISSIONS_PATH}) : {} allow, {} deny, {} agents, {} rôles",
                 r.allow.len(),
-                r.deny.len()
+                r.deny.len(),
+                r.agents.len(),
+                r.roles.len()
             ));
             for (label, list) in [("allow", &r.allow), ("deny", &r.deny)] {
                 for rule in list {
