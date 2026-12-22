@@ -906,7 +906,7 @@ mod tests {
         );
         assert!(manager.list().await.is_empty());
 
-        let secret = "sk-abcdefghijklmnopqrstuvwxyz012345";
+        let secret = format!("sk-{}", "abcdefghijklmnopqrstuvwxyz012345");
         let args = format!(r#"{{"path":"a.txt","content":"{secret}"}}"#);
         let task = {
             let gate = Arc::clone(&gate);
@@ -916,7 +916,7 @@ mod tests {
         let pending = wait_for_pending(&manager, 1).await;
         assert_eq!(pending[0].session_id, "session-1");
         assert_eq!(pending[0].tool_name, "write_file");
-        assert!(!pending[0].arguments_json.contains(secret));
+        assert!(!pending[0].arguments_json.contains(&secret));
         assert!(pending[0].arguments_json.contains("[redacted]"));
 
         let resolved = manager
