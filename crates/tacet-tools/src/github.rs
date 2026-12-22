@@ -13,6 +13,8 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
+const GH_LAUNCH_ATTEMPTS: u32 = 5;
+const GH_LAUNCH_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_READ_CHARS: usize = 1500;
 const MAX_OUTPUT_CHARS: usize = 600;
 const MAX_COMMENT_PREVIEW: usize = 300;
@@ -60,16 +62,28 @@ impl GithubTool {
     }
 
     async fn run_gh(&self, args: &[String]) -> Result<std::process::Output, String> {
-        let mut cmd = Command::new(&self.gh_bin);
-        cmd.args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
-        timeout(GH_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| format!("gh timed out after {}s", GH_TIMEOUT.as_secs()))?
-            .map_err(|e| format!("Failed to launch gh: {e}"))
+        for attempt in 1..=GH_LAUNCH_ATTEMPTS {
+            let mut cmd = Command::new(&self.gh_bin);
+            cmd.args(args)
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("NO_COLOR", "1")
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+            match timeout(GH_TIMEOUT, cmd.output()).await {
+                Ok(Ok(output)) => return Ok(output),
+                Ok(Err(err)) if is_text_file_busy(&err) && attempt < GH_LAUNCH_ATTEMPTS => {
+                    // A concurrently spawned child can briefly inherit a
+                    // writable descriptor to the executable between fork and
+                    // exec, making launch fail with ETXTBSY. Retry the launch.
+                    tokio::time::sleep(GH_LAUNCH_RETRY_DELAY).await;
+                }
+                Ok(Err(err)) => return Err(format!("Failed to launch gh: {err}")),
+                Err(_) => {
+                    return Err(format!("gh timed out after {}s", GH_TIMEOUT.as_secs()));
+                }
+            }
+        }
+        Err("Failed to launch gh: executable remained busy".to_string())
     }
 }
 
@@ -326,6 +340,18 @@ impl GithubTool {
             None => format!("comment posted on #{number}"),
         };
         Ok(truncate_chars(&summary, MAX_OUTPUT_CHARS))
+    }
+}
+
+fn is_text_file_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
     }
 }
 
