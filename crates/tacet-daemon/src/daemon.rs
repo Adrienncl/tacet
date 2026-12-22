@@ -48,6 +48,7 @@ use crate::health::{
 use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
+use crate::team::normalize_agent_name;
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -1454,11 +1455,13 @@ impl<P: LlmProvider + 'static> State<P> {
                 return Err(TaskLaunchError::Budget(kind));
             }
             store
-                .save_task_run(
+                .save_task_run_attributed(
                     &task_id,
                     PENDING_TASK_SESSION_ID,
                     "running",
                     &initial_payload,
+                    agent.as_deref(),
+                    &day,
                 )
                 .map_err(|_| TaskLaunchError::Store)?;
             let summary = match agent.as_deref() {
@@ -1632,7 +1635,18 @@ impl<P: LlmProvider + 'static> State<P> {
                         .filter(|value| value != PENDING_TASK_SESSION_ID)
                 })
                 .unwrap_or_else(|| PENDING_TASK_SESSION_ID.to_string());
-            store.save_task_run(task_id, &session_id, status, &payload)?;
+            let agent = task_agent_from_payload(&payload);
+            let tokens = task_tokens_from_payload(&payload);
+            let day = utc_day_string((self.clock)());
+            store.save_task_run_attributed_tokens(
+                task_id,
+                &session_id,
+                status,
+                &payload,
+                agent.as_deref(),
+                &day,
+                tokens,
+            )?;
             if let Err(err) = store.append_audit_event(&AuditEventInput {
                 timestamp: (self.clock)(),
                 actor: "api",
@@ -1691,7 +1705,18 @@ impl<P: LlmProvider + 'static> State<P> {
             object.insert("error_step".to_string(), json!(step));
             object.insert("error".to_string(), json!(message));
         }
-        store.save_task_run(task_id, &session_id, "failed", &payload)?;
+        let agent = task_agent_from_payload(&payload);
+        let tokens = task_tokens_from_payload(&payload);
+        let day = utc_day_string((self.clock)());
+        store.save_task_run_attributed_tokens(
+            task_id,
+            &session_id,
+            "failed",
+            &payload,
+            agent.as_deref(),
+            &day,
+            tokens,
+        )?;
         if let Err(err) = store.append_audit_event(&AuditEventInput {
             timestamp: (self.clock)(),
             actor: "api",
@@ -1760,7 +1785,18 @@ impl<P: LlmProvider + 'static> State<P> {
                 }
             }
         }
-        store.save_task_run(task_id, &session_id, "interrupted", &payload)?;
+        let agent = task_agent_from_payload(&payload);
+        let tokens = task_tokens_from_payload(&payload);
+        let day = utc_day_string((self.clock)());
+        store.save_task_run_attributed_tokens(
+            task_id,
+            &session_id,
+            "interrupted",
+            &payload,
+            agent.as_deref(),
+            &day,
+            tokens,
+        )?;
         if let Err(err) = store.append_audit_event(&AuditEventInput {
             timestamp: (self.clock)(),
             actor: if actor.trim().is_empty() {
@@ -2245,6 +2281,10 @@ impl<P: LlmProvider + 'static> State<P> {
                 summary: &metrics_summary,
             },
         };
+        let agent = request
+            .agent
+            .as_deref()
+            .and_then(|raw| normalize_agent_name(raw).ok());
         {
             let mut store = self.store.lock().await;
             if is_new_session {
@@ -2252,21 +2292,23 @@ impl<P: LlmProvider + 'static> State<P> {
                     .as_deref()
                     .unwrap_or(&self.config.system_prompt);
                 store
-                    .create_session_with_completed_turn(
+                    .create_session_with_completed_turn_attributed(
                         &request.session_id,
                         system_prompt,
                         &request.prompt,
                         &answer,
                         completion,
+                        agent.as_deref(),
                     )
                     .map_err(|err| persistence_failure(err, "turn"))?;
             } else {
                 store
-                    .append_completed_turn(
+                    .append_completed_turn_attributed(
                         &request.session_id,
                         &request.prompt,
                         &answer,
                         completion,
+                        agent.as_deref(),
                     )
                     .map_err(|err| persistence_failure(err, "turn"))?;
             }
@@ -2307,6 +2349,22 @@ fn generate_session_id() -> String {
 fn generate_task_id() -> String {
     let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("task-{}-{}-{seq}", current_millis(), std::process::id())
+}
+
+fn task_agent_from_payload(payload: &Value) -> Option<String> {
+    payload
+        .get("agent")
+        .and_then(Value::as_str)
+        .and_then(|raw| normalize_agent_name(raw).ok())
+}
+
+fn task_tokens_from_payload(payload: &Value) -> u64 {
+    payload
+        .get("tokens")
+        .and_then(Value::as_object)
+        .and_then(|tokens| tokens.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
 }
 
 fn initial_task_payload(task_id: &str, agent: Option<&str>) -> Value {

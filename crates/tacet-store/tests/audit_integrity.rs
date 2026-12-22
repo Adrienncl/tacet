@@ -7,7 +7,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use tacet_store::{
     AuditEventInput, AuditExportQuery, RetentionPolicy, Store, AUDIT_EXPORT_SCHEMA_VERSION,
-    AUDIT_GENESIS_HASH, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
+    AUDIT_GENESIS_HASH, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, SCHEMA_VERSION,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -205,7 +205,7 @@ fn audit_export_is_bounded_filtered_redacted_and_deterministic() {
     assert_eq!(first, second, "export must be deterministic");
     let parsed: Value = serde_json::from_str(&first).unwrap();
     assert_eq!(parsed["schema_version"], AUDIT_EXPORT_SCHEMA_VERSION);
-    assert_eq!(parsed["store_schema_version"], 7);
+    assert_eq!(parsed["store_schema_version"], SCHEMA_VERSION);
     assert_eq!(parsed["filters"]["limit"], 100);
     assert_eq!(parsed["truncated"], false);
     assert_eq!(parsed["events"].as_array().unwrap().len(), 3);

@@ -23,11 +23,11 @@ use sha2::{Digest, Sha256};
 pub use error::StoreError;
 pub use models::{
     ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,
-    AuditEventInput, AuditExportQuery, CompletedTurn, DailySessionUsage, DailyTaskUsage,
-    MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats, MissionCheckpoint,
-    SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionDigest, SessionSummary,
-    StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
-    AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
+    AuditEventInput, AuditExportQuery, CompletedTurn, DailyAgentUsage, DailySessionUsage,
+    DailyTaskUsage, MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats,
+    MissionCheckpoint, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionDigest,
+    SessionSummary, StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting,
+    TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
     DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
     DEFAULT_SESSION_SUMMARY_CHARS, MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
     MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
@@ -38,6 +38,7 @@ pub use retention::{
     DEFAULT_MAX_ARCHIVED_TURNS_PER_SESSION, DEFAULT_MAX_AUDIT_BYTES, DEFAULT_MAX_AUDIT_EVENTS,
     DEFAULT_MAX_SCHEDULER_RUNS, DEFAULT_MAX_SCHEDULER_RUN_BYTES, DEFAULT_MAX_SESSIONS,
     DEFAULT_MAX_TURN_METRICS_BYTES_PER_SESSION, DEFAULT_MAX_TURN_METRICS_PER_SESSION,
+    MAX_DAILY_AGENT_USAGE_DAYS, MAX_DAILY_AGENT_USAGE_ROWS,
 };
 pub use schema::SCHEMA_VERSION;
 
@@ -526,6 +527,7 @@ fn apply_turn_accounting(
     tx: &Transaction<'_>,
     session_id: &str,
     accounting: &TurnAccounting<'_>,
+    agent: Option<&str>,
     now: i64,
 ) -> Result<(), StoreError> {
     let tokens = i64::try_from(accounting.tokens).map_err(|_| {
@@ -547,9 +549,75 @@ fn apply_turn_accounting(
             updated_at = excluded.updated_at",
         params![session_id, accounting.day, tokens, now],
     )?;
+    if let Some(agent) = agent {
+        apply_agent_usage_delta(tx, agent, accounting.day, 1, 0, accounting.tokens, now)?;
+        retention::evict_excess_daily_agent_usage(tx, agent, accounting.day)?;
+    }
     if let Some(update) = accounting.scheduler.as_ref() {
         apply_scheduler_update(tx, update, now)?;
     }
+    Ok(())
+}
+
+const MAX_AGENT_USAGE_AGENT_BYTES: usize = 128;
+
+fn validate_agent_usage_key(agent: &str, day: &str) -> Result<(), StoreError> {
+    if agent.trim().is_empty()
+        || agent.len() > MAX_AGENT_USAGE_AGENT_BYTES
+        || agent
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "agent name must be non-empty, bounded and free of control characters".to_string(),
+        ));
+    }
+    if day.trim().is_empty() || day.len() > 32 || day.chars().any(char::is_control) {
+        return Err(StoreError::InvalidStoredValue(
+            "daily agent usage day must be non-empty and bounded".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_agent_usage_delta(
+    tx: &Transaction<'_>,
+    agent: &str,
+    day: &str,
+    turns_delta: u64,
+    tasks_delta: u64,
+    tokens_delta: u64,
+    now: i64,
+) -> Result<(), StoreError> {
+    validate_agent_usage_key(agent, day)?;
+    let (turns, tasks, tokens): (i64, i64, i64) = tx
+        .query_row(
+            "SELECT turns, tasks, tokens FROM daily_agent_usage \
+             WHERE agent = ?1 AND day = ?2",
+            params![agent, day],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or((0, 0, 0));
+    let turns = stored_u64(turns, "daily agent turn count")?.saturating_add(turns_delta);
+    let tasks = stored_u64(tasks, "daily agent task count")?.saturating_add(tasks_delta);
+    let tokens = stored_u64(tokens, "daily agent token count")?.saturating_add(tokens_delta);
+    tx.execute(
+        "INSERT INTO daily_agent_usage (agent, day, turns, tasks, tokens, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(agent, day) DO UPDATE SET \
+            turns = excluded.turns, tasks = excluded.tasks, tokens = excluded.tokens, \
+            updated_at = excluded.updated_at",
+        params![
+            agent,
+            day,
+            i64_from_u64(turns),
+            i64_from_u64(tasks),
+            i64_from_u64(tokens),
+            now
+        ],
+    )?;
     Ok(())
 }
 
@@ -601,6 +669,45 @@ fn is_secret_like_setting_key(key: &str) -> bool {
 pub struct Store {
     conn: Connection,
     retention: RetentionPolicy,
+}
+
+fn validate_task_run_fields(
+    task_id: &str,
+    session_id: &str,
+    status: &str,
+) -> Result<(), StoreError> {
+    if task_id.trim().is_empty()
+        || session_id.trim().is_empty()
+        || status.trim().is_empty()
+        || task_id.len() > 128
+        || session_id.len() > 128
+        || status.len() > 32
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "task run id, session id and status must be non-empty and bounded".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn save_task_run_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    session_id: &str,
+    status: &str,
+    payload_json: &str,
+    now: i64,
+) -> Result<(), StoreError> {
+    validate_task_run_fields(task_id, session_id, status)?;
+    tx.execute(
+        "INSERT INTO task_runs (task_id, session_id, status, payload, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+         ON CONFLICT(task_id) DO UPDATE SET \
+         session_id = excluded.session_id, status = excluded.status, \
+         payload = excluded.payload, updated_at = excluded.updated_at",
+        params![task_id, session_id, status, payload_json, now],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -720,6 +827,7 @@ impl Store {
             archived_turn,
             None,
             None,
+            None,
         )
     }
 
@@ -741,6 +849,7 @@ impl Store {
             assistant_content,
             archived_turn,
             Some(accounting),
+            None,
             None,
         )
     }
@@ -765,6 +874,31 @@ impl Store {
             completion.archived_turn,
             Some(completion.accounting),
             Some(completion.metrics),
+            None,
+        )
+    }
+
+    /// Same as [`Store::create_session_with_completed_turn`], additionally
+    /// attributing the completed turn's counts to an optional agent in the
+    /// same transaction.
+    pub fn create_session_with_completed_turn_attributed(
+        &mut self,
+        session_id: &str,
+        system_content: &str,
+        user_content: &str,
+        assistant_content: &str,
+        completion: CompletedTurn<'_, '_>,
+        agent: Option<&str>,
+    ) -> Result<(Message, Message, Message), StoreError> {
+        self.create_session_with_turn_internal(
+            session_id,
+            system_content,
+            user_content,
+            assistant_content,
+            completion.archived_turn,
+            Some(completion.accounting),
+            Some(completion.metrics),
+            agent,
         )
     }
 
@@ -778,6 +912,7 @@ impl Store {
         archived_turn: Option<(u32, &Value)>,
         accounting: Option<&TurnAccounting<'_>>,
         metrics: Option<TurnMetricsRecord<'_>>,
+        agent: Option<&str>,
     ) -> Result<(Message, Message, Message), StoreError> {
         let now = now_unix();
         let max_sessions = self.retention.max_sessions;
@@ -826,7 +961,7 @@ impl Store {
             )?;
         }
         if let Some(accounting) = accounting {
-            apply_turn_accounting(&tx, session_id, accounting, now)?;
+            apply_turn_accounting(&tx, session_id, accounting, agent, now)?;
         }
         retention::evict_excess_sessions(&tx, session_id, max_sessions)?;
         tx.commit()?;
@@ -851,6 +986,7 @@ impl Store {
             archived_turn,
             None,
             None,
+            None,
         )
     }
 
@@ -870,6 +1006,7 @@ impl Store {
             assistant_content,
             archived_turn,
             Some(accounting),
+            None,
             None,
         )
     }
@@ -891,9 +1028,32 @@ impl Store {
             completion.archived_turn,
             Some(completion.accounting),
             Some(completion.metrics),
+            None,
         )
     }
 
+    /// Same as [`Store::append_completed_turn`], additionally attributing the
+    /// completed turn's counts to an optional agent in the same transaction.
+    pub fn append_completed_turn_attributed(
+        &mut self,
+        session_id: &str,
+        user_content: &str,
+        assistant_content: &str,
+        completion: CompletedTurn<'_, '_>,
+        agent: Option<&str>,
+    ) -> Result<(Message, Message), StoreError> {
+        self.append_turn_internal(
+            session_id,
+            user_content,
+            assistant_content,
+            completion.archived_turn,
+            Some(completion.accounting),
+            Some(completion.metrics),
+            agent,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn append_turn_internal(
         &mut self,
         session_id: &str,
@@ -902,6 +1062,7 @@ impl Store {
         archived_turn: Option<(u32, &Value)>,
         accounting: Option<&TurnAccounting<'_>>,
         metrics: Option<TurnMetricsRecord<'_>>,
+        agent: Option<&str>,
     ) -> Result<(Message, Message), StoreError> {
         let now = now_unix();
         let max_archived_turns = self.retention.max_archived_turns_per_session;
@@ -962,7 +1123,7 @@ impl Store {
             params![now, session_id],
         )?;
         if let Some(accounting) = accounting {
-            apply_turn_accounting(&tx, session_id, accounting, now)?;
+            apply_turn_accounting(&tx, session_id, accounting, agent, now)?;
         }
         tx.commit()?;
         Ok((user, assistant))
@@ -1627,19 +1788,70 @@ impl Store {
         status: &str,
         payload: &Value,
     ) -> Result<(), StoreError> {
-        if task_id.trim().is_empty()
-            || session_id.trim().is_empty()
-            || status.trim().is_empty()
-            || task_id.len() > 128
-            || session_id.len() > 128
-            || status.len() > 32
-        {
-            return Err(StoreError::InvalidStoredValue(
-                "task run id, session id and status must be non-empty and bounded".to_string(),
-            ));
-        }
         let payload_json = serde_json::to_string(payload)?;
         let now = now_unix();
+        self.save_task_run_raw(task_id, session_id, status, &payload_json, now)?;
+        Ok(())
+    }
+
+    /// Saves a task run and, when attributed, counts one daily task for the
+    /// agent in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_task_run_attributed(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        status: &str,
+        payload: &Value,
+        agent: Option<&str>,
+        day: &str,
+    ) -> Result<(), StoreError> {
+        let payload_json = serde_json::to_string(payload)?;
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        save_task_run_tx(&tx, task_id, session_id, status, &payload_json, now)?;
+        if let Some(agent) = agent {
+            apply_agent_usage_delta(&tx, agent, day, 0, 1, 0, now)?;
+            retention::evict_excess_daily_agent_usage(&tx, agent, day)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Saves a terminal task report and, when attributed, adds its consumed
+    /// tokens to the agent's UTC-day usage in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_task_run_attributed_tokens(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        status: &str,
+        payload: &Value,
+        agent: Option<&str>,
+        day: &str,
+        tokens: u64,
+    ) -> Result<(), StoreError> {
+        let payload_json = serde_json::to_string(payload)?;
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        save_task_run_tx(&tx, task_id, session_id, status, &payload_json, now)?;
+        if let Some(agent) = agent {
+            apply_agent_usage_delta(&tx, agent, day, 0, 0, tokens, now)?;
+            retention::evict_excess_daily_agent_usage(&tx, agent, day)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn save_task_run_raw(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        status: &str,
+        payload_json: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        validate_task_run_fields(task_id, session_id, status)?;
         self.conn.execute(
             "INSERT INTO task_runs (task_id, session_id, status, payload, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
@@ -1649,6 +1861,89 @@ impl Store {
             params![task_id, session_id, status, payload_json, now],
         )?;
         Ok(())
+    }
+
+    /// Adds a completed turn and its token count to one agent's UTC-day usage.
+    pub fn add_agent_turn_usage(
+        &mut self,
+        agent: &str,
+        day: &str,
+        tokens: u64,
+    ) -> Result<(), StoreError> {
+        self.apply_agent_usage(agent, day, 1, 0, tokens)
+    }
+
+    /// Adds one task and its token count to one agent's UTC-day usage.
+    pub fn add_agent_task_usage(
+        &mut self,
+        agent: &str,
+        day: &str,
+        tokens: u64,
+    ) -> Result<(), StoreError> {
+        self.apply_agent_usage(agent, day, 0, 1, tokens)
+    }
+
+    /// Adds only consumed task tokens to one agent's UTC-day usage.
+    pub fn add_agent_task_tokens(
+        &mut self,
+        agent: &str,
+        day: &str,
+        tokens: u64,
+    ) -> Result<(), StoreError> {
+        self.apply_agent_usage(agent, day, 0, 0, tokens)
+    }
+
+    fn apply_agent_usage(
+        &mut self,
+        agent: &str,
+        day: &str,
+        turns: u64,
+        tasks: u64,
+        tokens: u64,
+    ) -> Result<(), StoreError> {
+        validate_agent_usage_key(agent, day)?;
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        apply_agent_usage_delta(&tx, agent, day, turns, tasks, tokens, now)?;
+        retention::evict_excess_daily_agent_usage(&tx, agent, day)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads one agent's UTC-day usage, or `None` when untouched.
+    pub fn load_agent_daily_usage(
+        &self,
+        agent: &str,
+        day: &str,
+    ) -> Result<Option<DailyAgentUsage>, StoreError> {
+        validate_agent_usage_key(agent, day)?;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT turns, tasks, tokens, updated_at FROM daily_agent_usage \
+                 WHERE agent = ?1 AND day = ?2",
+                params![agent, day],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((turns, tasks, tokens, updated_at)) => Ok(Some(DailyAgentUsage {
+                agent: agent.to_string(),
+                day: day.to_string(),
+                turns: stored_u64(turns, "daily agent turn count")?,
+                tasks: stored_u64(tasks, "daily agent task count")?,
+                tokens: stored_u64(tokens, "daily agent token count")?,
+                updated_at,
+            })),
+            None => Ok(None),
+        }
     }
 
     /// Returns a persisted task run state by id, or `None` when it is absent.
@@ -2433,6 +2728,7 @@ mod tests {
             vec![
                 "archived_turns",
                 "audit_events",
+                "daily_agent_usage",
                 "daily_session_usage",
                 "daily_task_usage",
                 "long_term_memory",
@@ -4504,5 +4800,142 @@ mod tests {
         assert!(store.load_mission_checkpoint("task-1").unwrap().is_none());
         drop(store);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn agent_daily_usage_aggregates_rolls_over_and_rejects_invalid_keys() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("s1").unwrap();
+        let day1 = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 16,
+            scheduler: None,
+        };
+        let summary = json!({"tokens": 16});
+        store
+            .append_completed_turn_attributed(
+                "s1",
+                "q1",
+                "a1",
+                CompletedTurn {
+                    archived_turn: None,
+                    accounting: &day1,
+                    metrics: TurnMetricsRecord {
+                        turn_index: 0,
+                        summary: &summary,
+                    },
+                },
+                Some("dev-agent"),
+            )
+            .unwrap();
+        let usage = store
+            .load_agent_daily_usage("dev-agent", "2026-01-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!((usage.turns, usage.tasks, usage.tokens), (1, 0, 16));
+        assert!(store
+            .load_agent_daily_usage("reviewer-agent", "2026-01-01")
+            .unwrap()
+            .is_none());
+
+        store
+            .add_agent_task_usage("dev-agent", "2026-01-01", 4)
+            .unwrap();
+        store
+            .add_agent_task_tokens("dev-agent", "2026-01-01", 5)
+            .unwrap();
+        let usage = store
+            .load_agent_daily_usage("dev-agent", "2026-01-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!((usage.turns, usage.tasks, usage.tokens), (1, 1, 25));
+
+        store
+            .add_agent_turn_usage("dev-agent", "2026-01-02", 3)
+            .unwrap();
+        assert!(store
+            .load_agent_daily_usage("dev-agent", "2026-01-01")
+            .unwrap()
+            .is_some());
+        let next = store
+            .load_agent_daily_usage("dev-agent", "2026-01-02")
+            .unwrap()
+            .unwrap();
+        assert_eq!((next.turns, next.tasks, next.tokens), (1, 0, 3));
+
+        assert!(store
+            .load_agent_daily_usage("../escape", "2026-01-01")
+            .is_err());
+        assert!(store
+            .load_agent_daily_usage("dev\nagent", "2026-01-01")
+            .is_err());
+        assert!(store.add_agent_turn_usage("dev-agent", "", 3).is_err());
+        assert!(store
+            .load_agent_daily_usage(&"a".repeat(129), "2026-01-01")
+            .is_err());
+    }
+
+    #[test]
+    fn agent_daily_usage_retention_keeps_bounded_days() {
+        let mut store = Store::open_in_memory().unwrap();
+        for day in 1..=(MAX_DAILY_AGENT_USAGE_DAYS + 5) {
+            store
+                .add_agent_turn_usage("dev-agent", &format!("2026-01-{day:02}"), 1)
+                .unwrap();
+        }
+        for removed in 1..=5 {
+            assert!(store
+                .load_agent_daily_usage("dev-agent", &format!("2026-01-{removed:02}"))
+                .unwrap()
+                .is_none());
+        }
+        for kept in 6..=(MAX_DAILY_AGENT_USAGE_DAYS + 5) {
+            assert!(store
+                .load_agent_daily_usage("dev-agent", &format!("2026-01-{kept:02}"))
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn attributed_task_run_saves_tasks_and_tokens_atomically() {
+        let mut store = Store::open_in_memory().unwrap();
+        let payload = json!({"status": "running", "agent": "dev-agent"});
+        store
+            .save_task_run_attributed(
+                "task-1",
+                "pending",
+                "running",
+                &payload,
+                Some("dev-agent"),
+                "2026-02-01",
+            )
+            .unwrap();
+        let usage = store
+            .load_agent_daily_usage("dev-agent", "2026-02-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!((usage.turns, usage.tasks, usage.tokens), (0, 1, 0));
+        let report = json!({"status": "success", "agent": "dev-agent", "tokens": {"total": 42}});
+        store
+            .save_task_run_attributed_tokens(
+                "task-1",
+                "session-1",
+                "success",
+                &report,
+                Some("dev-agent"),
+                "2026-02-01",
+                42,
+            )
+            .unwrap();
+        let usage = store
+            .load_agent_daily_usage("dev-agent", "2026-02-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!((usage.turns, usage.tasks, usage.tokens), (0, 1, 42));
+        assert_eq!(
+            store.load_task_run("task-1").unwrap().unwrap().status,
+            "success"
+        );
     }
 }

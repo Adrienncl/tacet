@@ -1965,7 +1965,15 @@ function renderTeam() {
     head.appendChild(el("h3", "", name));
     head.appendChild(statusBadge(agent.status || "idle"));
     card.appendChild(head);
-    const meta = el("dl", "team-meta");
+    const usage = agent.usage && typeof agent.usage === "object" ? agent.usage : {};
+    const turns = usage.turns === undefined || usage.turns === null ? 0 : usage.turns;
+    const tasks = usage.tasks === undefined || usage.tasks === null ? 0 : usage.tasks;
+    const tokens = usage.tokens === undefined || usage.tokens === null ? 0 : usage.tokens;
+    const quotaBudget = agent.quota_budget === undefined || agent.quota_budget === null ? null : agent.quota_budget;
+    const usedBudget = usage.used_budget === undefined || usage.used_budget === null ? 0 : usage.used_budget;
+    const remainingBudget = usage.remaining_budget === undefined || usage.remaining_budget === null ? null : usage.remaining_budget;
+    const meta = el("dl", "team-meta team-usage");
+    meta.setAttribute("aria-label", "Profil et consommation de l'agent " + name);
     const addMeta = function (label, value) {
       meta.appendChild(el("dt", "", label));
       meta.appendChild(el("dd", "", value));
@@ -1974,7 +1982,8 @@ function renderTeam() {
     addMeta("Driver", agent.driver || "—");
     addMeta("Modèle", agent.model || "—");
     addMeta("Outils autorisés", Array.isArray(agent.allowed_tools) && agent.allowed_tools.length ? agent.allowed_tools.join(", ") : "—");
-    addMeta("Budget quota", agent.quota_budget === undefined || agent.quota_budget === null ? "non défini" : String(agent.quota_budget));
+    addMeta("Consommation du jour", "Tours " + String(turns) + " · Tâches " + String(tasks) + " · Tokens " + String(tokens));
+    addMeta("Budget quota", quotaBudget === null ? "non défini" : String(usedBudget) + " / " + String(quotaBudget) + (remainingBudget === null ? " · restant inconnu" : " · restant " + String(remainingBudget)));
     card.appendChild(meta);
     const turns = Array.isArray(agent.active_turns) ? agent.active_turns : [];
     const tasks = Array.isArray(agent.active_tasks) ? agent.active_tasks : [];
