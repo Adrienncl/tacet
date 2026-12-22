@@ -1,11 +1,12 @@
 //! Embedded static web control panel served on the loopback HTTP listener.
 //!
-//! The frontend is plain HTML, CSS and JavaScript compiled into the daemon
-//! binary with `include_bytes!`. There is no build step, no Node toolchain and
-//! no external network dependency. Read-only GET routes serve the assets
-//! without a token; writes still go through the authenticated `/v1` API.
-//! Unknown assets return structured JSON `404` and traversal attempts return
-//! `400 invalid_path`; responses carry strict security and cache headers.
+//! The frontend is the unified React/Vite bundle compiled into the daemon
+//! binary with `include_bytes!` alongside the installable PWA assets. There is
+//! no Node runtime dependency and no external network dependency. Read-only GET
+//! routes serve the assets without a token; writes still go through the
+//! authenticated `/v1` API. Unknown assets return structured JSON `404` and
+//! traversal attempts return `400 invalid_path`; responses carry strict
+//! security and cache headers.
 
 use axum::body::Body;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -22,19 +23,19 @@ struct WebAsset {
 }
 
 const INDEX_HTML: WebAsset = WebAsset {
-    bytes: include_bytes!("../web/index.html"),
+    bytes: include_bytes!("../../tacet-dashboard/frontend/index.html"),
     content_type: "text/html; charset=utf-8",
     cache_control: "no-store",
 };
 
 const STYLES_CSS: WebAsset = WebAsset {
-    bytes: include_bytes!("../web/styles.css"),
+    bytes: include_bytes!("../../tacet-dashboard/frontend/assets/index.css"),
     content_type: "text/css; charset=utf-8",
     cache_control: "no-cache",
 };
 
 const APP_JS: WebAsset = WebAsset {
-    bytes: include_bytes!("../web/app.js"),
+    bytes: include_bytes!("../../tacet-dashboard/frontend/assets/app.js"),
     content_type: "text/javascript; charset=utf-8",
     cache_control: "no-cache",
 };
@@ -128,8 +129,10 @@ pub(crate) fn is_known_asset_path(path: &str) -> bool {
         "/" | "/app"
             | "/app/"
             | "/app/index.html"
-            | "/app/styles.css"
-            | "/app/app.js"
+            | "/assets/app.js"
+            | "/assets/index.css"
+            | "/app/assets/app.js"
+            | "/app/assets/index.css"
             | "/manifest.webmanifest"
             | "/icon.svg"
             | "/icon-192.png"
@@ -140,12 +143,13 @@ pub(crate) fn is_known_asset_path(path: &str) -> bool {
     )
 }
 
-/// True when a path targets the embedded panel, including unknown `/app/*`
-/// and the root-level PWA shell assets.
+/// True when a path targets the embedded panel, including unknown `/app/*` or
+/// `/assets/*` paths and the root-level PWA shell assets.
 pub(crate) fn is_web_route(path: &str) -> bool {
     path == "/"
         || path == "/app"
         || path.starts_with("/app/")
+        || path.starts_with("/assets/")
         || matches!(
             path,
             "/manifest.webmanifest"
@@ -161,8 +165,8 @@ pub(crate) fn is_web_route(path: &str) -> bool {
 fn asset_for_path(path: &str) -> Option<WebAsset> {
     match path {
         "/" | "/app" | "/app/" | "/app/index.html" => Some(INDEX_HTML),
-        "/app/styles.css" => Some(STYLES_CSS),
-        "/app/app.js" => Some(APP_JS),
+        "/assets/index.css" | "/app/assets/index.css" => Some(STYLES_CSS),
+        "/assets/app.js" | "/app/assets/app.js" => Some(APP_JS),
         "/manifest.webmanifest" => Some(MANIFEST),
         "/icon.svg" => Some(ICON_SVG),
         "/icon-192.png" => Some(ICON_192_PNG),
@@ -210,10 +214,14 @@ pub(crate) fn serve_get(path: &str) -> Option<Response> {
     }
 }
 
-/// Returns true when an `/app/*` path contains an encoded or literal traversal
-/// segment or an encoded separator that could escape the embedded asset set.
+/// Returns true when an `/app/*` or `/assets/*` path contains an encoded or
+/// literal traversal segment or an encoded separator that could escape the
+/// embedded asset set.
 fn has_traversal_segment(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/app/") else {
+    let Some(rest) = path
+        .strip_prefix("/app/")
+        .or_else(|| path.strip_prefix("/assets/"))
+    else {
         return false;
     };
     for raw_segment in rest.split('/') {
@@ -285,7 +293,19 @@ mod tests {
         assert!(matches!(resolve_get("/"), WebRoute::Asset(_)));
         assert!(matches!(resolve_get("/app"), WebRoute::Asset(_)));
         assert!(matches!(resolve_get("/app/"), WebRoute::Asset(_)));
-        assert!(matches!(resolve_get("/app/app.js"), WebRoute::Asset(_)));
+        assert!(matches!(resolve_get("/assets/app.js"), WebRoute::Asset(_)));
+        assert!(matches!(
+            resolve_get("/assets/index.css"),
+            WebRoute::Asset(_)
+        ));
+        assert!(matches!(
+            resolve_get("/app/assets/app.js"),
+            WebRoute::Asset(_)
+        ));
+        assert!(matches!(
+            resolve_get("/app/assets/index.css"),
+            WebRoute::Asset(_)
+        ));
         for path in [
             "/manifest.webmanifest",
             "/icon.svg",
@@ -302,14 +322,30 @@ mod tests {
             WebRoute::InvalidPath
         ));
         assert!(matches!(
+            resolve_get("/assets/%2e%2e/app.js"),
+            WebRoute::InvalidPath
+        ));
+        assert!(matches!(
             resolve_get("/app/../Cargo.toml"),
+            WebRoute::InvalidPath
+        ));
+        assert!(matches!(
+            resolve_get("/assets/../Cargo.toml"),
             WebRoute::InvalidPath
         ));
         assert!(matches!(
             resolve_get("/app/styles%5c.css"),
             WebRoute::InvalidPath
         ));
+        assert!(matches!(
+            resolve_get("/assets/index%5c.css"),
+            WebRoute::InvalidPath
+        ));
         assert!(matches!(resolve_get("/app/missing.js"), WebRoute::NotFound));
+        assert!(matches!(
+            resolve_get("/assets/missing.js"),
+            WebRoute::NotFound
+        ));
         assert!(matches!(resolve_get("/v1/health"), WebRoute::NotFound));
     }
 }

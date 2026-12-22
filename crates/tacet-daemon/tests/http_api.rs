@@ -4366,8 +4366,8 @@ async fn http_permissions_put_is_bearer_protected_and_drivers_report_has_no_secr
     }
 
     let panel = http_get(addr, "/").await.text();
-    let js = http_get(addr, "/app/app.js").await.text();
-    assert!(panel.contains("id=\"view-permissions\"") && panel.contains("id=\"view-quota\""));
+    let js = http_get(addr, "/assets/app.js").await.text();
+    assert!(panel.contains("<div id=\"root\"></div>"));
     assert!(js.contains("/v1/permissions") && js.contains("/v1/drivers") && js.contains("PUT"));
 
     shutdown_tx.send(()).unwrap();
