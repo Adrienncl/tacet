@@ -107,7 +107,20 @@ fn tauri_config_has_strict_csp_and_minimal_capabilities() {
     let config: Value = serde_json::from_str(TAURI_CONF).unwrap();
     assert_eq!(config["build"]["frontendDist"], "frontend");
     assert_eq!(config["app"]["withGlobalTauri"], true);
-    assert_eq!(config["bundle"]["active"], false);
+    assert_eq!(config["bundle"]["active"], true);
+    assert_eq!(config["bundle"]["targets"], "all");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let icons = config["bundle"]["icon"]
+        .as_array()
+        .expect("bundle.icon must be an array");
+    assert!(!icons.is_empty(), "bundle.icon must not be empty");
+    for icon in icons {
+        let rel = icon.as_str().expect("bundle icon entry must be a string");
+        assert!(
+            manifest_dir.join(rel).is_file(),
+            "listed bundle icon must exist: {rel}"
+        );
+    }
     assert!(config.get("plugins").is_none());
 
     let csp = config["app"]["security"]["csp"].as_str().unwrap();
