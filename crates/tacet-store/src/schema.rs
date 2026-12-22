@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -168,6 +168,20 @@ CREATE TABLE mission_checkpoints (
 );
 "#;
 
+const SCHEMA_V8: &str = r#"
+CREATE TABLE daily_agent_usage (
+    agent TEXT NOT NULL,
+    day TEXT NOT NULL,
+    turns INTEGER NOT NULL DEFAULT 0,
+    tasks INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (agent, day)
+);
+
+CREATE INDEX idx_daily_agent_usage_day ON daily_agent_usage(day);
+"#;
+
 fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(
         "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
@@ -237,6 +251,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(5, SCHEMA_V5),
     Migration::sql(6, SCHEMA_V6),
     Migration::rust(7, migrate_v7_audit_chain),
+    Migration::sql(8, SCHEMA_V8),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -446,9 +461,10 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 7);
+        assert_eq!(pragma_i64(&conn, "user_version"), 8);
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
+        assert!(table_exists(&conn, "daily_agent_usage"));
         let sessions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE id = 'old'",
@@ -468,8 +484,8 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 7);
-        assert_eq!(MIGRATIONS.len(), 7);
+        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(MIGRATIONS.len(), 8);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
@@ -477,10 +493,20 @@ mod tests {
         assert_eq!(MIGRATIONS[4].target_version, 5);
         assert_eq!(MIGRATIONS[5].target_version, 6);
         assert_eq!(MIGRATIONS[6].target_version, 7);
+        assert_eq!(MIGRATIONS[7].target_version, 8);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
+        assert!(table_exists(&conn, "daily_agent_usage"));
+        let usage_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_daily_agent_usage_day'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(usage_index, 1);
         let index: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_audit_events_recent'",
@@ -514,7 +540,7 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 7);
+        assert_eq!(pragma_i64(&conn, "user_version"), 8);
         let rows: Vec<(i64, String, String, String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -570,6 +596,7 @@ mod tests {
             "scheduler_jobs",
             "scheduler_runs",
             "daily_session_usage",
+            "daily_agent_usage",
             "turn_metrics",
             "task_runs",
             "long_term_memory",
@@ -828,5 +855,58 @@ mod tests {
             )
             .unwrap();
         assert_eq!(model, "original");
+    }
+
+    #[test]
+    fn migration_v8_adds_daily_agent_usage_without_losing_existing_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_with_migrations(
+            &mut conn,
+            &[
+                Migration::sql(1, SCHEMA_V1),
+                Migration::sql(2, SCHEMA_V2),
+                Migration::sql(3, SCHEMA_V3),
+                Migration::sql(4, SCHEMA_V4),
+                Migration::sql(5, SCHEMA_V5),
+                Migration::sql(6, SCHEMA_V6),
+                Migration::rust(7, migrate_v7_audit_chain),
+            ],
+            7,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('s1', 1, 2);
+             INSERT INTO settings (key, value) VALUES ('model', 'kept');
+             INSERT INTO daily_task_usage (day, runs, tokens, updated_at)
+             VALUES ('2026-01-01', 3, 99, 1);",
+        )
+        .unwrap();
+        configure_and_initialize(&mut conn).unwrap();
+        assert_eq!(pragma_i64(&conn, "user_version"), 8);
+        assert!(table_exists(&conn, "daily_agent_usage"));
+        let usage_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_daily_agent_usage_day'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(usage_index, 1);
+        let model: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, "kept");
+        let runs: i64 = conn
+            .query_row(
+                "SELECT runs FROM daily_task_usage WHERE day = '2026-01-01'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runs, 3);
     }
 }

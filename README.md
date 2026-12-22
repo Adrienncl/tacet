@@ -107,7 +107,7 @@ For a full Linux setup (install script, `systemd` user service, `tacet update` w
 Served directly by `tacet-daemon` on `http://127.0.0.1:7878/` (loopback-only, strict CSP, no external assets):
 - **Live chat & sessions** over SSE (`GET /v1/events`), with instant turn interruption.
 - **Task runner & PR validation**: launch tasks, inspect diffs/checks, and trigger explicit human PR validation (`POST /v1/prs/{number}/validate`).
-- **Team activity**: view `.tacet/agents/*.json` profiles, active turns/tasks and daily task budget (`GET /v1/team`); stop one agent (`POST /v1/agents/{name}/stop`) or the whole team (`POST /v1/team/stop`, confirmation required, without engaging the persistent emergency stop).
+- **Team activity**: view `.tacet/agents/*.json` profiles, active turns/tasks, daily task budget and bounded per-agent daily consumption (turns, tasks, tokens, remaining quota budget) (`GET /v1/team`); stop one agent (`POST /v1/agents/{name}/stop`) or the whole team (`POST /v1/team/stop`, confirmation required, without engaging the persistent emergency stop).
 - **Planning & settings**: read-only UTC cron jobs, daily limits and usage (`GET /v1/planning`), plus effective driver/model, budgets, timeouts and retention (`GET /v1/settings`) with no secrets or paths.
 - **Emergency stop**: immediately cancels active turns, kills task process groups, persists across restarts, and blocks new work until explicitly reset.
 - **Audit log & health**: browse redacted SQLite audit events, daily budgets, and subscription quota status; export deterministic JSON (`GET /v1/audit/export`) and verify the SHA-256 hash chain (`GET /v1/audit/integrity`) from the panel.

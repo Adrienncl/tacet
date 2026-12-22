@@ -4593,8 +4593,16 @@ async fn http_team_view_reports_profiles_active_work_and_redacts_state() {
     );
     assert_eq!(agents[0]["quota_budget"], 5);
     assert_eq!(agents[0]["status"], "idle");
+    assert_eq!(agents[0]["usage"]["turns"], 0);
+    assert_eq!(agents[0]["usage"]["tasks"], 0);
+    assert_eq!(agents[0]["usage"]["tokens"], 0);
+    assert_eq!(agents[0]["usage"]["used_budget"], 0);
+    assert_eq!(agents[0]["usage"]["quota_budget"], 5);
+    assert_eq!(agents[0]["usage"]["remaining_budget"], 5);
     assert_eq!(agents[1]["name"], "reviewer-agent");
     assert_eq!(agents[1]["quota_budget"], Value::Null);
+    assert_eq!(agents[1]["usage"]["remaining_budget"], Value::Null);
+    assert_eq!(agents[1]["usage"]["day"], body["usage"]["day"]);
     assert_eq!(body["usage"]["skipped_profiles"], 1);
     assert_eq!(body["usage"]["agents"], 2);
     assert_eq!(body["emergency_stop"]["active"], false);
@@ -4660,6 +4668,10 @@ async fn http_team_view_reports_profiles_active_work_and_redacts_state() {
         body["task_budget"]["runs_limit"],
         config.task_limits.max_runs_per_day
     );
+    assert_eq!(body["agents"][0]["usage"]["tasks"], 1);
+    assert_eq!(body["agents"][0]["usage"]["used_budget"], 1);
+    assert_eq!(body["agents"][0]["usage"]["remaining_budget"], 4);
+    assert_eq!(body["agents"][1]["usage"]["tasks"], 0);
     let raw_text = String::from_utf8_lossy(&team.body);
     for secret in ["secret task input", "profile-secret-token", "Authorization"] {
         assert!(!raw_text.contains(secret), "team view leaked {secret}");
@@ -4677,6 +4689,116 @@ async fn http_team_view_reports_profiles_active_work_and_redacts_state() {
     let interrupted = wait_for_task_status(addr, &task_id, "interrupted").await;
     assert_eq!(interrupted["task"]["report"]["agent"], "dev-agent");
     assert_eq!(interrupted["task"]["report"]["error_step"], "team_stop");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_team_view_reports_per_agent_daily_usage_and_day_rollover() {
+    let tmp = TempDir::new("team_usage");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    let agents_dir = tmp.path().join("agents");
+    write_team_profiles(&agents_dir);
+    config.agents_dir = agents_dir;
+    let script = write_test_script(
+        tmp.path(),
+        "usage-task.sh",
+        "#!/bin/sh\nprintf '{\"schema_version\":1,\"task_id\":\"%s\",\"session_id\":\"usage-session\",\"status\":\"success\",\"tokens\":{\"prompt\":3,\"completion\":4,\"cached\":0,\"total\":7},\"steps\":[],\"changed_files\":[],\"checks\":[]}\n' \"$TACET_TASK_ID\"\n",
+    );
+    config.task_cli_path = Some(script);
+    let clock = Arc::new(AtomicU64::new(1_768_000_000));
+    let clock_for_daemon = Arc::clone(&clock);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_clock(Arc::new(move || {
+        clock_for_daemon.load(Ordering::SeqCst) as i64
+    }));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let initial = http_get(addr, "/v1/team").await;
+    assert_eq!(initial.status, 200);
+    assert!(initial.body.len() <= MAX_TEAM_RESPONSE_BYTES);
+    let initial_body = initial.json();
+    let day1 = initial_body["usage"]["day"].as_str().unwrap().to_string();
+    for agent in initial_body["agents"].as_array().unwrap() {
+        assert_eq!(agent["usage"]["day"], day1.as_str());
+        assert_eq!(agent["usage"]["turns"], 0);
+        assert_eq!(agent["usage"]["tasks"], 0);
+        assert_eq!(agent["usage"]["tokens"], 0);
+        assert_eq!(agent["usage"]["used_budget"], 0);
+    }
+    assert_eq!(initial_body["agents"][0]["usage"]["remaining_budget"], 5);
+    assert_eq!(
+        initial_body["agents"][1]["usage"]["remaining_budget"],
+        Value::Null
+    );
+
+    let turn = http_post_json(
+        addr,
+        "/v1/sessions/team-usage/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "hello usage", "agent": " dev-agent "}),
+    )
+    .await;
+    assert_eq!(turn.status, 200, "turn: {}", turn.text());
+    let turn_tokens = turn.json()["metrics"]["total_tokens"].as_u64().unwrap();
+    assert!(turn_tokens > 0);
+    let launched = http_post_json(
+        addr,
+        "/v1/tasks",
+        Some(TEST_API_TOKEN),
+        &json!({"input": "usage task", "agent": "dev-agent"}),
+    )
+    .await;
+    assert_eq!(launched.status, 202, "launch: {}", launched.text());
+    let task_id = launched.json()["task"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_for_task_status(addr, &task_id, "success").await;
+
+    let team = http_get(addr, "/v1/team").await;
+    assert_eq!(team.status, 200);
+    assert!(team.body.len() <= MAX_TEAM_RESPONSE_BYTES);
+    let body = team.json();
+    let dev_usage = &body["agents"][0]["usage"];
+    assert_eq!(dev_usage["day"], day1.as_str());
+    assert_eq!(dev_usage["turns"], 1);
+    assert_eq!(dev_usage["tasks"], 1);
+    assert_eq!(dev_usage["tokens"], turn_tokens + 7);
+    assert_eq!(dev_usage["quota_budget"], 5);
+    assert_eq!(dev_usage["used_budget"], 2);
+    assert_eq!(dev_usage["remaining_budget"], 3);
+    let reviewer_usage = &body["agents"][1]["usage"];
+    assert_eq!(reviewer_usage["turns"], 0);
+    assert_eq!(reviewer_usage["tasks"], 0);
+    assert_eq!(reviewer_usage["tokens"], 0);
+    assert_eq!(reviewer_usage["remaining_budget"], Value::Null);
+    let raw_text = String::from_utf8_lossy(&team.body);
+    for secret in [
+        "profile-secret-token",
+        "profile-secret-header",
+        "usage task",
+        "hello usage",
+    ] {
+        assert!(
+            !raw_text.contains(secret),
+            "team usage response leaked sensitive text"
+        );
+    }
+
+    // Rolling the UTC day resets the displayed per-agent counters.
+    clock.fetch_add(86_400, Ordering::SeqCst);
+    let rolled = http_get(addr, "/v1/team").await.json();
+    assert_ne!(rolled["usage"]["day"], day1.as_str());
+    assert_eq!(rolled["agents"][0]["usage"]["day"], rolled["usage"]["day"]);
+    assert_eq!(rolled["agents"][0]["usage"]["turns"], 0);
+    assert_eq!(rolled["agents"][0]["usage"]["tasks"], 0);
+    assert_eq!(rolled["agents"][0]["usage"]["tokens"], 0);
+    assert_eq!(rolled["agents"][0]["usage"]["remaining_budget"], 5);
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

@@ -1563,6 +1563,12 @@ async fn web_panel_team_view_assets_and_stop_controls_are_present() {
         "textContent",
         "turn_interrupted",
         "task_status_changed",
+        "Consommation du jour",
+        "remaining_budget",
+        "used_budget",
+        "usage.turns",
+        "usage.tasks",
+        "usage.tokens",
     ] {
         assert!(
             js_text.contains(expected),
@@ -1581,7 +1587,13 @@ async fn web_panel_team_view_assets_and_stop_controls_are_present() {
     let css = http_get(addr, "/app/styles.css").await;
     assert_eq!(css.status, 200);
     let css_text = css.text();
-    for expected in [".team-list", ".team-card", ".team-meta", ".work-list"] {
+    for expected in [
+        ".team-list",
+        ".team-card",
+        ".team-meta",
+        ".team-usage",
+        ".work-list",
+    ] {
         assert!(
             css_text.contains(expected),
             "missing team panel style: {expected}"
