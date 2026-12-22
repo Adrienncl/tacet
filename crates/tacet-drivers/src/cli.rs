@@ -1,17 +1,14 @@
 //! Shared headless CLI process runner for subscription drivers.
-use crate::process::{
-    configure_process_group, kill_process_group, terminate_child, ProcessGroupGuard,
-};
+use crate::cli_runner::build_driver_command;
+use crate::process::{kill_process_group, terminate_child, ProcessGroupGuard};
 use crate::{
     parse_quota_error, DriverConfig, DriverError, DriverEvent, DriverEventSender, DriverRunRequest,
 };
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Command;
 pub(crate) type DriverFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>>;
 pub(crate) struct CliDriver {
@@ -51,16 +48,7 @@ impl CliDriver {
             self.pid.store(0, Ordering::SeqCst);
             self.cancelled.store(false, Ordering::SeqCst);
             let exe = &self.config.executable;
-            let mut command = Command::new(exe);
-            command
-                .args(args)
-                .current_dir(&request.workdir)
-                .envs(&self.config.env)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            configure_process_group(&mut command);
+            let mut command = build_driver_command(&self.config, &args, &request)?;
             let mut child = command.spawn().map_err(|error| DriverError::Spawn {
                 command: exe.clone(),
                 message: error.to_string(),
@@ -252,6 +240,7 @@ mod tests {
                 model: None,
                 extra_args: Vec::new(),
                 env: Default::default(),
+                sandbox: None,
             };
             Self(dir, config)
         }

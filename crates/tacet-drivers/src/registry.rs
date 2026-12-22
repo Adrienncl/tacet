@@ -56,6 +56,7 @@ impl DriverProfile {
             model: self.model.clone(),
             extra_args: self.extra_args.clone(),
             env: self.env.clone(),
+            sandbox: None,
         }
     }
 
@@ -310,6 +311,7 @@ mod tests {
                 model: Some("model-x".to_string()),
                 extra_args: vec!["--flag".to_string()],
                 env: BTreeMap::from([("TACET_PROFILE".to_string(), "test".to_string())]),
+                sandbox: None,
             };
             let driver = build_driver(&config).unwrap();
             assert_eq!(driver.kind(), expected);
@@ -320,6 +322,7 @@ mod tests {
             model: None,
             extra_args: Vec::new(),
             env: BTreeMap::new(),
+            sandbox: None,
         };
         assert!(build_driver(&api).is_err());
     }

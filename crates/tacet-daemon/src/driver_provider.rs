@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage};
 use tacet_core::memory::{ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::tool::ToolSpec;
+use tacet_drivers::sandbox::DriverSandboxConfig;
 use tacet_drivers::{
     build_driver, Driver, DriverConfig, DriverError, DriverEvent, DriverKind, DriverRegistry,
     DriverRunRequest,
@@ -113,6 +114,7 @@ impl LlmProvider for DriverLlmProvider {
         Box::pin(async move {
             let (tx, mut rx) = mpsc::channel::<DriverEvent>(64);
             let run_handle = tokio::spawn(async move { driver.run(request, tx).await });
+            let _abort_guard = AbortOnDrop(run_handle.abort_handle());
 
             let mut answer = String::new();
             let mut usage = TokenUsage::default();
@@ -176,6 +178,38 @@ impl LlmProvider for DriverLlmProvider {
     }
 }
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
+    if kind == DriverKind::Api {
+        return Ok(None);
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is unset; refusing to run an unsandboxed driver".to_string())?;
+    let worktree =
+        std::env::current_dir().map_err(|err| format!("cannot resolve driver worktree: {err}"))?;
+    let (credential_path, credential_home_path) = match kind {
+        DriverKind::Claude => (home.join(".claude"), PathBuf::from(".claude")),
+        DriverKind::Codex => (home.join(".codex"), PathBuf::from(".codex")),
+        DriverKind::Agy => (home.join(".gemini"), PathBuf::from(".gemini")),
+        DriverKind::Opencode => (
+            home.join(".local/share/opencode/auth.json"),
+            PathBuf::from(".local/share/opencode/auth.json"),
+        ),
+        DriverKind::Api => unreachable!(),
+    };
+    let mut config = DriverSandboxConfig::new(worktree, credential_path, credential_home_path);
+    config.share_network = true;
+    Ok(Some(config))
+}
+
 /// Parses a CLI driver name (`claude`, `codex`, `agy`, `opencode`).
 pub fn parse_driver_kind(name: &str) -> Option<DriverKind> {
     match name.trim().to_ascii_lowercase().as_str() {
@@ -199,7 +233,13 @@ pub fn resolve_subscription_driver(
 ) -> Result<Option<ResolvedDriver>, String> {
     if let Some(name) = explicit_driver.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
-            if let Ok(driver) = registry.build_driver(name) {
+            if let Some(profile) = registry.config().profiles.get(name) {
+                let mut config = profile.driver_config();
+                if model_override.is_some() {
+                    config.model.clone_from(&model_override);
+                }
+                config.sandbox = sandbox_config_for(config.kind)?;
+                let driver = build_driver(&config).map_err(|err| err.to_string())?;
                 return Ok(Some((name.to_string(), Arc::from(driver))));
             }
         }
@@ -211,6 +251,7 @@ pub fn resolve_subscription_driver(
             model: model_override,
             extra_args: Vec::new(),
             env: BTreeMap::new(),
+            sandbox: sandbox_config_for(kind)?,
         };
         let driver = build_driver(&config).map_err(|err| err.to_string())?;
         return Ok(Some((name.to_string(), Arc::from(driver))));
@@ -218,15 +259,18 @@ pub fn resolve_subscription_driver(
 
     if drivers_config_path.exists() {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
-            if let Some((profile_name, _)) = registry
+            if let Some((profile_name, profile)) = registry
                 .config()
                 .profiles
                 .iter()
                 .find(|(_, profile)| profile.kind != DriverKind::Api)
             {
-                let driver = registry
-                    .build_driver(profile_name)
-                    .map_err(|err| err.to_string())?;
+                let mut config = profile.driver_config();
+                if model_override.is_some() {
+                    config.model.clone_from(&model_override);
+                }
+                config.sandbox = sandbox_config_for(config.kind)?;
+                let driver = build_driver(&config).map_err(|err| err.to_string())?;
                 return Ok(Some((profile_name.clone(), Arc::from(driver))));
             }
         }
@@ -243,9 +287,10 @@ pub fn resolve_subscription_driver(
             let config = DriverConfig {
                 kind,
                 executable: exe.to_string(),
-                model: model_override,
+                model: model_override.clone(),
                 extra_args: Vec::new(),
                 env: BTreeMap::new(),
+                sandbox: sandbox_config_for(kind)?,
             };
             let driver = build_driver(&config).map_err(|err| err.to_string())?;
             return Ok(Some((name.to_string(), Arc::from(driver))));
@@ -414,6 +459,75 @@ mod tests {
             .expect_err("cancellation must return error");
 
         assert!(err.contains("cancelled"), "unexpected error: {err}");
+    }
+
+    struct BlockingDriver {
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Driver for BlockingDriver {
+        fn kind(&self) -> DriverKind {
+            DriverKind::Claude
+        }
+
+        fn run<'a>(
+            &'a self,
+            _request: DriverRunRequest,
+            _events: mpsc::Sender<DriverEvent>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for DropFlag {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Box::pin(async move {
+                let _flag = DropFlag(dropped);
+                started.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        }
+
+        fn cancel<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_completion_aborts_driver_run() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let driver = Arc::new(BlockingDriver {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        let provider = DriverLlmProvider::new(driver, PathBuf::from("."), None);
+        let history = SessionHistory::with_system_prompt("sys");
+        let scratchpad = TurnScratchpad::default();
+
+        {
+            let completion = provider.complete(&history, "Wait", &scratchpad, &[], None);
+            tokio::pin!(completion);
+            tokio::select! {
+                biased;
+                _ = started.notified() => {}
+                result = &mut completion => panic!("driver completed unexpectedly: {result:?}"),
+            }
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the provider future must abort the driver task");
     }
 
     #[test]

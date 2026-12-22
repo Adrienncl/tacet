@@ -1,9 +1,11 @@
 //! Shared headless CLI runner: process groups, streaming lines, quota, cancel.
+use crate::sandbox::{build_driver_bwrap_command, sanitized_driver_env};
 use crate::{
     configure_process_group, kill_process_group, parse_quota_error, terminate_child, DriverConfig,
     DriverError, DriverEvent, DriverEventSender, DriverRunRequest, ProcessGroupGuard,
 };
 use serde_json::Value;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
@@ -59,6 +61,39 @@ async fn send_failed(events: &DriverEventSender, message: String) {
 async fn send_completed(events: &DriverEventSender, exit_code: i32) {
     let _ = events.send(DriverEvent::Completed { exit_code }).await;
 }
+pub(crate) fn build_driver_command(
+    config: &DriverConfig,
+    args: &[String],
+    request: &DriverRunRequest,
+) -> Result<Command, DriverError> {
+    let mut command = if let Some(sandbox) = &config.sandbox {
+        let mut sandbox = sandbox.clone();
+        for (key, value) in &config.env {
+            sandbox
+                .env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        build_driver_bwrap_command(&sandbox, OsStr::new(&config.executable), &args).map_err(
+            |message| DriverError::Spawn {
+                command: config.executable.clone(),
+                message,
+            },
+        )?
+    } else {
+        let mut command = Command::new(&config.executable);
+        command.args(args);
+        command.env_clear().envs(sanitized_driver_env(&config.env));
+        command
+    };
+    command.current_dir(&request.workdir);
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    command.stderr(Stdio::piped()).kill_on_drop(true);
+    configure_process_group(&mut command);
+    Ok(command)
+}
+
 pub(crate) async fn run_cli(
     config: &DriverConfig,
     request: DriverRunRequest,
@@ -68,12 +103,7 @@ pub(crate) async fn run_cli(
     parse_line: LineParser,
 ) -> Result<(), DriverError> {
     state.cancelled.store(false, Ordering::SeqCst);
-    let mut command = Command::new(&config.executable);
-    command.args(&args);
-    command.current_dir(&request.workdir).envs(&config.env);
-    command.stdin(Stdio::null()).stdout(Stdio::piped());
-    command.stderr(Stdio::piped()).kill_on_drop(true);
-    configure_process_group(&mut command);
+    let mut command = build_driver_command(config, &args, &request)?;
     let mut child = command.spawn();
     for _ in 0..5 {
         if !matches!(&child, Err(err) if err.raw_os_error() == Some(26)) {
@@ -218,6 +248,7 @@ pub(crate) mod test_support {
             model: None,
             extra_args: Vec::new(),
             env: Default::default(),
+            sandbox: None,
         });
         let request = DriverRunRequest {
             prompt: "hi".into(),

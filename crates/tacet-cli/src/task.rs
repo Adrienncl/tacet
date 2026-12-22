@@ -399,6 +399,7 @@ pub(crate) fn driver_provider(
         model: None,
         extra_args: Vec::new(),
         env: std::collections::BTreeMap::new(),
+        sandbox: None,
     };
     let driver: Box<dyn Driver> = match kind {
         DriverKind::Opencode => Box::new(OpencodeDriver::new(config)),
