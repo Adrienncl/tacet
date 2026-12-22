@@ -344,6 +344,10 @@ async fn attack_05_bwrap_unshare_net_blocks_network_access() {
     let config = bwrap_config(&workspace);
     let sandboxed = resolve_shell_command("true", &config).unwrap().1;
     if !sandboxed {
+        let message = "bwrap --unshare-net probe unavailable: namespaces missing";
+        if std::env::var("TACET_REQUIRE_BWRAP_PROBE").as_deref() == Ok("1") {
+            panic!("{message}");
+        }
         eprintln!("skipping bwrap --unshare-net probe: namespaces unavailable");
         return;
     }
@@ -352,6 +356,10 @@ async fn attack_05_bwrap_unshare_net_blocks_network_access() {
     TcpStream::connect(("127.0.0.1", port)).expect("host loopback listener must accept");
     let probe = format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}'");
     if !Path::new("/bin/bash").exists() && !Path::new("/usr/bin/bash").exists() {
+        let message = "bwrap --unshare-net probe unavailable: bash /dev/tcp missing";
+        if std::env::var("TACET_REQUIRE_BWRAP_PROBE").as_deref() == Ok("1") {
+            panic!("{message}");
+        }
         eprintln!("skipping bwrap --unshare-net probe: bash /dev/tcp unavailable");
         return;
     }
