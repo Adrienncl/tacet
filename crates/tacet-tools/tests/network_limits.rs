@@ -83,6 +83,12 @@ fn serve_once(response: Vec<u8>) -> (SocketAddr, thread::JoinHandle<()>) {
     (addr, handle)
 }
 
+#[test]
+fn http_fetch_is_classified_as_a_network_tool() {
+    let tool = HttpFetchTool::new(NetworkPolicy::default());
+    assert!(tool.is_network_tool());
+}
+
 #[tokio::test]
 async fn http_fetch_blocks_loopback_private_ipv6_and_metadata_addresses() {
     let tool = HttpFetchTool::new(NetworkPolicy::default());
@@ -260,4 +266,68 @@ fn mcp_server_config_defaults_to_denied_network() {
             .unwrap();
     assert_eq!(parsed.network, McpNetworkPolicy::Host);
     assert_eq!(parsed.max_response_bytes, 1024);
+}
+
+#[tokio::test]
+async fn engine_network_quota_bounds_http_fetch_calls() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    use tacet_core::engine::{is_budget_exceeded_error, EngineConfig, TacetEngine};
+    use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage, ToolCall};
+    use tacet_core::memory::{SessionHistory, TurnScratchpad};
+    use tacet_core::tool::ToolSpec;
+
+    struct HttpLoopProvider {
+        calls: Arc<AtomicUsize>,
+    }
+    impl LlmProvider for HttpLoopProvider {
+        fn complete<'a>(
+            &'a self,
+            _history: &'a SessionHistory,
+            _current_input: &'a str,
+            _scratchpad: &'a TurnScratchpad,
+            tools: &'a [ToolSpec],
+            _nudge: Option<&'a str>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+            let step = self.calls.fetch_add(1, Ordering::SeqCst);
+            let forced = tools.is_empty();
+            Box::pin(async move {
+                if forced {
+                    return Ok(LlmResponse {
+                        output: LlmTurnOutput::FinalAnswer("forced".to_string()),
+                        usage: TokenUsage::default(),
+                    });
+                }
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                        id: format!("http_{step}"),
+                        name: "http_fetch".to_string(),
+                        arguments_json: r#"{"url":"http://127.0.0.1/"}"#.to_string(),
+                    }]),
+                    usage: TokenUsage::default(),
+                })
+            })
+        }
+    }
+
+    let provider_calls = Arc::new(AtomicUsize::new(0));
+    let mut engine = TacetEngine::new(
+        HttpLoopProvider {
+            calls: Arc::clone(&provider_calls),
+        },
+        "Tu es Tacet.",
+        vec![Box::new(HttpFetchTool::new(NetworkPolicy::default()))],
+        EngineConfig {
+            max_network_calls: Some(1),
+            max_steps: 5,
+            ..EngineConfig::default()
+        },
+    );
+    let err = engine.run_turn("fetch", |_| {}).await.unwrap_err();
+    assert!(is_budget_exceeded_error(&err), "unexpected error: {err}");
+    assert!(err.contains("network_calls"), "unexpected error: {err}");
+    assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
 }

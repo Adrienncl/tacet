@@ -1053,7 +1053,9 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
 
 fn turn_failure_status(failure: &TurnFailure) -> StatusCode {
     match failure.code {
-        "too_many_active_turns" | "session_limit_exceeded" => StatusCode::TOO_MANY_REQUESTS,
+        "too_many_active_turns" | "session_limit_exceeded" | "budget_exceeded" => {
+            StatusCode::TOO_MANY_REQUESTS
+        }
         "turn_in_progress" | "interrupted" | "session_overflow" | "emergency_stop_active" => {
             StatusCode::CONFLICT
         }
@@ -2379,6 +2381,9 @@ fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             context_token_budget: engine.context_token_budget,
             max_steps: engine.max_steps,
             max_tool_calls: engine.max_tool_calls,
+            max_turn_secs: engine.max_turn_secs,
+            max_network_calls: engine.max_network_calls,
+            max_retries: engine.max_retries,
             history_max_chars: engine.history_max_chars,
             history_keep_recent_turns: engine.history_keep_recent_turns,
             max_vault_entries: engine.max_vault_entries,
@@ -3343,6 +3348,9 @@ struct SettingsEngineJson {
     context_token_budget: usize,
     max_steps: usize,
     max_tool_calls: Option<usize>,
+    max_turn_secs: Option<u64>,
+    max_network_calls: Option<usize>,
+    max_retries: usize,
     history_max_chars: usize,
     history_keep_recent_turns: usize,
     max_vault_entries: usize,
