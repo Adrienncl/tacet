@@ -114,11 +114,13 @@ where
     out
 }
 
-/// Builds `bwrap` argv confining `command` to `workspace` (`.tacet` read-only).
+/// Builds `bwrap` argv confining `program` and its `args` to `workspace`
+/// (`.tacet` read-only).
 #[cfg(any(target_os = "linux", test))]
-pub fn build_bwrap_args(
+pub fn build_bwrap_program_args(
     workspace: &Path,
-    command: &str,
+    program: &str,
+    args: &[OsString],
     env: &[(String, String)],
     unshare_net: bool,
 ) -> Result<Vec<OsString>, String> {
@@ -168,10 +170,63 @@ pub fn build_bwrap_args(
     for (k, v) in env {
         a.extend(["--setenv".into(), k.into(), v.into()]);
     }
-    for s in ["--", "/bin/sh", "-c", command] {
-        a.push(s.into());
-    }
+    a.push("--".into());
+    a.push(program.into());
+    a.extend(args.iter().cloned());
     Ok(a)
+}
+
+/// Builds `bwrap` argv confining `command` to `workspace` (`.tacet` read-only).
+#[cfg(any(target_os = "linux", test))]
+pub fn build_bwrap_args(
+    workspace: &Path,
+    command: &str,
+    env: &[(String, String)],
+    unshare_net: bool,
+) -> Result<Vec<OsString>, String> {
+    let shell_args = [OsString::from("-c"), OsString::from(command)];
+    build_bwrap_program_args(workspace, "/bin/sh", &shell_args, env, unshare_net)
+}
+
+/// Returns a `bwrap` command for an arbitrary program confined to the current
+/// workspace. Fails closed when `bwrap` is missing or cannot create namespaces.
+pub fn sandboxed_program_command(
+    program: &str,
+    args: &[String],
+    unshare_net: bool,
+) -> Result<Command, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let is_exec = |p: &Path| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let bwrap = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("bwrap"))
+                    .find(|c| is_exec(c))
+            })
+            .ok_or_else(|| "bwrap is not available for network isolation".to_string())?;
+        let ws = std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .ok_or_else(|| "cannot canonicalize workspace directory".to_string())?;
+        if !bwrap_usable(&bwrap, &ws) {
+            return Err("bwrap cannot create namespaces for network isolation".to_string());
+        }
+        let env = sanitized_env(std::env::vars_os(), true);
+        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let argv = build_bwrap_program_args(&ws, program, &os_args, &env, unshare_net)?;
+        let mut cmd = Command::new(bwrap);
+        cmd.args(argv).env_clear().envs(env);
+        Ok(cmd)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (program, args, unshare_net);
+        Err("Linux bwrap sandboxing is unavailable on this platform".to_string())
+    }
 }
 
 #[cfg(target_os = "linux")]
