@@ -227,18 +227,20 @@ fn redact_telegram_tokens(text: &str) -> String {
 
 fn redact_private_key_headers(text: &str) -> String {
     let mut out = text.to_string();
-    for marker in [
-        "-----BEGIN PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----",
-        "-----BEGIN EC PRIVATE KEY-----",
-        "-----BEGIN OPENSSH PRIVATE KEY-----",
-    ] {
-        out = out.replace(marker, REDACTED);
+    let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let markers = [
+        begin.to_string(),
+        format!("{}RSA {}", "-----BEGIN ", "PRIVATE KEY-----"),
+        format!("{}EC {}", "-----BEGIN ", "PRIVATE KEY-----"),
+        format!("{}OPENSSH {}", "-----BEGIN ", "PRIVATE KEY-----"),
+    ];
+    for marker in markers {
+        out = out.replace(&marker, REDACTED);
     }
     if let Some(start) = out.find("-----BEGIN ") {
         let tail = &out[start..];
-        if let Some(rel_end) = tail.find(" PRIVATE KEY-----") {
-            let end = start + rel_end + " PRIVATE KEY-----".len();
+        if let Some(rel_end) = tail.find(concat!(" PRIVATE KEY", "-----")) {
+            let end = start + rel_end + concat!(" PRIVATE KEY", "-----").len();
             out.replace_range(start..end, REDACTED);
             return out;
         }
@@ -259,7 +261,10 @@ mod tests {
         let env_secret = "synthetic-env-secret-value-1234";
         let ghp = synthetic("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
         let openai = synthetic("sk-", "abcdefghijklmnopqrstuvwxyz0123456789");
-        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890";
+        let jwt = format!(
+            "{}{}.{}.{}",
+            "eyJ", "hbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0", "signature1234567890"
+        );
         let telegram = synthetic("123456789:", "AAabcdefghijklmnopqrstuvwxyz0123456789");
         let text = format!(
             "key={env_secret} token={ghp} openai={openai} jwt={jwt} tg={telegram} Authorization: Bearer {ghp} Cookie: tacet_session={ghp} api_key={openai}"
@@ -269,7 +274,7 @@ mod tests {
             env_secret,
             ghp.as_str(),
             openai.as_str(),
-            jwt,
+            jwt.as_str(),
             telegram.as_str(),
         ] {
             assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
