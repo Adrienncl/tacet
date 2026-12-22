@@ -81,7 +81,8 @@ bad_emails=$(git grep -n -I -E --null -e '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z
 function allowed(domain) {
     return domain == "example.com" || domain == "example.org" || domain == "example.net" ||
            domain == "example.invalid" || domain == "example.test" || domain == "evil.example" ||
-           domain == "users.noreply.github.com" || domain == "tacet.local";
+           domain == "users.noreply.github.com" || domain == "tacet.local" ||
+           domain ~ /^[23]x\.png$/; # HiDPI icon filenames such as 128x128@2x.png
 }
 BEGIN { RS = "\0"; state = 0 }
 state == 0 { path = $0; state = 1; next }

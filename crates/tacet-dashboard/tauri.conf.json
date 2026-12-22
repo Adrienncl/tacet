@@ -23,8 +23,17 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": "all",
+    "category": "Productivity",
+    "shortDescription": "Local-first personal AI assistant desktop application",
+    "longDescription": "Tacet is a local-first personal AI assistant desktop application with human-in-the-loop approvals, subscription reuse, and an optional Developer Mode. Connects to a local or remote Tacet daemon over loopback or Tailscale Serve.",
     "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
     ]
   }
