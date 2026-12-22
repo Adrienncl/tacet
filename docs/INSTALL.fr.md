@@ -174,7 +174,7 @@ Uniquement après avoir sauvegardé ce qui vous est utile, supprimez les dossier
 rm -rf "$HOME/.tacet" "$HOME/.config/tacet"
 ```
 
-Pour la sauvegarde SQLite en ligne, la restauration, les limites de rétention et le dépannage logs/santé, utilisez le [guide d'exploitation](OPERATIONS.md).
+Pour la sauvegarde SQLite en ligne, la restauration guidée (`tacet restore`), les limites de rétention et le dépannage logs/santé, utilisez le [guide d'exploitation](OPERATIONS.md).
 
 ## 8. Limites connues
 
