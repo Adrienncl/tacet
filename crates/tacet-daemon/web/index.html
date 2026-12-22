@@ -32,6 +32,7 @@
         <button id="tab-health" type="button" role="tab" aria-selected="false" aria-controls="view-health" data-view="health" tabindex="-1">Santé &amp; activité</button>
         <button id="tab-permissions" type="button" role="tab" aria-selected="false" aria-controls="view-permissions" data-view="permissions" tabindex="-1">Permissions</button>
         <button id="tab-quota" type="button" role="tab" aria-selected="false" aria-controls="view-quota" data-view="quota" tabindex="-1">Quota</button>
+        <button id="tab-memory" type="button" role="tab" aria-selected="false" aria-controls="view-memory" data-view="memory" tabindex="-1">Mémoire</button>
       </nav>
 
       <main>
@@ -188,6 +189,59 @@
             <p class="muted small">Drivers détectés et état de quota signalé par les CLI (jamais de secrets, jetons ou chemins personnels).</p>
             <div id="quota-list" class="stack" aria-live="polite"><p class="muted">Chargement…</p></div>
           </section>
+        </section>
+
+        <section id="view-memory" class="view" role="tabpanel" aria-labelledby="tab-memory" hidden>
+          <div class="memory-layout">
+            <section class="panel" aria-labelledby="memory-form-title">
+              <h2 id="memory-form-title">Entrée mémoire</h2>
+              <p class="muted small">Faits, leçons et règles du dépôt conservés entre les sessions. La lecture est ouverte ; toute écriture passe par l'API avec le jeton local et est auditée.</p>
+              <form id="memory-form" class="stack" novalidate>
+                <input id="memory-id" type="hidden" value="" />
+                <label for="memory-category">Catégorie</label>
+                <select id="memory-category" name="category">
+                  <option value="fact">Fait</option>
+                  <option value="lesson">Leçon</option>
+                  <option value="rule">Règle</option>
+                </select>
+                <label for="memory-content">Contenu</label>
+                <textarea id="memory-content" name="content" rows="5" maxlength="16384" placeholder="Ex. Le daemon n'écoute qu'en loopback."></textarea>
+                <label for="memory-source">Source</label>
+                <input id="memory-source" name="source" type="text" maxlength="512" autocomplete="off" placeholder="Ex. issue #213" />
+                <div class="form-actions">
+                  <button id="memory-submit" type="submit">Ajouter</button>
+                  <button id="memory-cancel-edit" type="button" class="secondary" hidden>Annuler</button>
+                </div>
+              </form>
+              <p id="memory-notice" class="notice" role="status" aria-live="polite" hidden></p>
+            </section>
+
+            <section class="panel" aria-labelledby="memory-list-title">
+              <div class="panel-head">
+                <h2 id="memory-list-title">Mémoire long terme</h2>
+                <button id="memory-refresh" type="button" class="secondary small">Actualiser</button>
+              </div>
+              <form id="memory-filter-form" class="stack" novalidate>
+                <label for="memory-query">Recherche</label>
+                <input id="memory-query" type="text" maxlength="256" autocomplete="off" placeholder="Filtrer par texte…" />
+                <label for="memory-filter-category">Filtrer par catégorie</label>
+                <select id="memory-filter-category">
+                  <option value="">Toutes</option>
+                  <option value="fact">Fait</option>
+                  <option value="lesson">Leçon</option>
+                  <option value="rule">Règle</option>
+                </select>
+                <div class="form-actions">
+                  <button id="memory-search" type="submit">Rechercher</button>
+                  <button id="memory-purge" type="button" class="danger">Purger (confirmation requise)</button>
+                </div>
+              </form>
+              <p class="muted small">La purge supprime toutes les entrées ou seulement la catégorie filtrée, après confirmation explicite.</p>
+              <div id="memory-list" class="stack" aria-live="polite">
+                <p class="muted">Chargement…</p>
+              </div>
+            </section>
+          </div>
         </section>
 
         <section id="view-health" class="view" role="tabpanel" aria-labelledby="tab-health" hidden>

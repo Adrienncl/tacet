@@ -18,11 +18,12 @@ use tacet_core::tool::ToolSpec;
 use tacet_daemon::parse_api_public_url;
 use tacet_daemon::{
     parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError, TaskLimits,
-    API_SCHEMA_VERSION, DEFAULT_AUDIT_LIMIT, DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES,
-    MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT,
+    API_SCHEMA_VERSION, DEFAULT_AUDIT_LIMIT, DEFAULT_MEMORY_LIMIT, DEFAULT_TASKS_LIMIT,
+    MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT,
     MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
-    MAX_METRICS_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
-    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES, MAX_METRICS_RESPONSE_BYTES,
+    MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
+    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
 };
 use tacet_store::{MessageRole, RetentionPolicy, Store};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2254,6 +2255,26 @@ async fn http_put_json(
     send_raw_http(addr, &bytes).await.unwrap()
 }
 
+async fn http_delete_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "DELETE {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
 async fn http_post_custom(
     addr: SocketAddr,
     path: &str,
@@ -3855,6 +3876,302 @@ async fn http_permissions_put_is_bearer_protected_and_drivers_report_has_no_secr
     let js = http_get(addr, "/app/app.js").await.text();
     assert!(panel.contains("id=\"view-permissions\"") && panel.contains("id=\"view-quota\""));
     assert!(js.contains("/v1/permissions") && js.contains("/v1/drivers") && js.contains("PUT"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_memory_crud_search_auth_audit_validation_purge_and_restart() {
+    let tmp = TempDir::new("memory_crud");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    // Reads stay open and start empty.
+    let empty = http_get(addr, "/v1/memory").await;
+    assert_eq!(empty.status, 200);
+    let empty_body = empty.json();
+    assert_eq!(empty_body["limit"], DEFAULT_MEMORY_LIMIT);
+    assert!(empty_body["entries"].as_array().unwrap().is_empty());
+
+    // Invalid query parameters are rejected.
+    for path in [
+        "/v1/memory?category=unknown",
+        "/v1/memory?limit=0",
+        "/v1/memory?limit=abc",
+        "/v1/memory?query=%00",
+    ] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 400, "GET {path}");
+        assert_eq!(response.json()["error"]["code"], "invalid_query");
+    }
+
+    let secret_sentinel = "private memory payload must not be audited";
+    let fact = json!({
+        "category": "fact",
+        "content": format!("loopback only: {secret_sentinel}"),
+        "source": "issue #213"
+    });
+    let unauth = http_post_json(addr, "/v1/memory", None, &fact).await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.json()["error"]["code"], "unauthorized");
+    let wrong = http_post_json(addr, "/v1/memory", Some("wrong-token"), &fact).await;
+    assert_eq!(wrong.status, 401);
+    assert!(http_get(addr, "/v1/memory").await.json()["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let created_fact = http_post_json(addr, "/v1/memory", Some(TEST_API_TOKEN), &fact).await;
+    assert_eq!(created_fact.status, 201);
+    let fact_body = created_fact.json();
+    let fact_id = fact_body["entry"]["id"].as_i64().unwrap();
+    assert_eq!(fact_body["entry"]["category"], "fact");
+    assert_eq!(fact_body["entry"]["source"], "issue #213");
+    assert_eq!(fact_body["entry"]["content"], fact["content"]);
+
+    let lesson = http_post_json(
+        addr,
+        "/v1/memory",
+        Some(TEST_API_TOKEN),
+        &json!({"category": "lesson", "content": "Read the issue before coding.", "source": "session-1"}),
+    )
+    .await;
+    assert_eq!(lesson.status, 201);
+    let lesson_id = lesson.json()["entry"]["id"].as_i64().unwrap();
+    let rule = http_post_json(
+        addr,
+        "/v1/memory",
+        Some(TEST_API_TOKEN),
+        &json!({"category": "rule", "content": "Never push directly to main.", "source": "AGENTS.md"}),
+    )
+    .await;
+    assert_eq!(rule.status, 201);
+    let rule_id = rule.json()["entry"]["id"].as_i64().unwrap();
+
+    // Newest first.
+    let listed = http_get(addr, "/v1/memory?limit=10").await.json();
+    let ids: Vec<i64> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![rule_id, lesson_id, fact_id]);
+
+    let searched = http_get(addr, "/v1/memory?query=loopback").await.json();
+    assert_eq!(searched["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(searched["entries"][0]["id"], fact_id);
+    let filtered = http_get(addr, "/v1/memory?category=lesson").await.json();
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["entries"][0]["id"], lesson_id);
+
+    // Edit requires auth and validates inputs.
+    let updated_payload = json!({
+        "category": "rule",
+        "content": format!("updated rule: {secret_sentinel}"),
+        "source": "issue #214"
+    });
+    let unauth_put = http_put_json(
+        addr,
+        &format!("/v1/memory/{fact_id}"),
+        None,
+        &updated_payload,
+    )
+    .await;
+    assert_eq!(unauth_put.status, 401);
+    let updated = http_put_json(
+        addr,
+        &format!("/v1/memory/{fact_id}"),
+        Some(TEST_API_TOKEN),
+        &updated_payload,
+    )
+    .await;
+    assert_eq!(updated.status, 200);
+    let updated_body = updated.json();
+    assert_eq!(updated_body["entry"]["id"], fact_id);
+    assert_eq!(updated_body["entry"]["category"], "rule");
+    assert_eq!(updated_body["entry"]["source"], "issue #214");
+    assert_eq!(updated_body["entry"]["content"], updated_payload["content"]);
+
+    let invalid_cases = [
+        (
+            json!({"category": "bogus", "content": "x", "source": "s"}),
+            400,
+        ),
+        (
+            json!({"category": "fact", "content": "   ", "source": "s"}),
+            400,
+        ),
+        (
+            json!({"category": "fact", "content": "bad\u{0007}bell", "source": "s"}),
+            400,
+        ),
+        (
+            json!({"category": "fact", "content": "ok", "source": "bad\nsource"}),
+            400,
+        ),
+        (
+            json!({"category": "fact", "content": "x", "source": "s", "extra": 1}),
+            400,
+        ),
+        (
+            json!({
+                "category": "fact",
+                "content": "x".repeat(MAX_MEMORY_CONTENT_BYTES + 1),
+                "source": "s"
+            }),
+            413,
+        ),
+        (
+            json!({
+                "category": "fact",
+                "content": "x",
+                "source": "s".repeat(MAX_MEMORY_SOURCE_BYTES + 1)
+            }),
+            413,
+        ),
+    ];
+    for (index, (body, expected_status)) in invalid_cases.iter().enumerate() {
+        let response = http_post_json(addr, "/v1/memory", Some(TEST_API_TOKEN), body).await;
+        assert_eq!(
+            response.status,
+            *expected_status,
+            "invalid case {index}: {}",
+            response.text()
+        );
+    }
+    for path in ["/v1/memory/0", "/v1/memory/abc"] {
+        let put = http_put_json(
+            addr,
+            path,
+            Some(TEST_API_TOKEN),
+            &json!({"category": "fact", "content": "x", "source": "s"}),
+        )
+        .await;
+        assert_eq!(put.status, 400, "PUT {path}");
+        assert_eq!(put.json()["error"]["code"], "invalid_memory_id");
+        let delete = http_delete_json(addr, path, Some(TEST_API_TOKEN), &json!({})).await;
+        assert_eq!(delete.status, 400, "DELETE {path}");
+        assert_eq!(delete.json()["error"]["code"], "invalid_memory_id");
+    }
+    let missing = http_put_json(
+        addr,
+        "/v1/memory/999999",
+        Some(TEST_API_TOKEN),
+        &json!({"category": "fact", "content": "x", "source": "s"}),
+    )
+    .await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.json()["error"]["code"], "memory_not_found");
+
+    // Delete requires auth and removes the entry.
+    let unauth_delete =
+        http_delete_json(addr, &format!("/v1/memory/{lesson_id}"), None, &json!({})).await;
+    assert_eq!(unauth_delete.status, 401);
+    let deleted = http_delete_json(
+        addr,
+        &format!("/v1/memory/{lesson_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["deleted"], true);
+    let delete_again = http_delete_json(
+        addr,
+        &format!("/v1/memory/{lesson_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(delete_again.status, 404);
+    assert_eq!(delete_again.json()["error"]["code"], "memory_not_found");
+
+    // Mutations are audited without leaking content.
+    let audit = http_get(addr, "/v1/audit?limit=50").await;
+    let raw_audit = audit.text();
+    assert!(!raw_audit.contains(secret_sentinel));
+    let actions: Vec<String> = audit.json()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap().to_string())
+        .collect();
+    for expected in ["memory_create", "memory_update", "memory_delete"] {
+        assert!(
+            actions.contains(&expected.to_string()),
+            "missing audit action {expected}: {actions:?}"
+        );
+    }
+
+    // Purge requires auth, validates category and can target one category.
+    let unauth_purge = http_post_json(addr, "/v1/memory/purge", None, &json!({})).await;
+    assert_eq!(unauth_purge.status, 401);
+    let invalid_purge = http_post_json(
+        addr,
+        "/v1/memory/purge",
+        Some(TEST_API_TOKEN),
+        &json!({"category": "nope"}),
+    )
+    .await;
+    assert_eq!(invalid_purge.status, 400);
+    let purged = http_post_json(
+        addr,
+        "/v1/memory/purge",
+        Some(TEST_API_TOKEN),
+        &json!({"category": "rule"}),
+    )
+    .await;
+    assert_eq!(purged.status, 200);
+    assert_eq!(purged.json()["category"], "rule");
+    assert_eq!(purged.json()["deleted"], 2);
+    assert!(http_get(addr, "/v1/memory").await.json()["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Entries survive a daemon restart.
+    for (category, content, source) in [
+        ("fact", "persisted fact", "restart-test"),
+        ("lesson", "persisted lesson", "restart-test"),
+    ] {
+        let response = http_post_json(
+            addr,
+            "/v1/memory",
+            Some(TEST_API_TOKEN),
+            &json!({"category": category, "content": content, "source": source}),
+        )
+        .await;
+        assert_eq!(response.status, 201);
+    }
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let after_restart = http_get(addr, "/v1/memory").await.json();
+    let entries = after_restart["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["content"], "persisted lesson");
+    assert_eq!(entries[1]["content"], "persisted fact");
+
+    let purge_all =
+        http_post_json(addr, "/v1/memory/purge", Some(TEST_API_TOKEN), &json!({})).await;
+    assert_eq!(purge_all.status, 200);
+    assert_eq!(purge_all.json()["deleted"], 2);
+    assert!(purge_all.json()["category"].is_null());
+    assert!(http_get(addr, "/v1/memory").await.json()["entries"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

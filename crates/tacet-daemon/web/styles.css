@@ -227,6 +227,7 @@ dialog:focus-visible {
 
 input[type="text"],
 input[type="password"],
+select,
 textarea {
   font: inherit;
   width: 100%;
@@ -473,6 +474,25 @@ label {
   align-items: start;
 }
 
+.memory-layout {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.memory-item-content {
+  margin: 0.35rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.memory-item-meta {
+  color: var(--muted);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
 .task-detail-panel {
   grid-column: 1 / -1;
 }
@@ -586,7 +606,8 @@ dialog::backdrop {
 
   .chat-layout,
   .tasks-layout,
-  .health-layout {
+  .health-layout,
+  .memory-layout {
     grid-template-columns: 1fr;
   }
 
