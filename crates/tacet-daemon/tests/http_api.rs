@@ -4448,7 +4448,10 @@ async fn http_team_view_reports_per_agent_daily_usage_and_day_rollover() {
         "usage task",
         "hello usage",
     ] {
-        assert!(!raw_text.contains(secret), "team usage leaked {secret}");
+        assert!(
+            !raw_text.contains(secret),
+            "team usage response leaked sensitive text"
+        );
     }
 
     // Rolling the UTC day resets the displayed per-agent counters.
