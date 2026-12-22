@@ -100,11 +100,15 @@ impl TaskLock {
 
 impl Drop for TaskLock {
     fn drop(&mut self) {
-        // Cleared metadata marks the lock as free; closing the file releases
-        // the OS lock. The file itself is kept so concurrent openers never
-        // race on unlink/recreate of the same path.
+        // Cleared metadata marks the lock as free. Explicitly release the OS
+        // lock before the descriptor closes so a concurrently forked child
+        // that briefly inherited a duplicate descriptor cannot keep the
+        // branch locked after this guard is dropped. The file itself is kept
+        // so concurrent openers never race on unlink/recreate of the same
+        // path.
         let _ = self.file.set_len(0);
         let _ = self.file.seek(SeekFrom::Start(0));
+        let _ = self.file.unlock();
     }
 }
 
@@ -198,6 +202,20 @@ mod tests {
         });
         assert!(panicked.is_err());
         let _after_panic = TaskLock::acquire(&root, "feat/panic").unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drop_releases_lock_even_when_a_duplicate_descriptor_survives() {
+        let root = temp_root("dup");
+        let lock = TaskLock::acquire(&root, "feat/dup").unwrap();
+        // Mimic a forked child that briefly inherits the lock descriptor
+        // before exec closes it.
+        let inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+
+        let _reacquired = TaskLock::acquire(&root, "feat/dup").unwrap();
+        drop(inherited);
         let _ = fs::remove_dir_all(&root);
     }
 }
