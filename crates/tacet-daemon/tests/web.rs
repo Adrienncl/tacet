@@ -1687,3 +1687,111 @@ async fn web_panel_planning_and_settings_views_assets_and_accessibility_are_pres
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_archive_search_and_session_summary_assets_are_present_and_read_only() {
+    let tmp = TempDir::new("archive_panel");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let index = http_get(addr, "/").await;
+    assert_eq!(index.status, 200);
+    let html = index.text();
+    for expected in [
+        "id=\"archive-tools-title\"",
+        "id=\"archive-search-form\"",
+        "id=\"archive-search-query\"",
+        "id=\"archive-search-session\"",
+        "id=\"archive-search-from\"",
+        "id=\"archive-search-to\"",
+        "id=\"archive-search-limit\"",
+        "id=\"archive-search-submit\"",
+        "id=\"archive-search-notice\"",
+        "id=\"archive-search-results\"",
+        "id=\"session-summary-form\"",
+        "id=\"session-summary-id\"",
+        "id=\"session-summary-max-chars\"",
+        "id=\"session-summary-submit\"",
+        "id=\"session-summary-notice\"",
+        "id=\"session-summary-output\"",
+        "Archives &amp; résumés",
+    ] {
+        assert!(
+            html.contains(expected),
+            "missing archive/summary panel markup: {expected}"
+        );
+    }
+    assert!(!html.contains("style="));
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("onerror="));
+
+    let js = http_get(addr, "/app/app.js").await;
+    assert_eq!(js.status, 200);
+    let js_text = js.text();
+    for expected in [
+        "/v1/archive/search",
+        "/summary",
+        "loadArchiveSearch",
+        "renderArchiveSearch",
+        "loadSessionSummary",
+        "renderSessionSummary",
+        "archiveSearchForm",
+        "sessionSummaryForm",
+        "textContent",
+        "encodeURIComponent",
+    ] {
+        assert!(
+            js_text.contains(expected),
+            "missing archive/summary panel behavior: {expected}"
+        );
+    }
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        "URLSearchParams",
+    ] {
+        assert!(!js_text.contains(sink), "unexpected JS sink: {sink}");
+    }
+
+    let css = http_get(addr, "/app/styles.css").await;
+    assert_eq!(css.status, 200);
+    let css_text = css.text();
+    for expected in [".archive-panel", ".archive-grid", ".archive-result-snippet"] {
+        assert!(
+            css_text.contains(expected),
+            "missing archive/summary panel style: {expected}"
+        );
+    }
+
+    for path in [
+        "/v1/archive/search",
+        "/v1/archive/search?query=test&limit=5",
+        "/v1/sessions/missing/summary",
+    ] {
+        let response = http_get(addr, path).await;
+        if path.contains("missing") {
+            assert_eq!(response.status, 404, "GET {path}");
+        } else {
+            assert_eq!(response.status, 200, "GET {path}");
+            assert_eq!(
+                response.header("content-type"),
+                Some("application/json"),
+                "GET {path}"
+            );
+            assert_eq!(
+                response.header("cache-control"),
+                Some("no-store"),
+                "GET {path}"
+            );
+        }
+        assert!(response.header("authorization").is_none());
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

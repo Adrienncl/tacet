@@ -1,3 +1,4 @@
+mod archive;
 mod commands;
 mod detection;
 mod eval;
@@ -68,6 +69,18 @@ async fn main() {
             return;
         }
         let code = triggers::run(&args[1..]).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("archive") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            archive::print_help();
+            return;
+        }
+        let code = archive::run(&args[1..]);
         if code != 0 {
             std::process::exit(code);
         }

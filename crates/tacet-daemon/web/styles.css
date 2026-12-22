@@ -499,6 +499,10 @@ label {
   align-items: start;
 }
 
+.archive-panel { grid-column: 1 / -1; }
+.archive-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+.archive-result-snippet { margin: 0.35rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 .memory-item-content {
   margin: 0.35rem 0;
   white-space: pre-wrap;
@@ -636,7 +640,8 @@ dialog::backdrop {
   .chat-layout,
   .tasks-layout,
   .health-layout,
-  .memory-layout {
+  .memory-layout,
+  .archive-grid {
     grid-template-columns: 1fr;
   }
 

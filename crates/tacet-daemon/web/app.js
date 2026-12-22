@@ -64,6 +64,8 @@ const state = {
   driversError: null,
   driversLoading: false,
   memory: { entries: [], loading: false, error: null, editingId: null },
+  archiveSearch: { matches: [], loading: false, error: null },
+  sessionSummary: { digest: null, loading: false, error: null },
   team: null,
   teamError: null,
   planning: null,
@@ -186,6 +188,21 @@ const els = {
   memoryRefresh: document.getElementById("memory-refresh"),
   memoryPurge: document.getElementById("memory-purge"),
   memoryList: document.getElementById("memory-list"),
+  archiveSearchForm: document.getElementById("archive-search-form"),
+  archiveSearchQuery: document.getElementById("archive-search-query"),
+  archiveSearchSession: document.getElementById("archive-search-session"),
+  archiveSearchFrom: document.getElementById("archive-search-from"),
+  archiveSearchTo: document.getElementById("archive-search-to"),
+  archiveSearchLimit: document.getElementById("archive-search-limit"),
+  archiveSearchSubmit: document.getElementById("archive-search-submit"),
+  archiveSearchNotice: document.getElementById("archive-search-notice"),
+  archiveSearchResults: document.getElementById("archive-search-results"),
+  sessionSummaryForm: document.getElementById("session-summary-form"),
+  sessionSummaryId: document.getElementById("session-summary-id"),
+  sessionSummaryMaxChars: document.getElementById("session-summary-max-chars"),
+  sessionSummarySubmit: document.getElementById("session-summary-submit"),
+  sessionSummaryNotice: document.getElementById("session-summary-notice"),
+  sessionSummaryOutput: document.getElementById("session-summary-output"),
   teamRefresh: document.getElementById("team-refresh"),
   teamStop: document.getElementById("team-stop"),
   teamNotice: document.getElementById("team-notice"),
@@ -1996,6 +2013,143 @@ async function purgeMemory() {
   }
 }
 
+/* Archive search and session summary view */
+
+function showArchiveNotice(node, kind, text) {
+  node.hidden = !text;
+  node.className = "notice " + (kind === "error" ? "notice-error" : "notice-ok");
+  node.textContent = text || "";
+}
+function archiveQueryString(pairs) {
+  const encoded = pairs.filter(function (pair) { return pair[1]; }).map(function (pair) {
+    return pair[0] + "=" + encodeURIComponent(pair[1]);
+  }).join("&");
+  return encoded ? "?" + encoded : "";
+}
+
+function buildArchiveSearchPath() {
+  return "/v1/archive/search" + archiveQueryString([
+    ["query", els.archiveSearchQuery.value.trim()],
+    ["session_id", els.archiveSearchSession.value.trim()],
+    ["from", els.archiveSearchFrom.value.trim()],
+    ["to", els.archiveSearchTo.value.trim()],
+    ["limit", els.archiveSearchLimit.value.trim()],
+  ]);
+}
+
+async function loadArchiveSearch(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  const search = state.archiveSearch;
+  search.loading = true;
+  search.error = null;
+  showArchiveNotice(els.archiveSearchNotice, "", "");
+  els.archiveSearchSubmit.disabled = true;
+  try {
+    const data = await apiGet(buildArchiveSearchPath());
+    search.matches = Array.isArray(data.matches) ? data.matches : [];
+    search.error = null;
+    showArchiveNotice(els.archiveSearchNotice, "ok", search.matches.length + " résultat(s) borné(s).");
+  } catch (error) {
+    search.matches = [];
+    search.error = formatApiError(error);
+    showArchiveNotice(els.archiveSearchNotice, "error", "Recherche impossible : " + search.error);
+  } finally {
+    search.loading = false;
+    els.archiveSearchSubmit.disabled = false;
+    renderArchiveSearch();
+  }
+}
+
+function renderArchiveSearch() {
+  clear(els.archiveSearchResults);
+  const search = state.archiveSearch;
+  if (search.loading) {
+    appendNotice(els.archiveSearchResults, "Recherche en cours…", "muted");
+    return;
+  }
+  if (search.error) {
+    appendNotice(els.archiveSearchResults, search.error, "error-box");
+    return;
+  }
+  if (!search.matches.length) {
+    appendNotice(els.archiveSearchResults, "Aucun tour archivé pour ces critères.", "muted");
+    return;
+  }
+  for (const hit of search.matches) {
+    const card = el("article", "step-item");
+    const head = el("div", "step-head");
+    head.appendChild(el("span", "badge", "tour " + String(hit.turn_index)));
+    head.appendChild(el("span", "muted small", String(hit.session_id || "—") + " · " + formatTime(hit.created_at)));
+    card.appendChild(head);
+    card.appendChild(el("p", "archive-result-snippet", typeof hit.snippet === "string" ? hit.snippet : ""));
+    const summaryButton = el("button", "secondary small", "Résumer cette session");
+    summaryButton.type = "button";
+    summaryButton.addEventListener("click", function () {
+      els.sessionSummaryId.value = typeof hit.session_id === "string" ? hit.session_id : "";
+      loadSessionSummary(null);
+    });
+    card.appendChild(summaryButton);
+    els.archiveSearchResults.appendChild(card);
+  }
+}
+
+function buildSessionSummaryPath(sessionId) {
+  return "/v1/sessions/" + encodeURIComponent(sessionId) + "/summary" +
+    archiveQueryString([["max_chars", els.sessionSummaryMaxChars.value.trim()]]);
+}
+
+async function loadSessionSummary(event) {
+  if (event) {
+    event.preventDefault();
+  }
+  const sessionId = els.sessionSummaryId.value.trim();
+  if (!sessionId) {
+    showArchiveNotice(els.sessionSummaryNotice, "error", "L'identifiant de session est requis.");
+    return;
+  }
+  const summary = state.sessionSummary;
+  summary.loading = true;
+  summary.error = null;
+  showArchiveNotice(els.sessionSummaryNotice, "", "");
+  els.sessionSummarySubmit.disabled = true;
+  try {
+    const data = await apiGet(buildSessionSummaryPath(sessionId));
+    summary.digest = data && typeof data === "object" ? data : null;
+    summary.error = null;
+    showArchiveNotice(els.sessionSummaryNotice, "ok", "Résumé borné chargé.");
+  } catch (error) {
+    summary.digest = null;
+    summary.error = formatApiError(error);
+    showArchiveNotice(els.sessionSummaryNotice, "error", "Résumé impossible : " + summary.error);
+  } finally {
+    summary.loading = false;
+    els.sessionSummarySubmit.disabled = false;
+    renderSessionSummary();
+  }
+}
+
+function renderSessionSummary() {
+  const summary = state.sessionSummary;
+  if (summary.loading) {
+    els.sessionSummaryOutput.textContent = "Résumé en cours…";
+    return;
+  }
+  if (summary.error || !summary.digest) {
+    els.sessionSummaryOutput.textContent = summary.error || "";
+    return;
+  }
+  const digest = summary.digest;
+  const count = function (value) { return String(value === undefined || value === null ? "?" : value); };
+  const header = "Session " + String(digest.session_id || "—") + ": " + count(digest.message_count) +
+    " messages (system=" + count(digest.system_messages) + ", user=" + count(digest.user_messages) +
+    ", assistant=" + count(digest.assistant_messages) + ")";
+  const bounds = "Inclus : " + count(digest.included_messages) + " · Omis : " + count(digest.omitted_messages) +
+    " · Tronqué : " + (digest.truncated ? "oui" : "non");
+  els.sessionSummaryOutput.textContent = header + "\n" + bounds + "\n\n" + (typeof digest.text === "string" ? digest.text : "");
+}
+
 /* Team activity view */
 
 function showTeamNotice(kind, text) {
@@ -2811,6 +2965,8 @@ function wireEvents() {
     resetMemoryForm();
     showMemoryNotice("", "");
   });
+  els.archiveSearchForm.addEventListener("submit", loadArchiveSearch);
+  els.sessionSummaryForm.addEventListener("submit", loadSessionSummary);
   els.emergencyStop.addEventListener("click", submitEmergencyStop);
   els.emergencyReset.addEventListener("click", resetEmergencyStop);
   els.teamRefresh.addEventListener("click", loadTeam);
