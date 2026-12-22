@@ -19,6 +19,7 @@ use tacet_core::engine::{EngineConfig, TacetEngine};
 use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput};
 use tacet_core::memory::{ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
+use tacet_core::redact::redact_secrets;
 use tacet_core::subagent::SubagentTool;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_drivers::{
@@ -249,6 +250,8 @@ pub(crate) struct TaskReport {
     pub error_step: Option<String>,
     pub error_code: Option<String>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub driver_events: Vec<DriverEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +292,7 @@ impl TaskReport {
             error_step: None,
             error_code: None,
             error: None,
+            agent: None,
             driver_events: Vec::new(),
             reset_at: None,
         }
@@ -299,6 +303,41 @@ impl TaskReport {
             step.status = status;
             step.detail = detail;
         }
+    }
+
+    /// Returns a copy with secrets redacted from every free-text field before
+    /// it is persisted, printed as JSON or shown in the text report.
+    fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        for step in &mut copy.steps {
+            step.detail = step.detail.as_deref().map(redact_secrets);
+        }
+        copy.checks_skipped_reason = copy.checks_skipped_reason.as_deref().map(redact_secrets);
+        for check in &mut copy.checks {
+            check.name = redact_secrets(&check.name);
+            check.command = redact_secrets(&check.command);
+            check.output = redact_secrets(&check.output);
+        }
+        if let Some(commit) = &mut copy.commit {
+            commit.branch = redact_secrets(&commit.branch);
+            commit.message = redact_secrets(&commit.message);
+        }
+        if let Some(pr) = &mut copy.pr {
+            pr.url = redact_secrets(&pr.url);
+        }
+        copy.error_step = copy.error_step.as_deref().map(redact_secrets);
+        copy.error_code = copy.error_code.as_deref().map(redact_secrets);
+        copy.error = copy.error.as_deref().map(redact_secrets);
+        copy.reset_at = copy.reset_at.as_deref().map(redact_secrets);
+        for event in &mut copy.driver_events {
+            match event {
+                DriverEvent::Progress { message } => *message = redact_secrets(message),
+                DriverEvent::Output { text } => *text = redact_secrets(text),
+                DriverEvent::Failed { message } => *message = redact_secrets(message),
+                DriverEvent::Usage { .. } | DriverEvent::Completed { .. } => {}
+            }
+        }
+        copy
     }
 }
 
@@ -524,6 +563,7 @@ pub(crate) struct TaskOptions {
     pub driver_bin: Option<PathBuf>,
     pub model: Option<String>,
     pub session_id: Option<String>,
+    pub agent: Option<String>,
 }
 
 pub(crate) fn usage() -> &'static str {
@@ -549,6 +589,9 @@ pub(crate) fn print_help() {
     println!("  --driver-bin <path>  Override the subscription driver CLI executable");
     println!("  --model <name>  Optional model override for the selected driver");
     println!("  --session-id <id>  Reuse or create a deterministic persisted session id");
+    println!(
+        "  --agent <profile>  Apply strict per-agent permissions from .tacet/permissions.json"
+    );
     println!("  -h, --help  Show this help");
     println!();
     println!(
@@ -571,6 +614,7 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     let mut driver_bin = None;
     let mut model = None;
     let mut session_id = None;
+    let mut agent = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -677,6 +721,14 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                     session_id = Some(validate_session_id_value(raw)?);
                     continue;
                 }
+                "--agent" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--agent expects a profile name".to_string())?;
+                    index += 1;
+                    agent = Some(validate_agent_value(raw)?);
+                    continue;
+                }
                 value if value.starts_with('-') => {
                     return Err(format!("unknown option '{value}'"));
                 }
@@ -711,7 +763,26 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
         driver_bin,
         model,
         session_id,
+        agent,
     })
+}
+
+/// Validates an agent profile name passed on the CLI.
+pub(crate) fn validate_agent_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || matches!(trimmed, "." | "..")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(
+            "--agent expects 1..=128 trimmed printable characters without path separators"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
 }
 
 fn validate_check_spec(spec: &CheckSpec) -> Result<(), String> {
@@ -1425,6 +1496,16 @@ async fn run_task_inner<P: LlmProvider + 'static>(
             );
         }
     };
+    let permission_rules = match crate::session::load_permission_rules(Path::new(
+        crate::session::WORKSPACE_PERMISSIONS_PATH,
+    )) {
+        Ok(rules) => rules,
+        Err(err) => return preflight_failure(options.json, started, err),
+    };
+    let agent_identity = options
+        .agent
+        .as_deref()
+        .map(|agent| crate::session::resolve_agent_identity(&cwd, agent));
     let resolved = match resolve_input(&options.input, &cwd).await {
         Ok(resolved) => resolved,
         Err(err) => return preflight_failure(options.json, started, err),
@@ -1456,6 +1537,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
     let max_retries = effective_max_retries(options, &engine_config);
     let task_id = generate_task_id();
     let mut report = TaskReport::new(task_id, String::new());
+    report.agent = options.agent.clone();
     report.max_retries = max_retries;
     report.set_step(
         "checks",
@@ -1598,7 +1680,15 @@ async fn run_task_inner<P: LlmProvider + 'static>(
         Arc::new(task_tools),
         engine_config.clone(),
     )));
-    let mut engine = TacetEngine::new(budgeted_client, system_prompt, tools, engine_config);
+    let permission_gate = crate::session::build_permission_gate_for_agent(
+        false,
+        permission_rules,
+        agent_identity
+            .as_ref()
+            .map(|(name, role)| (name.as_str(), role.as_deref())),
+    );
+    let mut engine = TacetEngine::new(budgeted_client, system_prompt, tools, engine_config)
+        .with_permission_gate(permission_gate);
     let mut turn_index = crate::session::next_turn_index(&store, &session_id).unwrap_or_default();
     let turn_result = crate::session::run_turn_and_persist(
         &mut engine,
@@ -2178,7 +2268,8 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 fn persist_report(store: &mut Store, report: &TaskReport) -> Result<(), String> {
-    let payload = serde_json::to_value(report).map_err(|err| err.to_string())?;
+    let report = report.redacted();
+    let payload = serde_json::to_value(&report).map_err(|err| err.to_string())?;
     store
         .save_task_run(
             &report.task_id,
@@ -2189,9 +2280,14 @@ fn persist_report(store: &mut Store, report: &TaskReport) -> Result<(), String> 
         .map_err(|err| err.to_string())
 }
 
+fn serialize_report_json(report: &TaskReport) -> Result<String, String> {
+    let report = report.redacted();
+    serde_json::to_string_pretty(&report).map_err(|err| err.to_string())
+}
+
 fn print_report(report: &TaskReport, json: bool) {
     if json {
-        match serde_json::to_string_pretty(report) {
+        match serialize_report_json(report) {
             Ok(serialized) => println!("{serialized}"),
             Err(err) => eprintln!("Erreur sérialisation rapport JSON : {err}"),
         }
@@ -2200,7 +2296,8 @@ fn print_report(report: &TaskReport, json: bool) {
     }
 }
 
-fn format_text_report(report: &TaskReport) -> String {
+fn format_text_report(input: &TaskReport) -> String {
+    let report = input.redacted();
     let mut out = String::new();
     let _ = writeln!(out, "Tacet task {}", report.task_id);
     let _ = writeln!(out, "Status: {}", report.status.as_str());
@@ -3784,5 +3881,37 @@ mod tests {
         assert_eq!(parsed.cached_tokens, 0);
         assert_eq!(parsed.prompt_tokens, 100);
         assert_eq!(parsed.completion_tokens, 25);
+    }
+
+    #[test]
+    fn task_json_report_and_store_redact_secrets() {
+        let secret = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let mut report = TaskReport::new("task-secret".to_string(), "session-1".to_string());
+        report.status = RunStatus::Failed;
+        report.error = Some(format!("provider failed with {secret}"));
+        report.set_step("agent", StepStatus::Failed, Some(format!("token {secret}")));
+        report.checks.push(CheckResult {
+            name: "test".to_string(),
+            command: format!("env TOKEN={secret} cargo test"),
+            status: StepStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: 1,
+            output: format!("Authorization: Bearer {secret}"),
+        });
+        report.driver_events.push(DriverEvent::Output {
+            text: format!("echo {secret}"),
+        });
+        let json = serialize_report_json(&report).unwrap();
+        assert!(!json.contains(&secret), "json report leaked secret: {json}");
+        assert!(json.contains("[redacted]"), "{json}");
+        let mut store = Store::open_in_memory().unwrap();
+        persist_report(&mut store, &report).unwrap();
+        let stored = store.load_task_run("task-secret").unwrap().unwrap();
+        let payload = stored.payload.to_string();
+        assert!(
+            !payload.contains(&secret),
+            "stored report leaked secret: {payload}"
+        );
+        assert!(payload.contains("[redacted]"), "{payload}");
     }
 }

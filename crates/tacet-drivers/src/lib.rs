@@ -23,7 +23,10 @@ pub use agy::AgyDriver;
 pub use api::ApiDriver;
 pub use codex::CodexDriver;
 pub use registry::{build_driver, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig};
-pub use review::{parse_review_verdict, run_cross_model_review, ReviewRequest, ReviewVerdict};
+pub use review::{
+    parse_review_verdict, run_cross_model_review, validate_reviewer_distinct, ReviewRequest,
+    ReviewVerdict,
+};
 
 use std::collections::BTreeMap;
 use std::future::Future;

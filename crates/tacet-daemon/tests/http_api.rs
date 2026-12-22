@@ -125,6 +125,19 @@ impl LlmProvider for StubProvider {
         if current_user_input.starts_with("fail") {
             return Box::pin(async { Err("simulated provider failure".to_string()) });
         }
+        if let Some(secret) = current_user_input.strip_prefix("echo-secret ") {
+            let answer = format!("reported {secret} and Authorization: Bearer {secret}");
+            return Box::pin(async move {
+                Ok(final_response(
+                    &answer,
+                    TokenUsage {
+                        prompt_tokens: 5,
+                        completion_tokens: 5,
+                        cached_tokens: 0,
+                    },
+                ))
+            });
+        }
         if current_user_input.starts_with("slow") {
             let started = self.started.clone();
             let release = self.release.clone();
@@ -6271,6 +6284,65 @@ async fn http_archive_search_caps_results_and_serialized_response() {
     let raw = oversized.text();
     assert!(!raw.contains("SELECT") && !raw.contains("SQLite"));
     assert!(oversized.body.len() <= 1024);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secrets_are_absent_from_sse_events_and_json_responses() {
+    let tmp = TempDir::new("secret_redaction");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_sse_keepalive = Duration::from_millis(50);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    sse.read_handshake().await;
+
+    let secret = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let turn = http_post_json(
+        addr,
+        "/v1/sessions/secret-session/turns",
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": format!("echo-secret {secret}")}),
+    )
+    .await;
+    assert_eq!(turn.status, 200);
+    let response_text = turn.text();
+    assert!(
+        !response_text.contains(&secret),
+        "turn JSON response leaked secret: {response_text}"
+    );
+    assert!(response_text.contains("[redacted]"), "{response_text}");
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events.iter().any(|event| {
+            event["type"] == "turn_completed" && event["session_id"] == "secret-session"
+        })
+    })
+    .await;
+    let sse_text = serde_json::to_string(&events).unwrap();
+    assert!(
+        !sse_text.contains(&secret),
+        "SSE events leaked secret: {sse_text}"
+    );
+    assert!(sse_text.contains("[redacted]"), "{sse_text}");
+
+    let session = http_get(addr, "/v1/sessions/secret-session").await;
+    assert_eq!(session.status, 200);
+    let session_text = session.text();
+    assert!(
+        !session_text.contains(&secret),
+        "stored session JSON leaked secret: {session_text}"
+    );
+
+    let export = http_get(addr, "/v1/audit/export").await;
+    assert_eq!(export.status, 200);
+    assert!(!export.text().contains(&secret));
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

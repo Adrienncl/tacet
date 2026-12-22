@@ -126,29 +126,35 @@ pub enum EventRecord {
     },
 }
 
+/// Redacts credential patterns from event text, then applies the shared bound.
+pub(crate) fn redact_event_text(value: &str) -> String {
+    bound_event_text(&tacet_core::redact::redact_secrets(value))
+}
+
 impl EventRecord {
-    /// Applies the shared event text bounds to all free-text fields.
+    /// Redacts credentials and applies the shared event text bounds to all
+    /// free-text fields. Used before socket/SSE publication and persistence.
     pub(crate) fn bound(&mut self) {
         match self {
             Self::ToolStarted {
                 tool_name,
                 arguments_json,
             } => {
-                *tool_name = bound_event_text(tool_name);
-                *arguments_json = bound_event_text(arguments_json);
+                *tool_name = redact_event_text(tool_name);
+                *arguments_json = redact_event_text(arguments_json);
             }
             Self::ToolCompleted { tool_name, .. } => {
-                *tool_name = bound_event_text(tool_name);
+                *tool_name = redact_event_text(tool_name);
             }
             Self::ToolPermissionDenied { tool_name, reason } => {
-                *tool_name = bound_event_text(tool_name);
-                *reason = bound_event_text(reason);
+                *tool_name = redact_event_text(tool_name);
+                *reason = redact_event_text(reason);
             }
             Self::TurnCompleted { final_answer, .. } => {
-                *final_answer = bound_event_text(final_answer);
+                *final_answer = redact_event_text(final_answer);
             }
             Self::AnswerDelta { delta } => {
-                *delta = bound_event_text(delta);
+                *delta = redact_event_text(delta);
             }
             Self::SchedulerRunFinished {
                 job_id,
@@ -156,15 +162,15 @@ impl EventRecord {
                 error_code,
                 ..
             } => {
-                *job_id = bound_event_text(job_id);
-                *outcome = bound_event_text(outcome);
+                *job_id = redact_event_text(job_id);
+                *outcome = redact_event_text(outcome);
                 if let Some(code) = error_code {
-                    *code = bound_event_text(code);
+                    *code = redact_event_text(code);
                 }
             }
             Self::SessionCreated { title } => {
                 if let Some(title) = title {
-                    *title = bound_event_text(title);
+                    *title = redact_event_text(title);
                 }
             }
             Self::TaskStatusChanged {
@@ -172,14 +178,14 @@ impl EventRecord {
                 status,
                 error_code,
             } => {
-                *task_id = bound_event_text(task_id);
-                *status = bound_event_text(status);
+                *task_id = redact_event_text(task_id);
+                *status = redact_event_text(status);
                 if let Some(code) = error_code {
-                    *code = bound_event_text(code);
+                    *code = redact_event_text(code);
                 }
             }
             Self::EmergencyStopChanged { actor, .. } => {
-                *actor = bound_event_text(actor);
+                *actor = redact_event_text(actor);
             }
             Self::TurnStarted
             | Self::ScratchpadPurged { .. }

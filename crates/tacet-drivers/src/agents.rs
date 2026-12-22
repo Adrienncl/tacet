@@ -71,6 +71,23 @@ impl AgentProfile {
         }
         Ok(())
     }
+
+    /// Validates that this profile is a `reviewer` whose driver and model
+    /// differ from the author profile.
+    pub fn validate_as_reviewer_of(&self, author: &AgentProfile) -> Result<(), DriverError> {
+        if self.role != AgentRole::Reviewer {
+            return Err(DriverError::Refused(format!(
+                "agent profile '{}' is not a reviewer",
+                self.name
+            )));
+        }
+        crate::review::validate_reviewer_distinct(
+            author.driver,
+            author.model.as_deref(),
+            self.driver,
+            self.model.as_deref(),
+        )
+    }
 }
 
 /// Named agent profiles loaded from a `.tacet/agents` directory.
@@ -303,6 +320,34 @@ mod tests {
             r#"{"name": "a", "role": "ops", "driver": "codex", "model": " "}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn reviewer_profile_is_refused_when_it_shares_author_model_or_driver() {
+        let author = AgentProfile::from_json(DEV_JSON).unwrap();
+        let reviewer = AgentProfile::from_json(REVIEWER_JSON).unwrap();
+        reviewer.validate_as_reviewer_of(&author).unwrap();
+
+        let same_model = AgentProfile::from_json(
+            r#"{"name":"reviewer-a","role":"reviewer","driver":"agy","model":"deepseek-v4"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            same_model.validate_as_reviewer_of(&author),
+            Err(DriverError::Refused(_))
+        ));
+
+        let same_driver = AgentProfile::from_json(
+            r#"{"name":"reviewer-b","role":"reviewer","driver":"opencode","model":"gemini-2.5-pro"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            same_driver.validate_as_reviewer_of(&author),
+            Err(DriverError::Refused(_))
+        ));
+
+        let dev_reviewer = AgentProfile::from_json(DEV_JSON).unwrap();
+        assert!(dev_reviewer.validate_as_reviewer_of(&author).is_err());
     }
 
     #[test]

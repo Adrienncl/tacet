@@ -137,7 +137,7 @@ fn allows_synthetic_placeholders() {
     );
     fixture.track(
         "docs/guide.md",
-        "Contact user@example.com, loopback 127.0.0.1, test docs 192.0.2.10.\n",
+        "Contact user@example.com, loopback 127.0.0.1, test docs 192.0.2.10.\nUse Authorization: Bearer <token> and the `tacet_session` cookie name only.\n",
     );
     fixture.track("src/lib.rs", "pub fn main() {}\n");
     fixture.assert_clean();
@@ -251,4 +251,59 @@ fn scans_github_workflow_ci_definition() {
         &format!("name: CI\nenv:\n  SYNTHETIC_TOKEN: {synthetic_token}\n"),
     );
     fixture.assert_blocked(".github/workflows/ci.yml:3", &synthetic_token);
+}
+
+#[test]
+fn blocks_extended_tokens_bearer_headers_and_session_cookies() {
+    let cases = [
+        (
+            "token-ghs",
+            format!("token {}{}", "ghs_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            "ghs_",
+        ),
+        (
+            "token-npm",
+            format!("token {}{}", "npm_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            "npm_",
+        ),
+        (
+            "token-stripe",
+            format!("key {}{}", "sk_live_", "abcdefghijklmnop1234567890"),
+            "sk_live_",
+        ),
+        (
+            "token-hf",
+            format!("token {}{}", "hf_", "abcdefghijklmnopqrstuvwxyz0123456789"),
+            "hf_",
+        ),
+    ];
+    for (label, token, forbidden) in cases {
+        let fixture = Fixture::new(label);
+        fixture.track("docs/leak.md", &format!("{token}\n"));
+        fixture.assert_blocked("docs/leak.md:1", forbidden);
+    }
+
+    let cookie = format!(
+        "{}{}",
+        "tacet_session=", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    );
+    let fixture = Fixture::new("cookie");
+    fixture.track(
+        "docs/snippet.md",
+        &format!("Set-Cookie: {cookie}; HttpOnly; SameSite=Strict\n"),
+    );
+    fixture.assert_blocked("docs/snippet.md:1", cookie.split_once('=').unwrap().1);
+
+    let session = format!("{}{}", "session=", "0123456789abcdef0123456789abcdef");
+    let fixture = Fixture::new("cookie_header");
+    fixture.track(
+        "src/handler.rs",
+        &format!("let header = \"Cookie: {session}\";\n"),
+    );
+    fixture.assert_blocked("src/handler.rs:1", session.split_once('=').unwrap().1);
+
+    let bearer = format!("{}{}", "Bearer ", "abcdefghijklmnopqrstuvwxyz0123456789");
+    let fixture = Fixture::new("bearer");
+    fixture.track("docs/leak.md", &format!("Authorization: {bearer}\n"));
+    fixture.assert_blocked("docs/leak.md:1", bearer.split_once(' ').unwrap().1);
 }

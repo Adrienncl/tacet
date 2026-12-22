@@ -28,7 +28,8 @@ use tacet_core::llm::{LlmProvider, LlmResponse};
 use tacet_core::memory::{ConversationMessage, ConversationRole, SessionHistory, TurnScratchpad};
 use tacet_core::metrics::TurnMetrics;
 use tacet_core::permissions::{
-    AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate, ToolPermissionGate,
+    AgentPermissionGate, AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate,
+    ToolPermissionGate,
 };
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
@@ -50,7 +51,7 @@ use crate::health::{
 use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
-use crate::team::normalize_agent_name;
+use crate::team::{load_agent_role, normalize_agent_name};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -74,13 +75,26 @@ pub(crate) fn load_permission_rules(path: &Path) -> Result<Option<PermissionRule
 ///
 /// Headless daemon execution never prompts on stdin: `deny` rules reject tool
 /// calls cleanly, and `allow`/default rules fall through to `AllowAllGate`.
-pub(crate) fn build_daemon_permission_gate(
+/// Builds the daemon permission gate for an optional attributed agent. A named
+/// agent uses strict per-agent/per-role rules from `.tacet/permissions.json`
+/// and is denied explicitly when no entry exists; unattributed turns keep the
+/// daemon-wide allow/deny rules.
+pub(crate) fn build_daemon_permission_gate_for_agent(
     rules: Option<PermissionRulesConfig>,
+    agent: Option<(&str, Option<&str>)>,
 ) -> Arc<dyn ToolPermissionGate> {
     let inner: Arc<dyn ToolPermissionGate> = Arc::new(AllowAllGate);
-    match rules {
-        Some(rules) => Arc::new(RuleBasedPermissionGate::new(rules, inner)),
-        None => inner,
+    match agent {
+        Some((name, role)) => Arc::new(AgentPermissionGate::new(
+            rules.unwrap_or_default(),
+            name,
+            role.map(str::to_string),
+            inner,
+        )),
+        None => match rules {
+            Some(rules) => Arc::new(RuleBasedPermissionGate::new(rules, inner)),
+            None => inner,
+        },
     }
 }
 
@@ -1494,6 +1508,9 @@ impl<P: LlmProvider + 'static> State<P> {
         } else if push {
             command.arg("--push");
         }
+        if let Some(agent) = agent.as_deref() {
+            command.arg("--agent").arg(agent);
+        }
         command.arg("--").arg(input);
         command
             .env("TACET_DB_PATH", &self.config.database_path)
@@ -2189,7 +2206,19 @@ impl<P: LlmProvider + 'static> State<P> {
 
         let permission_rules = load_permission_rules(&self.config.permissions_path)
             .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
-        let permission_gate = build_daemon_permission_gate(permission_rules);
+        let permission_gate = {
+            let agent = request
+                .agent
+                .as_deref()
+                .and_then(|raw| normalize_agent_name(raw).ok());
+            let role = agent
+                .as_deref()
+                .and_then(|name| load_agent_role(&self.config.agents_dir, name));
+            build_daemon_permission_gate_for_agent(
+                permission_rules,
+                agent.as_deref().map(|name| (name, role.as_deref())),
+            )
+        };
 
         let tools = build_daemon_tools(Path::new(MCP_CONFIG_PATH)).await;
         let mut engine = TacetEngine::with_history(
@@ -2235,6 +2264,8 @@ impl<P: LlmProvider + 'static> State<P> {
                 }
             })?;
 
+        let answer = tacet_core::redact::redact_secrets(&answer);
+        let safe_prompt = tacet_core::redact::redact_secrets(&request.prompt);
         let archived_payload = match if metrics.tool_calls_count > 0 {
             engine.archived_turns().last()
         } else {
@@ -2307,7 +2338,7 @@ impl<P: LlmProvider + 'static> State<P> {
                     .create_session_with_completed_turn_attributed(
                         &request.session_id,
                         system_prompt,
-                        &request.prompt,
+                        &safe_prompt,
                         &answer,
                         completion,
                         agent.as_deref(),
@@ -2317,7 +2348,7 @@ impl<P: LlmProvider + 'static> State<P> {
                 store
                     .append_completed_turn_attributed(
                         &request.session_id,
-                        &request.prompt,
+                        &safe_prompt,
                         &answer,
                         completion,
                         agent.as_deref(),
@@ -3255,6 +3286,19 @@ fn lock_health(health: &Arc<StdMutex<HealthManager>>) -> StdMutexGuard<'_, Healt
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn redact_json_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(tacet_core::redact::redact_secrets(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, redact_json_value(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
     let mut record = serde_json::Map::new();
     record.insert("ts".to_string(), json!(now_unix()));
@@ -3262,7 +3306,7 @@ pub(crate) fn log_event(level: &str, event: &str, fields: Value) {
     record.insert("event".to_string(), json!(event));
     if let Value::Object(fields) = fields {
         for (key, value) in fields {
-            record.insert(key, value);
+            record.insert(key, redact_json_value(value));
         }
     }
     eprintln!("{}", Value::Object(record));
@@ -3378,7 +3422,7 @@ mod tests {
     #[tokio::test]
     async fn build_daemon_permission_gate_denies_matching_rules_and_allows_others() {
         let rules = PermissionRulesConfig::from_json(r#"{"deny":[{"tool":"run_shell"}]}"#).unwrap();
-        let gate = build_daemon_permission_gate(Some(rules));
+        let gate = build_daemon_permission_gate_for_agent(Some(rules), None);
         assert!(matches!(
             gate.check("run_shell", r#"{"command":"echo hi"}"#).await,
             ToolPermissionDecision::Deny(_)
@@ -3388,13 +3432,44 @@ mod tests {
             ToolPermissionDecision::Allow
         );
 
-        let open_gate = build_daemon_permission_gate(None);
+        let open_gate = build_daemon_permission_gate_for_agent(None, None);
         assert_eq!(
             open_gate
                 .check("run_shell", r#"{"command":"echo hi"}"#)
                 .await,
             ToolPermissionDecision::Allow
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_permission_gate_refuses_undefined_agent_by_default() {
+        let rules = PermissionRulesConfig::from_json(
+            r#"{
+                "allow": [{"tool": "run_shell"}],
+                "agents": {"dev-agent": {"allow": [{"tool": "read_file"}]}}
+            }"#,
+        )
+        .unwrap();
+        let gate = build_daemon_permission_gate_for_agent(
+            Some(rules.clone()),
+            Some(("ghost", Some("ops"))),
+        );
+        assert!(matches!(
+            gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("no permissions configured")
+        ));
+        let dev_gate =
+            build_daemon_permission_gate_for_agent(Some(rules), Some(("dev-agent", Some("dev"))));
+        assert_eq!(
+            dev_gate.check("read_file", r#"{"path":"a.txt"}"#).await,
+            ToolPermissionDecision::Allow
+        );
+        assert!(matches!(
+            dev_gate
+                .check("run_shell", r#"{"command":"echo hi"}"#)
+                .await,
+            ToolPermissionDecision::Deny(reason) if reason.contains("not allowed")
+        ));
     }
 
     struct ScriptedProvider {
@@ -3423,7 +3498,7 @@ mod tests {
     #[tokio::test]
     async fn daemon_engine_blocks_denied_tool_and_runs_allowed_tool() {
         let rules = PermissionRulesConfig::from_json(r#"{"deny":[{"tool":"run_shell"}]}"#).unwrap();
-        let gate = build_daemon_permission_gate(Some(rules));
+        let gate = build_daemon_permission_gate_for_agent(Some(rules), None);
         let provider = ScriptedProvider {
             responses: StdMutex::new(vec![
                 LlmResponse {
