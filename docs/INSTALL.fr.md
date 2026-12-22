@@ -126,9 +126,9 @@ journalctl --disk-usage
 
 Les tâches lancées par l'API héritent du dossier de travail du service (`%h`). Pour utiliser `POST /v1/tasks`, pointez `WorkingDirectory` de l'unité vers votre dépôt Git et lancez `tacet init --no-dry-run` dedans (uniquement si vous autorisez push/PR distants). Pour un service système sous un compte non-root dédié, suivez la section 2 du [guide d'exploitation](OPERATIONS.md).
 
-## 5. Jeton d'API et panneau web local
+## 5. Jeton d'API, appairage de session et panneau web local
 
-Au premier démarrage, sauf si `TACET_DAEMON_API_TOKEN` est défini dans le fichier d'environnement, le daemon génère un jeton aléatoire dans `~/.tacet/api-token` en mode `0600`. Lisez-le localement quand le panneau le demande :
+Au premier démarrage, sauf si `TACET_DAEMON_API_TOKEN` est défini dans le fichier d'environnement, le daemon génère un jeton aléatoire dans `~/.tacet/api-token` en mode `0600`. Lisez-le localement pour générer un code d'appairage du panneau ou appeler l'API comme client CLI :
 
 ```bash
 cat "$HOME/.tacet/api-token"
@@ -140,7 +140,19 @@ Ne collez jamais le jeton dans des logs, des URL ou des issues publiques. Ouvrez
 http://127.0.0.1:7878/
 ```
 
-Cliquez sur « Jeton d'API », collez le jeton et gardez l'onglet ouvert. Le panneau le stocke uniquement dans `sessionStorage` et l'envoie en `Authorization: Bearer` sur les requêtes d'écriture ; les vues en lecture seule fonctionnent sans lui. L'API n'écoute que sur la boucle locale par défaut (`127.0.0.1:7878`). Voir le README pour la liste complète des routes et des vues du panneau.
+Le panneau ne stocke jamais le jeton statique. Générez un code d'appairage à usage unique et à durée limitée avec le jeton Bearer local, puis saisissez le `code` renvoyé dans le dialogue « Session » du panneau et cliquez sur **S'appairer** :
+
+```bash
+TOKEN=$(cat "$HOME/.tacet/api-token")
+curl -sS -X POST "http://127.0.0.1:7878/v1/auth/pairing-codes" \
+  -H "Host: 127.0.0.1:7878" \
+  -H "Origin: http://127.0.0.1:7878" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+L'échange pose un cookie de session `HttpOnly; SameSite=Strict` (`Secure` quand `TACET_DAEMON_API_PUBLIC_URL` est en HTTPS) ; les vues en lecture seule fonctionnent sans session. Le même dialogue liste les sessions actives avec des métadonnées bornées et permet de révoquer une session, toutes les sessions ou de se déconnecter. Les codes sont à usage unique, expirent après `TACET_DAEMON_API_PAIRING_TTL_SECS` (défaut 600 secondes) et les échecs d'appairage répétés sont verrouillés. L'API n'écoute que sur la boucle locale par défaut (`127.0.0.1:7878`). En cas d'exposition via un tunnel HTTPS comme Tailscale Serve, définissez `TACET_DAEMON_API_PUBLIC_URL` sur cette origine publique exacte dans le fichier d'environnement. Voir le README et le [guide d'exploitation](OPERATIONS.md) pour la liste complète des routes et des vues du panneau.
 
 ## 6. Mise à jour
 
@@ -181,6 +193,6 @@ Pour la sauvegarde SQLite en ligne, la restauration guidée (`tacet restore`), l
 - **Cible Linux** : le script d'installation et l'unité utilisateur systemd ciblent Linux. macOS et Windows ne sont pas pris en charge par le script ni par l'unité ; aucun installateur web ni dépôt de paquets tiers n'est fourni.
 - **API limitée à la boucle locale** : l'API HTTP et le panneau web écoutent sur la boucle locale (`127.0.0.1`) et refusent les binds ou origines non locaux. Un accès distant demande votre propre tunnel ou proxy, non fourni ici.
 - **Risque de l'outil shell local** : l'outil `run_shell` exécute des commandes sur la machine avec délais et garde-fous. Utilisez un compte non-root dédié, relisez les prompts avant de lancer des tâches non surveillées, et n'exposez pas l'agent à des entrées non fiables sans supervision.
-- **Pas d'application mobile** : le panneau web est une interface navigateur locale servie par le daemon ; il n'existe pas d'application mobile.
+- **Pas d'application mobile native** : le panneau web est une PWA installable servie par le daemon dans un navigateur ; il n'existe pas d'application native séparée.
 - **Pas de mise à jour automatique ni d'artefacts v1.0** : le script compile depuis les sources ; les tags de version, les binaires de version et les décisions v1.0 restent des éléments distincts de la feuille de route.
 - **Droits du service utilisateur** : le service systemd utilisateur tourne avec votre compte. Pour un utilisateur de service dédié avec un isolement plus strict, suivez le [guide d'exploitation](OPERATIONS.md).

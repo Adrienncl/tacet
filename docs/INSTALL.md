@@ -126,9 +126,9 @@ journalctl --disk-usage
 
 API-launched task runs inherit the service working directory (`%h`). To use `POST /v1/tasks`, point `WorkingDirectory` in the unit to your Git repository and run `tacet init --no-dry-run` there (only if you want remote push/PR allowed). For a system-wide service under a dedicated non-root account, follow section 2 of the [Operations guide](OPERATIONS.md).
 
-## 5. API token and local web panel
+## 5. API token, session pairing and local web panel
 
-On first start, unless `TACET_DAEMON_API_TOKEN` is set in the environment file, the daemon generates a random token in `~/.tacet/api-token` with mode `0600`. Read it locally when prompted:
+On first start, unless `TACET_DAEMON_API_TOKEN` is set in the environment file, the daemon generates a random token in `~/.tacet/api-token` with mode `0600`. Read it locally when you need to mint a panel pairing code or call the API as a CLI client:
 
 ```bash
 cat "$HOME/.tacet/api-token"
@@ -140,7 +140,19 @@ Never paste the token into logs, URLs or public issues. Open the local web panel
 http://127.0.0.1:7878/
 ```
 
-Click “Jeton d'API”, paste the token, and keep the tab open. The panel stores it only in `sessionStorage` and sends it as `Authorization: Bearer` on write requests; read-only views work without it. The API listens on loopback only by default (`127.0.0.1:7878`). See the README for the full route list and panel views.
+The panel never stores the static token. Mint a short-lived single-use pairing code with the local bearer token, then paste the returned `code` into the panel's “Session” dialog and click **S'appairer**:
+
+```bash
+TOKEN=$(cat "$HOME/.tacet/api-token")
+curl -sS -X POST "http://127.0.0.1:7878/v1/auth/pairing-codes" \
+  -H "Host: 127.0.0.1:7878" \
+  -H "Origin: http://127.0.0.1:7878" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+The exchange sets an `HttpOnly; SameSite=Strict` session cookie (`Secure` when `TACET_DAEMON_API_PUBLIC_URL` is HTTPS); read views work without a session. The same dialog lists active sessions with bounded metadata and lets you revoke one session, revoke all sessions, or log out. Codes are single-use, expire after `TACET_DAEMON_API_PAIRING_TTL_SECS` (default 600 seconds), and repeated failed pairing attempts are locked out. The API listens on loopback only by default (`127.0.0.1:7878`). When exposing it through an HTTPS tunnel such as Tailscale Serve, set `TACET_DAEMON_API_PUBLIC_URL` to that exact public origin in the environment file. See the README and [Operations guide](OPERATIONS.md) for the full route list and panel views.
 
 ## 6. Update
 
@@ -181,6 +193,6 @@ For online SQLite backup, guided restore (`tacet restore`), retention limits and
 - **Linux target**: the install script and systemd user unit target Linux. macOS and Windows are not supported by the script or the unit; no web-hosted installer or third-party package repository is provided.
 - **Loopback-only API**: the HTTP API and web panel listen on loopback (`127.0.0.1`) and reject non-loopback binds or origins. Remote access requires your own tunnel or proxy, which is not provided here.
 - **Local shell tool risk**: the `run_shell` tool executes commands on the host under timeouts and guards. Use a dedicated non-root account, review prompts before running them unattended, and do not expose the agent to untrusted input without supervision.
-- **No mobile app**: the web panel is a local browser UI served by the daemon; there is no mobile application.
+- **No native mobile app**: the web panel is an installable PWA served by the daemon in a browser; there is no separate native application.
 - **No auto-update and no v1.0 release artifacts**: the install script builds from source; version tags, release binaries and v1.0 decisions remain separate roadmap items.
 - **User service permissions**: the systemd user service runs as your account. For a dedicated service user with stricter filesystem isolation, follow the [Operations guide](OPERATIONS.md).

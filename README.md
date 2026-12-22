@@ -8,7 +8,7 @@
 
 **A quota-frugal, silent-context autonomous agent orchestrator written in Rust — built on top of your existing LLM subscriptions and CLIs.**
 
-> **Work in progress (pre-v1.0):** Tacet is under active development and not yet production-ready. Core building blocks are implemented and tested (CLI, daemon, web panel, SQLite store, sandboxed tools, subscription CLI drivers), while end-to-end autonomy, mobile PWA polish, and multi-agent concurrency are still being completed. Follow progress in [ROADMAP.md](ROADMAP.md).
+> **Work in progress (pre-v1.0):** Tacet is under active development and not yet production-ready. Core building blocks are implemented and tested (CLI, daemon, web panel, SQLite store, sandboxed tools, subscription CLI drivers), while end-to-end autonomy, real-device validation, and the remaining roadmap items are still being completed. Follow progress in [ROADMAP.md](ROADMAP.md).
 
 *In music, "Tacet" tells an instrument to remain silent.*  
 Most developers already pay for AI subscriptions (Claude Max, Gemini, ChatGPT, opencode Go) and use their preferred CLIs (`claude`, `codex`, `agy`, `opencode`). **Tacet** is the controlled autonomy layer on top: it runs deterministic work in native Rust at zero token cost (git worktrees, lint/test checks, log filtering, scheduling, SQLite audit), isolates each step so bloated context never burns your quota, and lets multiple agents on different models collaborate under human approval.
@@ -81,6 +81,10 @@ cargo run -p tacet-cli -- ask "Summarize ARCHITECTURE.md"
 cargo run -p tacet-cli -- triggers poll --repo example/repo
 cargo run -p tacet-cli -- triggers run --dry-run
 
+# Search archived turns or summarize a session (reads TACET_DB_PATH; no API key needed)
+cargo run -p tacet-cli -- archive search "cargo test" --limit 10
+cargo run -p tacet-cli -- archive summary <session-id> --json
+
 # Restore a verified SQLite backup (stop the daemon first)
 cargo run -p tacet-cli -- restore --backup backup.sqlite --database .tacet/tacet.sqlite
 ```
@@ -106,6 +110,7 @@ For a full Linux setup (install script, `systemd` user service, `tacet update` w
 ### Local Web Control Panel & PWA
 Served directly by `tacet-daemon` on `http://127.0.0.1:7878/` (loopback-only, strict CSP, no external assets):
 - **Live chat & sessions** over SSE (`GET /v1/events`), with instant turn interruption.
+- **Session pairing & revocation**: panel writes use a short-lived single-use pairing code exchanged for an `HttpOnly; SameSite=Strict` session cookie (marked `Secure` behind HTTPS `TACET_DAEMON_API_PUBLIC_URL`), never the static token in browser storage; the session dialog lists bounded metadata and can revoke one session, revoke all, or log out.
 - **Task runner & PR validation**: launch tasks, inspect diffs/checks, and trigger explicit human PR validation (`POST /v1/prs/{number}/validate`).
 - **Team activity**: view `.tacet/agents/*.json` profiles, active turns/tasks, daily task budget and bounded per-agent daily consumption (turns, tasks, tokens, remaining quota budget) (`GET /v1/team`); stop one agent (`POST /v1/agents/{name}/stop`) or the whole team (`POST /v1/team/stop`, confirmation required, without engaging the persistent emergency stop).
 - **Planning & settings**: read-only UTC cron jobs, daily limits and usage (`GET /v1/planning`), plus effective driver/model, budgets, timeouts and retention (`GET /v1/settings`) with no secrets or paths.
@@ -113,18 +118,17 @@ Served directly by `tacet-daemon` on `http://127.0.0.1:7878/` (loopback-only, st
 - **Audit log & health**: browse redacted SQLite audit events, daily budgets, and subscription quota status; export deterministic JSON (`GET /v1/audit/export`) and verify the SHA-256 hash chain (`GET /v1/audit/integrity`) from the panel.
 - **Memory, permissions & quota**: manage long-term memory (`/v1/memory`), edit `.tacet/permissions.json`, and inspect detected subscription CLIs.
 - **Archive search & session summaries**: bounded archive search (`GET /v1/archive/search`) and deterministic session summaries (`GET /v1/sessions/{id}/summary`) from the panel, returning bounded snippets/counts only and never raw archived tool payloads.
-- **Mobile-ready PWA**: installable on iOS/Android over a private Tailnet (`Tailscale Serve`).
+- **Installable PWA & mobile entry**: manifest with PNG/maskable/apple-touch icons, `display: standalone`, dark theme, offline app-shell service worker that never caches `/v1/*` or SSE, safe-area/touch-friendly CSS, and a header **Nouvelle tâche** button / `?action=new-task` shortcut that opens and focuses task launch in two gestures; installable on iOS/Android over a private Tailnet (`Tailscale Serve`).
 
 ### Triggers & Tool Guardrails
 - **GitHub trigger wakeups** (`tacet triggers status|poll|run`): poll `ready` issues, PR comments and failing CI via `gh` (or an offline snapshot), deduplicate into a bounded queue, apply `.tacet/triggers.json` rules/action policy, route wakeups through matching `.tacet/agents/*.json` profiles (driver/model) and optional deterministic `session_id` (legacy default launch is recorded in audit when no profile matches), and drain FIFO with per-step timeouts, process-group cleanup, retained remaining triggers and redacted audit state in `.tacet/triggers-state.json`.
-- **GitHub trigger wakeups** (`tacet triggers status|poll|run`): poll `ready` issues, PR comments and failing CI via `gh` (or an offline snapshot), deduplicate into a bounded queue, apply `.tacet/triggers.json` rules/action policy, and drain FIFO with per-step timeouts, process-group cleanup, retained remaining triggers and redacted audit state in `.tacet/triggers-state.json`.
 - **Archive search & session summary** (`tacet archive search|summary`): search archived turns by literal text, session and Unix date range with clamped limits/snippets, or print a deterministic bounded summary of one session's permanent messages (`--json` supported); no raw archived payloads or model calls.
 - **Network restrictions & per-call limits**: `http_fetch` allows public addresses only by default (loopback, private, link-local/metadata, multicast and reserved ranges are denied), configurable with `.tacet/tool-network.json` or `TACET_TOOL_NETWORK_POLICY`, with a 10-second timeout, 5 redirects and a 256 KiB response cap. MCP servers in `.tacet/mcp.json` default to `network: "none"` under `bwrap --unshare-net` and enforce `timeout_ms` and `max_response_bytes` (256 KiB default, max 4 MiB).
-- **Anti-loop quotas & automatic cutoff**: enforced per-turn caps bound wall-clock time (`TACET_MAX_TURN_SECS`, default 300), network calls (`TACET_MAX_NETWORK_CALLS`, counting `http_fetch` and `network: "host"` MCP tools, default 10) and automatic retries (`TACET_MAX_RETRIES`, default 1; `0` disables turn/network caps as documented). Hitting a cap cancels in-flight work cooperatively, stops issuing tool/model calls, records a `TACET_BUDGET_EXCEEDED` audit marker and fails with a bounded typed `budget_exceeded` error instead of looping. The effective caps are shown in the non-secret startup config summary and `GET /v1/settings`.
+- **Anti-loop quotas & automatic cutoff**: enforced per-turn caps bound wall-clock time (`TACET_MAX_TURN_SECS`, default 300), network calls (`TACET_MAX_NETWORK_CALLS`, counting `http_fetch` and `network: "host"` MCP tools, default 10) and automatic retries (`TACET_MAX_RETRIES`, default 1; `0` disables turn/network caps as documented). Hitting a cap cancels in-flight work cooperatively, stops issuing tool/model calls, records the `TACET_BUDGET_EXCEEDED` marker in the daemon audit log and CLI task audit entries, and fails with a bounded typed `budget_exceeded` error instead of looping. The effective caps are shown in the non-secret startup config summary and `GET /v1/settings`.
 
 ### Gateways & Desktop Dashboard
 - **Tauri 2 desktop dashboard** (`tacet-dashboard`): read-only desktop client over the daemon's loopback HTTP/SSE API.
-- **Telegram & Discord gateways** (`tacet-telegram`, `tacet-discord`): allowlisted **read-only** messaging bridges over the daemon Unix socket. Allowed text messages receive a short bounded read-only notice and a read-only daemon health check; bots never create sessions, turns, tasks or PRs, need no daemon API write token, and keep atomic offset/message state persistence. Every write goes through the web panel behind its Bearer token.
+- **Telegram & Discord gateways** (`tacet-telegram`, `tacet-discord`): allowlisted **read-only** messaging bridges over the daemon Unix socket. Allowed text messages receive a short bounded read-only notice and a read-only daemon health check; bots never create sessions, turns, tasks or PRs, need no daemon API write token, and keep atomic offset/message state persistence. Every write goes through the web panel behind its paired session (or an explicit API bearer token).
 
 ---
 
@@ -135,7 +139,7 @@ Security guarantees are enforced in Rust and at the OS level, never left to the 
 - **Sandboxing**: Linux `bwrap` isolation with environment allowlisting and `--unshare-net` during test execution; MCP stdio servers are network-isolated by default.
 - **Network & tool limits**: `http_fetch` denies restricted address ranges (loopback, private, link-local/metadata, multicast, reserved) unless explicitly allowed, caps responses and redirects, and validates every resolved address.
 - **Git & GitHub guardrails**: Hard refusals on `main` commits, force-pushes, and unrequested remote mutations. Dry-run is enabled by default.
-- **Loopback-only API**: `tacet-daemon` refuses non-loopback binds, validates `Host`/`Origin` headers, and protects all write endpoints with a constant-time Bearer token (`0600` file).
+- **Loopback-only API**: `tacet-daemon` refuses non-loopback binds, validates `Host`/`Origin` headers (loopback or the configured public URL), protects write endpoints with a constant-time Bearer token (`0600` file) for API/CLI clients, and pairs the web panel through single-use codes exchanged for `HttpOnly; SameSite=Strict` session cookies with individual/all-session revocation and failed-attempt lockout.
 - **Zero-secret persistence & tamper-evident audit**: Audit logs, health snapshots, SSE events, and JSON reports redact secrets and never store API keys or tokens; the audit log is a SHA-256 hash chain verifiable via `GET /v1/audit/integrity` and exportable deterministically via `GET /v1/audit/export`.
 - **Automated privacy guard**: `sh scripts/privacy-guard.sh` runs in CI to block tracked `.env` files, personal paths, private IPs, and leaked secret patterns.
 
