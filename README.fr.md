@@ -76,6 +76,10 @@ cargo run -p tacet-cli -- resume <session-id>
 
 # Question rapide (one-shot)
 cargo run -p tacet-cli -- ask "Résume ARCHITECTURE.md"
+
+# Sonder les événements GitHub et inspecter ou exécuter la file de déclencheurs bornée
+cargo run -p tacet-cli -- triggers poll --repo example/repo
+cargo run -p tacet-cli -- triggers run --dry-run
 ```
 
 ### 3. Installation sur VPS Linux / systemd
@@ -93,15 +97,23 @@ Pour une installation Linux complète (script d'installation, service utilisateu
 - Accepte un prompt libre, `#<issue>` ou une URL d'issue GitHub.
 - Exécute automatiquement les vérifications du projet (`cargo fmt`, `cargo clippy`, `cargo test` pour les dépôts Cargo, ou des `checks` structurés dans `.tacet/config.json`) avec boucle de réparation bornée (`--max-retries`).
 - Ne committe que les fichiers modifiés pendant le tour ; bloque `.env`, `.tacet/` et tout contenu ressemblant à un secret.
+- Sérialise les exécutions concurrentes par branche avec un verrou OS (`.tacet/locks/`) et donne aux checks Cargo un répertoire cible partagé (`.tacet/cargo-target`, surcharge `TACET_SHARED_TARGET_DIR`) avec des jobs de compilation plafonnés par défaut (`TACET_MAX_BUILD_JOBS`, défaut `min(CPU, 2)`).
 - Ne pousse ni n'ouvre de PR sans demande explicite (`--push` / `--pr`) et dry-run désactivé, et **ne fusionne jamais automatiquement**.
 
 ### Panneau Web local & PWA
 Servi directement par `tacet-daemon` sur `http://127.0.0.1:7878/` (loopback uniquement, CSP stricte, aucun asset externe) :
 - **Chat et sessions en direct** via SSE (`GET /v1/events`), avec interruption immédiate d'un tour.
 - **Lancement de tâches et validation de PR** : suivez les diffs et vérifications, et déclenchez la validation humaine explicite (`POST /v1/prs/{number}/validate`).
+- **Équipe** : profils `.tacet/agents/*.json`, tours/tâches actifs et budget journalier des tâches (`GET /v1/team`) ; arrêt d'un agent (`POST /v1/agents/{name}/stop`) ou de toute l'équipe (`POST /v1/team/stop`, confirmation requise, sans activer l'arrêt d'urgence persistant).
+- **Planning et réglages** : jobs cron UTC, limites et consommation du jour (`GET /v1/planning`) ; driver/modèle actif, budgets, timeouts et rétention en lecture seule (`GET /v1/settings`), sans secret ni chemin.
 - **Arrêt d'urgence** : annule immédiatement les tours actifs, tue les groupes de processus de tâches, persiste après redémarrage et bloque tout nouveau travail jusqu'à réinitialisation explicite.
-- **Journal d'audit et santé** : consultez les événements SQLite caviardés, les budgets journaliers et l'état des quotas d'abonnement.
+- **Journal d'audit et santé** : consultez les événements SQLite caviardés, les budgets journaliers et l'état des quotas d'abonnement ; export JSON déterministe (`GET /v1/audit/export`) et vérification de la chaîne de hachage SHA-256 (`GET /v1/audit/integrity`) depuis le panneau.
+- **Mémoire, permissions et quota** : gérez la mémoire long terme (`/v1/memory`), éditez `.tacet/permissions.json` et inspectez les CLI d'abonnement détectés.
 - **PWA mobile** : installable sur iOS et Android via un Tailnet privé (`Tailscale Serve`).
+
+### Déclencheurs & garde-fous d'outils
+- **Réveils GitHub** (`tacet triggers status|poll|run`) : sonde les issues `ready`, commentaires de PR et CI en échec via `gh` (ou un snapshot hors ligne), déduplique dans une file bornée, applique les règles et la politique d'action de `.tacet/triggers.json`, puis draine en FIFO avec timeouts par étape, nettoyage des groupes de processus, conservation des déclencheurs restants et audit caviardé dans `.tacet/triggers-state.json`.
+- **Restrictions réseau et limites par appel** : `http_fetch` n'autorise par défaut que les adresses publiques (loopback, privé, link-local/métadonnées, multicast et réservé refusés), configurables via `.tacet/tool-network.json` ou `TACET_TOOL_NETWORK_POLICY`, avec timeout 10 s, 5 redirections et réponse plafonnée à 256 Kio. Les serveurs MCP de `.tacet/mcp.json` utilisent par défaut `network: "none"` sous `bwrap --unshare-net` et appliquent `timeout_ms` et `max_response_bytes` (256 Kio par défaut, 4 Mio maximum).
 
 ### Passerelles & Dashboard Desktop
 - **Dashboard desktop Tauri 2** (`tacet-dashboard`) : client desktop en lecture seule connecté à l'API HTTP/SSE loopback du daemon.
@@ -113,10 +125,11 @@ Servi directement par `tacet-daemon` sur `http://127.0.0.1:7878/` (loopback uniq
 
 Les garanties de sécurité sont appliquées en Rust et au niveau du système, jamais laissées au LLM :
 
-- **Sandboxing** : isolation Linux `bwrap` avec allowlist d'environnement et `--unshare-net` pendant l'exécution des tests.
+- **Sandboxing** : isolation Linux `bwrap` avec allowlist d'environnement et `--unshare-net` pendant l'exécution des tests ; les serveurs MCP stdio sont isolés du réseau par défaut.
+- **Restrictions réseau & limites d'outils** : `http_fetch` refuse les plages d'adresses restreintes (loopback, privé, link-local/métadonnées, multicast, réservé) sauf autorisation explicite, plafonne réponses et redirections et valide chaque adresse résolue.
 - **Garde-fous Git & GitHub** : refus strict des commits sur `main`, des force-push et des mutations distantes non demandées. Mode dry-run actif par défaut.
 - **API loopback uniquement** : `tacet-daemon` refuse toute écoute non-loopback, vérifie les en-têtes `Host`/`Origin` et protège toutes les routes d'écriture par un jeton Bearer comparé en temps constant (fichier `0600`).
-- **Persistance sans secret** : journaux d'audit, instantanés de santé, flux SSE et rapports JSON caviardent les secrets et ne stockent jamais de clés API ni de jetons.
+- **Persistance sans secret & audit infalsifiable** : journaux d'audit, instantanés de santé, flux SSE et rapports JSON caviardent les secrets et ne stockent jamais de clés API ni de jetons ; le journal d'audit est une chaîne de hachage SHA-256 vérifiable via `GET /v1/audit/integrity` et exportable de façon déterministe via `GET /v1/audit/export`.
 - **Garde de confidentialité automatique** : `sh scripts/privacy-guard.sh` tourne en CI pour bloquer les fichiers `.env`, chemins personnels, IP privées et motifs de secrets.
 
 Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalement de vulnérabilités.
@@ -130,7 +143,7 @@ Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalemen
 | `crates/tacet-drivers` | Trait de drivers CLI d'abonnement et implémentations (`claude`, `codex`, `agy`, `opencode`), parsing des limites de quota et profils multi-agents. |
 | `crates/tacet-core` | Types métier, historique de session, métriques de tour et bus d'événements `EngineEvent`. |
 | `crates/tacet-tools` | Outils Rust natifs (`read_file`, `write_file`, `edit_file`, `list_files`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) et client MCP stdio. |
-| `crates/tacet-cli` | Binaire CLI : `init`, `task`, `ask`, `resume`, `models`, `eval`, `update` et chat interactif. |
+| `crates/tacet-cli` | Binaire CLI : `init`, `task`, `queue`, `triggers`, `ask`, `resume`, `models`, `eval`, `update` et chat interactif. |
 | `crates/tacet-daemon` | Daemon headless : socket Unix, API HTTP/SSE loopback, Panneau Web/PWA embarqué, planificateur cron UTC, poller GitHub et arrêt d'urgence. |
 | `crates/tacet-store` | Persistance SQLite synchrone pour sessions, messages, archives, métriques, tâches, checkpoints, mémoire long terme et journal d'audit. |
 | `crates/tacet-dashboard` | Dashboard desktop Tauri 2 en lecture seule connecté à l'API HTTP/SSE loopback du daemon. |
