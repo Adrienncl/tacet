@@ -60,6 +60,18 @@ async fn main() {
         return;
     }
 
+    if args.first().map(|s| s.as_str()) == Some("triggers") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            triggers::print_help();
+            return;
+        }
+        let code = triggers::run(&args[1..]).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     if args.first().map(|s| s.as_str()) == Some("init") {
         if args[1..].iter().any(|a| a == "--help" || a == "-h") {
             init::print_help();
