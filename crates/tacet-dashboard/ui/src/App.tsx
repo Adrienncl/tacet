@@ -1,0 +1,696 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Brain,
+  CalendarCheck2,
+  Code2,
+  MessageSquare,
+  Settings,
+  Sparkles,
+} from "lucide-react";
+import type {
+  AuthStatus,
+  DashboardConfigView,
+  DriverInfo,
+  HealthView,
+  LiveEventView,
+  MemoryEntry,
+  NavSection,
+  PendingApproval,
+  SessionDetailView,
+  SessionListItemView,
+  TaskItem,
+  TeamAgent,
+  ToastMessage,
+} from "./types";
+import { api, isTauriRuntime, listenLiveUpdates } from "./lib/tauri";
+import { ChatView } from "./components/ChatView";
+import { TasksView } from "./components/TasksView";
+import { MemoryToolsView } from "./components/MemoryToolsView";
+import { SettingsView } from "./components/SettingsView";
+import { DevModeView } from "./components/DevModeView";
+import { ConfirmModal } from "./components/ConfirmModal";
+
+const MAX_LIVE_EVENTS = 100;
+
+interface ConfirmDialogState {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  danger?: boolean;
+  action: () => Promise<void>;
+}
+
+export function App() {
+  const [section, setSection] = useState<NavSection>("chat");
+  const [devMode, setDevMode] = useState(false);
+
+  const [config, setConfig] = useState<DashboardConfigView | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>({
+    authenticated: false,
+    mode: "none",
+  });
+  const [health, setHealth] = useState<HealthView | null>(null);
+  const [connected, setConnected] = useState(false);
+
+  const [sessions, setSessions] = useState<SessionListItemView[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
+    null,
+  );
+  const [sessionDetail, setSessionDetail] = useState<SessionDetailView | null>(
+    null,
+  );
+  const [loadingSession, setLoadingSession] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  const [liveEvents, setLiveEvents] = useState<LiveEventView[]>([]);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [planning, setPlanning] = useState<Record<string, unknown> | null>(
+    null,
+  );
+  const [memoryEntries, setMemoryEntries] = useState<MemoryEntry[]>([]);
+  const [drivers, setDrivers] = useState<DriverInfo[]>([]);
+  const [agents, setAgents] = useState<TeamAgent[]>([]);
+  const [auditEvents, setAuditEvents] = useState<Record<string, unknown>[]>([]);
+  const [permissionsJson, setPermissionsJson] = useState(
+    '{\n  "allow": [],\n  "deny": []\n}',
+  );
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [confirmDialog, setConfirmDialog] =
+    useState<ConfirmDialogState | null>(null);
+  const toastSeq = useRef(1);
+
+  const pushToast = useCallback(
+    (kind: ToastMessage["kind"], text: string) => {
+      const id = toastSeq.current++;
+      setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }, 4200);
+    },
+    [],
+  );
+
+  const loadSessionDetail = useCallback(
+    async (id: string) => {
+      setLoadingSession(true);
+      try {
+        const detail = await api.fetchSession(id);
+        setSessionDetail(detail);
+      } catch (err) {
+        pushToast("error", String(err));
+      } finally {
+        setLoadingSession(false);
+      }
+    },
+    [pushToast],
+  );
+
+  const refreshApprovals = useCallback(async () => {
+    try {
+      const res = await api.fetchApprovals();
+      const list = Array.isArray(res.approvals)
+        ? (res.approvals as PendingApproval[])
+        : [];
+      setApprovals(list);
+    } catch {
+      // Non-blocking background refresh.
+    }
+  }, []);
+
+  const refreshCore = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const [cfg, auth] = await Promise.all([
+        api.dashboardConfig(),
+        api.authStatus().catch(() => ({ authenticated: false, mode: "none" })),
+      ]);
+      setConfig(cfg);
+      setAuthStatus(auth);
+
+      const healthRes = await api.fetchHealth();
+      setHealth(healthRes);
+      setConnected(true);
+
+      const [sessionsRes, teamRes, approvalsRes, driversRes] =
+        await Promise.allSettled([
+          api.fetchSessions(50),
+          api.fetchTeam(),
+          api.fetchApprovals(),
+          api.fetchDrivers(),
+        ]);
+
+      if (sessionsRes.status === "fulfilled") {
+        setSessions(sessionsRes.value.sessions);
+        if (!selectedSessionId && sessionsRes.value.sessions.length > 0) {
+          const firstId = sessionsRes.value.sessions[0].id;
+          setSelectedSessionId(firstId);
+          void loadSessionDetail(firstId);
+        }
+      }
+      if (teamRes.status === "fulfilled") {
+        const list = Array.isArray(teamRes.value.agents)
+          ? (teamRes.value.agents as TeamAgent[])
+          : [];
+        setAgents(list);
+      }
+      if (approvalsRes.status === "fulfilled") {
+        const list = Array.isArray(approvalsRes.value.approvals)
+          ? (approvalsRes.value.approvals as PendingApproval[])
+          : [];
+        setApprovals(list);
+      }
+      if (driversRes.status === "fulfilled") {
+        const raw = driversRes.value.drivers ?? driversRes.value;
+        setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
+      }
+    } catch {
+      setConnected(false);
+    }
+  }, [loadSessionDetail, selectedSessionId]);
+
+  const refreshTasks = useCallback(async () => {
+    try {
+      const [tasksRes, planRes] = await Promise.allSettled([
+        api.fetchTasks(30),
+        api.fetchPlanning(),
+      ]);
+      if (tasksRes.status === "fulfilled") {
+        const list = Array.isArray(tasksRes.value.tasks)
+          ? (tasksRes.value.tasks as TaskItem[])
+          : [];
+        setTasks(list);
+      }
+      if (planRes.status === "fulfilled") {
+        setPlanning(planRes.value);
+      }
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  }, [pushToast]);
+
+  const refreshMemory = useCallback(
+    async (query?: string, category?: string) => {
+      try {
+        const [memRes, drvRes] = await Promise.allSettled([
+          api.fetchMemory(query, category),
+          api.fetchDrivers(),
+        ]);
+        if (memRes.status === "fulfilled") {
+          const list = Array.isArray(memRes.value.entries)
+            ? (memRes.value.entries as MemoryEntry[])
+            : [];
+          setMemoryEntries(list);
+        }
+        if (drvRes.status === "fulfilled") {
+          const raw = drvRes.value.drivers ?? drvRes.value;
+          setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
+        }
+      } catch (err) {
+        pushToast("error", String(err));
+      }
+    },
+    [pushToast],
+  );
+
+  const refreshDev = useCallback(async () => {
+    try {
+      const [teamRes, auditRes, permRes] = await Promise.allSettled([
+        api.fetchTeam(),
+        api.fetchAudit(50),
+        api.fetchPermissions(),
+      ]);
+      if (teamRes.status === "fulfilled") {
+        const list = Array.isArray(teamRes.value.agents)
+          ? (teamRes.value.agents as TeamAgent[])
+          : [];
+        setAgents(list);
+      }
+      if (auditRes.status === "fulfilled") {
+        const list = Array.isArray(auditRes.value.events)
+          ? (auditRes.value.events as Record<string, unknown>[])
+          : [];
+        setAuditEvents(list);
+      }
+      if (permRes.status === "fulfilled") {
+        const clean = {
+          allow: permRes.value.allow ?? [],
+          deny: permRes.value.deny ?? [],
+        };
+        setPermissionsJson(JSON.stringify(clean, null, 2));
+      }
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    void refreshCore();
+    if (!isTauriRuntime()) return;
+
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      unlisten = await listenLiveUpdates((update) => {
+        if (update.event) {
+          const ev = update.event;
+          setLiveEvents((prev) => [ev, ...prev].slice(0, MAX_LIVE_EVENTS));
+          if (ev.event_type.includes("approval")) {
+            void refreshApprovals();
+          }
+        }
+      });
+      await api.startLive().catch(() => {});
+    })();
+
+    return () => {
+      unlisten?.();
+      void api.stopLive().catch(() => {});
+    };
+  }, [refreshApprovals, refreshCore]);
+
+  useEffect(() => {
+    if (section === "tasks") void refreshTasks();
+    if (section === "memory") void refreshMemory();
+    if (section === "dev") void refreshDev();
+  }, [section, refreshTasks, refreshMemory, refreshDev]);
+
+  const handleSelectSession = (id: string) => {
+    setSelectedSessionId(id);
+    void loadSessionDetail(id);
+  };
+
+  const handleCreateSession = async () => {
+    try {
+      const res = await api.createSession();
+      const sessionObj = res.session as { id?: string } | undefined;
+      const newId = sessionObj?.id;
+      const list = await api.fetchSessions(50);
+      setSessions(list.sessions);
+      if (newId) {
+        setSelectedSessionId(newId);
+        await loadSessionDetail(newId);
+      }
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleSendMessage = async (prompt: string, agent?: string) => {
+    setSending(true);
+    try {
+      let targetSession = selectedSessionId;
+      if (!targetSession) {
+        const created = await api.createSession();
+        const sessionObj = created.session as { id?: string } | undefined;
+        targetSession = sessionObj?.id ?? null;
+        if (!targetSession) {
+          throw new Error("Impossible de créer une nouvelle discussion.");
+        }
+        setSelectedSessionId(targetSession);
+      }
+      await api.sendTurn(targetSession, prompt, agent);
+      await loadSessionDetail(targetSession);
+      const list = await api.fetchSessions(50);
+      setSessions(list.sessions);
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleStopTurn = async () => {
+    if (!selectedSessionId) return;
+    try {
+      await api.interruptSession(selectedSessionId);
+      pushToast("info", "Tour interrompu.");
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleDecideApproval = async (id: string, approve: boolean) => {
+    try {
+      await api.decideApproval(id, approve);
+      pushToast(
+        "success",
+        approve ? "Action approuvée." : "Action refusée.",
+      );
+      await refreshApprovals();
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const navItems: {
+    id: NavSection;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }[] = [
+    {
+      id: "chat",
+      label: "Chat",
+      icon: MessageSquare,
+      badge: approvals.length > 0 ? approvals.length : undefined,
+    },
+    { id: "tasks", label: "Tâches & Routines", icon: CalendarCheck2 },
+    { id: "memory", label: "Mémoire & Outils", icon: Brain },
+    { id: "settings", label: "Réglages", icon: Settings },
+  ];
+
+  if (devMode) {
+    navItems.push({ id: "dev", label: "Développeur", icon: Code2 });
+  }
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+      {/* Main left navigation rail */}
+      <nav
+        aria-label="Navigation principale"
+        className="flex w-56 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950"
+      >
+        <div className="flex items-center gap-2.5 border-b border-zinc-800/80 px-5 py-4">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/30">
+            <Sparkles className="h-4 w-4" />
+          </div>
+          <div>
+            <div className="text-sm font-semibold tracking-tight text-white">
+              Tacet
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+              <span
+                className={
+                  connected
+                    ? "h-1.5 w-1.5 rounded-full bg-emerald-400"
+                    : "h-1.5 w-1.5 rounded-full bg-zinc-600"
+                }
+              />
+              <span>{connected ? "Connecté" : "Hors ligne"}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 space-y-1 p-3">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={
+                  active
+                    ? "flex w-full items-center justify-between rounded-xl bg-zinc-800/90 px-3 py-2.5 text-sm font-medium text-white transition"
+                    : "flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200"
+                }
+              >
+                <span className="flex items-center gap-2.5">
+                  <Icon
+                    className={
+                      active ? "h-4 w-4 text-amber-400" : "h-4 w-4 text-zinc-500"
+                    }
+                  />
+                  <span>{item.label}</span>
+                </span>
+                {item.badge !== undefined && (
+                  <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-zinc-950">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="border-t border-zinc-800/80 p-3 text-[11px] text-zinc-500">
+          <div className="truncate">{config?.api_url ?? "127.0.0.1:7878"}</div>
+          <div className="mt-0.5">
+            {authStatus.authenticated ? "Session active" : "Lecture seule"}
+          </div>
+        </div>
+      </nav>
+
+      {/* Active view */}
+      <main className="min-w-0 flex-1 bg-zinc-950">
+        {section === "chat" && (
+          <ChatView
+            sessions={sessions}
+            selectedSessionId={selectedSessionId}
+            sessionDetail={sessionDetail}
+            loadingSession={loadingSession}
+            sending={sending}
+            liveEvents={liveEvents}
+            approvals={approvals}
+            agents={agents}
+            authStatus={authStatus}
+            onSelectSession={handleSelectSession}
+            onCreateSession={handleCreateSession}
+            onSendMessage={handleSendMessage}
+            onStopTurn={handleStopTurn}
+            onDecideApproval={handleDecideApproval}
+            onOpenSettings={() => setSection("settings")}
+          />
+        )}
+
+        {section === "tasks" && (
+          <TasksView
+            tasks={tasks}
+            planning={planning}
+            devMode={devMode}
+            onRefresh={refreshTasks}
+            onLaunchTask={async (input, options) => {
+              try {
+                await api.launchTask(input, options);
+                pushToast("success", "Mission lancée.");
+                await refreshTasks();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onSelectTask={async (id) => {
+              try {
+                return await api.fetchTask(id);
+              } catch (err) {
+                pushToast("error", String(err));
+                return null;
+              }
+            }}
+          />
+        )}
+
+        {section === "memory" && (
+          <MemoryToolsView
+            entries={memoryEntries}
+            drivers={drivers}
+            onRefresh={() => refreshMemory()}
+            onSearch={(q, c) => refreshMemory(q, c)}
+            onCreateMemory={async (cat, content, src) => {
+              try {
+                await api.createMemory(cat, content, src);
+                pushToast("success", "Enregistré dans votre mémoire.");
+                await refreshMemory();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onUpdateMemory={async (id, cat, content, src) => {
+              try {
+                await api.updateMemory(id, cat, content, src);
+                pushToast("success", "Mémoire mise à jour.");
+                await refreshMemory();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onDeleteMemory={async (id) => {
+              try {
+                await api.deleteMemory(id);
+                pushToast("info", "Entrée supprimée.");
+                await refreshMemory();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+          />
+        )}
+
+        {section === "settings" && (
+          <SettingsView
+            config={config}
+            authStatus={authStatus}
+            health={health}
+            devMode={devMode}
+            onToggleDevMode={(enabled) => {
+              setDevMode(enabled);
+              pushToast(
+                "info",
+                enabled
+                  ? "Mode Développeur activé."
+                  : "Mode Développeur désactivé.",
+              );
+            }}
+            onConnectDaemon={async (url) => {
+              try {
+                const next = await api.connectDaemon(url);
+                setConfig(next);
+                pushToast("success", "Serveur mis à jour.");
+                await refreshCore();
+                await api.startLive().catch(() => {});
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onPairWithCode={async (code) => {
+              try {
+                const status = await api.pairWithCode(code);
+                setAuthStatus(status);
+                pushToast("success", "Application appairée avec succès.");
+                await refreshCore();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onSetBearerToken={async (token) => {
+              try {
+                const status = await api.setBearerToken(token);
+                setAuthStatus(status);
+                pushToast("success", "Jeton API configuré.");
+                await refreshCore();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onLogout={async () => {
+              try {
+                const status = await api.logoutAuth();
+                setAuthStatus(status);
+                pushToast("info", "Session déconnectée.");
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+          />
+        )}
+
+        {section === "dev" && devMode && (
+          <DevModeView
+            agents={agents}
+            auditEvents={auditEvents}
+            permissionsJson={permissionsJson}
+            onRefresh={refreshDev}
+            onStopAgent={async (name) => {
+              try {
+                await api.stopAgent(name);
+                pushToast("info", `Agent ${name} arrêté.`);
+                await refreshDev();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onStopTeam={() =>
+              setConfirmDialog({
+                title: "Arrêter toute l'équipe ?",
+                description:
+                  "Tous les tours et tâches en cours seront interrompus immédiatement.",
+                confirmLabel: "Tout arrêter",
+                danger: true,
+                action: async () => {
+                  await api.stopTeam();
+                  pushToast("info", "Équipe arrêtée.");
+                  await refreshDev();
+                },
+              })
+            }
+            onValidatePr={(num) =>
+              setConfirmDialog({
+                title: `Valider et fusionner la PR #${num} ?`,
+                description:
+                  "Cette action confirme votre accord humain et lance la fusion sur GitHub.",
+                confirmLabel: "Valider & fusionner",
+                action: async () => {
+                  await api.validatePr(num);
+                  pushToast("success", `PR #${num} validée.`);
+                },
+              })
+            }
+            onSavePermissions={async (rawJson) => {
+              try {
+                const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+                await api.savePermissions(parsed);
+                pushToast("success", "Permissions enregistrées.");
+                await refreshDev();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onEmergencyStop={() =>
+              setConfirmDialog({
+                title: "Activer l'arrêt d'urgence ?",
+                description:
+                  "Toutes les activités en cours seront stoppées et aucune nouvelle tâche ne pourra démarrer tant que l'arrêt d'urgence reste actif.",
+                confirmLabel: "Activer l'arrêt d'urgence",
+                danger: true,
+                action: async () => {
+                  await api.emergencyStop();
+                  pushToast("info", "Arrêt d'urgence activé.");
+                },
+              })
+            }
+            onEmergencyReset={async () => {
+              try {
+                await api.emergencyReset();
+                pushToast("success", "Arrêt d'urgence réinitialisé.");
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+          />
+        )}
+      </main>
+
+      {/* Toasts */}
+      {toasts.length > 0 && (
+        <div
+          className="fixed right-4 bottom-4 z-40 flex max-w-sm flex-col gap-2"
+          role="status"
+          aria-live="polite"
+        >
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={
+                toast.kind === "error"
+                  ? "rounded-xl border border-red-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-red-200 shadow-lg"
+                  : toast.kind === "success"
+                    ? "rounded-xl border border-emerald-500/40 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-emerald-200 shadow-lg"
+                    : "rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-xs font-medium text-zinc-200 shadow-lg"
+              }
+            >
+              {toast.text}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Custom confirmation modal */}
+      <ConfirmModal
+        open={confirmDialog !== null}
+        title={confirmDialog?.title ?? ""}
+        description={confirmDialog?.description ?? ""}
+        confirmLabel={confirmDialog?.confirmLabel ?? "Confirmer"}
+        danger={confirmDialog?.danger}
+        onCancel={() => setConfirmDialog(null)}
+        onConfirm={() => {
+          const current = confirmDialog;
+          setConfirmDialog(null);
+          if (current) {
+            void current.action().catch((err) => pushToast("error", String(err)));
+          }
+        }}
+      />
+    </div>
+  );
+}

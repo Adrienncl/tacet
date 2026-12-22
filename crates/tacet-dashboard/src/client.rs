@@ -1,11 +1,13 @@
-//! Bounded, read-only HTTP client for the local Tacet daemon API.
+//! Bounded HTTP client for the Tacet daemon API (read and write).
 
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use reqwest::{redirect::Policy, Client, Response, StatusCode};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use reqwest::{redirect::Policy, Client, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::config::ApiConfig;
 use crate::error::{DashboardError, ErrorKind};
@@ -26,6 +28,22 @@ pub const MAX_METRICS_LIMIT: usize = 200;
 
 const MAX_SESSION_ID_BYTES: usize = 2048;
 const MAX_CURSOR_BYTES: usize = 1024;
+const DEFAULT_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
+const TURN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// In-memory authentication credentials attached to daemon API requests.
+#[derive(Debug, Default, Clone)]
+struct AuthCredentials {
+    bearer_token: Option<String>,
+    session_cookie: Option<String>,
+}
+
+/// Safe, secret-free summary of the current client authentication mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthStatus {
+    pub authenticated: bool,
+    pub mode: String,
+}
 
 /// Bounds applied to every HTTP request and response body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,13 +73,15 @@ impl Default for ClientLimits {
     }
 }
 
-/// Read-only loopback API client. It performs only `GET` requests.
+/// Bounded daemon API client supporting both read and write operations.
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
     http: Client,
+    turn_http: Client,
     stream_http: Client,
     limits: ClientLimits,
+    auth: Arc<RwLock<AuthCredentials>>,
 }
 
 impl ApiClient {
@@ -73,6 +93,7 @@ impl ApiClient {
     /// Builds a client with explicit bounds (used by tests as well).
     pub fn with_limits(config: &ApiConfig, limits: ClientLimits) -> Result<Self, DashboardError> {
         let http = build_client(limits.request_timeout, limits.connect_timeout)?;
+        let turn_http = build_client(TURN_TIMEOUT, limits.connect_timeout)?;
         // Streaming responses outlive normal request timeouts; cancellation is
         // driven explicitly by the live controller.
         let stream_http = build_client(
@@ -82,9 +103,70 @@ impl ApiClient {
         Ok(Self {
             base_url: config.base_url().to_string(),
             http,
+            turn_http,
             stream_http,
             limits,
+            auth: Arc::new(RwLock::new(AuthCredentials::default())),
         })
+    }
+
+    /// Returns a secret-free summary of whether write auth is configured.
+    pub fn auth_status(&self) -> AuthStatus {
+        let guard = self
+            .auth
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.session_cookie.is_some() {
+            AuthStatus {
+                authenticated: true,
+                mode: "paired".to_string(),
+            }
+        } else if guard.bearer_token.is_some() {
+            AuthStatus {
+                authenticated: true,
+                mode: "token".to_string(),
+            }
+        } else {
+            AuthStatus {
+                authenticated: false,
+                mode: "none".to_string(),
+            }
+        }
+    }
+
+    /// Configures or clears a static API Bearer token in memory.
+    pub fn set_bearer_token(&self, token: Option<String>) {
+        let mut guard = self
+            .auth
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.bearer_token = token
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+
+    /// Clears all in-memory credentials.
+    pub fn clear_auth(&self) {
+        let mut guard = self
+            .auth
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.bearer_token = None;
+        guard.session_cookie = None;
+    }
+
+    fn attach_auth(&self, mut builder: RequestBuilder) -> RequestBuilder {
+        let guard = self
+            .auth
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cookie) = guard.session_cookie.as_deref() {
+            builder = builder.header(COOKIE, cookie);
+        }
+        if let Some(token) = guard.bearer_token.as_deref() {
+            builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        builder
     }
 
     pub fn base_url(&self) -> &str {
@@ -101,10 +183,10 @@ impl ApiClient {
 
     async fn get_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, DashboardError> {
         let url = self.endpoint(path);
-        let response = self
-            .http
-            .get(&url)
-            .header(ACCEPT, "application/json")
+        let request = self
+            .attach_auth(self.http.get(&url))
+            .header(ACCEPT, "application/json");
+        let response = request
             .send()
             .await
             .map_err(|err| map_transport_error(&self.base_url, &err))?;
@@ -113,6 +195,370 @@ impl ApiClient {
             return Err(self.response_error(status, response).await);
         }
         read_bounded(response, max_bytes, &self.base_url).await
+    }
+
+    async fn send_json_request(
+        &self,
+        client: &Client,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Vec<String>), DashboardError> {
+        let url = self.endpoint(path);
+        let mut request = self
+            .attach_auth(client.request(method, &url))
+            .header(ACCEPT, "application/json");
+        if let Some(payload) = body {
+            request = request
+                .header(CONTENT_TYPE, "application/json")
+                .json(payload);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|err| map_transport_error(&self.base_url, &err))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.response_error(status, response).await);
+        }
+        let set_cookies: Vec<String> = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|val| val.to_str().ok().map(str::to_string))
+            .collect();
+        let bytes = read_bounded(response, max_bytes, &self.base_url).await?;
+        Ok((bytes, set_cookies))
+    }
+
+    /// Performs a bounded `GET` returning an arbitrary JSON value.
+    pub async fn get_json_value(&self, path: &str) -> Result<Value, DashboardError> {
+        let bytes = self.get_bytes(path, DEFAULT_JSON_MAX_BYTES).await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
+    /// Performs a bounded `POST` with a JSON body returning a JSON value.
+    pub async fn post_json_value(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, DashboardError> {
+        let (bytes, _) = self
+            .send_json_request(
+                &self.http,
+                reqwest::Method::POST,
+                path,
+                body,
+                DEFAULT_JSON_MAX_BYTES,
+            )
+            .await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
+    /// Performs a bounded `POST` using the long-running turn/task timeout.
+    pub async fn post_long_json_value(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, DashboardError> {
+        let (bytes, _) = self
+            .send_json_request(
+                &self.turn_http,
+                reqwest::Method::POST,
+                path,
+                body,
+                self.limits.max_session_detail_bytes,
+            )
+            .await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
+    /// Performs a bounded `PUT` with a JSON body returning a JSON value.
+    pub async fn put_json_value(&self, path: &str, body: &Value) -> Result<Value, DashboardError> {
+        let (bytes, _) = self
+            .send_json_request(
+                &self.http,
+                reqwest::Method::PUT,
+                path,
+                Some(body),
+                DEFAULT_JSON_MAX_BYTES,
+            )
+            .await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
+    /// Performs a bounded `DELETE` returning a JSON value.
+    pub async fn delete_json_value(&self, path: &str) -> Result<Value, DashboardError> {
+        let (bytes, _) = self
+            .send_json_request(
+                &self.http,
+                reqwest::Method::DELETE,
+                path,
+                None,
+                DEFAULT_JSON_MAX_BYTES,
+            )
+            .await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
+    /// Exchanges a one-time pairing code via `POST /v1/auth/pair` and stores
+    /// the returned `tacet_session` cookie in memory.
+    pub async fn pair_with_code(&self, code: &str) -> Result<AuthStatus, DashboardError> {
+        let payload = json!({ "code": code.trim() });
+        let (_, set_cookies) = self
+            .send_json_request(
+                &self.http,
+                reqwest::Method::POST,
+                "/v1/auth/pair",
+                Some(&payload),
+                self.limits.max_health_bytes,
+            )
+            .await?;
+        let cookie_pair = set_cookies
+            .iter()
+            .find_map(|header| header.split(';').next().map(str::trim))
+            .filter(|pair| pair.starts_with("tacet_session="))
+            .map(str::to_string)
+            .ok_or_else(|| {
+                DashboardError::invalid_response(
+                    "Réponse d'appairage invalide : cookie de session absent.",
+                )
+            })?;
+        {
+            let mut guard = self
+                .auth
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.session_cookie = Some(cookie_pair);
+        }
+        Ok(self.auth_status())
+    }
+
+    /// Logs out of the paired session on the daemon and clears local auth.
+    pub async fn logout(&self) -> Result<AuthStatus, DashboardError> {
+        let _ = self.post_json_value("/v1/auth/logout", None).await;
+        self.clear_auth();
+        Ok(self.auth_status())
+    }
+
+    /// Creates a new chat session via `POST /v1/sessions`.
+    pub async fn create_session(&self, title: Option<&str>) -> Result<Value, DashboardError> {
+        let payload = match title.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(title) => json!({ "title": title }),
+            None => json!({}),
+        };
+        self.post_json_value("/v1/sessions", Some(&payload)).await
+    }
+
+    /// Sends a user prompt to a session via `POST /v1/sessions/{id}/turns`.
+    pub async fn send_turn(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        agent: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(session_id)?;
+        let path = format!("/v1/sessions/{segment}/turns");
+        let mut payload = json!({ "prompt": prompt });
+        if let Some(agent) = agent.map(str::trim).filter(|value| !value.is_empty()) {
+            payload["agent"] = json!(agent);
+        }
+        self.post_long_json_value(&path, Some(&payload)).await
+    }
+
+    /// Interrupts an active turn via `POST /v1/sessions/{id}/interrupt`.
+    pub async fn interrupt_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(session_id)?;
+        let path = format!("/v1/sessions/{segment}/interrupt");
+        self.post_json_value(&path, None).await
+    }
+
+    /// Fetches `GET /v1/approvals`.
+    pub async fn list_approvals(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/approvals").await
+    }
+
+    /// Approves or denies a pending tool approval via `POST /v1/approvals/{id}/approve|deny`.
+    pub async fn decide_approval(&self, id: &str, approve: bool) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        let action = if approve { "approve" } else { "deny" };
+        let path = format!("/v1/approvals/{segment}/{action}");
+        self.post_json_value(&path, None).await
+    }
+
+    /// Fetches `GET /v1/tasks`.
+    pub async fn list_tasks(&self, limit: usize) -> Result<Value, DashboardError> {
+        let limit = limit.clamp(1, 100);
+        self.get_json_value(&format!("/v1/tasks?limit={limit}"))
+            .await
+    }
+
+    /// Fetches `GET /v1/tasks/{id}`.
+    pub async fn get_task(&self, task_id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(task_id)?;
+        self.get_json_value(&format!("/v1/tasks/{segment}")).await
+    }
+
+    /// Launches a background task via `POST /v1/tasks`.
+    pub async fn launch_task(
+        &self,
+        input: &str,
+        push: bool,
+        pr: bool,
+        agent: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let mut payload = json!({
+            "input": input,
+            "push": push,
+            "pr": pr,
+        });
+        if let Some(agent) = agent.map(str::trim).filter(|value| !value.is_empty()) {
+            payload["agent"] = json!(agent);
+        }
+        self.post_long_json_value("/v1/tasks", Some(&payload)).await
+    }
+
+    /// Validates and merges a PR via `POST /v1/prs/{number}/validate`.
+    pub async fn validate_pr(&self, number: u64) -> Result<Value, DashboardError> {
+        self.post_json_value(&format!("/v1/prs/{number}/validate"), None)
+            .await
+    }
+
+    /// Lists memory entries via `GET /v1/memory`.
+    pub async fn list_memory(
+        &self,
+        query: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let mut params = Vec::new();
+        if let Some(q) = query.map(str::trim).filter(|v| !v.is_empty()) {
+            params.push(format!("q={}", encode_query_component(q)));
+        }
+        if let Some(cat) = category.map(str::trim).filter(|v| !v.is_empty()) {
+            params.push(format!("category={}", encode_query_component(cat)));
+        }
+        let path = if params.is_empty() {
+            "/v1/memory".to_string()
+        } else {
+            format!("/v1/memory?{}", params.join("&"))
+        };
+        self.get_json_value(&path).await
+    }
+
+    /// Creates a long-term memory entry via `POST /v1/memory`.
+    pub async fn create_memory(
+        &self,
+        category: &str,
+        content: &str,
+        source: &str,
+    ) -> Result<Value, DashboardError> {
+        let payload = json!({
+            "category": category,
+            "content": content,
+            "source": source,
+        });
+        self.post_json_value("/v1/memory", Some(&payload)).await
+    }
+
+    /// Updates a long-term memory entry via `PUT /v1/memory/{id}`.
+    pub async fn update_memory(
+        &self,
+        id: i64,
+        category: &str,
+        content: &str,
+        source: &str,
+    ) -> Result<Value, DashboardError> {
+        let payload = json!({
+            "category": category,
+            "content": content,
+            "source": source,
+        });
+        self.put_json_value(&format!("/v1/memory/{id}"), &payload)
+            .await
+    }
+
+    /// Deletes a memory entry via `DELETE /v1/memory/{id}`.
+    pub async fn delete_memory(&self, id: i64) -> Result<Value, DashboardError> {
+        self.delete_json_value(&format!("/v1/memory/{id}")).await
+    }
+
+    /// Purges memory entries via `POST /v1/memory/purge`.
+    pub async fn purge_memory(&self, category: Option<&str>) -> Result<Value, DashboardError> {
+        let payload = match category.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(cat) => json!({ "category": cat }),
+            None => json!({}),
+        };
+        self.post_json_value("/v1/memory/purge", Some(&payload))
+            .await
+    }
+
+    /// Fetches `GET /v1/drivers`.
+    pub async fn drivers(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/drivers").await
+    }
+
+    /// Fetches `GET /v1/planning`.
+    pub async fn planning(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/planning").await
+    }
+
+    /// Fetches `GET /v1/settings`.
+    pub async fn settings(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/settings").await
+    }
+
+    /// Fetches `GET /v1/permissions`.
+    pub async fn permissions(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/permissions").await
+    }
+
+    /// Saves permissions rules via `PUT /v1/permissions`.
+    pub async fn save_permissions(&self, rules: &Value) -> Result<Value, DashboardError> {
+        self.put_json_value("/v1/permissions", rules).await
+    }
+
+    /// Fetches `GET /v1/team`.
+    pub async fn team(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/team").await
+    }
+
+    /// Stops all active agents via `POST /v1/team/stop`.
+    pub async fn stop_team(&self) -> Result<Value, DashboardError> {
+        self.post_json_value("/v1/team/stop", None).await
+    }
+
+    /// Stops one agent via `POST /v1/agents/{name}/stop`.
+    pub async fn stop_agent(&self, name: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(name)?;
+        self.post_json_value(&format!("/v1/agents/{segment}/stop"), None)
+            .await
+    }
+
+    /// Fetches `GET /v1/audit`.
+    pub async fn audit(&self, limit: usize) -> Result<Value, DashboardError> {
+        let limit = limit.clamp(1, 200);
+        self.get_json_value(&format!("/v1/audit?limit={limit}"))
+            .await
+    }
+
+    /// Fetches `GET /v1/audit/integrity`.
+    pub async fn audit_integrity(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/audit/integrity").await
+    }
+
+    /// Activates persistent emergency stop via `POST /v1/emergency-stop`.
+    pub async fn emergency_stop(&self) -> Result<Value, DashboardError> {
+        let payload = json!({ "source": "tacet-app" });
+        self.post_json_value("/v1/emergency-stop", Some(&payload))
+            .await
+    }
+
+    /// Resets persistent emergency stop via `POST /v1/emergency-stop/reset`.
+    pub async fn emergency_reset(&self) -> Result<Value, DashboardError> {
+        let payload = json!({ "source": "tacet-app" });
+        self.post_json_value("/v1/emergency-stop/reset", Some(&payload))
+            .await
     }
 
     async fn response_error(&self, status: StatusCode, response: Response) -> DashboardError {
@@ -194,8 +640,7 @@ impl ApiClient {
     pub async fn connect_events(&self) -> Result<Response, DashboardError> {
         let url = self.endpoint("/v1/events");
         let request = self
-            .stream_http
-            .get(&url)
+            .attach_auth(self.stream_http.get(&url))
             .header(ACCEPT, "text/event-stream");
         let response = match tokio::time::timeout(self.limits.request_timeout, request.send()).await
         {
@@ -261,6 +706,21 @@ fn validate_sessions_cursor(cursor: &str) -> Result<(), DashboardError> {
         ));
     }
     Ok(())
+}
+
+fn encode_query_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(raw.len());
+    for &byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
 }
 
 fn encode_session_id(session_id: &str) -> Result<String, DashboardError> {
@@ -376,11 +836,21 @@ fn error_for_status(status: StatusCode, code: Option<&str>) -> DashboardError {
     let suffix = code.map(|code| format!(", {code}")).unwrap_or_default();
     let code_num = status.as_u16();
     match code_num {
+        401 => DashboardError::new(
+            ErrorKind::Unauthorized,
+            format!(
+                "Authentification requise : appairez l'application ou saisissez un jeton API (401{suffix})."
+            ),
+        ),
         403 => DashboardError::new(
             ErrorKind::ForbiddenHost,
             format!(
                 "Accès refusé par le daemon : l'en-tête Host doit désigner une adresse locale (403{suffix})."
             ),
+        ),
+        429 => DashboardError::new(
+            ErrorKind::TooManyRequests,
+            format!("Limite atteinte côté daemon (429{suffix}). Réessayez dans un instant."),
         ),
         404 => {
             let message = if code == Some("session_not_found") {

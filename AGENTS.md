@@ -4,8 +4,10 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) before modifying any file in this reposi
 Read [ROADMAP.md](ROADMAP.md) for the product direction and the lot you are working on.
 
 ## 0. Product Direction (read this first)
-Tacet is a harness **on top of already-authenticated LLM CLIs** (Claude Max, Gemini, opencode Go, ChatGPT): a user must never need to buy an API key. The product is multi-subscription, multi-model agents that collaborate (e.g. a Gemini agent reviewing a DeepSeek agent's work). The differentiator is controlled autonomy, not the LLM engine.
+Tacet is a **general-purpose everyday personal AI assistant desktop application (Tauri)** — plus an **optional Developer Mode** for advanced users who code — built **on top of already-authenticated LLM CLIs** (Claude Max, Gemini, opencode Go, ChatGPT): a user must never need to buy an API key.
 
+- **Everyday assistant first, Developer Mode opt-in**: The default experience must feel like a clean, approachable personal assistant (Chat, Tasks & Routines, Memory & Connectors for everyday workflows such as email, web research, notes, and scheduling) with human-in-the-loop approvals before sensitive actions. Advanced coding workflows (Git worktrees, PR review/merge, multi-agent dev/reviewer teams, raw permissions, audit logs) live behind an opt-in **Developer Mode** toggle rather than dominating the default UI.
+- **Multi-subscription, multi-model collaboration**: Users connect their existing subscriptions and can combine models (e.g. a Gemini agent reviewing a DeepSeek agent's work). The differentiator is controlled autonomy, privacy (local-first / own VPS), and subscription reuse — not a custom LLM engine.
 - **Do NOT develop the built-in LLM engine** (`tacet-core` engine, context projection/compaction, prompts, tool schemas, `ToolCall` loop). It is kept only as the optional `api` driver (Lot K). No prompt/context/tool-schema work unless an issue explicitly asks for it.
 - **Model access goes through the `drivers` layer** (one trait, one implementation per CLI: `opencode`, `agy`, `claude`, `codex`). A driver = a headless CLI run with streaming JSON events, permission flags, clean cancellation.
 - **`tacet init` detects authenticated CLIs first.** The API-key path is secondary and must never be the first screen.

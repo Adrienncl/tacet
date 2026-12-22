@@ -1,24 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Thin Tauri 2 shell around the headless `tacet-dashboard` library.
+//! Tauri 2 desktop application shell for Tacet.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use serde_json::Value;
 use tacet_dashboard::backend::status_or_stopped;
 use tacet_dashboard::client::{
-    DEFAULT_ARCHIVE_LIMIT, DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
+    AuthStatus, DEFAULT_ARCHIVE_LIMIT, DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
 };
 use tacet_dashboard::sse::{LiveControl, LiveOptions, LiveSink};
 use tacet_dashboard::view::{
     config_view, ArchivePageView, DashboardConfigView, HealthView, LiveStatusView, MetricsPageView,
     SessionDetailView, SessionsPageView,
 };
-use tacet_dashboard::{DashboardBackend, DashboardError};
+use tacet_dashboard::{ApiConfig, DashboardBackend, DashboardError};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 struct AppState {
-    backend: Result<Arc<DashboardBackend>, DashboardError>,
+    backend: Mutex<Result<Arc<DashboardBackend>, DashboardError>>,
     live: Mutex<Option<LiveControl>>,
     live_generation: AtomicU64,
 }
@@ -26,14 +27,18 @@ struct AppState {
 impl AppState {
     fn new() -> Self {
         Self {
-            backend: DashboardBackend::from_env().map(Arc::new),
+            backend: Mutex::new(DashboardBackend::from_env().map(Arc::new)),
             live: Mutex::new(None),
             live_generation: AtomicU64::new(0),
         }
     }
 
     fn backend(&self) -> Result<Arc<DashboardBackend>, String> {
-        self.backend
+        let guard = self
+            .backend
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
             .as_ref()
             .map(Arc::clone)
             .map_err(|error| error.message.clone())
@@ -52,7 +57,56 @@ impl AppState {
 
 #[tauri::command]
 fn dashboard_config(state: State<'_, AppState>) -> DashboardConfigView {
-    config_view(state.backend.as_ref().map(|backend| backend.config()))
+    let guard = state
+        .backend
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    config_view(guard.as_ref().map(|backend| backend.config()))
+}
+
+#[tauri::command]
+fn connect_daemon(state: State<'_, AppState>, url: String) -> Result<DashboardConfigView, String> {
+    let config = ApiConfig::parse_connection(&url).map_err(|error| error.message)?;
+    let next_backend = DashboardBackend::from_config(config)
+        .map(Arc::new)
+        .map_err(|error| error.message)?;
+    state.live_generation.fetch_add(1, Ordering::SeqCst);
+    state.stop_live();
+    let view = config_view(Ok(next_backend.config()));
+    let mut guard = state
+        .backend
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Ok(next_backend);
+    Ok(view)
+}
+
+#[tauri::command]
+fn auth_status(state: State<'_, AppState>) -> Result<AuthStatus, String> {
+    Ok(state.backend()?.auth_status())
+}
+
+#[tauri::command]
+fn set_bearer_token(
+    state: State<'_, AppState>,
+    token: Option<String>,
+) -> Result<AuthStatus, String> {
+    Ok(state.backend()?.set_bearer_token(token))
+}
+
+#[tauri::command]
+async fn pair_with_code(state: State<'_, AppState>, code: String) -> Result<AuthStatus, String> {
+    let backend = state.backend()?;
+    backend
+        .pair_with_code(&code)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn logout_auth(state: State<'_, AppState>) -> Result<AuthStatus, String> {
+    let backend = state.backend()?;
+    backend.logout().await.map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -76,6 +130,18 @@ async fn fetch_sessions(
 }
 
 #[tauri::command]
+async fn create_session(
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .create_session(title.as_deref())
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_session(
     state: State<'_, AppState>,
     session: String,
@@ -83,6 +149,29 @@ async fn fetch_session(
     let backend = state.backend()?;
     backend
         .session_detail(&session)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn send_turn(
+    state: State<'_, AppState>,
+    session: String,
+    prompt: String,
+    agent: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .send_turn(&session, &prompt, agent.as_deref())
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn interrupt_session(state: State<'_, AppState>, session: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .interrupt_session(&session)
         .await
         .map_err(|error| error.message)
 }
@@ -112,6 +201,225 @@ async fn fetch_metrics(
     let limit = limit.unwrap_or(DEFAULT_METRICS_LIMIT);
     backend
         .metrics(&session, limit)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_approvals(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_approvals()
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn decide_approval(
+    state: State<'_, AppState>,
+    id: String,
+    approve: bool,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .decide_approval(&id, approve)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_tasks(state: State<'_, AppState>, limit: Option<usize>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_tasks(limit.unwrap_or(30))
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_task(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.get_task(&id).await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn launch_task(
+    state: State<'_, AppState>,
+    input: String,
+    push: Option<bool>,
+    pr: Option<bool>,
+    agent: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .launch_task(
+            &input,
+            push.unwrap_or(false),
+            pr.unwrap_or(false),
+            agent.as_deref(),
+        )
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn validate_pr(state: State<'_, AppState>, number: u64) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .validate_pr(number)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_memory(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    category: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_memory(query.as_deref(), category.as_deref())
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn create_memory(
+    state: State<'_, AppState>,
+    category: String,
+    content: String,
+    source: String,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .create_memory(&category, &content, &source)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn update_memory(
+    state: State<'_, AppState>,
+    id: i64,
+    category: String,
+    content: String,
+    source: String,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .update_memory(id, &category, &content, &source)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn delete_memory(state: State<'_, AppState>, id: i64) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .delete_memory(id)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn purge_memory(
+    state: State<'_, AppState>,
+    category: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .purge_memory(category.as_deref())
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_drivers(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.drivers().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_planning(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.planning().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_settings(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.settings().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_permissions(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.permissions().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn save_permissions(state: State<'_, AppState>, rules: Value) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .save_permissions(&rules)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_team(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.team().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn stop_team(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.stop_team().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn stop_agent(state: State<'_, AppState>, name: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .stop_agent(&name)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_audit(state: State<'_, AppState>, limit: Option<usize>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .audit(limit.unwrap_or(50))
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_audit_integrity(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .audit_integrity()
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn emergency_stop(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .emergency_stop()
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn emergency_reset(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .emergency_reset()
         .await
         .map_err(|error| error.message)
 }
@@ -187,11 +495,42 @@ fn main() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             dashboard_config,
+            connect_daemon,
+            auth_status,
+            set_bearer_token,
+            pair_with_code,
+            logout_auth,
             fetch_health,
             fetch_sessions,
+            create_session,
             fetch_session,
+            send_turn,
+            interrupt_session,
             fetch_archive,
             fetch_metrics,
+            fetch_approvals,
+            decide_approval,
+            fetch_tasks,
+            fetch_task,
+            launch_task,
+            validate_pr,
+            fetch_memory,
+            create_memory,
+            update_memory,
+            delete_memory,
+            purge_memory,
+            fetch_drivers,
+            fetch_planning,
+            fetch_settings,
+            fetch_permissions,
+            save_permissions,
+            fetch_team,
+            stop_team,
+            stop_agent,
+            fetch_audit,
+            fetch_audit_integrity,
+            emergency_stop,
+            emergency_reset,
             start_live,
             pause_live,
             resume_live,
@@ -210,5 +549,5 @@ fn main() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running tacet dashboard");
+        .expect("error while running tacet app");
 }
