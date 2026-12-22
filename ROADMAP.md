@@ -255,7 +255,7 @@ Lots **0, A, B, C (code), E (code), I, J (code)** : **0 jour restant** (acquis, 
 
 ### Points ouverts à trancher
 
-1. **Jalon Réel** : définir précisément « incident bloquant » et la preuve attendue pour chacun des 10 critères (journal, captures, exports d'audit, quota total).
+1. **Jalon Réel** : défini dans [docs/V1_VALIDATION.md](docs/V1_VALIDATION.md) (« incident bloquant » vs observation non bloquante, critères pass/fail et preuves attendues pour les lots Phase 2 et les 10 critères cumulatifs), avec vérification préliminaire d'hôte automatisée via [scripts/preflight-v1.sh](scripts/preflight-v1.sh).
 2. **Version et tag** : le workspace est en version `0.1.0` sans tag existant ; décider du bump `1.0.0`, des notes de version et du moment du tag (décision mainteneur, après Jalon Réel vert).
 
 *(Points 1 à 4 de la version précédente tranchés le 22/12/2026 : plafond par tâche ajouté ; releases `tacet` + `tacet-daemon` x86_64/aarch64 et `tacet update` deux binaires livrés ; health-check automatisé ajouté ; WSL documenté en EN/FR.)*
