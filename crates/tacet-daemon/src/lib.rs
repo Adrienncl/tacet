@@ -8,6 +8,7 @@
 mod api;
 mod config;
 mod daemon;
+mod driver_provider;
 mod error;
 mod health;
 mod protocol;
@@ -36,6 +37,9 @@ pub use config::{
 };
 pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
+pub use driver_provider::{
+    build_driver_prompt, parse_driver_kind, resolve_subscription_driver, DriverLlmProvider,
+};
 pub use error::DaemonError;
 pub use health::{
     EmergencyStopHealth, HealthSnapshot, HealthState, SchedulerHealth, TaskBudgetHealth,

@@ -57,6 +57,7 @@ pub struct DriverConfig {
     pub model: Option<String>,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub sandbox: Option<crate::sandbox::DriverSandboxConfig>,
 }
 
 /// One headless invocation request passed to [`Driver::run`].

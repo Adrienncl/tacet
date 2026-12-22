@@ -25,6 +25,9 @@ pub struct DriverSandboxConfig {
     pub credential_home_path: PathBuf,
     pub bwrap_path: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
+    /// Allow outbound network for the model API while keeping filesystem and
+    /// environment isolated. The git remote remains a local bare mirror.
+    pub share_network: bool,
 }
 
 impl DriverSandboxConfig {
@@ -39,6 +42,7 @@ impl DriverSandboxConfig {
             credential_home_path: home.into(),
             bwrap_path: None,
             env: BTreeMap::new(),
+            share_network: false,
         }
     }
 }
@@ -51,6 +55,24 @@ fn forbidden_path(path: &Path) -> bool {
 fn canonical(path: &Path, what: &str) -> Result<PathBuf, String> {
     std::fs::canonicalize(path)
         .map_err(|e| format!("cannot canonicalize {what} '{}': {e}", path.display()))
+}
+
+fn resolve_host_executable(executable: &OsStr) -> Option<PathBuf> {
+    let raw = Path::new(executable);
+    if raw.components().count() > 1 || raw.is_absolute() {
+        return std::fs::canonicalize(raw).ok();
+    }
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(raw))
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+}
+
+fn mounted_read_only(path: &Path) -> bool {
+    RO_MOUNTS
+        .split_whitespace()
+        .any(|mount| path.starts_with(mount))
 }
 
 /// Builds the `bwrap` argv confining a driver command to `config.worktree`.
@@ -66,6 +88,12 @@ pub fn build_driver_bwrap_args(
     let credential = canonical(&config.credential_path, "driver credential")?;
     if forbidden_path(&config.credential_path) || forbidden_path(&credential) {
         return Err("Refusing to expose ~/.ssh or ~/.config/gh to a driver sandbox".into());
+    }
+    let resolved_executable = resolve_host_executable(executable);
+    if let Some(path) = &resolved_executable {
+        if forbidden_path(path) {
+            return Err("Refusing to execute a driver from ~/.ssh or ~/.config/gh".into());
+        }
     }
     let home_path = &config.credential_home_path;
     let hs = home_path.to_string_lossy();
@@ -90,7 +118,7 @@ pub fn build_driver_bwrap_args(
     for flag in "--proc /proc --dev /dev --tmpfs /tmp --bind".split_whitespace() {
         argv.push(flag.into());
     }
-    let wt = worktree.into_os_string();
+    let wt = worktree.clone().into_os_string();
     argv.extend([wt.clone(), wt.clone()]);
 
     let home = Path::new(SANDBOX_HOME);
@@ -105,19 +133,107 @@ pub fn build_driver_bwrap_args(
         argv.extend(["--dir".into(), dir.into()]);
     }
     argv.push("--ro-bind".into());
-    argv.push(credential.into_os_string());
+    argv.push(credential.clone().into_os_string());
     argv.push(destination.into_os_string());
     argv.extend(["--remount-ro".into(), home.into()]);
+    if let Some(path) = &resolved_executable {
+        let already_mounted =
+            mounted_read_only(path) || path.starts_with(&worktree) || path.starts_with(&credential);
+        if !already_mounted {
+            let ancestors: Vec<_> = path
+                .ancestors()
+                .skip(1)
+                .take_while(|p| *p != Path::new("/"))
+                .collect();
+            for dir in ancestors.into_iter().rev() {
+                argv.extend(["--dir".into(), dir.into()]);
+            }
+            argv.push("--ro-bind".into());
+            argv.push(path.clone().into_os_string());
+            argv.push(path.clone().into_os_string());
+        }
+    }
     argv.extend(["--chdir".into(), wt]);
-    for flag in "--unshare-all --die-with-parent --new-session --clearenv".split_whitespace() {
+    for flag in "--unshare-all --die-with-parent --new-session --clearenv"
+        .split_whitespace()
+        .chain(config.share_network.then_some("--share-net"))
+    {
         argv.push(flag.into());
     }
     for (key, value) in sandbox_env(config) {
         argv.extend(["--setenv".into(), key.into(), value.into()]);
     }
-    argv.extend(["--".into(), executable.into()]);
+    argv.extend([
+        "--".into(),
+        resolved_executable
+            .as_deref()
+            .map(|p| p.as_os_str().to_os_string())
+            .unwrap_or_else(|| executable.into()),
+    ]);
     argv.extend(args.iter().cloned());
     Ok(argv)
+}
+
+/// Returns `true` for environment variables carrying tokens, API keys, or
+/// credentials that must never reach a driver process.
+fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "TACET_API_KEY"
+            | "TACET_DAEMON_API_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GH_TOKEN"
+            | "GIT_ASKPASS"
+            | "SSH_AUTH_SOCK"
+            | "SSH_AGENT_PID"
+            | "AWS_ACCESS_KEY_ID"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "OPENAI_API_KEY"
+            | "ANTHROPIC_API_KEY"
+            | "GEMINI_API_KEY"
+    ) || upper.ends_with("_TOKEN")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_API_KEY")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+}
+
+/// Builds the environment for an unsandboxed driver process.
+///
+/// The daemon path always uses the bwrap sandbox (`sandbox_env`), which clears
+/// the whole environment. For other callers, strip host secret variables while
+/// keeping locale, PATH, HOME, and explicit profile configuration.
+pub fn sanitized_driver_env(extra: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    sanitized_driver_env_from(std::env::vars(), extra)
+}
+
+fn sanitized_driver_env_from<I, K, V>(
+    vars: I,
+    extra: &BTreeMap<String, String>,
+) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<String>,
+    V: Into<String>,
+{
+    let mut env = BTreeMap::new();
+    for (key, value) in vars {
+        let key = key.into();
+        if !is_secret_env_key(&key) {
+            env.insert(key, value.into());
+        }
+    }
+    for (key, value) in extra {
+        if !is_secret_env_key(key) {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    if !env.contains_key("PATH") {
+        env.insert("PATH".into(), DEFAULT_PATH.into());
+    }
+    env.into_iter().collect()
 }
 
 /// Builds the allowlisted environment for a sandboxed driver run.
@@ -206,4 +322,73 @@ pub fn bwrap_namespaces_available(config: &DriverSandboxConfig) -> bool {
         .args(["--unshare-all", "--ro-bind", "/", "/", "--", "/bin/true"])
         .output()
         .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_driver_env_strips_host_secrets_and_keeps_home_path() {
+        let env = sanitized_driver_env_from(
+            [
+                ("PATH", "/usr/bin:/bin"),
+                ("HOME", "/tmp/synthetic-home"),
+                ("TACET_API_KEY", "synthetic-api-key"),
+                ("GITHUB_TOKEN", "synthetic-github-token"),
+                ("GH_TOKEN", "synthetic-gh-token"),
+                ("SSH_AUTH_SOCK", "/tmp/agent.sock"),
+            ],
+            &BTreeMap::from([
+                ("LANG".to_string(), "C.UTF-8".to_string()),
+                ("TACET_PROFILE".to_string(), "ignored".to_string()),
+            ]),
+        );
+        let map: BTreeMap<_, _> = env.into_iter().collect();
+        assert_eq!(map.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(
+            map.get("HOME").map(String::as_str),
+            Some("/tmp/synthetic-home")
+        );
+        assert_eq!(map.get("LANG").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(
+            map.get("TACET_PROFILE").map(String::as_str),
+            Some("ignored")
+        );
+        for forbidden in ["TACET_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "SSH_AUTH_SOCK"] {
+            assert!(!map.contains_key(forbidden), "{forbidden} must be stripped");
+        }
+    }
+
+    #[test]
+    fn bwrap_mounts_extra_executable_and_honors_network_flag() {
+        let root = std::env::temp_dir().join(format!("tacet_sandbox_exec_{}", std::process::id()));
+        let worktree = root.join("worktree");
+        let credential = root.join("credential");
+        let executable = root.join("bin/fake-driver");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::write(&credential, "synthetic-credential").unwrap();
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut config = DriverSandboxConfig::new(
+            &worktree,
+            &credential,
+            PathBuf::from(".claude/credentials.json"),
+        );
+        config.share_network = true;
+        let args =
+            build_driver_bwrap_args(&config, executable.as_os_str(), &[OsString::from("arg")])
+                .unwrap();
+        let strings: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(strings.iter().any(|arg| arg == "--share-net"));
+        assert!(strings.iter().any(|arg| arg == "--unshare-all"));
+        let canonical = std::fs::canonicalize(&executable).unwrap();
+        assert!(strings
+            .iter()
+            .any(|arg| arg == &canonical.to_string_lossy().into_owned()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

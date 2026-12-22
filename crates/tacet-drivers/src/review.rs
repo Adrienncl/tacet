@@ -148,6 +148,7 @@ pub(crate) mod tests {
             model: None,
             extra_args: Vec::new(),
             env: Default::default(),
+            sandbox: None,
         })
     }
 

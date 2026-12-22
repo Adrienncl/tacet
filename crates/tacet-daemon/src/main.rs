@@ -1,18 +1,20 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use tacet_core::llm::LlmProvider;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
-    parse_api_bind, Daemon, DaemonConfig, SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS,
-    DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND,
-    DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
-    DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
-    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
-    DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+    parse_api_bind, resolve_subscription_driver, Daemon, DaemonConfig, DriverLlmProvider,
+    SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES,
+    DEFAULT_API_TASK_TIMEOUT, DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH,
+    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
+    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
+    DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
 };
 
 #[tokio::main]
@@ -23,10 +25,38 @@ async fn main() {
         env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
     let settings = EffectiveSettings::resolve(|name| env::var(name).ok());
     let model = settings.model.clone();
-    let api_key = match env::var("TACET_API_KEY") {
-        Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => key,
-        _ => {
-            log_failure("missing_api_key");
+    let explicit_driver = env::var("TACET_DRIVER").ok();
+    let drivers_config_path = env_path("TACET_DRIVERS_CONFIG", ".tacet/drivers.toml");
+    let workdir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    let provider: Arc<dyn LlmProvider> = match resolve_subscription_driver(
+        explicit_driver.as_deref(),
+        &drivers_config_path,
+        env::var("TACET_MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+    ) {
+        Ok(Some((_name, driver))) => Arc::new(DriverLlmProvider::new(
+            driver,
+            workdir,
+            env::var("TACET_MODEL")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
+        )),
+        Ok(None) => match env::var("TACET_API_KEY") {
+            Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {
+                Arc::new(OpenAiCompatibleClient::new(base_url, key, model))
+            }
+            _ => {
+                log_failure_with_reason(
+                    "missing_driver",
+                    "no authenticated subscription CLI driver found and TACET_API_KEY is unset",
+                );
+                std::process::exit(1);
+            }
+        },
+        Err(reason) => {
+            log_failure_with_reason("invalid_driver", &reason);
             std::process::exit(1);
         }
     };
@@ -124,8 +154,7 @@ async fn main() {
         ..DaemonConfig::default()
     };
 
-    let client = OpenAiCompatibleClient::new(base_url, api_key, model);
-    let daemon = Daemon::new(config, client);
+    let daemon = Daemon::new(config, provider);
     if let Err(err) = daemon.run().await {
         match err.reason() {
             Some(reason) => log_failure_with_reason(err.code(), &reason),
