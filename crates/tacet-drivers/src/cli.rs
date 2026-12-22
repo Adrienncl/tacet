@@ -309,7 +309,10 @@ mod tests {
         let script = r#"printf '%s\n' '{"type":"error","message":"rate limit"}'"#;
         let quota = Fake::new(DriverKind::Codex, "codex-quota", script);
         let (result, events) = collect(&CodexDriver::new(quota.1.clone()), quota.request()).await;
-        assert!(matches!(result, Err(DriverError::QuotaExhausted { .. })));
+        assert!(
+            matches!(result, Err(DriverError::QuotaExhausted { .. })),
+            "expected QuotaExhausted, got {result:?} (events: {events:?})"
+        );
         assert!(matches!(events.last(), Some(DriverEvent::Failed { .. })));
         let script = r#"printf '%s\n' '{"type":"turn.started"}'; sleep 30"#;
         let running = Fake::new(DriverKind::Codex, "codex-cancel", script);

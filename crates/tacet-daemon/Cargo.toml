@@ -2,6 +2,7 @@
 name = "tacet-daemon"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Headless local Tacet daemon with durable sessions, health snapshots and graceful shutdown."
 
 [lib]
