@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertOctagon,
   GitPullRequest,
@@ -36,13 +36,21 @@ export function DevModeView({
 }: DevModeViewProps) {
   const [prNumber, setPrNumber] = useState("");
   const [permDraft, setPermDraft] = useState(permissionsJson);
+  const [permDirty, setPermDirty] = useState(false);
   const [savingPerm, setSavingPerm] = useState(false);
+
+  useEffect(() => {
+    if (!permDirty) {
+      setPermDraft(permissionsJson);
+    }
+  }, [permissionsJson, permDirty]);
 
   const handleSavePermissions = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingPerm(true);
     try {
       await onSavePermissions(permDraft);
+      setPermDirty(false);
     } finally {
       setSavingPerm(false);
     }
@@ -63,7 +71,10 @@ export function DevModeView({
           </div>
           <button
             type="button"
-            onClick={() => void onRefresh()}
+            onClick={() => {
+              setPermDirty(false);
+              void onRefresh();
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -178,7 +189,10 @@ export function DevModeView({
             <textarea
               rows={6}
               value={permDraft}
-              onChange={(e) => setPermDraft(e.target.value)}
+              onChange={(e) => {
+                setPermDraft(e.target.value);
+                setPermDirty(true);
+              }}
               spellCheck={false}
               className="w-full rounded-xl border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs text-zinc-200 outline-none focus:border-amber-500/50"
             />

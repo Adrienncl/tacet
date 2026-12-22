@@ -63,6 +63,43 @@ fn frontend_uses_only_local_static_assets_and_strict_html() {
     assert!(APP_JS.contains("Tâches & Routines"));
     assert!(APP_JS.contains("Mémoire & Outils"));
     assert!(STYLES_CSS.contains("system-ui"));
+
+    let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src");
+    for rel in [
+        "App.tsx",
+        "main.tsx",
+        "lib/tauri.ts",
+        "components/ChatView.tsx",
+        "components/ConfirmModal.tsx",
+        "components/DevModeView.tsx",
+        "components/MarkdownMessage.tsx",
+        "components/MemoryToolsView.tsx",
+        "components/SettingsView.tsx",
+        "components/TasksView.tsx",
+    ] {
+        let src = std::fs::read_to_string(ui_src.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read ui/src/{rel}: {err}"));
+        for forbidden in [
+            "dangerouslySetInnerHTML",
+            "innerHTML",
+            "outerHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "fetch(",
+            "XMLHttpRequest",
+            "WebSocket",
+            "localStorage",
+            "sessionStorage",
+            "window.confirm",
+            "window.alert",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "ui/src/{rel} must not use unsafe DOM, storage or network sink: {forbidden}"
+            );
+        }
+    }
 }
 
 #[test]

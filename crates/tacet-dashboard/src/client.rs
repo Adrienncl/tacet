@@ -162,8 +162,7 @@ impl ApiClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(cookie) = guard.session_cookie.as_deref() {
             builder = builder.header(COOKIE, cookie);
-        }
-        if let Some(token) = guard.bearer_token.as_deref() {
+        } else if let Some(token) = guard.bearer_token.as_deref() {
             builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         builder
@@ -315,22 +314,18 @@ impl ApiClient {
                 self.limits.max_health_bytes,
             )
             .await?;
-        let cookie_pair = set_cookies
-            .iter()
-            .find_map(|header| header.split(';').next().map(str::trim))
-            .filter(|pair| pair.starts_with("tacet_session="))
-            .map(str::to_string)
-            .ok_or_else(|| {
-                DashboardError::invalid_response(
-                    "Réponse d'appairage invalide : cookie de session absent.",
-                )
-            })?;
+        let cookie_pair = extract_session_cookie(&set_cookies).ok_or_else(|| {
+            DashboardError::invalid_response(
+                "Réponse d'appairage invalide : cookie de session absent.",
+            )
+        })?;
         {
             let mut guard = self
                 .auth
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.session_cookie = Some(cookie_pair);
+            guard.bearer_token = None;
         }
         Ok(self.auth_status())
     }
@@ -708,6 +703,14 @@ fn validate_sessions_cursor(cursor: &str) -> Result<(), DashboardError> {
     Ok(())
 }
 
+fn extract_session_cookie(set_cookies: &[String]) -> Option<String> {
+    set_cookies
+        .iter()
+        .filter_map(|header| header.split(';').next().map(str::trim))
+        .find(|pair| pair.starts_with("tacet_session="))
+        .map(str::to_string)
+}
+
 fn encode_query_component(raw: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(raw.len());
@@ -845,7 +848,7 @@ fn error_for_status(status: StatusCode, code: Option<&str>) -> DashboardError {
         403 => DashboardError::new(
             ErrorKind::ForbiddenHost,
             format!(
-                "Accès refusé par le daemon : l'en-tête Host doit désigner une adresse locale (403{suffix})."
+                "Accès refusé par le daemon : l'en-tête Host/Origin doit désigner une adresse locale ou l'URL publique configurée (403{suffix})."
             ),
         ),
         429 => DashboardError::new(
@@ -914,5 +917,51 @@ mod tests {
         assert!(validate_sessions_cursor("1700:demo#x").is_err());
         assert!(validate_sessions_cursor("1700:demo x").is_err());
         assert!(validate_sessions_cursor("").is_err());
+    }
+
+    #[test]
+    fn extract_session_cookie_scans_past_other_cookies() {
+        let headers = vec![
+            "other_cookie=abc; Path=/; HttpOnly".to_string(),
+            "tacet_session=demo_val; Path=/; HttpOnly; SameSite=Strict".to_string(),
+        ];
+        assert_eq!(
+            extract_session_cookie(&headers).as_deref(),
+            Some("tacet_session=demo_val")
+        );
+        assert_eq!(extract_session_cookie(&["foo=bar".to_string()]), None);
+    }
+
+    #[test]
+    fn encode_query_component_escapes_reserved_characters() {
+        assert_eq!(encode_query_component("hello world"), "hello%20world");
+        assert_eq!(encode_query_component("a&b=c#d"), "a%26b%3Dc%23d");
+        assert_eq!(encode_query_component("safe_1-2.3~"), "safe_1-2.3~");
+    }
+
+    #[test]
+    fn error_for_status_maps_unauthorized_and_rate_limit() {
+        let unauth = error_for_status(StatusCode::UNAUTHORIZED, Some("unauthorized"));
+        assert_eq!(unauth.kind, ErrorKind::Unauthorized);
+        assert!(unauth.message.contains("401"));
+
+        let limited = error_for_status(StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts"));
+        assert_eq!(limited.kind, ErrorKind::TooManyRequests);
+        assert!(limited.message.contains("429"));
+    }
+
+    #[test]
+    fn auth_status_reflects_bearer_token_and_clear() {
+        let client = ApiClient::new(&ApiConfig::default_config()).unwrap();
+        assert!(!client.auth_status().authenticated);
+        assert_eq!(client.auth_status().mode, "none");
+
+        client.set_bearer_token(Some("  synthetic_token  ".to_string()));
+        assert!(client.auth_status().authenticated);
+        assert_eq!(client.auth_status().mode, "token");
+
+        client.clear_auth();
+        assert!(!client.auth_status().authenticated);
+        assert_eq!(client.auth_status().mode, "none");
     }
 }

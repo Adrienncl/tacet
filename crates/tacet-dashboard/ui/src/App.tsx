@@ -80,6 +80,8 @@ export function App() {
   const [confirmDialog, setConfirmDialog] =
     useState<ConfirmDialogState | null>(null);
   const toastSeq = useRef(1);
+  const selectedSessionRef = useRef<string | null>(null);
+  selectedSessionRef.current = selectedSessionId;
 
   const pushToast = useCallback(
     (kind: ToastMessage["kind"], text: string) => {
@@ -143,7 +145,10 @@ export function App() {
 
       if (sessionsRes.status === "fulfilled") {
         setSessions(sessionsRes.value.sessions);
-        if (!selectedSessionId && sessionsRes.value.sessions.length > 0) {
+        if (
+          !selectedSessionRef.current &&
+          sessionsRes.value.sessions.length > 0
+        ) {
           const firstId = sessionsRes.value.sessions[0].id;
           setSelectedSessionId(firstId);
           void loadSessionDetail(firstId);
@@ -168,7 +173,7 @@ export function App() {
     } catch {
       setConnected(false);
     }
-  }, [loadSessionDetail, selectedSessionId]);
+  }, [loadSessionDetail]);
 
   const refreshTasks = useCallback(async () => {
     try {
@@ -247,6 +252,9 @@ export function App() {
 
   useEffect(() => {
     void refreshCore();
+  }, [refreshCore]);
+
+  useEffect(() => {
     if (!isTauriRuntime()) return;
 
     let unlisten: (() => void) | null = null;
@@ -267,7 +275,7 @@ export function App() {
       unlisten?.();
       void api.stopLive().catch(() => {});
     };
-  }, [refreshApprovals, refreshCore]);
+  }, [refreshApprovals]);
 
   useEffect(() => {
     if (section === "tasks") void refreshTasks();
@@ -536,6 +544,21 @@ export function App() {
               try {
                 const next = await api.connectDaemon(url);
                 setConfig(next);
+                setAuthStatus({ authenticated: false, mode: "none" });
+                setHealth(null);
+                setSessions([]);
+                setSelectedSessionId(null);
+                selectedSessionRef.current = null;
+                setSessionDetail(null);
+                setLiveEvents([]);
+                setApprovals([]);
+                setTasks([]);
+                setPlanning(null);
+                setMemoryEntries([]);
+                setDrivers([]);
+                setAgents([]);
+                setAuditEvents([]);
+                setPermissionsJson('{\n  "allow": [],\n  "deny": []\n}');
                 pushToast("success", "Serveur mis à jour.");
                 await refreshCore();
                 await api.startLive().catch(() => {});
