@@ -31,8 +31,8 @@ use tacet_core::permissions::{
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::{
-    AuditEventInput, CompletedTurn, MessageRole, SchedulerRunUpdate, Session, Store, StoreError,
-    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    AuditEventInput, CompletedTurn, MemoryCategory, MemoryEntry, MessageRole, SchedulerRunUpdate,
+    Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
@@ -1080,6 +1080,97 @@ impl<P: LlmProvider + 'static> State<P> {
             &format!("interrupted={interrupted}"),
         )
         .await;
+    }
+
+    pub(crate) async fn create_memory(
+        &self,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+    ) -> Result<MemoryEntry, StoreError> {
+        let entry = {
+            let mut store = self.store.lock().await;
+            store.insert_memory(category, content, source)?
+        };
+        self.audit(
+            "api",
+            "memory_create",
+            "success",
+            None,
+            None,
+            &format!("id={} category={}", entry.id, category.as_str()),
+        )
+        .await;
+        Ok(entry)
+    }
+
+    pub(crate) async fn update_memory(
+        &self,
+        id: i64,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+    ) -> Result<Option<MemoryEntry>, StoreError> {
+        let updated = {
+            let mut store = self.store.lock().await;
+            if store.update_memory(id, category, content, source)? {
+                store.load_memory(id)?
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = updated.as_ref() {
+            self.audit(
+                "api",
+                "memory_update",
+                "success",
+                None,
+                None,
+                &format!("id={} category={}", entry.id, category.as_str()),
+            )
+            .await;
+        }
+        Ok(updated)
+    }
+
+    pub(crate) async fn delete_memory(&self, id: i64) -> Result<bool, StoreError> {
+        let deleted = {
+            let mut store = self.store.lock().await;
+            store.delete_memory(id)?
+        };
+        if deleted {
+            self.audit(
+                "api",
+                "memory_delete",
+                "success",
+                None,
+                None,
+                &format!("id={id}"),
+            )
+            .await;
+        }
+        Ok(deleted)
+    }
+
+    pub(crate) async fn purge_memory(
+        &self,
+        category: Option<MemoryCategory>,
+    ) -> Result<usize, StoreError> {
+        let deleted = {
+            let mut store = self.store.lock().await;
+            store.purge_memory(category)?
+        };
+        let category_label = category.map_or("all", MemoryCategory::as_str);
+        self.audit(
+            "api",
+            "memory_purge",
+            "success",
+            None,
+            None,
+            &format!("category={category_label} deleted={deleted}"),
+        )
+        .await;
+        Ok(deleted)
     }
 
     pub(crate) fn abort_tasks(&self) {

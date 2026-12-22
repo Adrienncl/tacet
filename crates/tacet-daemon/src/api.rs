@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tacet_core::llm::LlmProvider;
 use tacet_core::permissions::PermissionRulesConfig;
-use tacet_store::{AuditEvent, Session, Store, TaskBudgetKind, TaskRunState};
+use tacet_store::{
+    AuditEvent, MemoryCategory, MemoryEntry, Session, Store, TaskBudgetKind, TaskRunState,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -70,6 +72,18 @@ pub const MAX_TASKS_LIMIT: usize = 200;
 pub const DEFAULT_AUDIT_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/audit`; larger values are capped.
 pub const MAX_AUDIT_LIMIT: usize = 200;
+/// Default page size for `GET /v1/memory`.
+pub const DEFAULT_MEMORY_LIMIT: usize = 50;
+/// Maximum page size for `GET /v1/memory`; larger values are capped.
+pub const MAX_MEMORY_LIMIT: usize = 200;
+/// Maximum serialized response bytes for a memory page.
+pub const MAX_MEMORY_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum byte length accepted for a memory search query.
+pub const MAX_MEMORY_QUERY_BYTES: usize = 256;
+/// Maximum byte length accepted for one memory content field.
+pub const MAX_MEMORY_CONTENT_BYTES: usize = 16 * 1024;
+/// Maximum byte length accepted for one memory source field.
+pub const MAX_MEMORY_SOURCE_BYTES: usize = 512;
 /// Maximum serialized byte length of one SSE `data:` JSON frame.
 pub const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
 /// Maximum HTTP/1 request head (start line plus headers) accepted per request.
@@ -397,7 +411,8 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "events"]
         | ["", "v1", "tasks"]
         | ["", "v1", "tasks", _]
-        | ["", "v1", "audit"] => true,
+        | ["", "v1", "audit"]
+        | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
         _ => false,
     }
@@ -428,8 +443,30 @@ async fn handle_request<P: LlmProvider + 'static>(
         if matches!(segments.as_slice(), ["", "v1", "permissions"]) {
             return handle_put_permissions(state, request).await;
         }
+        if let ["", "v1", "memory", raw_id] = segments.as_slice() {
+            return handle_put_memory(state, request, raw_id).await;
+        }
         if matches!(segments.as_slice(), ["", "v1", "prs", _, "validate"]) {
             return post_only_response();
+        }
+        if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
+        }
+        let mut response = error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "only GET is allowed on this route",
+        );
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return response;
+    }
+
+    if request.method() == Method::DELETE {
+        let segments: Vec<&str> = path.split('/').collect();
+        if let ["", "v1", "memory", raw_id] = segments.as_slice() {
+            return handle_delete_memory(state, request, raw_id).await;
         }
         if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
             return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
@@ -449,6 +486,10 @@ async fn handle_request<P: LlmProvider + 'static>(
         let segments: Vec<&str> = path.split('/').collect();
         match segments.as_slice() {
             ["", "v1", "sessions"] => return handle_post_session(state, request).await,
+            ["", "v1", "memory"] => return handle_post_memory(state, request).await,
+            ["", "v1", "memory", "purge"] => {
+                return handle_post_memory_purge(state, request).await;
+            }
             ["", "v1", "sessions", raw_id, "turns"] => {
                 return handle_post_turn(state, request, raw_id).await;
             }
@@ -525,6 +566,8 @@ async fn handle_request<P: LlmProvider + 'static>(
             decode_segment(raw_id).and_then(|id| handle_task_detail(&state, &id))
         }
         ["", "v1", "audit"] => handle_audit(&state, &params),
+        ["", "v1", "memory"] => handle_memory(&state, &params),
+        ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
             let mut response = error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -801,6 +844,23 @@ async fn read_json_body(request: Request) -> Result<Value, ApiFailure> {
         ));
     }
     Ok(value)
+}
+
+async fn read_empty_or_json_body(request: Request) -> Result<(), ApiFailure> {
+    let has_content_type = request.headers().contains_key(header::CONTENT_TYPE);
+    let has_positive_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .is_some_and(|length| length > 0);
+    if !has_content_type
+        && !has_positive_length
+        && !request.headers().contains_key(header::TRANSFER_ENCODING)
+    {
+        return Ok(());
+    }
+    read_json_body(request).await.map(|_| ())
 }
 
 fn validate_session_id(session_id: &str) -> Result<(), ApiFailure> {
@@ -1352,6 +1412,280 @@ fn handle_audit<P: LlmProvider>(
         &response,
         MAX_AUDIT_RESPONSE_BYTES,
     ))
+}
+
+fn parse_memory_category(raw: &str, code: &'static str) -> Result<MemoryCategory, ApiFailure> {
+    match raw.trim() {
+        "fact" => Ok(MemoryCategory::Fact),
+        "lesson" => Ok(MemoryCategory::Lesson),
+        "rule" => Ok(MemoryCategory::Rule),
+        _ => Err(ApiFailure::bad_request(
+            code,
+            "'category' must be one of fact, lesson, rule",
+        )),
+    }
+}
+
+fn parse_memory_id(raw: &str) -> Result<i64, ApiFailure> {
+    let decoded = decode_segment(raw)?;
+    let invalid =
+        || ApiFailure::bad_request("invalid_memory_id", "memory id must be a positive integer");
+    if decoded.is_empty()
+        || decoded.len() > 20
+        || !decoded.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    match decoded.parse::<i64>() {
+        Ok(id) if id > 0 => Ok(id),
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_memory_content(raw: &str) -> Result<String, ApiFailure> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(ApiFailure::bad_request(
+            "invalid_request",
+            "'content' must not be empty",
+        ));
+    }
+    if value.len() > MAX_MEMORY_CONTENT_BYTES {
+        return Err(ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "memory_content_too_long",
+            format!("'content' exceeds {MAX_MEMORY_CONTENT_BYTES} bytes"),
+        ));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_request",
+            "'content' must not contain control characters",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn validate_memory_source(raw: &str) -> Result<String, ApiFailure> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(ApiFailure::bad_request(
+            "invalid_request",
+            "'source' must not be empty",
+        ));
+    }
+    if value.len() > MAX_MEMORY_SOURCE_BYTES {
+        return Err(ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "memory_source_too_long",
+            format!("'source' exceeds {MAX_MEMORY_SOURCE_BYTES} bytes"),
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ApiFailure::bad_request(
+            "invalid_request",
+            "'source' must not contain control characters",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_memory_write(body: Value) -> Result<(MemoryCategory, String, String), ApiFailure> {
+    let parsed: MemoryWriteRequest = serde_json::from_value(body).map_err(|_| {
+        ApiFailure::bad_request(
+            "invalid_request",
+            "expected string fields 'category', 'content' and 'source'",
+        )
+    })?;
+    let category = parse_memory_category(&parsed.category, "invalid_request")?;
+    let content = validate_memory_content(&parsed.content)?;
+    let source = validate_memory_source(&parsed.source)?;
+    Ok((category, content, source))
+}
+
+fn memory_not_found() -> ApiFailure {
+    ApiFailure::new(
+        StatusCode::NOT_FOUND,
+        "memory_not_found",
+        "unknown memory entry",
+    )
+}
+
+fn handle_memory<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_MEMORY_LIMIT, MAX_MEMORY_LIMIT)?;
+    let category = match query_value(params, "category") {
+        None => None,
+        Some(raw) => Some(parse_memory_category(raw, "invalid_query")?),
+    };
+    let query = query_value(params, "query").unwrap_or("");
+    if query.len() > MAX_MEMORY_QUERY_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            format!("'query' exceeds {MAX_MEMORY_QUERY_BYTES} bytes"),
+        ));
+    }
+    if query.chars().any(char::is_control) {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            "'query' must not contain control characters",
+        ));
+    }
+    let entries = {
+        let store = lock_store(&state.store);
+        store
+            .search_memory(query, category, limit)
+            .map_err(|_| store_failure("search_memory"))?
+    };
+    let response = MemoryListResponse {
+        limit,
+        entries: entries.into_iter().map(MemoryEntryJson::from).collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_MEMORY_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_post_memory<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let (category, content, source) = match parse_memory_write(body) {
+        Ok(parsed) => parsed,
+        Err(failure) => return failure_response(failure),
+    };
+    match state
+        .daemon
+        .create_memory(category, &content, &source)
+        .await
+    {
+        Ok(entry) => respond_json(
+            StatusCode::CREATED,
+            &MemoryEntryResponse {
+                entry: MemoryEntryJson::from(entry),
+            },
+            MAX_MEMORY_RESPONSE_BYTES,
+        ),
+        Err(_) => failure_response(store_failure("insert_memory")),
+    }
+}
+
+async fn handle_put_memory<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match parse_memory_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let (category, content, source) = match parse_memory_write(body) {
+        Ok(parsed) => parsed,
+        Err(failure) => return failure_response(failure),
+    };
+    match state
+        .daemon
+        .update_memory(id, category, &content, &source)
+        .await
+    {
+        Ok(Some(entry)) => respond_json(
+            StatusCode::OK,
+            &MemoryEntryResponse {
+                entry: MemoryEntryJson::from(entry),
+            },
+            MAX_MEMORY_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(memory_not_found()),
+        Err(_) => failure_response(store_failure("update_memory")),
+    }
+}
+
+async fn handle_delete_memory<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match parse_memory_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.delete_memory(id).await {
+        Ok(true) => respond_json(
+            StatusCode::OK,
+            &json!({"ok": true, "id": id, "deleted": true}),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Ok(false) => failure_response(memory_not_found()),
+        Err(_) => failure_response(store_failure("delete_memory")),
+    }
+}
+
+async fn handle_post_memory_purge<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: MemoryPurgeRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected optional string field 'category'",
+            ))
+        }
+    };
+    let category = match parsed.category {
+        None => None,
+        Some(raw) => match parse_memory_category(&raw, "invalid_request") {
+            Ok(category) => Some(category),
+            Err(failure) => return failure_response(failure),
+        },
+    };
+    match state.daemon.purge_memory(category).await {
+        Ok(deleted) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "deleted": deleted,
+                "category": category.map(MemoryCategory::as_str)
+            }),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(_) => failure_response(store_failure("purge_memory")),
+    }
 }
 
 fn handle_tasks<P: LlmProvider>(
@@ -2279,6 +2613,53 @@ struct AuditResponse {
     limit: usize,
     next_before: Option<i64>,
     events: Vec<AuditEventJson>,
+}
+
+#[derive(Serialize)]
+struct MemoryEntryJson {
+    id: i64,
+    category: String,
+    content: String,
+    source: String,
+    created_at: i64,
+}
+
+impl From<MemoryEntry> for MemoryEntryJson {
+    fn from(entry: MemoryEntry) -> Self {
+        Self {
+            id: entry.id,
+            category: entry.category.as_str().to_string(),
+            content: entry.content,
+            source: entry.source,
+            created_at: entry.created_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct MemoryEntryResponse {
+    entry: MemoryEntryJson,
+}
+
+#[derive(Serialize)]
+struct MemoryListResponse {
+    limit: usize,
+    entries: Vec<MemoryEntryJson>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryWriteRequest {
+    category: String,
+    content: String,
+    source: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryPurgeRequest {
+    #[serde(default)]
+    category: Option<String>,
 }
 
 #[derive(Serialize)]

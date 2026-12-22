@@ -57,6 +57,7 @@ const state = {
   drivers: null,
   driversError: null,
   driversLoading: false,
+  memory: { entries: [], loading: false, error: null, editingId: null },
 };
 
 let detailRequestSeq = 0;
@@ -83,6 +84,7 @@ const els = {
     health: document.getElementById("view-health"),
     permissions: document.getElementById("view-permissions"),
     quota: document.getElementById("view-quota"),
+    memory: document.getElementById("view-memory"),
   },
   sessionsList: document.getElementById("sessions-list"),
   sessionsRefresh: document.getElementById("sessions-refresh"),
@@ -144,6 +146,20 @@ const els = {
   permissionsNotice: document.getElementById("permissions-notice"),
   quotaList: document.getElementById("quota-list"),
   quotaRefresh: document.getElementById("quota-refresh"),
+  memoryId: document.getElementById("memory-id"),
+  memoryForm: document.getElementById("memory-form"),
+  memoryCategory: document.getElementById("memory-category"),
+  memoryContent: document.getElementById("memory-content"),
+  memorySource: document.getElementById("memory-source"),
+  memorySubmit: document.getElementById("memory-submit"),
+  memoryCancelEdit: document.getElementById("memory-cancel-edit"),
+  memoryNotice: document.getElementById("memory-notice"),
+  memoryFilterForm: document.getElementById("memory-filter-form"),
+  memoryQuery: document.getElementById("memory-query"),
+  memoryFilterCategory: document.getElementById("memory-filter-category"),
+  memoryRefresh: document.getElementById("memory-refresh"),
+  memoryPurge: document.getElementById("memory-purge"),
+  memoryList: document.getElementById("memory-list"),
 };
 
 /* Small DOM helpers: text nodes only, never markup. */
@@ -396,6 +412,14 @@ function apiPost(path, body) {
   return apiRequest(path, { method: "POST", body, auth: true });
 }
 
+function apiPut(path, body) {
+  return apiRequest(path, { method: "PUT", body, auth: true });
+}
+
+function apiDelete(path, body) {
+  return apiRequest(path, { method: "DELETE", body, auth: true });
+}
+
 function formatApiError(error) {
   if (error instanceof ApiError) {
     if (error.status === 0) {
@@ -452,6 +476,8 @@ function setView(view) {
     loadPermissions();
   } else if (view === "quota") {
     loadDrivers();
+  } else if (view === "memory") {
+    loadMemory();
   }
 }
 
@@ -1593,6 +1619,198 @@ function renderDrivers() {
   }
 }
 
+/* Long-term memory view */
+
+function memoryCategoryLabel(category) {
+  if (category === "fact") {
+    return "Fait";
+  }
+  if (category === "lesson") {
+    return "Leçon";
+  }
+  if (category === "rule") {
+    return "Règle";
+  }
+  return String(category || "—");
+}
+
+function showMemoryNotice(kind, text) {
+  els.memoryNotice.hidden = !text;
+  els.memoryNotice.className = "notice " + (kind === "error" ? "notice-error" : "notice-ok");
+  els.memoryNotice.textContent = text || "";
+}
+
+async function loadMemory() {
+  const memory = state.memory;
+  memory.loading = true;
+  memory.error = null;
+  renderMemory();
+  let path = "/v1/memory?limit=100";
+  const query = els.memoryQuery.value.trim();
+  const category = els.memoryFilterCategory.value;
+  if (query) {
+    path += "&query=" + encodeURIComponent(query);
+  }
+  if (category) {
+    path += "&category=" + encodeURIComponent(category);
+  }
+  try {
+    const data = await apiGet(path);
+    memory.entries = Array.isArray(data.entries) ? data.entries : [];
+    memory.error = null;
+  } catch (error) {
+    memory.entries = [];
+    memory.error = formatApiError(error);
+  } finally {
+    memory.loading = false;
+    renderMemory();
+  }
+}
+
+function renderMemory() {
+  clear(els.memoryList);
+  const memory = state.memory;
+  if (memory.error) {
+    appendNotice(els.memoryList, memory.error, "error-box");
+    return;
+  }
+  if (memory.loading && !memory.entries.length) {
+    appendNotice(els.memoryList, "Chargement de la mémoire…", "muted");
+    return;
+  }
+  if (!memory.entries.length) {
+    appendNotice(els.memoryList, "Aucune entrée mémoire pour ces critères.", "muted");
+    return;
+  }
+  for (const entry of memory.entries) {
+    const card = el("article", "step-item");
+    const head = el("div", "step-head");
+    head.appendChild(el("span", "badge", memoryCategoryLabel(entry.category)));
+    head.appendChild(el("span", "muted small", "id " + String(entry.id) + " · " + formatTime(entry.created_at)));
+    card.appendChild(head);
+    card.appendChild(el("p", "memory-item-content", typeof entry.content === "string" ? entry.content : stringifyValue(entry.content)));
+    card.appendChild(el("p", "memory-item-meta", "source : " + (typeof entry.source === "string" && entry.source ? entry.source : "—")));
+    const actions = el("div", "form-actions");
+    const editButton = el("button", "secondary small", "Modifier");
+    editButton.type = "button";
+    editButton.addEventListener("click", function () {
+      startMemoryEdit(entry);
+    });
+    const deleteButton = el("button", "danger small", "Supprimer");
+    deleteButton.type = "button";
+    deleteButton.addEventListener("click", function () {
+      deleteMemoryEntry(entry);
+    });
+    actions.appendChild(editButton);
+    actions.appendChild(deleteButton);
+    card.appendChild(actions);
+    els.memoryList.appendChild(card);
+  }
+  if (memory.loading) {
+    appendNotice(els.memoryList, "Actualisation…", "muted");
+  }
+}
+
+function startMemoryEdit(entry) {
+  state.memory.editingId = entry.id;
+  els.memoryId.value = String(entry.id);
+  els.memoryCategory.value = entry.category === "lesson" || entry.category === "rule" ? entry.category : "fact";
+  els.memoryContent.value = typeof entry.content === "string" ? entry.content : "";
+  els.memorySource.value = typeof entry.source === "string" ? entry.source : "";
+  els.memorySubmit.textContent = "Enregistrer";
+  els.memoryCancelEdit.hidden = false;
+  showMemoryNotice("", "");
+  els.memoryContent.focus();
+}
+
+function resetMemoryForm() {
+  state.memory.editingId = null;
+  els.memoryId.value = "";
+  els.memoryForm.reset();
+  els.memorySubmit.textContent = "Ajouter";
+  els.memoryCancelEdit.hidden = true;
+}
+
+async function submitMemoryForm(event) {
+  event.preventDefault();
+  const category = els.memoryCategory.value;
+  const content = els.memoryContent.value.trim();
+  const source = els.memorySource.value.trim();
+  if (!content) {
+    showMemoryNotice("error", "Le contenu ne peut pas être vide.");
+    return;
+  }
+  if (!source) {
+    showMemoryNotice("error", "La source ne peut pas être vide.");
+    return;
+  }
+  if (!currentToken()) {
+    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+    return;
+  }
+  const id = state.memory.editingId;
+  els.memorySubmit.disabled = true;
+  try {
+    if (id === null || id === undefined) {
+      await apiPost("/v1/memory", { category, content, source });
+      showMemoryNotice("ok", "Entrée mémoire ajoutée.");
+    } else {
+      await apiPut("/v1/memory/" + encodeURIComponent(String(id)), { category, content, source });
+      showMemoryNotice("ok", "Entrée mémoire mise à jour.");
+    }
+    resetMemoryForm();
+    await loadMemory();
+  } catch (error) {
+    showMemoryNotice("error", "Enregistrement impossible : " + formatApiError(error));
+  } finally {
+    els.memorySubmit.disabled = false;
+  }
+}
+
+async function deleteMemoryEntry(entry) {
+  if (!currentToken()) {
+    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+    return;
+  }
+  if (!window.confirm("Supprimer l'entrée mémoire #" + String(entry.id) + " ? Cette action est irréversible.")) {
+    return;
+  }
+  try {
+    await apiDelete("/v1/memory/" + encodeURIComponent(String(entry.id)), {});
+    if (state.memory.editingId === entry.id) {
+      resetMemoryForm();
+    }
+    showMemoryNotice("ok", "Entrée mémoire supprimée.");
+    await loadMemory();
+  } catch (error) {
+    showMemoryNotice("error", "Suppression impossible : " + formatApiError(error));
+  }
+}
+
+async function purgeMemory() {
+  if (!currentToken()) {
+    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+    return;
+  }
+  const category = els.memoryFilterCategory.value;
+  const scope = category ? "la catégorie « " + memoryCategoryLabel(category) + " »" : "toute la mémoire";
+  if (!window.confirm("Purger " + scope + " ? Cette action est irréversible.")) {
+    return;
+  }
+  els.memoryPurge.disabled = true;
+  try {
+    const result = await apiPost("/v1/memory/purge", category ? { category } : {});
+    const deleted = result && typeof result.deleted === "number" ? result.deleted : 0;
+    showMemoryNotice("ok", "Purge effectuée : " + String(deleted) + " entrée(s) supprimée(s).");
+    resetMemoryForm();
+    await loadMemory();
+  } catch (error) {
+    showMemoryNotice("error", "Purge impossible : " + formatApiError(error));
+  } finally {
+    els.memoryPurge.disabled = false;
+  }
+}
+
 /* Health and live activity views */
 
 async function loadHealth() {
@@ -1940,6 +2158,17 @@ function wireEvents() {
   els.permissionsRefresh.addEventListener("click", loadPermissions);
   els.permissionsForm.addEventListener("submit", savePermissions);
   els.quotaRefresh.addEventListener("click", loadDrivers);
+  els.memoryForm.addEventListener("submit", submitMemoryForm);
+  els.memoryFilterForm.addEventListener("submit", function (event) {
+    event.preventDefault();
+    loadMemory();
+  });
+  els.memoryRefresh.addEventListener("click", loadMemory);
+  els.memoryPurge.addEventListener("click", purgeMemory);
+  els.memoryCancelEdit.addEventListener("click", function () {
+    resetMemoryForm();
+    showMemoryNotice("", "");
+  });
   els.emergencyStop.addEventListener("click", submitEmergencyStop);
   els.emergencyReset.addEventListener("click", resetEmergencyStop);
   els.auditRefresh.addEventListener("click", loadAudit);

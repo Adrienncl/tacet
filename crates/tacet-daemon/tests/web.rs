@@ -358,6 +358,49 @@ async fn http_post_json(
     send_raw_http(addr, &bytes).await.unwrap()
 }
 
+async fn http_put_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(origin) = origin {
+        raw.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
+async fn http_delete_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> HttpResponse {
+    let mut raw = format!(
+        "DELETE {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    if let Some(origin) = origin {
+        raw.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    raw.push_str("\r\n{}");
+    send_raw_http(addr, raw.as_bytes()).await.unwrap()
+}
+
 async fn http_patch_or_other(addr: SocketAddr, method: &str, path: &str) -> HttpResponse {
     let raw = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
@@ -592,6 +635,11 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "audit-list",
         "Arrêt d'urgence",
         "Journal d'audit",
+        "view-memory",
+        "memory-form",
+        "memory-filter-form",
+        "memory-purge",
+        "Mémoire",
     ] {
         assert!(html.contains(expected), "missing panel control: {expected}");
     }
@@ -680,6 +728,8 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
         "/v1/audit",
         "/v1/emergency-stop",
         "/v1/emergency-stop/reset",
+        "/v1/memory",
+        "/v1/memory/purge",
         "window.confirm",
         "source: \"ui\"",
         "emergency_stop_changed",
@@ -859,6 +909,7 @@ async fn web_panel_read_views_need_no_token_but_writes_require_loopback_bearer()
         format!("/v1/sessions/{session_id}/metrics"),
         "/v1/tasks".to_string(),
         "/v1/audit".to_string(),
+        "/v1/memory".to_string(),
     ] {
         let response = http_get(addr, &path).await;
         assert_eq!(response.status, 200, "GET {path} without token");
@@ -878,6 +929,110 @@ async fn web_panel_read_views_need_no_token_but_writes_require_loopback_bearer()
     .await;
     assert_eq!(query_token.status, 400);
     assert_eq!(query_token.json()["error"]["code"], "query_not_allowed");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_memory_view_crud_filter_auth_and_purge() {
+    let tmp = TempDir::new("memory_panel");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let origin = format!("http://{addr}");
+
+    assert_eq!(http_get(addr, "/v1/memory").await.status, 200);
+    let payload = json!({
+        "category": "fact",
+        "content": "memory panel fact",
+        "source": "web-test"
+    });
+    let unauth = http_post_json(addr, "/v1/memory", None, Some(&origin), &payload).await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.json()["error"]["code"], "unauthorized");
+    let created = http_post_json(
+        addr,
+        "/v1/memory",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &payload,
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let id = created.json()["entry"]["id"].as_i64().unwrap();
+    let second = http_post_json(
+        addr,
+        "/v1/memory",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"category": "rule", "content": "memory panel rule", "source": "web-test"}),
+    )
+    .await;
+    assert_eq!(second.status, 201);
+
+    let filtered = http_get(addr, "/v1/memory?category=fact&query=panel")
+        .await
+        .json();
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["entries"][0]["id"], id);
+
+    let updated = http_put_json(
+        addr,
+        &format!("/v1/memory/{id}"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({"category": "lesson", "content": "edited from panel", "source": "web-test-2"}),
+    )
+    .await;
+    assert_eq!(updated.status, 200);
+    assert_eq!(updated.json()["entry"]["category"], "lesson");
+
+    let delete_unauth =
+        http_delete_json(addr, &format!("/v1/memory/{id}"), None, Some(&origin)).await;
+    assert_eq!(delete_unauth.status, 401);
+    let deleted = http_delete_json(
+        addr,
+        &format!("/v1/memory/{id}"),
+        Some(TEST_TOKEN),
+        Some(&origin),
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["deleted"], true);
+
+    let purge_unauth =
+        http_post_json(addr, "/v1/memory/purge", None, Some(&origin), &json!({})).await;
+    assert_eq!(purge_unauth.status, 401);
+    let purged = http_post_json(
+        addr,
+        "/v1/memory/purge",
+        Some(TEST_TOKEN),
+        Some(&origin),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(purged.status, 200);
+    assert_eq!(purged.json()["deleted"], 1);
+
+    let audit = http_get(addr, "/v1/audit?limit=20").await.json();
+    let actions: Vec<&str> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap_or(""))
+        .collect();
+    for expected in [
+        "memory_create",
+        "memory_update",
+        "memory_delete",
+        "memory_purge",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}"
+        );
+    }
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
