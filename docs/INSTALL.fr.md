@@ -215,7 +215,29 @@ Windows est pris en charge via WSL2 avec une distribution Linux (Ubuntu sert de 
 
 6. `tacet update` choisit l'archive Linux correspondant à l'architecture WSL (`x86_64` ou `aarch64`), vérifie `SHA256SUMS`, remplace les deux binaires et accepte `--rollback` comme à la section 6. Redémarrez ensuite le service utilisateur.
 
-## 8. Désinstallation et sauvegarde
+## 8. Application desktop (Windows, macOS, Linux)
+
+Chaque release GitHub taguée publie également des installateurs desktop Tauri natifs aux côtés des archives Linux CLI/daemon et du fichier `SHA256SUMS` :
+
+- **Linux** : paquets `.AppImage` et `.deb`.
+- **macOS** : image disque `.dmg`.
+- **Windows** : installateurs `.msi` et `.exe` (NSIS).
+
+Téléchargez l'installateur correspondant à votre système depuis la page GitHub Releases, vérifiez son empreinte dans `SHA256SUMS`, puis installez-le normalement.
+
+### Connexion à un daemon local
+
+Par défaut, l'application desktop se connecte au daemon local sur la boucle locale `http://127.0.0.1:7878` (modifiable via `TACET_DASHBOARD_API_URL` vers une autre adresse locale). Démarrez `tacet-daemon` en local (ou dans WSL2 sous Windows, qui relaie `127.0.0.1:7878`), puis appairez la session avec un code d'appairage à usage unique généré via `/v1/auth/pairing-codes` (voir section 5).
+
+### Connexion à un daemon distant sur VPS via Tailscale Serve
+
+Pour piloter un `tacet-daemon` hébergé sur un VPS Linux sans ouvrir aucun port public :
+
+1. Sur le VPS, conservez `TACET_DAEMON_API_BIND=127.0.0.1:7878` et exposez-le en HTTPS privé avec `Tailscale Serve` (`tailscale serve --bg http://127.0.0.1:7878`).
+2. Définissez `TACET_DAEMON_API_PUBLIC_URL` dans `~/.config/tacet/tacet.env` sur le VPS avec cette origine HTTPS exacte (par exemple `https://tacet.example.com`) puis redémarrez `tacet-daemon`.
+3. Sur votre ordinateur (connecté au même Tailnet), ouvrez l'application desktop Tacet, saisissez l'URL `https://` du daemon distant dans les paramètres de connexion (le schéma `http://` en clair est refusé hors boucle locale), puis appairez la session avec un code d'appairage à usage unique généré sur le VPS.
+
+## 9. Désinstallation et sauvegarde
 
 Arrêtez et retirez le service utilisateur, les binaires et éventuellement les données locales :
 
@@ -234,9 +256,9 @@ rm -rf "$HOME/.tacet" "$HOME/.config/tacet"
 
 Pour la sauvegarde SQLite en ligne, la restauration guidée (`tacet restore`), les limites de rétention et le dépannage logs/santé, utilisez le [guide d'exploitation](OPERATIONS.md).
 
-## 9. Limites connues
+## 10. Limites connues
 
-- **Cible Linux** : le script d'installation, l'unité utilisateur systemd et les releases précompilées ciblent Linux. Windows n'est pris en charge que via WSL2 (section 7) ; macOS n'est pas pris en charge. Aucun binaire natif Windows, installateur web ni dépôt de paquets tiers n'est fourni.
+- **Cible du daemon et client desktop** : le script d'installation, l'unité utilisateur systemd et les archives précompilées `tacet`/`tacet-daemon` ciblent Linux (et Windows via WSL2, section 7). L'application desktop Tauri est packagée nativement pour Linux (`.AppImage`/`.deb`), macOS (`.dmg`) et Windows (`.msi`/`.exe`) et se connecte à un daemon local ou distant (section 8).
 - **API limitée à la boucle locale** : l'API HTTP et le panneau web écoutent sur la boucle locale (`127.0.0.1`) et refusent les binds ou origines non locaux. Un accès distant demande votre propre tunnel ou proxy, comme `Tailscale Serve`.
 - **Risque de l'outil shell local** : l'outil `run_shell` exécute des commandes sur la machine avec délais et garde-fous. Utilisez un compte non-root dédié, relisez les prompts avant de lancer des tâches non surveillées, et n'exposez pas l'agent à des entrées non fiables sans supervision.
 - **Pas d'application mobile native** : le panneau web est une PWA installable servie par le daemon dans un navigateur ; il n'existe pas d'application native séparée.
