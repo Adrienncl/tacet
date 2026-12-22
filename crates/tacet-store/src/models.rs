@@ -111,6 +111,75 @@ pub struct SessionSummary {
     pub archived_count: u64,
 }
 
+/// Default archive search result limit before clamping.
+pub const DEFAULT_ARCHIVE_SEARCH_LIMIT: usize = 20;
+/// Hard cap on archive search results returned by one call.
+pub const MAX_ARCHIVE_SEARCH_RESULTS: usize = 100;
+/// Default maximum Unicode scalar values in one archive search snippet.
+pub const DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS: usize = 200;
+/// Hard cap on Unicode scalar values in one archive search snippet.
+pub const MAX_ARCHIVE_SEARCH_SNIPPET_CHARS: usize = 512;
+/// Default character budget for a deterministic session summary prompt seed.
+pub const DEFAULT_SESSION_SUMMARY_CHARS: usize = 1_000;
+/// Hard cap on the character budget of a deterministic session summary.
+pub const MAX_SESSION_SUMMARY_CHARS: usize = 4_000;
+
+/// Bounded filters for searching archived turns.
+///
+/// `text` is trimmed and matched case-insensitively as a literal substring of
+/// the archived payload; SQL wildcard characters (`%`, `_`, `\`) have no
+/// special meaning. An empty or whitespace-only `text` performs no text
+/// filtering and lists the newest archived turns matching the other filters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSearchQuery<'a> {
+    pub session_id: Option<&'a str>,
+    /// Inclusive lower bound on `created_at`.
+    pub created_at_from: Option<i64>,
+    /// Inclusive upper bound on `created_at`.
+    pub created_at_to: Option<i64>,
+    pub text: &'a str,
+    pub limit: usize,
+    pub snippet_chars: usize,
+}
+
+impl<'a> ArchiveSearchQuery<'a> {
+    /// Builds a query for `text` with the default limit and snippet cap.
+    pub fn new(text: &'a str) -> Self {
+        Self {
+            session_id: None,
+            created_at_from: None,
+            created_at_to: None,
+            text,
+            limit: DEFAULT_ARCHIVE_SEARCH_LIMIT,
+            snippet_chars: DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS,
+        }
+    }
+}
+
+/// One bounded metadata-only archive search hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSearchMatch {
+    pub session_id: String,
+    pub turn_index: u32,
+    pub created_at: i64,
+    pub snippet: String,
+}
+
+/// Deterministic, bounded summary of a session's permanent messages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDigest {
+    pub session_id: String,
+    pub message_count: u64,
+    pub system_messages: u64,
+    pub user_messages: u64,
+    pub assistant_messages: u64,
+    pub included_messages: u64,
+    pub omitted_messages: u64,
+    pub truncated: bool,
+    /// Prompt-seed text with counts, bounded excerpts and omission markers.
+    pub text: String,
+}
+
 /// Message count and serialized content byte size for one session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageStats {

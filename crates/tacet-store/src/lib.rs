@@ -20,12 +20,15 @@ use serde_json::Value;
 
 pub use error::StoreError;
 pub use models::{
-    ArchivedTurn, AuditEvent, AuditEventInput, CompletedTurn, DailySessionUsage, DailyTaskUsage,
-    MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats, MissionCheckpoint,
-    SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionSummary,
-    StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
-    MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_OUTCOME_CHARS,
-    MAX_AUDIT_SUMMARY_CHARS,
+    ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditEvent, AuditEventInput,
+    CompletedTurn, DailySessionUsage, DailyTaskUsage, MemoryCategory, MemoryEntry, Message,
+    MessageRole, MessageStats, MissionCheckpoint, SchedulerJobState, SchedulerRun,
+    SchedulerRunUpdate, Session, SessionDigest, SessionSummary, StoredTurnMetrics, TaskBudgetKind,
+    TaskRunState, TurnAccounting, TurnMetricsRecord, DEFAULT_ARCHIVE_SEARCH_LIMIT,
+    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_SESSION_SUMMARY_CHARS,
+    MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS, MAX_AUDIT_ACTION_CHARS,
+    MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS,
+    MAX_SESSION_SUMMARY_CHARS,
 };
 pub use retention::{
     RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
@@ -189,6 +192,118 @@ fn limit_to_i64_saturating(limit: usize) -> i64 {
 
 fn i64_from_u64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+const MAX_SESSION_MESSAGE_EXCERPT_CHARS: usize = 240;
+
+fn sanitized_char(ch: char) -> char {
+    if ch.is_control() {
+        ' '
+    } else {
+        ch
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Finds the first case-insensitive match of a pre-lowercased needle and
+/// returns its byte offset in the original `content`.
+fn case_insensitive_match_byte(content: &str, needle_lower: &str) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let mut lowered = String::with_capacity(content.len());
+    let mut origin_bytes = Vec::with_capacity(content.len());
+    for (byte_index, ch) in content.char_indices() {
+        for lower_ch in ch.to_lowercase() {
+            lowered.push(lower_ch);
+            for _ in 0..lower_ch.len_utf8() {
+                origin_bytes.push(byte_index);
+            }
+        }
+    }
+    let found = lowered.find(needle_lower)?;
+    origin_bytes.get(found).copied()
+}
+
+/// Builds a UTF-8-safe snippet around the first match, bounded to `max_chars`
+/// Unicode scalar values including ellipsis markers.
+fn bounded_snippet(content: &str, needle_lower: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total_chars = content.chars().count();
+    if total_chars <= max_chars {
+        return content.chars().map(sanitized_char).collect();
+    }
+    let match_byte = if needle_lower.is_empty() {
+        0
+    } else {
+        case_insensitive_match_byte(content, needle_lower).unwrap_or(0)
+    };
+    let match_char = content
+        .get(..match_byte)
+        .map_or(0, |prefix| prefix.chars().count());
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let start = match_char.saturating_sub(max_chars / 3);
+    let mut content_budget = max_chars;
+    if start > 0 {
+        content_budget -= 1;
+    }
+    if start.saturating_add(content_budget) < total_chars && content_budget > 1 {
+        content_budget -= 1;
+    }
+    let end = start.saturating_add(content_budget).min(total_chars);
+    if end <= start {
+        return content
+            .chars()
+            .take(max_chars)
+            .map(sanitized_char)
+            .collect();
+    }
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    snippet.extend(
+        content
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .map(sanitized_char),
+    );
+    if end < total_chars {
+        snippet.push('…');
+    }
+    if snippet.chars().count() > max_chars {
+        snippet = truncate_chars(&snippet, max_chars);
+    }
+    snippet
+}
+
+fn render_summary_excerpt(raw: &str, content_truncated: bool, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let raw_chars = raw.chars().count();
+    let needs_marker = content_truncated || raw_chars > max_chars;
+    if needs_marker && max_chars == 1 {
+        return "…".to_string();
+    }
+    let cap = if needs_marker {
+        max_chars - 1
+    } else {
+        max_chars
+    };
+    let mut excerpt: String = raw.chars().map(sanitized_char).take(cap).collect();
+    if needs_marker {
+        excerpt.push('…');
+    }
+    excerpt
 }
 
 fn audit_word_looks_secret(word: &str) -> bool {
@@ -890,6 +1005,184 @@ impl Store {
         Ok(MessageStats {
             count: stored_u64(count, "message count")?,
             bytes: stored_u64(bytes, "message byte size")?,
+        })
+    }
+
+    /// Searches archived turns newest first and returns bounded metadata-only
+    /// matches (never raw payloads).
+    ///
+    /// Filters by exact `session_id`, inclusive `created_at_from` /
+    /// `created_at_to` bounds and a trimmed case-insensitive literal substring
+    /// of the archived payload. SQL wildcard characters (`%`, `_`, `\`) are
+    /// matched literally. An empty or whitespace-only text query performs no
+    /// text filtering and lists the newest turns matching the other filters.
+    /// Each match carries a UTF-8-safe snippet capped to
+    /// `min(snippet_chars, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS)` characters, and
+    /// the result count is capped to `min(limit, MAX_ARCHIVE_SEARCH_RESULTS)`
+    /// (`limit == 0` returns no matches).
+    pub fn search_archive(
+        &self,
+        query: &ArchiveSearchQuery<'_>,
+    ) -> Result<Vec<ArchiveSearchMatch>, StoreError> {
+        let limit = query.limit.min(MAX_ARCHIVE_SEARCH_RESULTS);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let snippet_chars = query.snippet_chars.min(MAX_ARCHIVE_SEARCH_SNIPPET_CHARS);
+        let needle = query.text.trim().to_lowercase();
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, turn_index, payload, created_at \
+             FROM archived_turns \
+             WHERE (?1 IS NULL OR session_id = ?1) \
+               AND (?2 IS NULL OR created_at >= ?2) \
+               AND (?3 IS NULL OR created_at <= ?3) \
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        let mut rows = stmt.query(params![
+            query.session_id,
+            query.created_at_from,
+            query.created_at_to
+        ])?;
+        let mut matches = Vec::new();
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(2)?;
+            if !needle.is_empty() && case_insensitive_match_byte(&payload, &needle).is_none() {
+                continue;
+            }
+            let turn_index_raw: i64 = row.get(1)?;
+            let turn_index = u32::try_from(turn_index_raw).map_err(|_| {
+                StoreError::InvalidStoredValue(format!(
+                    "archived turn index out of range: {turn_index_raw}"
+                ))
+            })?;
+            matches.push(ArchiveSearchMatch {
+                session_id: row.get(0)?,
+                turn_index,
+                created_at: row.get(3)?,
+                snippet: bounded_snippet(&payload, &needle, snippet_chars),
+            });
+            if matches.len() >= limit {
+                break;
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Builds a deterministic, bounded prompt-seed summary of one session from
+    /// the permanent `messages` table only; archived turns and tool payloads
+    /// are never read.
+    ///
+    /// Messages are ordered by `position ASC, id ASC`. The rendered `text`
+    /// contains role counts, bounded per-message excerpts and an omission
+    /// marker when not every message fits. The character budget is clamped to
+    /// `MAX_SESSION_SUMMARY_CHARS`; repeated calls on the same database return
+    /// identical output, and an empty or unknown session yields zero counts.
+    pub fn summarize_session(
+        &self,
+        session_id: &str,
+        max_chars: usize,
+    ) -> Result<SessionDigest, StoreError> {
+        let budget = max_chars.min(MAX_SESSION_SUMMARY_CHARS);
+        let (total, system, user, assistant): (i64, i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), \
+                    COALESCE(SUM(CASE WHEN role = 'system' THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END), 0) \
+                 FROM messages WHERE session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        let message_count = stored_u64(total, "message count")?;
+        let system_messages = stored_u64(system, "system message count")?;
+        let user_messages = stored_u64(user, "user message count")?;
+        let assistant_messages = stored_u64(assistant, "assistant message count")?;
+        let header = format!(
+            "session {session_id}: {message_count} messages \
+             (system={system_messages}, user={user_messages}, assistant={assistant_messages})"
+        );
+        if budget == 0 {
+            return Ok(SessionDigest {
+                session_id: session_id.to_string(),
+                message_count,
+                system_messages,
+                user_messages,
+                assistant_messages,
+                included_messages: 0,
+                omitted_messages: message_count,
+                truncated: message_count > 0,
+                text: String::new(),
+            });
+        }
+        let mut text = truncate_chars(&header, budget);
+        let used = text.chars().count();
+        let mut included_messages = 0u64;
+        let mut excerpt_truncated = false;
+        let footer_reserve = if message_count > 0 {
+            format!("\n[omitted {message_count} messages]")
+                .chars()
+                .count()
+        } else {
+            0
+        };
+        let mut entries_budget = budget.saturating_sub(used).saturating_sub(footer_reserve);
+        if message_count > 0 && entries_budget > 0 {
+            let excerpt_fetch_chars = limit_to_i64_saturating(MAX_SESSION_MESSAGE_EXCERPT_CHARS);
+            let mut stmt = self.conn.prepare(
+                "SELECT position, role, substr(content, 1, ?2), length(content) > ?2 \
+                 FROM messages WHERE session_id = ?1 ORDER BY position ASC, id ASC",
+            )?;
+            let mut rows = stmt.query(params![session_id, excerpt_fetch_chars])?;
+            while let Some(row) = rows.next()? {
+                let position_raw: i64 = row.get(0)?;
+                let position = u32::try_from(position_raw).map_err(|_| {
+                    StoreError::InvalidStoredValue(format!(
+                        "message position out of range: {position_raw}"
+                    ))
+                })?;
+                let role = MessageRole::from_db(&row.get::<_, String>(1)?)?;
+                let raw_excerpt: String = row.get(2)?;
+                let content_truncated: bool = row.get(3)?;
+                let prefix = format!("\n[{position} {role}] ");
+                let prefix_chars = prefix.chars().count();
+                if entries_budget <= prefix_chars {
+                    break;
+                }
+                let room = entries_budget - prefix_chars;
+                if content_truncated || raw_excerpt.chars().count() > room {
+                    excerpt_truncated = true;
+                }
+                let excerpt = render_summary_excerpt(&raw_excerpt, content_truncated, room);
+                let entry_chars = prefix_chars + excerpt.chars().count();
+                if entry_chars > entries_budget {
+                    break;
+                }
+                text.push_str(&prefix);
+                text.push_str(&excerpt);
+                entries_budget -= entry_chars;
+                included_messages += 1;
+            }
+        }
+        let omitted_messages = message_count.saturating_sub(included_messages);
+        if omitted_messages > 0 {
+            let marker = format!("\n[omitted {omitted_messages} messages]");
+            let projected = text.chars().count() + marker.chars().count();
+            if projected <= budget {
+                text.push_str(&marker);
+            }
+        }
+        if text.chars().count() > budget {
+            text = truncate_chars(&text, budget);
+        }
+        Ok(SessionDigest {
+            session_id: session_id.to_string(),
+            message_count,
+            system_messages,
+            user_messages,
+            assistant_messages,
+            included_messages,
+            omitted_messages,
+            truncated: omitted_messages > 0 || excerpt_truncated,
+            text,
         })
     }
 
