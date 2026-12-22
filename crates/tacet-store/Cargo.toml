@@ -8,3 +8,4 @@ description = "SQLite persistence layer for Tacet sessions, archived turns and n
 [dependencies]
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"

@@ -274,6 +274,8 @@ pub struct AuditEvent {
     pub task_id: Option<String>,
     pub outcome: String,
     pub summary: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
 }
 
 /// Input used to append one audit event; summaries are redacted and truncated
@@ -287,6 +289,48 @@ pub struct AuditEventInput<'a> {
     pub task_id: Option<&'a str>,
     pub outcome: &'a str,
     pub summary: &'a str,
+}
+
+/// Structured result of verifying the retained audit hash chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditChainVerification {
+    pub valid: bool,
+    pub checked: usize,
+    pub first_bad_id: Option<i64>,
+    pub reason: Option<String>,
+}
+
+/// Filters and caps for a bounded, deterministic audit JSON export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditExportQuery {
+    /// Maximum events to include before hard caps are applied.
+    pub limit: usize,
+    /// Exclusive upper bound on event id (pagination).
+    pub before_id: Option<i64>,
+    /// Inclusive lower bound on event timestamp.
+    pub timestamp_from: Option<i64>,
+    /// Inclusive upper bound on event timestamp.
+    pub timestamp_to: Option<i64>,
+}
+
+/// Default number of audit events returned by one export call.
+pub const DEFAULT_AUDIT_EXPORT_LIMIT: usize = 100;
+/// Hard upper bound on audit events considered for one export call.
+pub const MAX_AUDIT_EXPORT_LIMIT: usize = 500;
+/// Hard cap on the serialized UTF-8 byte length of one audit export.
+pub const MAX_AUDIT_EXPORT_BYTES: usize = 256 * 1024;
+/// Version of the deterministic audit export JSON contract.
+pub const AUDIT_EXPORT_SCHEMA_VERSION: u32 = 1;
+
+impl Default for AuditExportQuery {
+    fn default() -> Self {
+        Self {
+            limit: DEFAULT_AUDIT_EXPORT_LIMIT,
+            before_id: None,
+            timestamp_from: None,
+            timestamp_to: None,
+        }
+    }
 }
 
 /// Persisted UTC-day usage counters for non-interactive task runs.

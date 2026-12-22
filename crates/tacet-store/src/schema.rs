@@ -1,11 +1,11 @@
 //! Ordered transactional schema migrations and pragma setup for the SQLite store.
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{params, Connection, Transaction};
 
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -168,6 +168,67 @@ CREATE TABLE mission_checkpoints (
 );
 "#;
 
+fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
+         ALTER TABLE audit_events ADD COLUMN entry_hash TEXT NOT NULL DEFAULT '';",
+    )?;
+    type LegacyAuditRow = (
+        i64,
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    );
+    let rows: Vec<LegacyAuditRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, timestamp, actor, action, session_id, task_id, outcome, summary \
+             FROM audit_events ORDER BY id ASC",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })?;
+        let mut collected = Vec::new();
+        for row in mapped {
+            collected.push(row?);
+        }
+        collected
+    };
+    let mut prev_hash = crate::AUDIT_GENESIS_HASH.to_string();
+    let mut update =
+        tx.prepare("UPDATE audit_events SET prev_hash = ?1, entry_hash = ?2 WHERE id = ?3")?;
+    for (id, timestamp, actor, action, session_id, task_id, outcome, summary) in rows {
+        let mut event = crate::AuditEvent {
+            id,
+            timestamp,
+            actor,
+            action,
+            session_id,
+            task_id,
+            outcome,
+            summary,
+            prev_hash,
+            entry_hash: String::new(),
+        };
+        event.entry_hash = crate::compute_audit_hash(&event);
+        update.execute(params![event.prev_hash, event.entry_hash, event.id])?;
+        prev_hash = event.entry_hash;
+    }
+    Ok(())
+}
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, SCHEMA_V1),
     Migration::sql(2, SCHEMA_V2),
@@ -175,6 +236,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(4, SCHEMA_V4),
     Migration::sql(5, SCHEMA_V5),
     Migration::sql(6, SCHEMA_V6),
+    Migration::rust(7, migrate_v7_audit_chain),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -353,7 +415,7 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 6);
+        assert_eq!(pragma_i64(&conn, "user_version"), 7);
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         let sessions: i64 = conn
@@ -375,14 +437,15 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 6);
-        assert_eq!(MIGRATIONS.len(), 6);
+        assert_eq!(SCHEMA_VERSION, 7);
+        assert_eq!(MIGRATIONS.len(), 7);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
         assert_eq!(MIGRATIONS[3].target_version, 4);
         assert_eq!(MIGRATIONS[4].target_version, 5);
         assert_eq!(MIGRATIONS[5].target_version, 6);
+        assert_eq!(MIGRATIONS[6].target_version, 7);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
@@ -395,6 +458,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn migration_v7_backfills_audit_hash_chain_without_losing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_with_migrations(
+            &mut conn,
+            &[
+                Migration::sql(1, SCHEMA_V1),
+                Migration::sql(2, SCHEMA_V2),
+                Migration::sql(3, SCHEMA_V3),
+                Migration::sql(4, SCHEMA_V4),
+                Migration::sql(5, SCHEMA_V5),
+                Migration::sql(6, SCHEMA_V6),
+            ],
+            6,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO audit_events (timestamp, actor, action, session_id, task_id, outcome, summary)
+             VALUES (10, 'api', 'turn_submit', 's1', NULL, 'success', 'first'),
+                    (20, 'cli', 'task_launch', NULL, 'task-1', 'success', 'second');",
+        )
+        .unwrap();
+        configure_and_initialize(&mut conn).unwrap();
+        assert_eq!(pragma_i64(&conn, "user_version"), 7);
+        let rows: Vec<(i64, String, String, String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, actor, summary, prev_hash, entry_hash \
+                     FROM audit_events ORDER BY id ASC",
+                )
+                .unwrap();
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .unwrap();
+            mapped.map(|row| row.unwrap()).collect()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].2, "first");
+        assert_eq!(rows[1].2, "second");
+        assert_eq!(rows[0].3, crate::AUDIT_GENESIS_HASH);
+        assert_eq!(rows[1].3, rows[0].4);
+        assert_eq!(
+            rows[0].4,
+            crate::compute_audit_hash(&crate::AuditEvent {
+                id: 1,
+                timestamp: 10,
+                actor: "api".to_string(),
+                action: "turn_submit".to_string(),
+                session_id: Some("s1".to_string()),
+                task_id: None,
+                outcome: "success".to_string(),
+                summary: "first".to_string(),
+                prev_hash: crate::AUDIT_GENESIS_HASH.to_string(),
+                entry_hash: String::new(),
+            })
+        );
     }
 
     #[test]

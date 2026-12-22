@@ -11,24 +11,27 @@ mod models;
 mod retention;
 mod schema;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub use error::StoreError;
 pub use models::{
-    ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditEvent, AuditEventInput,
-    CompletedTurn, DailySessionUsage, DailyTaskUsage, MemoryCategory, MemoryEntry, Message,
-    MessageRole, MessageStats, MissionCheckpoint, SchedulerJobState, SchedulerRun,
-    SchedulerRunUpdate, Session, SessionDigest, SessionSummary, StoredTurnMetrics, TaskBudgetKind,
-    TaskRunState, TurnAccounting, TurnMetricsRecord, DEFAULT_ARCHIVE_SEARCH_LIMIT,
-    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_SESSION_SUMMARY_CHARS,
-    MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS, MAX_AUDIT_ACTION_CHARS,
-    MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS,
-    MAX_SESSION_SUMMARY_CHARS,
+    ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,
+    AuditEventInput, AuditExportQuery, CompletedTurn, DailySessionUsage, DailyTaskUsage,
+    MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats, MissionCheckpoint,
+    SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionDigest, SessionSummary,
+    StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
+    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
+    DEFAULT_SESSION_SUMMARY_CHARS, MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
+    MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS, MAX_SESSION_SUMMARY_CHARS,
 };
 pub use retention::{
     RetentionPolicy, DEFAULT_MAX_ARCHIVED_BYTES_PER_SESSION,
@@ -40,6 +43,9 @@ pub use schema::SCHEMA_VERSION;
 
 /// Relative default database path, already covered by `.gitignore` (`.tacet/`, `*.sqlite`).
 pub const DEFAULT_DATABASE_PATH: &str = ".tacet/tacet.sqlite";
+/// Deterministic chain value preceding the first retained audit event.
+pub const AUDIT_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 /// Default maximum `tacet task` runs per UTC day (`0` disables the cap).
 pub const DEFAULT_TASK_MAX_RUNS_PER_DAY: u64 = 50;
 /// Default maximum `tacet task` tokens per UTC day (`0` disables the cap).
@@ -55,6 +61,73 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn push_audit_hash_field(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    buffer.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    buffer.extend_from_slice(bytes);
+}
+
+fn push_audit_hash_optional(buffer: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            buffer.push(1);
+            push_audit_hash_field(buffer, text.as_bytes());
+        }
+        None => buffer.push(0),
+    }
+}
+
+/// Computes one deterministic SHA-256 audit-chain entry hash over canonical
+/// length-prefixed fields and the event's `prev_hash`.
+pub(crate) fn compute_audit_hash(event: &AuditEvent) -> String {
+    let mut buffer = Vec::with_capacity(256);
+    push_audit_hash_field(&mut buffer, b"tacet-audit-chain-v1");
+    push_audit_hash_field(&mut buffer, &event.id.to_be_bytes());
+    push_audit_hash_field(&mut buffer, &event.timestamp.to_be_bytes());
+    push_audit_hash_field(&mut buffer, event.actor.as_bytes());
+    push_audit_hash_field(&mut buffer, event.action.as_bytes());
+    push_audit_hash_optional(&mut buffer, event.session_id.as_deref());
+    push_audit_hash_optional(&mut buffer, event.task_id.as_deref());
+    push_audit_hash_field(&mut buffer, event.outcome.as_bytes());
+    push_audit_hash_field(&mut buffer, event.summary.as_bytes());
+    push_audit_hash_field(&mut buffer, event.prev_hash.as_bytes());
+    let digest = Sha256::digest(&buffer);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn audit_event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
+    Ok(AuditEvent {
+        id: row.get(0)?,
+        timestamp: row.get(1)?,
+        actor: row.get(2)?,
+        action: row.get(3)?,
+        session_id: row.get(4)?,
+        task_id: row.get(5)?,
+        outcome: row.get(6)?,
+        summary: row.get(7)?,
+        prev_hash: row.get(8)?,
+        entry_hash: row.get(9)?,
+    })
+}
+
+fn audit_event_json(event: &AuditEvent) -> Value {
+    json!({
+        "id": event.id,
+        "timestamp": event.timestamp,
+        "actor": event.actor,
+        "action": event.action,
+        "session_id": event.session_id,
+        "task_id": event.task_id,
+        "outcome": event.outcome,
+        "summary": event.summary,
+        "prev_hash": event.prev_hash,
+        "entry_hash": event.entry_hash,
+    })
 }
 
 fn next_message_position(tx: &Transaction<'_>, session_id: &str) -> Result<u32, StoreError> {
@@ -1733,14 +1806,15 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        retention::evict_excess_audit_events(
-            &tx,
-            id,
-            self.retention.max_audit_events,
-            self.retention.max_audit_bytes,
-        )?;
-        tx.commit()?;
-        Ok(AuditEvent {
+        let prev_hash = tx
+            .query_row(
+                "SELECT entry_hash FROM audit_events WHERE id < ?1 ORDER BY id DESC LIMIT 1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| AUDIT_GENESIS_HASH.to_string());
+        let mut event = AuditEvent {
             id,
             timestamp: input.timestamp,
             actor,
@@ -1749,7 +1823,22 @@ impl Store {
             task_id,
             outcome,
             summary,
-        })
+            prev_hash,
+            entry_hash: String::new(),
+        };
+        event.entry_hash = compute_audit_hash(&event);
+        tx.execute(
+            "UPDATE audit_events SET prev_hash = ?1, entry_hash = ?2 WHERE id = ?3",
+            params![event.prev_hash, event.entry_hash, event.id],
+        )?;
+        retention::evict_excess_audit_events(
+            &tx,
+            id,
+            self.retention.max_audit_events,
+            self.retention.max_audit_bytes,
+        )?;
+        tx.commit()?;
+        Ok(event)
     }
 
     /// Lists audit events newest first, optionally older than `before_id`.
@@ -1760,27 +1849,141 @@ impl Store {
     ) -> Result<Vec<AuditEvent>, StoreError> {
         let limit = limit_to_i64_saturating(limit);
         let mut stmt = self.conn.prepare(
-            "SELECT id, timestamp, actor, action, session_id, task_id, outcome, summary \
+            "SELECT id, timestamp, actor, action, session_id, task_id, outcome, summary, \
+                    prev_hash, entry_hash \
              FROM audit_events WHERE (?2 IS NULL OR id < ?2) \
              ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit, before_id], |row| {
-            Ok(AuditEvent {
-                id: row.get(0)?,
-                timestamp: row.get(1)?,
-                actor: row.get(2)?,
-                action: row.get(3)?,
-                session_id: row.get(4)?,
-                task_id: row.get(5)?,
-                outcome: row.get(6)?,
-                summary: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![limit, before_id], audit_event_from_row)?;
         let mut events = Vec::new();
         for row in rows {
             events.push(row?);
         }
         Ok(events)
+    }
+
+    /// Verifies the retained audit hash chain in ascending id order.
+    ///
+    /// Detects content tampering, link breaks (middle deletion, insertion or
+    /// reordering) and malformed hashes. Retention eviction may drop the oldest
+    /// rows: the first retained row is treated as the chain boundary and its
+    /// `prev_hash` is not compared with an evicted predecessor.
+    pub fn verify_audit_chain(&self) -> Result<AuditChainVerification, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, actor, action, session_id, task_id, outcome, summary, \
+                    prev_hash, entry_hash \
+             FROM audit_events ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut checked = 0usize;
+        let mut previous_entry_hash: Option<String> = None;
+        while let Some(row) = rows.next()? {
+            let event = audit_event_from_row(row)?;
+            checked += 1;
+            let expected = compute_audit_hash(&event);
+            if event.entry_hash != expected {
+                return Ok(AuditChainVerification {
+                    valid: false,
+                    checked,
+                    first_bad_id: Some(event.id),
+                    reason: Some("entry_hash_mismatch".to_string()),
+                });
+            }
+            match previous_entry_hash.as_deref() {
+                Some(previous) if event.prev_hash != previous => {
+                    return Ok(AuditChainVerification {
+                        valid: false,
+                        checked,
+                        first_bad_id: Some(event.id),
+                        reason: Some("prev_hash_mismatch".to_string()),
+                    });
+                }
+                None if event.prev_hash.len() != 64
+                    || !event.prev_hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    return Ok(AuditChainVerification {
+                        valid: false,
+                        checked,
+                        first_bad_id: Some(event.id),
+                        reason: Some("invalid_prev_hash".to_string()),
+                    });
+                }
+                _ => {}
+            }
+            previous_entry_hash = Some(event.entry_hash);
+        }
+        Ok(AuditChainVerification {
+            valid: true,
+            checked,
+            first_bad_id: None,
+            reason: None,
+        })
+    }
+
+    /// Returns a bounded, deterministic JSON export of filtered audit events
+    /// (newest first) together with the current chain verification result.
+    ///
+    /// `limit` is clamped to `MAX_AUDIT_EXPORT_LIMIT`; if the serialized payload
+    /// would exceed `MAX_AUDIT_EXPORT_BYTES`, oldest events in the page are
+    /// dropped and `truncated` is set. No timestamp is generated so identical
+    /// database state produces identical JSON.
+    pub fn export_audit_json(&self, query: &AuditExportQuery) -> Result<String, StoreError> {
+        let effective_limit = query.limit.min(MAX_AUDIT_EXPORT_LIMIT);
+        let fetch_limit = limit_to_i64_saturating(effective_limit.saturating_add(1));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, actor, action, session_id, task_id, outcome, summary, \
+                    prev_hash, entry_hash \
+             FROM audit_events \
+             WHERE (?1 IS NULL OR id < ?1) \
+               AND (?2 IS NULL OR timestamp >= ?2) \
+               AND (?3 IS NULL OR timestamp <= ?3) \
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                query.before_id,
+                query.timestamp_from,
+                query.timestamp_to,
+                fetch_limit
+            ],
+            audit_event_from_row,
+        )?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        let has_more = events.len() > effective_limit;
+        if has_more {
+            events.truncate(effective_limit);
+        }
+        let mut truncated = has_more || query.limit > MAX_AUDIT_EXPORT_LIMIT;
+        let integrity = self.verify_audit_chain()?;
+        loop {
+            let value = json!({
+                "schema_version": AUDIT_EXPORT_SCHEMA_VERSION,
+                "store_schema_version": SCHEMA_VERSION,
+                "filters": {
+                    "limit": effective_limit,
+                    "before_id": query.before_id,
+                    "timestamp_from": query.timestamp_from,
+                    "timestamp_to": query.timestamp_to,
+                },
+                "events": events.iter().map(audit_event_json).collect::<Vec<_>>(),
+                "integrity": {
+                    "valid": integrity.valid,
+                    "checked": integrity.checked,
+                    "first_bad_id": integrity.first_bad_id,
+                    "reason": integrity.reason,
+                },
+                "truncated": truncated,
+            });
+            let rendered = serde_json::to_string(&value)?;
+            if rendered.len() <= MAX_AUDIT_EXPORT_BYTES || events.is_empty() {
+                return Ok(rendered);
+            }
+            events.pop();
+            truncated = true;
+        }
     }
 
     /// Loads persisted UTC-day task usage, or `None` when untouched.
