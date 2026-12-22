@@ -10,6 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tacet_store::Store;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1427,6 +1428,104 @@ exit 1"#,
     let calls = fs::read_to_string(&call_log).unwrap();
     assert_eq!(calls.lines().count(), 1, "quota must not retry: {calls}");
     assert_eq!(git_ok(&repo, &["log", "--oneline"]).lines().count(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_recovers_stale_branch_lock_and_refuses_live_owner() {
+    let dir = unique_dir("branch_lock");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    let key = Sha256::digest(b"feat/task-test");
+    let mut hex = String::new();
+    for byte in key {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    let lock_path = repo.join(".tacet/locks").join(format!("{hex}.lock"));
+    fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    fs::write(&lock_path, format!("pid={}\n", std::process::id())).unwrap();
+
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "updated\n"),
+        final_response("Updated notes."),
+    ]);
+    let db_path = dir.join("state.sqlite");
+    let target_dir = dir.join("target");
+    let refused = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "notes"],
+        &[],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error_step"], "preflight");
+    assert!(
+        report["error"].as_str().unwrap().contains("already locked"),
+        "report: {report}"
+    );
+    assert!(!db_path.exists(), "lock refusal must precede store opening");
+
+    fs::write(&lock_path, "pid=4294967295\n").unwrap();
+    let accepted = run_task(
+        &repo,
+        &db_path,
+        &stub.base_url(),
+        &target_dir,
+        &["task", "--json", "Update", "notes"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&accepted.stdout);
+    let stderr = String::from_utf8_lossy(&accepted.stderr);
+    assert!(
+        accepted.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["status"], "success");
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), "");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task_never_commits_tacet_artifacts_created_by_checks() {
+    let dir = unique_dir("tacet_artifacts_commit");
+    let repo = dir.join("repo");
+    init_non_rust_repo(&repo);
+    write_project_checks(
+        &repo,
+        r#"[{"name":"mkdir","program":"mkdir","args":["-p",".tacet/locks",".tacet/cargo-target"]},{"name":"touch","program":"touch","args":[".tacet/locks/run.lock",".tacet/cargo-target/out"]}]"#,
+    );
+    let stub = StubLlm::start(vec![
+        tool_call_response("notes.md", "checked\n"),
+        final_response("Updated notes."),
+    ]);
+    let output = run_task(
+        &repo,
+        &dir.join("state.sqlite"),
+        &stub.base_url(),
+        &dir.join("target"),
+        &["task", "--json", "Update", "notes"],
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "task failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["changed_files"], json!(["notes.md"]));
+    let committed = git_ok(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(committed.trim(), "notes.md");
+    let tracked = git_ok(&repo, &["ls-files"]);
+    assert!(!tracked.contains(".tacet"), "tracked: {tracked}");
+    assert!(repo.join(".tacet/locks/run.lock").exists());
+    assert!(repo.join(".tacet/cargo-target/out").exists());
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -5,6 +5,7 @@ mod init;
 mod queue;
 mod session;
 mod task;
+mod task_lock;
 mod triggers;
 mod update;
 

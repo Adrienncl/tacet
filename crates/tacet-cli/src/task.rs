@@ -75,6 +75,11 @@ const RUST_DEFAULT_CHECKS: &[(&str, &[&str])] = &[
     ("test", &["test", "--workspace"]),
 ];
 
+const DEFAULT_SHARED_TARGET_DIR: &str = ".tacet/cargo-target";
+const SHARED_TARGET_DIR_ENV: &str = "TACET_SHARED_TARGET_DIR";
+const MAX_BUILD_JOBS_ENV: &str = "TACET_MAX_BUILD_JOBS";
+const DEFAULT_MAX_BUILD_JOBS: usize = 2;
+
 /// Structured project check configured in `.tacet/config.json` or via a
 /// repeatable `tacet task --check <JSON>` flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -789,6 +794,74 @@ fn check_commands(specs: Vec<CheckSpec>) -> Vec<CheckCommand> {
         .collect()
 }
 
+fn is_cargo_check(check: &CheckCommand) -> bool {
+    let trimmed = check.program.trim();
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(trimmed);
+    name.eq_ignore_ascii_case("cargo") || name.eq_ignore_ascii_case("cargo.exe")
+}
+
+fn non_empty_env(lookup: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    lookup(name)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Shared Cargo target directory: explicit `TACET_SHARED_TARGET_DIR` wins,
+/// then an inherited explicit `CARGO_TARGET_DIR`, then `.tacet/cargo-target`.
+fn resolve_cargo_target_dir(lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    if let Some(shared) = non_empty_env(lookup, SHARED_TARGET_DIR_ENV) {
+        return shared;
+    }
+    if let Some(explicit) = non_empty_env(lookup, "CARGO_TARGET_DIR") {
+        return explicit;
+    }
+    DEFAULT_SHARED_TARGET_DIR.to_string()
+}
+
+/// Capped Cargo parallelism: preserve an explicit caller `CARGO_BUILD_JOBS`,
+/// otherwise use `TACET_MAX_BUILD_JOBS`, otherwise cap at 2.
+fn resolve_build_jobs(lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    if let Some(explicit) = non_empty_env(lookup, "CARGO_BUILD_JOBS") {
+        return explicit;
+    }
+    if let Some(raw) = non_empty_env(lookup, MAX_BUILD_JOBS_ENV) {
+        if let Ok(parsed) = raw.parse::<usize>() {
+            if parsed > 0 {
+                return parsed.to_string();
+            }
+        }
+    }
+    let available = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1);
+    available.clamp(1, DEFAULT_MAX_BUILD_JOBS).to_string()
+}
+
+fn cargo_check_env(
+    check: &CheckCommand,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    if !is_cargo_check(check) {
+        return Vec::new();
+    }
+    vec![
+        (
+            "CARGO_TARGET_DIR".to_string(),
+            resolve_cargo_target_dir(lookup),
+        ),
+        ("CARGO_BUILD_JOBS".to_string(), resolve_build_jobs(lookup)),
+    ]
+}
+
+fn is_tacet_artifact(path: &str) -> bool {
+    path.replace('\\', "/")
+        .split('/')
+        .any(|component| component == ".tacet")
+}
+
 fn resolve_checks(root: &Path, cli_checks: &[CheckSpec]) -> Result<ResolvedChecks, String> {
     if root.join("Cargo.toml").is_file() {
         let commands = RUST_DEFAULT_CHECKS
@@ -1298,6 +1371,10 @@ async fn run_task_inner<P: LlmProvider + 'static>(
     };
     let resolved_checks = match resolve_checks(&context.root, &options.checks) {
         Ok(checks) => checks,
+        Err(err) => return preflight_failure(options.json, started, err),
+    };
+    let _branch_lock = match crate::task_lock::TaskLock::acquire(&context.root, &context.branch) {
+        Ok(lock) => lock,
         Err(err) => return preflight_failure(options.json, started, err),
     };
 
@@ -2174,7 +2251,15 @@ fn parse_status_entries(bytes: &[u8]) -> Vec<StatusEntry> {
 async fn status_entries(root: &Path) -> Result<Vec<StatusEntry>, String> {
     let output = run_git(
         root,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude).tacet",
+        ],
         GIT_TIMEOUT,
     )
     .await?;
@@ -2194,7 +2279,7 @@ async fn changed_entries(
     let entries = status_entries(root).await?;
     Ok(entries
         .into_iter()
-        .filter(|entry| !baseline.contains(&entry.path))
+        .filter(|entry| !baseline.contains(&entry.path) && !is_tacet_artifact(&entry.path))
         .collect())
 }
 
@@ -2423,6 +2508,12 @@ async fn run_checks_with_limits(
         let started = Instant::now();
         let mut cmd = Command::new(&check.program);
         cmd.args(&check.args).current_dir(root);
+        if is_cargo_check(check) {
+            let lookup = |name: &str| env::var(name).ok();
+            for (key, value) in cargo_check_env(check, &lookup) {
+                cmd.env(key, value);
+            }
+        }
         let (status, exit_code, output) = match run_command_bounded(cmd, limit, max_bytes).await {
             Ok(output) => {
                 let status = if output.status.success() {
@@ -3383,6 +3474,157 @@ mod tests {
                 sent_chars: 3_000,
             }
         );
+    }
+
+    fn dummy_cargo_check() -> CheckCommand {
+        CheckCommand {
+            name: "clippy".to_string(),
+            program: "cargo".to_string(),
+            args: vec!["clippy".to_string()],
+        }
+    }
+
+    fn env_lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    #[test]
+    fn cargo_checks_get_shared_target_dir_and_capped_build_jobs() {
+        let check = dummy_cargo_check();
+        let empty = env_lookup(&[]);
+        let env = cargo_check_env(&check, &empty);
+        let target = env
+            .iter()
+            .find(|(key, _)| key == "CARGO_TARGET_DIR")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(target, Some(".tacet/cargo-target"));
+        let jobs: usize = env
+            .iter()
+            .find(|(key, _)| key == "CARGO_BUILD_JOBS")
+            .and_then(|(_, value)| value.parse().ok())
+            .expect("CARGO_BUILD_JOBS must be numeric");
+        assert!((1..=2).contains(&jobs), "jobs must be capped at 2: {jobs}");
+
+        let shared = env_lookup(&[("TACET_SHARED_TARGET_DIR", "shared/target")]);
+        let env = cargo_check_env(&check, &shared);
+        assert!(env.contains(&("CARGO_TARGET_DIR".to_string(), "shared/target".to_string())));
+
+        let explicit_target = env_lookup(&[
+            ("CARGO_TARGET_DIR", "caller-target"),
+            ("TACET_SHARED_TARGET_DIR", ""),
+        ]);
+        let env = cargo_check_env(&check, &explicit_target);
+        assert!(env.contains(&("CARGO_TARGET_DIR".to_string(), "caller-target".to_string())));
+
+        let capped = env_lookup(&[("TACET_MAX_BUILD_JOBS", "3")]);
+        let env = cargo_check_env(&check, &capped);
+        assert!(env.contains(&("CARGO_BUILD_JOBS".to_string(), "3".to_string())));
+
+        let caller_override =
+            env_lookup(&[("CARGO_BUILD_JOBS", "7"), ("TACET_MAX_BUILD_JOBS", "1")]);
+        let env = cargo_check_env(&check, &caller_override);
+        assert!(env.contains(&("CARGO_BUILD_JOBS".to_string(), "7".to_string())));
+
+        let non_cargo = CheckCommand {
+            name: "lint".to_string(),
+            program: "echo".to_string(),
+            args: vec!["ok".to_string()],
+        };
+        assert!(cargo_check_env(&non_cargo, &empty).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cargo_check_environment_is_propagated_to_the_spawned_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        struct RestoreEnv(Vec<(String, Option<String>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => env::set_var(key, value),
+                        None => env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        let _guard = ENV_LOCK.lock().await;
+        let keys = [
+            "CARGO_TARGET_DIR",
+            "TACET_SHARED_TARGET_DIR",
+            "CARGO_BUILD_JOBS",
+            "TACET_MAX_BUILD_JOBS",
+        ];
+        let saved = RestoreEnv(
+            keys.iter()
+                .map(|key| ((*key).to_string(), env::var(key).ok()))
+                .collect(),
+        );
+        env::remove_var("CARGO_TARGET_DIR");
+        env::set_var("TACET_SHARED_TARGET_DIR", "synthetic-shared-target");
+        env::remove_var("CARGO_BUILD_JOBS");
+        env::set_var("TACET_MAX_BUILD_JOBS", "1");
+
+        let root = temp_root("cargo_env");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fake_cargo = bin.join("cargo");
+        fs::write(
+            &fake_cargo,
+            "#!/bin/sh\nprintf 'target=%s\\n' \"$CARGO_TARGET_DIR\"\nprintf 'jobs=%s\\n' \"$CARGO_BUILD_JOBS\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        let checks = vec![CheckCommand {
+            name: "cargo-env".to_string(),
+            program: fake_cargo.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        }];
+        let results = run_checks_with_limits(
+            &root,
+            &checks,
+            Duration::from_secs(5),
+            MAX_CHECK_OUTPUT_BYTES,
+        )
+        .await;
+        assert_eq!(results[0].status, StepStatus::Success, "{results:?}");
+        assert!(
+            results[0].output.contains("target=synthetic-shared-target"),
+            "output: {}",
+            results[0].output
+        );
+        assert!(
+            results[0].output.contains("jobs=1"),
+            "output: {}",
+            results[0].output
+        );
+        drop(saved);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tacet_artifacts_are_never_committed() {
+        assert!(is_tacet_artifact(".tacet/locks/abc.lock"));
+        assert!(is_tacet_artifact("nested/.tacet/cargo-target/debug/out"));
+        assert!(!is_tacet_artifact("src/.tacet_helper.rs"));
+        assert!(is_forbidden_path(".tacet/locks/abc.lock"));
+        assert!(is_forbidden_path(".tacet/cargo-target/debug/out"));
+
+        let root = temp_root("tacet_artifacts");
+        fs::create_dir_all(root.join(".tacet/locks")).unwrap();
+        fs::write(root.join(".tacet/locks/abc.lock"), "pid=1\n").unwrap();
+        let err =
+            validate_committable_files(&root, &[".tacet/locks/abc.lock".to_string()]).unwrap_err();
+        assert!(err.contains("forbidden path"), "error: {err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
