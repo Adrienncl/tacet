@@ -40,6 +40,7 @@ use tacet_store::{
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
+use crate::approval::{ApprovalManager, DaemonApprovalGate, MAX_PENDING_APPROVALS};
 use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
@@ -71,19 +72,26 @@ pub(crate) fn load_permission_rules(path: &Path) -> Result<Option<PermissionRule
     }
 }
 
-/// Builds the non-interactive daemon permission gate.
-///
-/// Headless daemon execution never prompts on stdin: `deny` rules reject tool
-/// calls cleanly, and `allow`/default rules fall through to `AllowAllGate`.
-/// Builds the daemon permission gate for an optional attributed agent. A named
-/// agent uses strict per-agent/per-role rules from `.tacet/permissions.json`
-/// and is denied explicitly when no entry exists; unattributed turns keep the
-/// daemon-wide allow/deny rules.
+/// Builds the daemon permission gate for tests around the default allow-all
+/// inner gate.
+#[cfg(test)]
 pub(crate) fn build_daemon_permission_gate_for_agent(
     rules: Option<PermissionRulesConfig>,
     agent: Option<(&str, Option<&str>)>,
 ) -> Arc<dyn ToolPermissionGate> {
-    let inner: Arc<dyn ToolPermissionGate> = Arc::new(AllowAllGate);
+    build_daemon_permission_gate_with_inner(rules, agent, Arc::new(AllowAllGate))
+}
+
+/// Builds the daemon permission gate for an optional attributed agent around a
+/// caller-provided inner gate. A named agent uses strict per-agent/per-role
+/// rules from `.tacet/permissions.json` and is denied explicitly when no entry
+/// exists; unattributed turns keep the daemon-wide allow/deny rules. Those
+/// rules always run before the inner interactive approval gate.
+pub(crate) fn build_daemon_permission_gate_with_inner(
+    rules: Option<PermissionRulesConfig>,
+    agent: Option<(&str, Option<&str>)>,
+    inner: Arc<dyn ToolPermissionGate>,
+) -> Arc<dyn ToolPermissionGate> {
     match agent {
         Some((name, role)) => Arc::new(AgentPermissionGate::new(
             rules.unwrap_or_default(),
@@ -598,6 +606,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 runs_limit: config.task_limits.max_runs_per_day,
                 tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
                 tokens_limit: config.task_limits.max_tokens_per_day,
+                tokens_per_task_limit: config.task_limits.max_tokens_per_task,
             }
         };
         {
@@ -620,16 +629,26 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             Arc::clone(&clock),
         ));
         let active_tasks = Arc::new(StdMutex::new(HashMap::new()));
+        let store = Arc::new(AsyncMutex::new(store));
+        let approvals = Arc::new(ApprovalManager::new(
+            Arc::clone(&events),
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            config.approval_timeout,
+            MAX_PENDING_APPROVALS,
+        ));
         let state = Arc::new(State {
             config: config.clone(),
             provider,
-            store: AsyncMutex::new(store),
+            store,
             health: Arc::clone(&health),
             shutting_down: AtomicBool::new(false),
+            shutdown_token: CancellationToken::new(),
             emergency_stopped: AtomicBool::new(emergency_stopped_at.is_some()),
             emergency_stopped_at: AtomicI64::new(emergency_stopped_at.unwrap_or(0)),
             clock: Arc::clone(&clock),
             events: Arc::clone(&events),
+            approvals,
             active_turns: Arc::new(ActiveTurns::new()),
             task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
             task_handles: StdMutex::new(Vec::new()),
@@ -742,6 +761,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         };
 
         state.shutting_down.store(true, Ordering::SeqCst);
+        state.shutdown_token.cancel();
         drop(listener);
 
         if forced_phase {
@@ -824,13 +844,15 @@ impl<P: LlmProvider + 'static> Daemon<P> {
 pub(crate) struct State<P: LlmProvider> {
     pub(crate) config: DaemonConfig,
     pub(crate) provider: Arc<P>,
-    pub(crate) store: AsyncMutex<Store>,
+    pub(crate) store: Arc<AsyncMutex<Store>>,
     pub(crate) health: Arc<StdMutex<HealthManager>>,
     pub(crate) shutting_down: AtomicBool,
+    shutdown_token: CancellationToken,
     emergency_stopped: AtomicBool,
     emergency_stopped_at: AtomicI64,
     pub(crate) clock: Clock,
     pub(crate) events: Arc<EventHub>,
+    pub(crate) approvals: Arc<ApprovalManager>,
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
@@ -928,6 +950,7 @@ impl<P: LlmProvider + 'static> State<P> {
             runs_limit: self.config.task_limits.max_runs_per_day,
             tokens_used: usage.as_ref().map_or(0, |usage| usage.tokens),
             tokens_limit: self.config.task_limits.max_tokens_per_day,
+            tokens_per_task_limit: self.config.task_limits.max_tokens_per_task,
         });
         health.set_emergency_stop(EmergencyStopHealth {
             active: self.emergency_stop_active(),
@@ -1524,6 +1547,10 @@ impl<P: LlmProvider + 'static> State<P> {
             .env(
                 "TACET_TASK_MAX_TOKENS_PER_DAY",
                 self.config.task_limits.max_tokens_per_day.to_string(),
+            )
+            .env(
+                "TACET_TASK_MAX_TOKENS_PER_TASK",
+                self.config.task_limits.max_tokens_per_task.to_string(),
             );
         command
             .stdin(Stdio::null())
@@ -2214,9 +2241,25 @@ impl<P: LlmProvider + 'static> State<P> {
             let role = agent
                 .as_deref()
                 .and_then(|name| load_agent_role(&self.config.agents_dir, name));
-            build_daemon_permission_gate_for_agent(
+            let inner: Arc<dyn ToolPermissionGate> = match self.config.approval_timeout {
+                Some(timeout) => Arc::new(DaemonApprovalGate::new(
+                    Arc::clone(&self.approvals),
+                    request.session_id.clone(),
+                    timeout,
+                    active.token(),
+                    self.shutdown_token.clone(),
+                    if scheduled.is_some() {
+                        "scheduler".to_string()
+                    } else {
+                        "api".to_string()
+                    },
+                )),
+                None => Arc::new(AllowAllGate),
+            };
+            build_daemon_permission_gate_with_inner(
                 permission_rules,
                 agent.as_deref().map(|name| (name, role.as_deref())),
+                inner,
             )
         };
 

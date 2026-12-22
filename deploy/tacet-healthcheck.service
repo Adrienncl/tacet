@@ -1,0 +1,13 @@
+[Unit]
+Description=Tacet daemon health check (user service)
+Documentation=https://github.com/Adrienncl/tacet/blob/main/docs/OPERATIONS.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+ExecStart=%h/.config/tacet/healthcheck.sh
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tacet-healthcheck

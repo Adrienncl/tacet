@@ -57,6 +57,8 @@ pub const AUDIT_GENESIS_HASH: &str =
 pub const DEFAULT_TASK_MAX_RUNS_PER_DAY: u64 = 50;
 /// Default maximum `tacet task` tokens per UTC day (`0` disables the cap).
 pub const DEFAULT_TASK_MAX_TOKENS_PER_DAY: u64 = 2_000_000;
+/// Default maximum `tacet task` tokens per single task run (`0` disables the cap).
+pub const DEFAULT_TASK_MAX_TOKENS_PER_TASK: u64 = 250_000;
 
 /// Returns the default local database path (`.tacet/tacet.sqlite`).
 pub fn default_path() -> PathBuf {

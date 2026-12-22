@@ -8,7 +8,7 @@
 
 **Un orchestrateur d'agents autonomes en Rust, sobre en quota et à contexte silencieux — construit au-dessus de vos abonnements et CLI LLM existants.**
 
-> **En cours de développement (pré-v1.0) :** Tacet est en développement actif et n'est pas encore prêt pour la production. Les briques de base sont en place et testées (CLI, daemon, panneau web, persistance SQLite, outils sandboxés, drivers CLI d'abonnement), tandis que l'autonomie de bout en bout, la validation sur appareils réels et les éléments restants de la feuille de route sont encore en cours de finalisation. Suivez l'avancement dans [ROADMAP.md](ROADMAP.md).
+> **En cours de développement (pré-v1.0) :** Tacet est en développement actif et n'est pas encore prêt pour la production. Les briques de base sont en place et testées (CLI, daemon, panneau web, persistance SQLite, outils sandboxés, drivers CLI d'abonnement, approbations d'outils interactives, releases deux binaires), tandis que la validation sur appareils réels/VPS et le tag de release final restent à réaliser. Suivez l'avancement dans [ROADMAP.md](ROADMAP.md).
 
 *En musique, « Tacet » indique qu'un instrument garde le silence.*  
 La plupart des développeurs paient déjà des abonnements IA (Claude Max, Gemini, ChatGPT, opencode Go) et utilisent leurs CLI habituels (`claude`, `codex`, `agy`, `opencode`). **Tacet** est la couche d'autonomie contrôlée au-dessus : il exécute le travail déterministe en Rust natif à zéro token (worktrees git, vérifications lint/tests, filtrage de logs, planification, audit SQLite), isole chaque étape pour qu'un contexte gonflé ne brûle jamais votre quota, et fait collaborer plusieurs agents de modèles différents sous validation humaine.
@@ -92,8 +92,10 @@ cargo run -p tacet-cli -- restore --backup backup.sqlite --database .tacet/tacet
 ### 3. Installation sur VPS Linux / systemd
 
 Pour une installation Linux complète (script d'installation, service utilisateur `systemd`, `tacet update` avec rollback et accès distant via Tailscale Serve), consultez :
-- [Guide d'installation](docs/INSTALL.fr.md)
-- [Guide d'exploitation (EN)](docs/OPERATIONS.md)
+- [Guide d'installation](docs/INSTALL.fr.md) (dont Windows via WSL2)
+- [Guide d'exploitation (EN)](docs/OPERATIONS.md) (dont le timer de health-check automatisé)
+
+Les tags de version publient des archives `tacet` + `tacet-daemon` pour Linux `x86_64` et `aarch64` avec `SHA256SUMS` ; `tacet update` vérifie l'archive de l'architecture courante, remplace atomiquement les deux binaires et `tacet update --rollback` restaure les deux binaires précédents.
 
 ---
 
@@ -105,11 +107,13 @@ Pour une installation Linux complète (script d'installation, service utilisateu
 - Exécute automatiquement les vérifications du projet (`cargo fmt`, `cargo clippy`, `cargo test` pour les dépôts Cargo, ou des `checks` structurés dans `.tacet/config.json`) avec boucle de réparation bornée (`--max-retries`).
 - Ne committe que les fichiers modifiés pendant le tour ; bloque `.env`, `.tacet/` et tout contenu ressemblant à un secret.
 - Sérialise les exécutions concurrentes par branche avec un verrou OS (`.tacet/locks/`) et donne aux checks Cargo un répertoire cible partagé (`.tacet/cargo-target`, surcharge `TACET_SHARED_TARGET_DIR`) avec des jobs de compilation plafonnés par défaut (`TACET_MAX_BUILD_JOBS`, défaut `min(CPU, 2)`).
+- Borne chaque exécution par un plafond explicite de tokens par tâche (`TACET_TASK_MAX_TOKENS_PER_TASK`, défaut `250000`, `0` désactive) en plus des plafonds journaliers (`TACET_TASK_MAX_RUNS_PER_DAY`, `TACET_TASK_MAX_TOKENS_PER_DAY`) ; le dépassement échoue en `task_budget_exceeded` avant les appels d'outils suivants.
 - Ne pousse ni n'ouvre de PR sans demande explicite (`--push` / `--pr`) et dry-run désactivé, et **ne fusionne jamais automatiquement**.
 
 ### Panneau Web local & PWA
 Servi directement par `tacet-daemon` sur `http://127.0.0.1:7878/` (loopback uniquement, CSP stricte, aucun asset externe) :
 - **Chat et sessions en direct** via SSE (`GET /v1/events`), avec interruption immédiate d'un tour.
+- **Approbations d'outils interactives** : les outils mutants du daemon (`write_file`, `edit_file`, `run_shell`, `git`, `github`) attendent dans une file bornée (`GET /v1/approvals`, max 32, arguments caviardés) et apparaissent dans la zone **Approbations d'outils** du panneau avec compte à rebours et boutons **Approuver / Refuser** ; les décisions exigent le cookie de session appairée (jeton Bearer seul refusé), valent refus par défaut à l'expiration/l'interruption/l'arrêt, et sont auditées (`tool_approval_requested|approved|denied|expired`) avec mise à jour SSE (`tool_approval_requested|resolved`). Délai : `TACET_DAEMON_APPROVAL_TIMEOUT_SECS` (défaut 120 s, max 3600, `0` désactive).
 - **Appairage et révocation de session** : les écritures du panneau utilisent un code d'appairage à usage unique et durée limitée échangé contre un cookie de session `HttpOnly; SameSite=Strict` (`Secure` derrière `TACET_DAEMON_API_PUBLIC_URL` en HTTPS), jamais le jeton statique dans le stockage du navigateur ; le dialogue de session liste des métadonnées bornées et permet de révoquer une session, toutes les sessions ou de se déconnecter.
 - **Lancement de tâches et validation de PR** : suivez les diffs et vérifications, et déclenchez la validation humaine explicite (`POST /v1/prs/{number}/validate`).
 - **Équipe** : profils `.tacet/agents/*.json` (rôles `dev`/`reviewer`/`ops` avec leur driver/modèle), tours/tâches actifs, budget journalier des tâches et consommation quotidienne bornée par agent (tours, tâches, tokens, budget quota restant) (`GET /v1/team`) ; arrêt d'un agent (`POST /v1/agents/{name}/stop`) ou de toute l'équipe (`POST /v1/team/stop`, confirmation requise, sans activer l'arrêt d'urgence persistant). Un relecteur doit utiliser un driver et un modèle différents de l'auteur, et `.tacet/permissions.json` accepte des listes d'outils strictes par agent/rôle qui refusent explicitement si elles sont absentes (appliquées aux tours du daemon, à `tacet task`/`ask --agent` et à l'approbation interactive).
@@ -118,7 +122,7 @@ Servi directement par `tacet-daemon` sur `http://127.0.0.1:7878/` (loopback uniq
 - **Journal d'audit et santé** : consultez les événements SQLite caviardés, les budgets journaliers et l'état des quotas d'abonnement ; export JSON déterministe (`GET /v1/audit/export`) et vérification de la chaîne de hachage SHA-256 (`GET /v1/audit/integrity`) depuis le panneau.
 - **Mémoire, permissions et quota** : gérez la mémoire long terme (`/v1/memory`), éditez `.tacet/permissions.json` et inspectez les CLI d'abonnement détectés.
 - **Recherche d'archives et résumés de session** : recherche bornée dans les archives (`GET /v1/archive/search`) et résumés déterministes de session (`GET /v1/sessions/{id}/summary`) depuis le panneau, avec extraits/compteurs bornés uniquement et jamais de payload brut d'outil archivé.
-- **PWA installable et entrée mobile** : manifest avec icônes PNG/maskable/apple-touch, `display: standalone`, thème sombre, service worker de shell hors-ligne qui ne met jamais en cache `/v1/*` ni SSE, styles zones sûres/cibles tactiles, et bouton **Nouvelle tâche** / raccourci `?action=new-task` pour ouvrir et focaliser le lancement de tâche en deux gestes ; installation sur iOS/Android via un Tailnet privé (`Tailscale Serve`).
+- **PWA installable et entrée mobile** : manifest avec icônes PNG/maskable/apple-touch, `display: standalone`, thème sombre, service worker de shell hors-ligne qui ne met jamais en cache `/v1/*` ni SSE, styles zones sûres/cibles tactiles, et bouton **Nouvelle tâche** / raccourci `?action=new-task` pour ouvrir et focaliser le lancement de tâche en deux gestes ; installation sur iOS/Android via un Tailnet privé (`Tailscale Serve`), avec approbation ou refus des outils en attente depuis le téléphone derrière la session appairée.
 
 ### Déclencheurs & garde-fous d'outils
 - **Réveils GitHub** (`tacet triggers status|poll|run`) : sonde les issues `ready`, commentaires de PR et CI en échec via `gh` (ou un snapshot hors ligne), déduplique dans une file bornée, applique les règles et la politique d'action de `.tacet/triggers.json`, route les réveils via les profils `.tacet/agents/*.json` correspondants (`--agent` nom, driver/modèle/rôle) et le `session_id` déterministe optionnel (le lancement par défaut historique est consigné dans l'audit si aucun profil ne correspond), puis draine en FIFO avec timeouts par étape, nettoyage des groupes de processus, conservation des déclencheurs restants et audit caviardé dans `.tacet/triggers-state.json`.
@@ -139,7 +143,7 @@ Les garanties de sécurité sont appliquées en Rust et au niveau du système, j
 - **Sandboxing** : isolation Linux `bwrap` avec allowlist d'environnement et `--unshare-net` pendant l'exécution des tests ; les serveurs MCP stdio sont isolés du réseau par défaut.
 - **Restrictions réseau & limites d'outils** : `http_fetch` refuse les plages d'adresses restreintes (loopback, privé, link-local/métadonnées, multicast, réservé) sauf autorisation explicite, plafonne réponses et redirections et valide chaque adresse résolue.
 - **Garde-fous Git & GitHub** : refus strict des commits sur `main`, des force-push et des mutations distantes non demandées. Mode dry-run actif par défaut.
-- **API loopback uniquement** : `tacet-daemon` refuse toute écoute non-loopback, vérifie les en-têtes `Host`/`Origin` (loopback ou URL publique configurée), protège les routes d'écriture par un jeton Bearer comparé en temps constant (fichier `0600`) pour l'API/CLI et appaire le panneau via des codes à usage unique échangés contre des cookies de session `HttpOnly; SameSite=Strict` avec révocation individuelle/globale et verrouillage après échecs.
+- **API loopback uniquement** : `tacet-daemon` refuse toute écoute non-loopback, vérifie les en-têtes `Host`/`Origin` (loopback ou URL publique configurée), protège les routes d'écriture par un jeton Bearer comparé en temps constant (fichier `0600`) pour l'API/CLI et appaire le panneau via des codes à usage unique échangés contre des cookies de session `HttpOnly; SameSite=Strict` avec révocation individuelle/globale et verrouillage après échecs. Les décisions d'approbation d'outils n'acceptent que le cookie de session appairée, jamais le seul jeton Bearer.
 - **Persistance sans secret & audit infalsifiable** : journaux d'audit, instantanés de santé, flux SSE et rapports JSON caviardent les secrets et ne stockent jamais de clés API ni de jetons ; le journal d'audit est une chaîne de hachage SHA-256 vérifiable via `GET /v1/audit/integrity` et exportable de façon déterministe via `GET /v1/audit/export`.
 - **Garde de confidentialité automatique** : `sh scripts/privacy-guard.sh` tourne en CI pour bloquer les fichiers `.env`, chemins personnels, IP privées, motifs de jetons/clés, identifiants Bearer en dur et valeurs de cookies de session (la rotation est documentée dans [docs/OPERATIONS.md](docs/OPERATIONS.md)).
 
@@ -168,7 +172,8 @@ Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalemen
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+TACET_DAEMON_API_BIND=127.0.0.1:0 cargo test --workspace
+TACET_REQUIRE_BWRAP_PROBE=1 cargo test -p tacet-tools --test attack_bench -- --nocapture
 sh scripts/privacy-guard.sh
 ```
 

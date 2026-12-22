@@ -763,7 +763,7 @@ async fn web_panel_serves_static_assets_and_refuses_traversal() {
     assert_static_asset(&sw, "text/javascript; charset=utf-8", "no-cache");
     let sw_text = sw.text();
     assert!(sw_text.contains("SHELL_ASSETS") && sw_text.contains("text/event-stream"));
-    assert!(sw_text.contains("tacet-shell-v2"));
+    assert!(sw_text.contains("tacet-shell-v3"));
     assert!(sw_text.contains("url.pathname.indexOf(\"/v1/\") === 0"));
     for asset in [
         "/",
@@ -1803,6 +1803,110 @@ async fn web_panel_archive_search_and_session_summary_assets_are_present_and_rea
         }
         assert!(response.header("authorization").is_none());
     }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_panel_approval_area_assets_and_handlers_are_present() {
+    let tmp = TempDir::new("approval_panel");
+    let config = base_config(&tmp);
+    let daemon = Daemon::new(config.clone(), StubProvider::simple());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let index = http_get(addr, "/").await;
+    assert_eq!(index.status, 200);
+    let html = index.text();
+    for expected in [
+        "id=\"approvals-panel\"",
+        "id=\"approvals-title\"",
+        "id=\"approvals-refresh\"",
+        "aria-label=\"Actualiser les approbations en attente\"",
+        "id=\"approvals-summary\"",
+        "role=\"status\"",
+        "id=\"approvals-notice\"",
+        "id=\"approvals-list\"",
+        "Approbations d'outils",
+        "Refus par défaut",
+        "session appairée",
+    ] {
+        assert!(
+            html.contains(expected),
+            "missing approval panel markup: {expected}"
+        );
+    }
+    assert!(!html.contains("style="));
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("onerror="));
+
+    let js = http_get(addr, "/app/app.js").await;
+    assert_eq!(js.status, 200);
+    let js_text = js.text();
+    for expected in [
+        "/v1/approvals",
+        "/approvals/",
+        "\"approve\"",
+        "\"deny\"",
+        "loadApprovals",
+        "renderApprovals",
+        "decideApproval",
+        "handleApprovalStreamEvent",
+        "tool_approval_requested",
+        "tool_approval_resolved",
+        "approval-countdown",
+        "data-expires-at",
+        "Approuver",
+        "Refuser",
+        "approvalsRefresh",
+        "approvalsSummary",
+        "approvalsNotice",
+        "approvalsList",
+        "disabled = !state.paired",
+        "updateApprovalCountdowns",
+        "credentials: \"same-origin\"",
+    ] {
+        assert!(
+            js_text.contains(expected),
+            "missing approval panel behavior: {expected}"
+        );
+    }
+    for sink in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+    ] {
+        assert!(!js_text.contains(sink), "unexpected JS sink: {sink}");
+    }
+
+    let css = http_get(addr, "/app/styles.css").await;
+    assert_eq!(css.status, 200);
+    let css_text = css.text();
+    for expected in [
+        ".approvals-panel",
+        ".approval-list",
+        ".approval-card",
+        ".approval-args",
+        ".approval-countdown",
+        ".approval-actions",
+    ] {
+        assert!(
+            css_text.contains(expected),
+            "missing approval panel style: {expected}"
+        );
+    }
+
+    let approvals = http_get(addr, "/v1/approvals").await;
+    assert_eq!(approvals.status, 200);
+    assert_eq!(approvals.header("cache-control"), Some("no-store"));
+    let body = approvals.json();
+    assert_eq!(body["schema_version"], 1);
+    assert_eq!(body["approvals"], json!([]));
+    assert!(body["max_pending"].as_u64().unwrap() >= 1);
+    assert!(body["timeout_secs"].as_u64().unwrap() >= 1);
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

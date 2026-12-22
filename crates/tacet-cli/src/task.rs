@@ -1337,7 +1337,7 @@ fn audit_cli_action(
     });
 }
 
-fn task_limits_from_env() -> (u64, u64) {
+fn task_limits_from_env() -> (u64, u64, u64) {
     let parse = |name: &str, default: u64| {
         env::var(name)
             .ok()
@@ -1352,6 +1352,10 @@ fn task_limits_from_env() -> (u64, u64) {
         parse(
             "TACET_TASK_MAX_TOKENS_PER_DAY",
             tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+        ),
+        parse(
+            "TACET_TASK_MAX_TOKENS_PER_TASK",
+            tacet_store::DEFAULT_TASK_MAX_TOKENS_PER_TASK,
         ),
     )
 }
@@ -1377,14 +1381,16 @@ fn utc_day_now() -> String {
 
 /// Wraps the task LLM client so every consumed token is persisted for the
 /// shared UTC-day counter as soon as each model response arrives, and a
-/// response that pushes the daily task budget over the cap fails before its
-/// tool calls can run. Killing the task mid-turn therefore never erases
-/// already-consumed tokens.
+/// response that pushes the daily or per-task task budget over its cap fails
+/// before its tool calls can run. Killing the task mid-turn therefore never
+/// erases already-consumed tokens.
 struct BudgetedClient<P> {
     inner: P,
     db_path: PathBuf,
     day: String,
     max_tokens: u64,
+    max_tokens_per_task: u64,
+    task_tokens: Arc<AtomicU64>,
     totals: Arc<std::sync::Mutex<TokenReport>>,
 }
 
@@ -1397,6 +1403,15 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
         tools: &'a [ToolSpec],
         nudge: Option<&'a str>,
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        if self.max_tokens_per_task != 0
+            && self.task_tokens.load(Ordering::SeqCst) >= self.max_tokens_per_task
+        {
+            let message = format!(
+                "{BUDGET_ERROR_MARKER} per-task token limit reached (limit: {})",
+                self.max_tokens_per_task
+            );
+            return Box::pin(async move { Err(message) });
+        }
         if self.max_tokens != 0 {
             let used = match Store::open(&self.db_path)
                 .and_then(|store| store.load_task_daily_usage(&self.day))
@@ -1418,6 +1433,8 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
         let db_path = self.db_path.clone();
         let day = self.day.clone();
         let max_tokens = self.max_tokens;
+        let max_tokens_per_task = self.max_tokens_per_task;
+        let task_tokens = Arc::clone(&self.task_tokens);
         let totals = Arc::clone(&self.totals);
         let future = self
             .inner
@@ -1427,6 +1444,9 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
             let prompt_tokens = response.usage.prompt_tokens;
             let completion_tokens = response.usage.completion_tokens;
             let used = u64::from(prompt_tokens).saturating_add(u64::from(completion_tokens));
+            let task_used = task_tokens
+                .fetch_add(used, Ordering::SeqCst)
+                .saturating_add(used);
             {
                 let mut totals = totals
                     .lock()
@@ -1447,6 +1467,11 @@ impl<P: LlmProvider> LlmProvider for BudgetedClient<P> {
             if hit == Some(TaskBudgetKind::Tokens) {
                 return Err(format!(
                     "{BUDGET_ERROR_MARKER} daily task token limit reached for {day} (limit: {max_tokens})"
+                ));
+            }
+            if max_tokens_per_task != 0 && task_used > max_tokens_per_task {
+                return Err(format!(
+                    "{BUDGET_ERROR_MARKER} per-task token limit reached (limit: {max_tokens_per_task})"
                 ));
             }
             Ok(response)
@@ -1544,7 +1569,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
         StepStatus::Pending,
         Some(resolved_checks.preflight_detail()),
     );
-    let (max_runs_per_day, max_tokens_per_day) = task_limits_from_env();
+    let (max_runs_per_day, max_tokens_per_day, max_tokens_per_task) = task_limits_from_env();
     let day = utc_day_now();
     let pre_reserved = env::var("TACET_TASK_BUDGET_PRE_RESERVED").ok().as_deref() == Some("1");
     match store.emergency_stopped_at() {
@@ -1667,11 +1692,14 @@ async fn run_task_inner<P: LlmProvider + 'static>(
     }
 
     let token_totals = Arc::new(std::sync::Mutex::new(TokenReport::default()));
+    let task_tokens = Arc::new(AtomicU64::new(0));
     let budgeted_client: Arc<dyn LlmProvider> = Arc::new(BudgetedClient {
         inner: client,
         db_path: db_path.clone(),
         day: day.clone(),
         max_tokens: max_tokens_per_day,
+        max_tokens_per_task,
+        task_tokens,
         totals: Arc::clone(&token_totals),
     });
     let mut tools = task_tools();

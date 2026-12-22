@@ -766,3 +766,59 @@ dialog::backdrop {
   gap: 0.2rem;
   overflow-wrap: anywhere;
 }
+
+.approvals-panel {
+  margin-bottom: 0.75rem;
+}
+
+.approval-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.approval-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.approval-card-head h3 {
+  margin: 0;
+}
+
+.approval-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+.approval-args {
+  max-height: 9rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-countdown {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.approval-actions {
+  margin-top: 0.15rem;
+}

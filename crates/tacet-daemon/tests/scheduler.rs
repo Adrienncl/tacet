@@ -1240,6 +1240,7 @@ fn binary_health_and_logs_expose_scheduler_summary_without_prompt_or_secret() {
         .env("TACET_MODEL", "stub-model")
         .env_remove("TACET_SESSION_MAX_TURNS_PER_DAY")
         .env_remove("TACET_SESSION_MAX_TOKENS_PER_DAY")
+        .env("TACET_TASK_MAX_TOKENS_PER_TASK", "4321")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1265,6 +1266,7 @@ fn binary_health_and_logs_expose_scheduler_summary_without_prompt_or_secret() {
     assert_eq!(disk["scheduler"]["enabled_jobs"], 0);
     assert_eq!(disk["scheduler"]["max_turns_per_day"], 100);
     assert_eq!(disk["scheduler"]["max_tokens_per_day"], 1_000_000);
+    assert_eq!(disk["task_budget"]["tokens_per_task_limit"], 4321);
     assert!(!health_text.contains(prompt_sentinel));
     assert!(!health_text.contains(secret));
 

@@ -156,7 +156,28 @@ The exchange sets an `HttpOnly; SameSite=Strict` session cookie (`Secure` when `
 
 ## 6. Update
 
-Data under `~/.tacet/`, `~/.config/tacet/tacet.env` and any `~/.env` are not touched by the install script. Back up the SQLite database first if it matters (see [Operations guide](OPERATIONS.md), section 4), then:
+Data under `~/.tacet/`, `~/.config/tacet/tacet.env` and any `~/.env` are not touched by updates. Back up the SQLite database first if it matters (see [Operations guide](OPERATIONS.md), section 4).
+
+### Verified self-update (`tacet update`)
+
+Version tags publish one archive per Linux target:
+
+- `tacet-x86_64-unknown-linux-gnu.tar.gz`
+- `tacet-aarch64-unknown-linux-gnu.tar.gz`
+
+Each archive contains both `tacet` and `tacet-daemon`, and a single `SHA256SUMS` file covers both archives. With `tacet` already installed (from a checkout with `scripts/install.sh` or unpacked from a release archive), update both binaries in place:
+
+```bash
+tacet update --check    # read-only check for a newer release
+tacet update            # download, verify SHA256SUMS, replace both binaries
+tacet update --rollback # restore the previous tacet and tacet-daemon binaries
+systemctl --user restart tacet-daemon
+systemctl --user status tacet-daemon
+```
+
+`tacet update` selects the archive matching the current architecture (`x86_64` or `aarch64`; other architectures fail with a clear error), verifies the archive against `SHA256SUMS`, and installs `tacet-daemon` as a sibling of the running `tacet` binary. The previous binaries are kept as `tacet.bak` and `tacet-daemon.bak`; `--rollback` restores both together. Restart the daemon after an update or rollback so it loads the new binaries. There is no background auto-updater: updates are explicit commands. To install a release manually, download the archive and `SHA256SUMS` from the GitHub release, verify with `sha256sum -c SHA256SUMS --ignore-missing` in the download directory, and extract both binaries into `~/.local/bin`.
+
+### From a Git checkout
 
 ```bash
 cd tacet
@@ -167,9 +188,34 @@ systemctl --user restart tacet-daemon
 systemctl --user status tacet-daemon
 ```
 
-There is no auto-update and no published release binary in this guide; updates rebuild from the checkout.
+## 7. Windows via WSL
 
-## 7. Uninstall and backup
+Windows is supported through WSL2 running a Linux distribution (Ubuntu is the reference). The Linux target remains the only supported platform: releases are Linux binaries (`x86_64` or `aarch64`) and there is no Windows-native build.
+
+1. From an elevated Windows PowerShell prompt, install WSL2 with Ubuntu and open the Ubuntu shell:
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+2. Enable systemd inside WSL. Add this to `/etc/wsl.conf` in the Ubuntu shell:
+
+   ```ini
+   [boot]
+   systemd=true
+   ```
+
+   Then run `wsl --shutdown` from PowerShell, reopen Ubuntu and check the user manager with `systemctl --user is-system-running`. If your user service stops when the terminal closes, run `loginctl enable-linger "$USER"`.
+
+3. Build and install inside WSL on the Linux filesystem (for example under the WSL home directory, not under `/mnt/c`, for reliable permissions and Cargo build performance). Follow sections 2 to 5 in the WSL shell: clone the repository, run `sh scripts/install.sh`, create `~/.config/tacet/tacet.env`, install `deploy/tacet-daemon.service` and start the user service. Published Linux `x86_64`/`aarch64` archives can also be unpacked or updated in place with `tacet update`.
+
+4. Open the local panel from the Windows browser at `http://127.0.0.1:7878/`; WSL2 forwards loopback ports to Windows by default while the daemon still listens on loopback only. The panel assets are compiled into `tacet-daemon`, so no Node/npm dependency is required.
+
+5. For phone or remote access, run Tailscale inside the WSL/Linux environment and expose the loopback listener with `Tailscale Serve` (private HTTPS tailnet), setting `TACET_DAEMON_API_PUBLIC_URL` to that exact HTTPS origin in `~/.config/tacet/tacet.env` as in section 5. Keep `TACET_DAEMON_API_BIND` on loopback.
+
+6. `tacet update` selects the Linux archive matching the WSL architecture (`x86_64` or `aarch64`), verifies `SHA256SUMS`, replaces both binaries and supports `--rollback` as in section 6. Restart the user service afterwards.
+
+## 8. Uninstall and backup
 
 Stop and remove the user service, binaries and optionally the local data:
 
@@ -188,11 +234,11 @@ rm -rf "$HOME/.tacet" "$HOME/.config/tacet"
 
 For online SQLite backup, guided restore (`tacet restore`), retention limits and log/health troubleshooting, use the [Operations guide](OPERATIONS.md).
 
-## 8. Known limits
+## 9. Known limits
 
-- **Linux target**: the install script and systemd user unit target Linux. macOS and Windows are not supported by the script or the unit; no web-hosted installer or third-party package repository is provided.
-- **Loopback-only API**: the HTTP API and web panel listen on loopback (`127.0.0.1`) and reject non-loopback binds or origins. Remote access requires your own tunnel or proxy, which is not provided here.
+- **Linux target**: the install script, systemd user unit and prebuilt releases target Linux. Windows is supported only through WSL2 (section 7); macOS is not supported. No Windows-native binary, web-hosted installer or third-party package repository is provided.
+- **Loopback-only API**: the HTTP API and web panel listen on loopback (`127.0.0.1`) and reject non-loopback binds or origins. Remote access requires your own tunnel or proxy, such as `Tailscale Serve`.
 - **Local shell tool risk**: the `run_shell` tool executes commands on the host under timeouts and guards. Use a dedicated non-root account, review prompts before running them unattended, and do not expose the agent to untrusted input without supervision.
 - **No native mobile app**: the web panel is an installable PWA served by the daemon in a browser; there is no separate native application.
-- **No auto-update and no v1.0 release artifacts**: the install script builds from source; version tags, release binaries and v1.0 decisions remain separate roadmap items.
+- **Explicit updates only**: `tacet update` is manual (no background auto-updater); release binaries and `SHA256SUMS` are published per version tag, and the v1.0 release decision remains separate.
 - **User service permissions**: the systemd user service runs as your account. For a dedicated service user with stricter filesystem isolation, follow the [Operations guide](OPERATIONS.md).
