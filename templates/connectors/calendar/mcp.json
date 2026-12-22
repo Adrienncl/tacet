@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "calendar": {
+      "command": "tacet-mcp-calendar",
+      "args": [
+        "--caldav-url",
+        "https://caldav.example.com/dav/assistant@example.com/",
+        "--token",
+        "your_token_here",
+        "--timezone",
+        "UTC"
+      ],
+      "timeout_ms": 15000,
+      "network": "host",
+      "max_response_bytes": 131072
+    }
+  }
+}
