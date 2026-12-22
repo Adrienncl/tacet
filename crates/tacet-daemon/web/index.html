@@ -310,6 +310,36 @@
                 <p class="muted">Chargement…</p>
               </div>
             </section>
+
+            <section class="panel archive-panel" aria-labelledby="archive-tools-title">
+              <h2 id="archive-tools-title">Archives &amp; résumés</h2>
+              <p class="muted small">Recherche bornée dans les tours archivés (extraits uniquement, jamais le payload brut) et résumé déterministe des messages permanents d'une session.</p>
+              <div class="archive-grid">
+                <section aria-labelledby="archive-search-title">
+                  <h3 id="archive-search-title">Rechercher dans les archives</h3>
+                  <form id="archive-search-form" class="stack" novalidate>
+                    <label for="archive-search-query">Texte (sous-chaîne insensible à la casse)</label><input id="archive-search-query" type="text" maxlength="512" autocomplete="off" placeholder="Ex. cargo test" />
+                    <label for="archive-search-session">Session (optionnel)</label><input id="archive-search-session" type="text" maxlength="128" autocomplete="off" placeholder="Ex. session-…" />
+                    <label for="archive-search-from">Depuis (timestamp Unix, optionnel)</label><input id="archive-search-from" type="number" inputmode="numeric" step="1" />
+                    <label for="archive-search-to">Jusqu'à (timestamp Unix, optionnel)</label><input id="archive-search-to" type="number" inputmode="numeric" step="1" />
+                    <label for="archive-search-limit">Limite (défaut 20, max 100)</label><input id="archive-search-limit" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" />
+                    <div class="form-actions"><button id="archive-search-submit" type="submit">Rechercher</button></div>
+                  </form>
+                  <p id="archive-search-notice" class="notice" role="status" aria-live="polite" hidden></p>
+                  <div id="archive-search-results" class="stack" aria-live="polite"><p class="muted">Aucune recherche lancée.</p></div>
+                </section>
+                <section aria-labelledby="session-summary-title">
+                  <h3 id="session-summary-title">Résumé de session</h3>
+                  <form id="session-summary-form" class="stack" novalidate>
+                    <label for="session-summary-id">Identifiant de session</label><input id="session-summary-id" type="text" maxlength="128" autocomplete="off" placeholder="Ex. session-…" />
+                    <label for="session-summary-max-chars">Longueur max (défaut 1000, max 4000)</label><input id="session-summary-max-chars" type="number" min="0" max="4000" step="1" value="1000" inputmode="numeric" />
+                    <div class="form-actions"><button id="session-summary-submit" type="submit">Résumer</button></div>
+                  </form>
+                  <p id="session-summary-notice" class="notice" role="status" aria-live="polite" hidden></p>
+                  <pre id="session-summary-output" class="text-block" aria-live="polite"></pre>
+                </section>
+              </div>
+            </section>
           </div>
         </section>
 

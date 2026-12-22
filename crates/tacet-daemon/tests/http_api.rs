@@ -19,14 +19,17 @@ use tacet_core::tool::ToolSpec;
 use tacet_daemon::parse_api_public_url;
 use tacet_daemon::{
     parse_api_bind, resolve_api_token, ApiToken, Daemon, DaemonConfig, DaemonError, TaskLimits,
-    API_SCHEMA_VERSION, DEFAULT_AUDIT_EXPORT_LIMIT, DEFAULT_AUDIT_LIMIT, DEFAULT_MEMORY_LIMIT,
-    DEFAULT_TASKS_LIMIT, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
-    MAX_ARCHIVE_LIMIT, MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES,
-    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_INTEGRITY_RESPONSE_BYTES,
-    MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES,
-    MAX_METRICS_RESPONSE_BYTES, MAX_PLANNING_RESPONSE_BYTES, MAX_SESSIONS_LIMIT,
-    MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
-    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SETTINGS_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
+    API_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_AUDIT_EXPORT_LIMIT,
+    DEFAULT_AUDIT_LIMIT, DEFAULT_MEMORY_LIMIT, DEFAULT_SESSION_SUMMARY_CHARS, DEFAULT_TASKS_LIMIT,
+    MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES, MAX_ARCHIVE_LIMIT,
+    MAX_ARCHIVE_PAYLOAD_BYTES, MAX_ARCHIVE_RESPONSE_BYTES, MAX_ARCHIVE_SEARCH_LIMIT,
+    MAX_ARCHIVE_SEARCH_QUERY_BYTES, MAX_ARCHIVE_SEARCH_RESPONSE_BYTES,
+    MAX_ARCHIVE_SEARCH_SNIPPET_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_INTEGRITY_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES, MAX_METRICS_RESPONSE_BYTES,
+    MAX_PLANNING_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
+    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SESSION_SUMMARY_CHARS,
+    MAX_SESSION_SUMMARY_RESPONSE_BYTES, MAX_SETTINGS_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
     MAX_TEAM_RESPONSE_BYTES,
 };
 use tacet_store::{
@@ -5938,6 +5941,336 @@ async fn http_audit_export_enforces_serialized_byte_cap() {
     assert_eq!(integrity.status, 200);
     assert!(integrity.body.len() <= MAX_AUDIT_INTEGRITY_RESPONSE_BYTES);
     assert_eq!(integrity.json()["checked"], MAX_AUDIT_EXPORT_LIMIT);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_archive_search_and_session_summary_validate_clamp_and_stay_secret_free() {
+    let tmp = TempDir::new("archive_summary");
+    let config = auth_config(&tmp, EngineConfig::default());
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store.create_session("s-alpha").unwrap();
+        store
+            .append_message("s-alpha", MessageRole::System, "system rules")
+            .unwrap();
+        store
+            .append_message("s-alpha", MessageRole::User, "question one")
+            .unwrap();
+        store
+            .append_message(
+                "s-alpha",
+                MessageRole::Assistant,
+                &format!("answer one {}", "é".repeat(400)),
+            )
+            .unwrap();
+        store
+            .append_message("s-alpha", MessageRole::User, "question two")
+            .unwrap();
+        store
+            .append_archived_turn(
+                "s-alpha",
+                0,
+                &json!({
+                    "output": format!(
+                        "Alpha 100% ready {} ARCHIVED_PAYLOAD_SENTINEL",
+                        "x".repeat(1000)
+                    )
+                }),
+            )
+            .unwrap();
+        store
+            .append_archived_turn(
+                "s-alpha",
+                1,
+                &json!({"text": format!("start {} target {} end", "é".repeat(400), "😀".repeat(100))}),
+            )
+            .unwrap();
+        store.create_session("s-beta").unwrap();
+        store
+            .append_archived_turn("s-beta", 0, &json!({"text": "alpha café marker"}))
+            .unwrap();
+        store
+            .append_archived_turn("s-beta", 1, &json!({"text": "plain text"}))
+            .unwrap();
+    }
+    {
+        let conn = Connection::open(&config.database_path).unwrap();
+        conn.execute(
+            "UPDATE archived_turns SET created_at = 10 WHERE session_id = 's-alpha' AND turn_index = 0",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE archived_turns SET created_at = 20 WHERE session_id = 's-alpha' AND turn_index = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE archived_turns SET created_at = 30 WHERE session_id = 's-beta' AND turn_index = 0",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE archived_turns SET created_at = 40 WHERE session_id = 's-beta' AND turn_index = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let all = http_get(addr, "/v1/archive/search?limit=999&snippet_chars=9999").await;
+    assert_eq!(all.status, 200, "{}", all.text());
+    assert_eq!(all.header("content-type"), Some("application/json"));
+    assert_eq!(all.header("cache-control"), Some("no-store"));
+    assert!(all.header("authorization").is_none());
+    assert!(all.body.len() <= MAX_ARCHIVE_SEARCH_RESPONSE_BYTES);
+    let body = all.json();
+    assert_eq!(body["schema_version"], 1);
+    assert_eq!(body["limit"], MAX_ARCHIVE_SEARCH_LIMIT);
+    assert_eq!(body["snippet_chars"], MAX_ARCHIVE_SEARCH_SNIPPET_CHARS);
+    assert_eq!(body["count"], 4);
+    assert_eq!(body["matches"][0]["session_id"], "s-beta");
+    assert_eq!(body["matches"][0]["turn_index"], 1);
+    assert_eq!(body["matches"][0]["created_at"], 40);
+    assert!(!all.text().contains("ARCHIVED_PAYLOAD_SENTINEL"));
+
+    let filtered = http_get(
+        addr,
+        "/v1/archive/search?query=ALPHA&session_id=s-alpha&from=10&to=10&snippet_chars=12",
+    )
+    .await;
+    assert_eq!(filtered.status, 200, "{}", filtered.text());
+    let body = filtered.json();
+    assert_eq!(body["text"], "ALPHA");
+    assert_eq!(body["session_id"], "s-alpha");
+    assert_eq!(body["created_at_from"], 10);
+    assert_eq!(body["created_at_to"], 10);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["matches"][0]["turn_index"], 0);
+    assert!(
+        body["matches"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count()
+            <= 12
+    );
+
+    let unicode = http_get(addr, "/v1/archive/search?query=CAF%C3%89").await;
+    assert_eq!(unicode.status, 200, "{}", unicode.text());
+    assert_eq!(unicode.json()["count"], 1);
+    assert_eq!(unicode.json()["matches"][0]["session_id"], "s-beta");
+
+    let literal = http_get(addr, "/v1/archive/search?query=100%25").await;
+    assert_eq!(literal.status, 200, "{}", literal.text());
+    assert_eq!(literal.json()["count"], 1);
+
+    let default_limit = http_get(addr, "/v1/archive/search").await;
+    assert_eq!(default_limit.status, 200);
+    assert_eq!(default_limit.json()["limit"], DEFAULT_ARCHIVE_SEARCH_LIMIT);
+
+    let too_long_query = "a".repeat(MAX_ARCHIVE_SEARCH_QUERY_BYTES + 1);
+    let invalid_paths = [
+        "/v1/archive/search?bogus=1".to_string(),
+        "/v1/archive/search?limit=0".to_string(),
+        "/v1/archive/search?limit=abc".to_string(),
+        "/v1/archive/search?limit=secret-sentinel".to_string(),
+        "/v1/archive/search?snippet_chars=abc".to_string(),
+        "/v1/archive/search?from=abc".to_string(),
+        "/v1/archive/search?to=abc".to_string(),
+        "/v1/archive/search?from=20&to=10".to_string(),
+        "/v1/archive/search?session_id=".to_string(),
+        "/v1/archive/search?query=%00".to_string(),
+        format!("/v1/archive/search?query={too_long_query}"),
+        format!("/v1/archive/search?query={}", "a".repeat(1100)),
+    ];
+    let tmp_path = tmp.path().to_string_lossy().into_owned();
+    for path in invalid_paths {
+        let response = http_get(addr, &path).await;
+        assert_eq!(response.status, 400, "GET {path}");
+        assert_eq!(response.header("content-type"), Some("application/json"));
+        let raw = response.text();
+        for leaked in [
+            tmp_path.as_str(),
+            "SELECT",
+            "SQLite",
+            "ARCHIVED_PAYLOAD_SENTINEL",
+            "secret-sentinel",
+        ] {
+            assert!(
+                !raw.contains(leaked),
+                "error for {path} leaked {leaked}: {raw}"
+            );
+        }
+        assert!(response.json()["error"]["code"].is_string());
+    }
+
+    for method in ["POST", "PUT", "DELETE"] {
+        let response = http_method(addr, method, "/v1/archive/search").await;
+        assert_eq!(response.status, 405, "{method} archive search");
+        assert_eq!(response.header("allow"), Some("GET"));
+        assert_eq!(response.json()["error"]["code"], "method_not_allowed");
+    }
+    let authenticated =
+        http_post_json(addr, "/v1/archive/search", Some(TEST_API_TOKEN), &json!({})).await;
+    assert_eq!(authenticated.status, 405);
+    assert_eq!(authenticated.header("allow"), Some("GET"));
+    let bad_host = send_raw_http(
+        addr,
+        b"GET /v1/archive/search HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_host.status, 403);
+    assert_eq!(bad_host.json()["error"]["code"], "forbidden_host");
+
+    let summary = http_get(addr, "/v1/sessions/s-alpha/summary?max_chars=999999").await;
+    assert_eq!(summary.status, 200, "{}", summary.text());
+    assert_eq!(summary.header("content-type"), Some("application/json"));
+    assert_eq!(summary.header("cache-control"), Some("no-store"));
+    assert!(summary.body.len() <= MAX_SESSION_SUMMARY_RESPONSE_BYTES);
+    let body = summary.json();
+    assert_eq!(body["schema_version"], 1);
+    assert_eq!(body["session_id"], "s-alpha");
+    assert_eq!(body["max_chars"], MAX_SESSION_SUMMARY_CHARS);
+    assert_eq!(body["message_count"], 4);
+    assert_eq!(body["system_messages"], 1);
+    assert_eq!(body["user_messages"], 2);
+    assert_eq!(body["assistant_messages"], 1);
+    assert_eq!(
+        body["included_messages"].as_u64().unwrap() + body["omitted_messages"].as_u64().unwrap(),
+        4
+    );
+    assert_eq!(body["truncated"], true);
+    assert!(body["text"].as_str().unwrap().chars().count() <= MAX_SESSION_SUMMARY_CHARS);
+    assert!(!summary.text().contains("ARCHIVED_PAYLOAD_SENTINEL"));
+
+    let default_summary = http_get(addr, "/v1/sessions/s-alpha/summary").await;
+    assert_eq!(default_summary.status, 200);
+    assert_eq!(
+        default_summary.json()["max_chars"],
+        DEFAULT_SESSION_SUMMARY_CHARS
+    );
+    let tiny = http_get(addr, "/v1/sessions/s-alpha/summary?max_chars=60").await;
+    assert_eq!(tiny.status, 200, "{}", tiny.text());
+    let body = tiny.json();
+    assert_eq!(body["max_chars"], 60);
+    assert!(body["text"].as_str().unwrap().chars().count() <= 60);
+    assert_eq!(body["truncated"], true);
+
+    let zero = http_get(addr, "/v1/sessions/s-alpha/summary?max_chars=0").await;
+    assert_eq!(zero.status, 200, "{}", zero.text());
+    let body = zero.json();
+    assert_eq!(body["text"], "");
+    assert_eq!(body["included_messages"], 0);
+    assert_eq!(body["omitted_messages"], 4);
+    assert_eq!(body["truncated"], true);
+
+    let missing = http_get(addr, "/v1/sessions/missing-session/summary").await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.json()["error"]["code"], "session_not_found");
+
+    for path in [
+        "/v1/sessions/s-alpha/summary?bogus=1",
+        "/v1/sessions/s-alpha/summary?max_chars=abc",
+        &format!("/v1/sessions/{}/summary", "s".repeat(129)),
+    ] {
+        let response = http_get(addr, path).await;
+        assert_eq!(response.status, 400, "GET {path}");
+        let raw = response.text();
+        for leaked in [tmp_path.as_str(), "SELECT", "SQLite"] {
+            assert!(
+                !raw.contains(leaked),
+                "summary error leaked {leaked}: {raw}"
+            );
+        }
+    }
+    for method in ["POST", "PUT", "DELETE"] {
+        let response = http_method(addr, method, "/v1/sessions/s-alpha/summary").await;
+        assert_eq!(response.status, 405, "{method} summary");
+        assert_eq!(response.header("allow"), Some("GET"));
+    }
+    let bad_summary_host = send_raw_http(
+        addr,
+        b"GET /v1/sessions/s-alpha/summary HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_summary_host.status, 403);
+    assert_eq!(bad_summary_host.json()["error"]["code"], "forbidden_host");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_archive_search_caps_results_and_serialized_response() {
+    let tmp = TempDir::new("archive_caps");
+    let config = auth_config(&tmp, EngineConfig::default());
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        for session in 0..4 {
+            let id = format!("s-cap-{session}");
+            store.create_session(&id).unwrap();
+            for turn in 0..30 {
+                let payload = if session == 0 && turn == 0 {
+                    json!({"text": "giant marker"})
+                } else {
+                    json!({"text": format!("cap payload {session} {turn}")})
+                };
+                store.append_archived_turn(&id, turn, &payload).unwrap();
+            }
+        }
+    }
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let capped = http_get(addr, "/v1/archive/search?limit=1000").await;
+    assert_eq!(capped.status, 200, "{}", capped.text());
+    assert!(capped.body.len() <= MAX_ARCHIVE_SEARCH_RESPONSE_BYTES);
+    let body = capped.json();
+    assert_eq!(body["limit"], MAX_ARCHIVE_SEARCH_LIMIT);
+    assert_eq!(body["count"], MAX_ARCHIVE_SEARCH_LIMIT);
+    assert_eq!(
+        body["matches"].as_array().unwrap().len(),
+        MAX_ARCHIVE_SEARCH_LIMIT
+    );
+    for hit in body["matches"].as_array().unwrap() {
+        assert!(
+            hit["snippet"].as_str().unwrap().chars().count() <= MAX_ARCHIVE_SEARCH_SNIPPET_CHARS
+        );
+    }
+
+    {
+        let conn = Connection::open(&config.database_path).unwrap();
+        let oversized_id = "g".to_string() + &"x".repeat(300 * 1024);
+        conn.execute(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES (?1, 1, 1)",
+            rusqlite::params![oversized_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE archived_turns SET session_id = ?1 WHERE session_id = 's-cap-0' AND turn_index = 0",
+            rusqlite::params![oversized_id],
+        )
+        .unwrap();
+    }
+    let oversized = http_get(addr, "/v1/archive/search?query=giant").await;
+    assert_eq!(oversized.status, 413, "{}", oversized.text());
+    assert_eq!(oversized.json()["error"]["code"], "response_too_large");
+    let raw = oversized.text();
+    assert!(!raw.contains("SELECT") && !raw.contains("SQLite"));
+    assert!(oversized.body.len() <= 1024);
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

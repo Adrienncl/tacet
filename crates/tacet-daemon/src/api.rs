@@ -33,8 +33,8 @@ use serde_json::{json, Value};
 use tacet_core::llm::LlmProvider;
 use tacet_core::permissions::PermissionRulesConfig;
 use tacet_store::{
-    AuditChainVerification, AuditEvent, AuditExportQuery, MemoryCategory, MemoryEntry, Session,
-    Store, TaskBudgetKind, TaskRunState,
+    ArchiveSearchQuery, AuditChainVerification, AuditEvent, AuditExportQuery, MemoryCategory,
+    MemoryEntry, Session, Store, TaskBudgetKind, TaskRunState,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -68,6 +68,25 @@ pub const MAX_ARCHIVE_LIMIT: usize = 100;
 pub const DEFAULT_METRICS_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/sessions/{id}/metrics`; larger values are capped.
 pub const MAX_METRICS_LIMIT: usize = 200;
+/// Default number of matches returned by `GET /v1/archive/search`.
+pub const DEFAULT_ARCHIVE_SEARCH_LIMIT: usize = tacet_store::DEFAULT_ARCHIVE_SEARCH_LIMIT;
+/// Maximum number of matches returned by `GET /v1/archive/search`; larger values are capped.
+pub const MAX_ARCHIVE_SEARCH_LIMIT: usize = tacet_store::MAX_ARCHIVE_SEARCH_RESULTS;
+/// Default snippet length for `GET /v1/archive/search`.
+pub const DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS: usize =
+    tacet_store::DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS;
+/// Maximum snippet length for `GET /v1/archive/search`; larger values are capped.
+pub const MAX_ARCHIVE_SEARCH_SNIPPET_CHARS: usize = tacet_store::MAX_ARCHIVE_SEARCH_SNIPPET_CHARS;
+/// Maximum byte length accepted for an archive search query text.
+pub const MAX_ARCHIVE_SEARCH_QUERY_BYTES: usize = 512;
+/// Maximum serialized response bytes for an archive search page.
+pub const MAX_ARCHIVE_SEARCH_RESPONSE_BYTES: usize = 256 * 1024;
+/// Default character budget for `GET /v1/sessions/{id}/summary`.
+pub const DEFAULT_SESSION_SUMMARY_CHARS: usize = tacet_store::DEFAULT_SESSION_SUMMARY_CHARS;
+/// Maximum character budget for `GET /v1/sessions/{id}/summary`; larger values are capped.
+pub const MAX_SESSION_SUMMARY_CHARS: usize = tacet_store::MAX_SESSION_SUMMARY_CHARS;
+/// Maximum serialized response bytes for `GET /v1/sessions/{id}/summary`.
+pub const MAX_SESSION_SUMMARY_RESPONSE_BYTES: usize = 32 * 1024;
 /// Default page size for `GET /v1/tasks`.
 pub const DEFAULT_TASKS_LIMIT: usize = 50;
 /// Maximum page size for `GET /v1/tasks`; larger values are capped.
@@ -569,12 +588,13 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "audit"]
         | ["", "v1", "audit", "integrity"]
         | ["", "v1", "audit", "export"]
+        | ["", "v1", "archive", "search"]
         | ["", "v1", "team"]
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
         | ["", "v1", "auth", "sessions"]
         | ["", "v1", "memory"] => true,
-        ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics"),
+        ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics" | "summary"),
         _ => false,
     }
 }
@@ -748,6 +768,10 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "sessions", raw_id, "metrics"] => {
             decode_segment(raw_id).and_then(|id| handle_metrics(&state, &id, &params))
         }
+        ["", "v1", "sessions", raw_id, "summary"] => {
+            decode_segment(raw_id).and_then(|id| handle_session_summary(&state, &id, &params))
+        }
+        ["", "v1", "archive", "search"] => handle_archive_search(&state, &params),
         ["", "v1", "events"] => Ok(handle_events(&state)),
         ["", "v1", "tasks"] => handle_tasks(&state, &params),
         ["", "v1", "tasks", raw_id] => {
@@ -3075,6 +3099,195 @@ fn handle_archive<P: LlmProvider>(
     ))
 }
 
+fn parse_bounded_usize_param(
+    params: &[(String, String)],
+    key: &'static str,
+    default: usize,
+    max: usize,
+) -> Result<usize, ApiFailure> {
+    match query_value(params, key) {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<usize>()
+            .map(|value| value.min(max))
+            .map_err(|_| {
+                ApiFailure::bad_request(
+                    "invalid_query",
+                    format!("'{key}' must be a non-negative integer"),
+                )
+            }),
+    }
+}
+
+fn parse_archive_timestamp(
+    params: &[(String, String)],
+    key: &'static str,
+) -> Result<Option<i64>, ApiFailure> {
+    match query_value(params, key) {
+        None => Ok(None),
+        Some(raw) => raw.parse::<i64>().map(Some).map_err(|_| {
+            ApiFailure::bad_request(
+                "invalid_query",
+                format!("'{key}' must be an integer Unix timestamp"),
+            )
+        }),
+    }
+}
+
+fn handle_archive_search<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    if params.iter().any(|(key, _)| {
+        !matches!(
+            key.as_str(),
+            "query" | "session_id" | "from" | "to" | "limit" | "snippet_chars"
+        )
+    }) {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            "unsupported query parameter for archive search",
+        ));
+    }
+    let text = query_value(params, "query").unwrap_or("");
+    if text.len() > MAX_ARCHIVE_SEARCH_QUERY_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            format!("'query' exceeds {MAX_ARCHIVE_SEARCH_QUERY_BYTES} bytes"),
+        ));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            "'query' must not contain control characters",
+        ));
+    }
+    let session_id = match query_value(params, "session_id") {
+        None => None,
+        Some(raw)
+            if raw.is_empty()
+                || raw.len() > MAX_SESSION_ID_BYTES
+                || raw.chars().any(char::is_control) =>
+        {
+            return Err(ApiFailure::bad_request(
+                "invalid_query",
+                "'session_id' must be non-empty, bounded and free of control characters",
+            ))
+        }
+        Some(raw) => Some(raw.to_string()),
+    };
+    let created_at_from = parse_archive_timestamp(params, "from")?;
+    let created_at_to = parse_archive_timestamp(params, "to")?;
+    if let (Some(from), Some(to)) = (created_at_from, created_at_to) {
+        if from > to {
+            return Err(ApiFailure::bad_request(
+                "invalid_query",
+                "'from' must not exceed 'to'",
+            ));
+        }
+    }
+    let limit = parse_limit(
+        params,
+        DEFAULT_ARCHIVE_SEARCH_LIMIT,
+        MAX_ARCHIVE_SEARCH_LIMIT,
+    )?;
+    let snippet_chars = parse_bounded_usize_param(
+        params,
+        "snippet_chars",
+        DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS,
+        MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
+    )?;
+    let matches = {
+        let store = lock_store(&state.store);
+        store
+            .search_archive(&ArchiveSearchQuery {
+                session_id: session_id.as_deref(),
+                created_at_from,
+                created_at_to,
+                text,
+                limit,
+                snippet_chars,
+            })
+            .map_err(|_| store_failure("search_archive"))?
+    };
+    let matches: Vec<ArchiveSearchMatchJson> = matches
+        .into_iter()
+        .map(|hit| ArchiveSearchMatchJson {
+            session_id: hit.session_id,
+            turn_index: hit.turn_index,
+            created_at: hit.created_at,
+            snippet: hit.snippet,
+        })
+        .collect();
+    let response = ArchiveSearchResponse {
+        schema_version: API_SCHEMA_VERSION,
+        text: text.to_string(),
+        session_id,
+        created_at_from,
+        created_at_to,
+        limit,
+        snippet_chars,
+        count: matches.len(),
+        matches,
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_ARCHIVE_SEARCH_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_session_summary<P: LlmProvider>(
+    state: &ApiState<P>,
+    session_id: &str,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    validate_session_id(session_id)?;
+    if params.iter().any(|(key, _)| key != "max_chars") {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            "unsupported query parameter for session summary",
+        ));
+    }
+    let max_chars = parse_bounded_usize_param(
+        params,
+        "max_chars",
+        DEFAULT_SESSION_SUMMARY_CHARS,
+        MAX_SESSION_SUMMARY_CHARS,
+    )?;
+    let digest = {
+        let store = lock_store(&state.store);
+        if store
+            .load_session(session_id)
+            .map_err(|_| store_failure("load_session"))?
+            .is_none()
+        {
+            return Err(session_not_found());
+        }
+        store
+            .summarize_session(session_id, max_chars)
+            .map_err(|_| store_failure("summarize_session"))?
+    };
+    let response = SessionSummaryResponse {
+        schema_version: API_SCHEMA_VERSION,
+        session_id: digest.session_id,
+        max_chars,
+        message_count: digest.message_count,
+        system_messages: digest.system_messages,
+        user_messages: digest.user_messages,
+        assistant_messages: digest.assistant_messages,
+        included_messages: digest.included_messages,
+        omitted_messages: digest.omitted_messages,
+        truncated: digest.truncated,
+        text: digest.text,
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_SESSION_SUMMARY_RESPONSE_BYTES,
+    ))
+}
+
 fn handle_metrics<P: LlmProvider>(
     state: &ApiState<P>,
     session_id: &str,
@@ -3914,6 +4127,42 @@ struct MetricsResponse {
     session_id: String,
     limit: usize,
     metrics: Vec<MetricJson>,
+}
+
+#[derive(Serialize)]
+struct ArchiveSearchMatchJson {
+    session_id: String,
+    turn_index: u32,
+    created_at: i64,
+    snippet: String,
+}
+
+#[derive(Serialize)]
+struct ArchiveSearchResponse {
+    schema_version: u32,
+    text: String,
+    session_id: Option<String>,
+    created_at_from: Option<i64>,
+    created_at_to: Option<i64>,
+    limit: usize,
+    snippet_chars: usize,
+    count: usize,
+    matches: Vec<ArchiveSearchMatchJson>,
+}
+
+#[derive(Serialize)]
+struct SessionSummaryResponse {
+    schema_version: u32,
+    session_id: String,
+    max_chars: usize,
+    message_count: u64,
+    system_messages: u64,
+    user_messages: u64,
+    assistant_messages: u64,
+    included_messages: u64,
+    omitted_messages: u64,
+    truncated: bool,
+    text: String,
 }
 
 fn session_not_found() -> ApiFailure {
