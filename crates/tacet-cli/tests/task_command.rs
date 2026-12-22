@@ -1444,7 +1444,16 @@ fn task_recovers_stale_branch_lock_and_refuses_live_owner() {
     }
     let lock_path = repo.join(".tacet/locks").join(format!("{hex}.lock"));
     fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
-    fs::write(&lock_path, format!("pid={}\n", std::process::id())).unwrap();
+    let mut holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    writeln!(holder, "pid={}", std::process::id()).unwrap();
+    holder.flush().unwrap();
+    holder.try_lock().unwrap();
 
     let stub = StubLlm::start(vec![
         tool_call_response("notes.md", "updated\n"),
@@ -1469,6 +1478,7 @@ fn task_recovers_stale_branch_lock_and_refuses_live_owner() {
         "report: {report}"
     );
     assert!(!db_path.exists(), "lock refusal must precede store opening");
+    drop(holder);
 
     fs::write(&lock_path, "pid=4294967295\n").unwrap();
     let accepted = run_task(

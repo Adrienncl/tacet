@@ -2,9 +2,9 @@
 //!
 //! Locks live under `.tacet/locks/` with a stable SHA-256 branch key so branch
 //! names (which may contain slashes or sensitive words) never become paths.
-//! The OS file lock is released automatically when the process exits; the lock
-//! file additionally records the owning PID so stale entries from a dead
-//! process are recovered on the next run.
+//! The OS file lock is authoritative and released automatically when the
+//! process exits; the recorded PID is informational so conflict errors can
+//! name the holder (stale metadata never blocks a free OS lock).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -47,22 +47,6 @@ fn parse_lock_pid(content: &str) -> Option<u32> {
         .or_else(|| content.trim().parse::<u32>().ok())
 }
 
-fn process_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Path::new("/proc").join(pid.to_string()).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Without /proc, be conservative and never steal a recorded lock.
-        let _ = pid;
-        true
-    }
-}
-
 fn lock_conflict_error(branch: &str, holder: Option<u32>) -> String {
     let holder = holder
         .map(|pid| format!("pid {pid}"))
@@ -99,15 +83,8 @@ impl TaskLock {
             }
         }
 
-        let mut content = String::new();
-        let _ = file.read_to_string(&mut content);
-        if let Some(pid) = parse_lock_pid(&content) {
-            if pid != std::process::id() && process_is_alive(pid) {
-                return Err(lock_conflict_error(branch, Some(pid)));
-            }
-        }
-
-        // Fresh lock or stale lock from a dead process: replace the metadata.
+        // Fresh lock or stale lock left by a killed process: the OS lock is
+        // free, so overwrite any old metadata.
         file.set_len(0)
             .map_err(|err| format!("cannot reset branch lock file: {err}"))?;
         file.seek(SeekFrom::Start(0))
