@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -48,17 +48,33 @@ fn run_triggers(dir: &Path, args: &[&str], env_overrides: &[(&str, &str)]) -> Ou
     command.output().unwrap()
 }
 
-fn write_fake_gh(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
+fn write_fake_exe(dir: &Path, name: &str, body: &str) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let path = bin.join("gh");
+    let path = bin.join(name);
     fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    (bin, path)
+    path
+}
+
+fn write_fake_gh(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
+    let path = write_fake_exe(dir, "gh", body);
+    (path.parent().unwrap().to_path_buf(), path)
 }
 
 fn path_with_bin(bin: &Path) -> String {
     format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default())
+}
+
+fn poll_snapshot(dir: &Path, body: &str) -> Value {
+    write_file(dir, "snapshot.json", body);
+    let poll = run_triggers(
+        dir,
+        &["triggers", "poll", "--snapshot", "snapshot.json", "--json"],
+        &[],
+    );
+    assert!(poll.status.success(), "stderr: {}", stderr(&poll));
+    serde_json::from_str(&stdout(&poll)).unwrap()
 }
 
 fn stdout(output: &Output) -> String {
@@ -82,6 +98,14 @@ fn triggers_help_lists_subcommands_and_options_without_writing() {
         "stdout: {text}"
     );
     assert!(text.contains("--snapshot <path>"), "stdout: {text}");
+    assert!(
+        text.contains("tacet triggers run [--max <N>] [--json] [--dry-run]"),
+        "stdout: {text}"
+    );
+    let run_help = run_triggers(&dir, &["triggers", "run", "--help"], &[]);
+    assert!(run_help.status.success());
+    assert!(stdout(&run_help).contains("tacet triggers run [--max <N>]"));
+    assert!(stdout(&run_help).contains("--dry-run"));
     assert!(
         text.contains(".tacet/triggers-state.json"),
         "stdout: {text}"
@@ -193,6 +217,10 @@ fn snapshot_poll_carries_rules_persists_and_dedups_across_runs() {
     assert!(text.contains("Queued triggers:"), "stdout: {text}");
     assert!(text.contains("session-review"), "stdout: {text}");
     assert!(text.contains("Audit tail (8 of 8):"), "stdout: {text}");
+    assert!(
+        text.contains("Run queued triggers: tacet triggers run"),
+        "stdout: {text}"
+    );
     assert_eq!(fs::read(&state_path).unwrap(), before_status);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -439,5 +467,646 @@ exit 1"#
     assert!(!err.contains(secret), "secret leaked in error: {err}");
     assert!(err.contains("[redacted]"), "stderr: {err}");
     assert!(!stdout(&failed).contains(secret));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issue_ready_launches_task_records_pr_url_and_reports_json_and_text() {
+    let dir = unique_dir("run_issue");
+    let rules = r#"[
+  {"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":4}
+]
+"#;
+    write_file(&dir, ".tacet/triggers.json", rules);
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"schema_version":1,"status":"success","pr":{"url":"https://github.com/example/repo/pull/42"}}'
+exit 0"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[42]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["status"], "success");
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["started"], 1);
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["queue_len"], 0);
+    assert_eq!(
+        report["results"][0]["pr_url"],
+        "https://github.com/example/repo/pull/42"
+    );
+    assert_eq!(report["results"][0]["outcome"], "succeeded");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        vec!["task #42 --pr --json"]
+    );
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(".tacet/triggers-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["queue"].as_array().unwrap().len(), 0);
+    let outcomes: Vec<&str> = state["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["outcome"].as_str().unwrap())
+        .collect();
+    assert!(outcomes.contains(&"started") && outcomes.contains(&"succeeded"));
+
+    let again = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(again.status.success(), "stderr: {}", stderr(&again));
+    let report: Value = serde_json::from_str(&stdout(&again)).unwrap();
+    assert_eq!(report["attempted"], 0);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[43]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let text = run_triggers(&dir, &["triggers", "run"], &overrides);
+    assert!(text.status.success(), "stderr: {}", stderr(&text));
+    let output = stdout(&text);
+    assert!(output.contains("Triggers run (max 5"), "stdout: {output}");
+    assert!(output.contains("succeeded: 1"), "stdout: {output}");
+    assert!(
+        output.contains("https://github.com/example/repo/pull/42"),
+        "stdout: {output}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn policy_denial_and_dry_run_execute_nothing_and_keep_state() {
+    let dir = unique_dir("run_policy");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"read_only","max_retries":0,"max_dispatches":2}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"success","pr":{"url":"https://github.com/example/repo/pull/1"}}'
+exit 0"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[42]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let state_path = dir.join(".tacet/triggers-state.json");
+    let before = fs::read(&state_path).unwrap();
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+
+    let dry = run_triggers(
+        &dir,
+        &["triggers", "run", "--dry-run", "--json", "--max", "1"],
+        &overrides,
+    );
+    assert!(dry.status.success(), "stderr: {}", stderr(&dry));
+    let report: Value = serde_json::from_str(&stdout(&dry)).unwrap();
+    assert_eq!(report["status"], "dry_run");
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["planned"], 1);
+    assert_eq!(report["attempted"], 0);
+    assert_eq!(report["queue_len"], 1);
+    assert_eq!(report["results"][0]["outcome"], "planned");
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+    assert!(!log.exists());
+
+    let denied = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(denied.status.success(), "stderr: {}", stderr(&denied));
+    let report: Value = serde_json::from_str(&stdout(&denied)).unwrap();
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["policy_denied"], 1);
+    assert_eq!(report["started"], 0);
+    assert_eq!(report["queue_len"], 0);
+    assert_eq!(report["results"][0]["outcome"], "policy_denied");
+    assert!(!log.exists(), "policy denial must execute nothing");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(
+        state["audit"].as_array().unwrap().last().unwrap()["outcome"],
+        "policy_denied"
+    );
+    let invalid = run_triggers(&dir, &["triggers", "run", "--max", "0"], &overrides);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(stderr(&invalid).contains("invalid --max"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ci_failed_caps_retries_and_pauses_on_quota_without_discarding_queue() {
+    let dir = unique_dir("run_ci");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"ci_failed","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":2,"max_dispatches":2}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    let quota_body = r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"quota_exhausted","error_code":"quota_exhausted","reset_at":"2026-12-22T00:00:00Z","error":"usage limit reached"}'
+exit 1"#;
+    write_fake_exe(&dir, "tacet", quota_body);
+    let first = poll_snapshot(
+        &dir,
+        r#"{"repo":"example/repo","ci_failures":[[9,"sha-1"]]}"#,
+    );
+    assert_eq!(first["enqueued"], 1);
+    let second = poll_snapshot(
+        &dir,
+        r#"{"repo":"example/repo","ci_failures":[[9,"sha-2"]]}"#,
+    );
+    assert_eq!(second["enqueued"], 1);
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+    let paused = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(paused.status.success(), "stderr: {}", stderr(&paused));
+    let report: Value = serde_json::from_str(&stdout(&paused)).unwrap();
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["quota_paused"], 1);
+    assert_eq!(report["queue_len"], 1);
+    assert_eq!(report["results"][0]["outcome"], "quota_paused");
+    assert_eq!(report["results"][0]["error_code"], "quota_exhausted");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap().lines().count(),
+        1,
+        "quota pause must not drain remaining triggers"
+    );
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(".tacet/triggers-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(state["queue"][0]["target"], 9);
+    let outcomes: Vec<&str> = state["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["outcome"].as_str().unwrap())
+        .collect();
+    assert!(outcomes.contains(&"started") && outcomes.contains(&"quota_paused"));
+
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"success","pr":{"url":"https://github.com/example/repo/pull/9"}}'
+exit 0"#,
+    );
+    let resumed = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(resumed.status.success(), "stderr: {}", stderr(&resumed));
+    let report: Value = serde_json::from_str(&stdout(&resumed)).unwrap();
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["queue_len"], 0);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    assert!(calls
+        .lines()
+        .all(|line| line.contains("task --pr --json") && line.contains("PR #9")));
+
+    let capped = poll_snapshot(
+        &dir,
+        r#"{"repo":"example/repo","ci_failures":[[9,"sha-3"]]}"#,
+    );
+    assert_eq!(capped["enqueued"], 0);
+    assert_eq!(capped["retry_budget_exhausted"], 1);
+    let after_cap = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(after_cap.status.success(), "stderr: {}", stderr(&after_cap));
+    let report: Value = serde_json::from_str(&stdout(&after_cap)).unwrap();
+    assert_eq!(report["attempted"], 0);
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pr_comment_posts_reply_only_when_policy_allows_and_read_only_never_posts() {
+    let dir = unique_dir("run_comment");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"pr_comment","agent":"reviewer-agent","role":"reviewer","allowed_action":"comment","max_retries":0,"max_dispatches":2}]"#,
+    );
+    let tacet_log = dir.join("tacet.log");
+    let gh_log = dir.join("gh.log");
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf 'tacet > Thanks for the review!\n'
+exit 0"#,
+    );
+    write_fake_exe(
+        &dir,
+        "gh",
+        r#"printf '%s\n' "$*" >> "$GH_LOG"
+if [ "$1" = "api" ]; then
+  printf '%s\n' '{"body":"Please fix the typo"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  printf '%s\n' 'https://github.com/example/repo/pull/7#issuecomment-99'
+  exit 0
+fi
+exit 1"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","pr_comments":[[7,555]]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let path = path_with_bin(&dir.join("bin"));
+    let tacet_log_arg = tacet_log.display().to_string();
+    let gh_log_arg = gh_log.display().to_string();
+    let overrides = [
+        ("PATH", path.as_str()),
+        ("TACET_LOG", tacet_log_arg.as_str()),
+        ("GH_LOG", gh_log_arg.as_str()),
+    ];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["queue_len"], 0);
+    let tacet_calls = fs::read_to_string(&tacet_log).unwrap();
+    assert!(tacet_calls.starts_with("ask "), "calls: {tacet_calls}");
+    assert!(tacet_calls.contains("TACET_UNTRUSTED_GITHUB_COMMENT"));
+    assert!(tacet_calls.contains("Please fix the typo"));
+    let gh_calls = fs::read_to_string(&gh_log).unwrap();
+    assert!(
+        gh_calls.contains("api --method GET repos/example/repo/issues/comments/555"),
+        "gh calls: {gh_calls}"
+    );
+    assert!(
+        gh_calls.contains("pr comment 7 --repo example/repo --body Thanks for the review!"),
+        "gh calls: {gh_calls}"
+    );
+    let state_raw = fs::read_to_string(dir.join(".tacet/triggers-state.json")).unwrap();
+    assert!(!state_raw.contains("Please fix the typo"));
+    assert!(!state_raw.contains("Thanks for the review"));
+
+    let ro_dir = unique_dir("run_comment_ro");
+    write_file(
+        &ro_dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"pr_comment","agent":"observer","role":"ops","allowed_action":"read_only","max_retries":0,"max_dispatches":2}]"#,
+    );
+    let ro_tacet_log = ro_dir.join("tacet.log");
+    let ro_gh_log = ro_dir.join("gh.log");
+    write_fake_exe(
+        &ro_dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf 'tacet > should not be called\n'
+exit 0"#,
+    );
+    write_fake_exe(
+        &ro_dir,
+        "gh",
+        r#"printf '%s\n' "$*" >> "$GH_LOG"
+exit 1"#,
+    );
+    let poll = poll_snapshot(
+        &ro_dir,
+        r#"{"repo":"example/repo","pr_comments":[[7,555]]}"#,
+    );
+    assert_eq!(poll["enqueued"], 1);
+    let ro_path = path_with_bin(&ro_dir.join("bin"));
+    let ro_tacet_arg = ro_tacet_log.display().to_string();
+    let ro_gh_arg = ro_gh_log.display().to_string();
+    let ro_overrides = [
+        ("PATH", ro_path.as_str()),
+        ("TACET_LOG", ro_tacet_arg.as_str()),
+        ("GH_LOG", ro_gh_arg.as_str()),
+    ];
+    let ro_run = run_triggers(&ro_dir, &["triggers", "run", "--json"], &ro_overrides);
+    assert!(ro_run.status.success(), "stderr: {}", stderr(&ro_run));
+    let report: Value = serde_json::from_str(&stdout(&ro_run)).unwrap();
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["queue_len"], 0);
+    assert!(report["results"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("read_only"));
+    assert!(!ro_tacet_log.exists(), "read_only must not invoke agent");
+    assert!(
+        !ro_gh_log.exists(),
+        "read_only must not post or fetch comments"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&ro_dir);
+}
+
+#[test]
+fn failed_trigger_does_not_discard_queue_and_state_persists_across_reopen() {
+    let dir = unique_dir("run_fail_queue");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":4}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+if [ "$2" = '#41' ]; then
+  printf '%s\n' '{"status":"failed","error_code":"preflight_failed","error":"missing provider"}'
+  exit 1
+fi
+printf '%s\n' '{"status":"success","pr":{"url":"https://github.com/example/repo/pull/99"}}'
+exit 0"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[41,42]}"#);
+    assert_eq!(poll["enqueued"], 2);
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+    let first = run_triggers(
+        &dir,
+        &["triggers", "run", "--max", "1", "--json"],
+        &overrides,
+    );
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let report: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["queue_len"], 1);
+    assert_eq!(report["results"][0]["outcome"], "failed");
+    assert_eq!(report["results"][0]["error_code"], "preflight_failed");
+
+    let status = run_triggers(&dir, &["triggers", "status", "--json"], &[]);
+    assert!(status.status.success());
+    let state: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    assert_eq!(state["queue_len"], 1);
+    assert_eq!(state["queue"][0]["target"], 42);
+    let outcomes: Vec<&str> = state["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["outcome"].as_str().unwrap())
+        .collect();
+    assert_eq!(outcomes, vec!["enqueued", "enqueued", "started", "failed"]);
+
+    let second = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    let report: Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["succeeded"], 1);
+    assert_eq!(report["queue_len"], 0);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 2);
+    assert_eq!(calls.lines().next().unwrap(), "task #41 --pr --json");
+    assert_eq!(calls.lines().nth(1).unwrap(), "task #42 --pr --json");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_rejects_malformed_queue_and_rules_without_corrupting_state() {
+    let dir = unique_dir("run_malformed");
+    let state_path = dir.join(".tacet/triggers-state.json");
+    write_file(
+        &dir,
+        ".tacet/triggers-state.json",
+        r#"{"queue":[{"dedup_key":"issue_ready:example/repo:42","kind":"issue_ready","repo":"example/repo","target":0,"agent":"dev-agent","role":"dev","allowed_action":"open_pr"}]}"#,
+    );
+    let before = fs::read(&state_path).unwrap();
+    let malformed = run_triggers(&dir, &["triggers", "run", "--json"], &[]);
+    assert_eq!(malformed.status.code(), Some(1));
+    assert!(
+        stderr(&malformed).contains("invalid trigger queue"),
+        "stderr: {}",
+        stderr(&malformed)
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), before);
+
+    let dir2 = unique_dir("run_bad_rules");
+    write_file(
+        &dir2,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":2}]"#,
+    );
+    let poll = poll_snapshot(&dir2, r#"{"repo":"example/repo","ready_issues":[42]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let state2 = dir2.join(".tacet/triggers-state.json");
+    let before2 = fs::read(&state2).unwrap();
+    write_file(&dir2, ".tacet/triggers.json", "{ broken");
+    let bad_rules = run_triggers(&dir2, &["triggers", "run", "--json"], &[]);
+    assert_eq!(bad_rules.status.code(), Some(1));
+    assert!(
+        stderr(&bad_rules).contains("invalid trigger rules"),
+        "stderr: {}",
+        stderr(&bad_rules)
+    );
+    assert_eq!(fs::read(&state2).unwrap(), before2);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn run_timeout_kills_child_process_group_and_keeps_remaining_queue() {
+    let dir = unique_dir("run_timeout");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":4}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let child_pid = dir.join("child.pid");
+    let survived = dir.join("survived.marker");
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+( sleep 2; echo survived > "$SURVIVED_FILE" ) &
+printf '%s\n' "$!" > "$CHILD_PID_FILE"
+wait"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[41,42]}"#);
+    assert_eq!(poll["enqueued"], 2);
+    let path = path_with_bin(&dir.join("bin"));
+    let log_arg = log.display().to_string();
+    let child_pid_arg = child_pid.display().to_string();
+    let survived_arg = survived.display().to_string();
+    let overrides = [
+        ("PATH", path.as_str()),
+        ("TACET_LOG", log_arg.as_str()),
+        ("CHILD_PID_FILE", child_pid_arg.as_str()),
+        ("SURVIVED_FILE", survived_arg.as_str()),
+        ("TACET_TRIGGERS_TASK_TIMEOUT_SECS", "1"),
+    ];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(report["queue_len"], 1);
+    assert_eq!(report["results"][0]["outcome"], "failed");
+    assert_eq!(report["results"][0]["error_code"], "timeout");
+    assert!(report["results"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("timed out"));
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(".tacet/triggers-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(state["queue"][0]["target"], 42);
+    assert!(child_pid.exists(), "child pid must be recorded");
+    std::thread::sleep(Duration::from_millis(2600));
+    assert!(
+        !survived.exists(),
+        "timed-out child process group must not survive"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_output_and_state_never_contain_secrets() {
+    let dir = unique_dir("run_secrets_task");
+    let secret = "synthetic-secret-token-never-print-987654321";
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":2}]"#,
+    );
+    write_fake_exe(
+        &dir,
+        "tacet",
+        &format!(
+            r#"printf '%s\n' '{{"status":"failed","error_code":"failed","error":"boom {secret}","pr":{{"url":"https://example.com/{secret}"}}}}'
+exit 1"#
+        ),
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[42]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [
+        ("PATH", path.as_str()),
+        ("TACET_API_KEY", secret),
+        ("GH_TOKEN", secret),
+        ("GITHUB_TOKEN", secret),
+    ];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let state_raw = fs::read_to_string(dir.join(".tacet/triggers-state.json")).unwrap();
+    for output in [stdout(&run), stderr(&run), state_raw.clone()] {
+        assert!(!output.contains(secret), "secret leaked: {output}");
+    }
+    assert!(state_raw.contains("[redacted]"), "state: {state_raw}");
+
+    let dir2 = unique_dir("run_secrets_comment");
+    write_file(
+        &dir2,
+        ".tacet/triggers.json",
+        r#"[{"kind":"pr_comment","agent":"reviewer-agent","role":"reviewer","allowed_action":"comment","max_retries":0,"max_dispatches":2}]"#,
+    );
+    let gh_log = dir2.join("gh.log");
+    let tacet_log = dir2.join("tacet.log");
+    write_fake_exe(
+        &dir2,
+        "tacet",
+        &format!(
+            r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf 'tacet > reply with {secret}\n'
+exit 0"#
+        ),
+    );
+    write_fake_exe(
+        &dir2,
+        "gh",
+        &format!(
+            r#"printf '%s\n' "$*" >> "$GH_LOG"
+if [ "$1" = "api" ]; then
+  printf '%s\n' '{{"body":"comment with {secret}"}}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "comment" ]; then
+  printf '%s\n' 'https://github.com/example/repo/pull/7#issuecomment-99'
+  exit 0
+fi
+exit 1"#
+        ),
+    );
+    let poll = poll_snapshot(&dir2, r#"{"repo":"example/repo","pr_comments":[[7,555]]}"#);
+    assert_eq!(poll["enqueued"], 1);
+    let path2 = path_with_bin(&dir2.join("bin"));
+    let tacet_log_arg2 = tacet_log.display().to_string();
+    let gh_log_arg2 = gh_log.display().to_string();
+    let overrides2 = [
+        ("PATH", path2.as_str()),
+        ("TACET_API_KEY", secret),
+        ("GH_TOKEN", secret),
+        ("GITHUB_TOKEN", secret),
+        ("TACET_LOG", tacet_log_arg2.as_str()),
+        ("GH_LOG", gh_log_arg2.as_str()),
+    ];
+    let run = run_triggers(&dir2, &["triggers", "run", "--json"], &overrides2);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let state_raw = fs::read_to_string(dir2.join(".tacet/triggers-state.json")).unwrap();
+    let gh_calls = fs::read_to_string(&gh_log).unwrap();
+    let tacet_calls = fs::read_to_string(&tacet_log).unwrap();
+    for output in [
+        stdout(&run),
+        stderr(&run),
+        state_raw,
+        gh_calls.clone(),
+        tacet_calls,
+    ] {
+        assert!(!output.contains(secret), "secret leaked: {output}");
+    }
+    assert!(
+        gh_calls.contains("body reply with [redacted]"),
+        "gh: {gh_calls}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn run_enforces_dispatch_budget_and_records_budget_exhausted() {
+    let dir = unique_dir("run_budget");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"[{"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":1}]"#,
+    );
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"success","pr":{"url":"https://github.com/example/repo/pull/42"}}'
+exit 0"#,
+    );
+    let poll = poll_snapshot(&dir, r#"{"repo":"example/repo","ready_issues":[42,43]}"#);
+    assert_eq!(poll["enqueued"], 2);
+    let state_path = dir.join(".tacet/triggers-state.json");
+    let mut state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    state["dispatches"]["IssueReady:example/repo:42"] = Value::from(2);
+    fs::write(&state_path, serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["attempted"], 1);
+    assert_eq!(report["budget_exhausted"], 1);
+    assert_eq!(report["started"], 0);
+    assert_eq!(report["queue_len"], 1);
+    assert_eq!(report["results"][0]["outcome"], "budget_exhausted");
+    assert!(!log.exists(), "budget exhaustion must execute nothing");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["queue"].as_array().unwrap().len(), 1);
+    assert_eq!(state["queue"][0]["target"], 43);
+    assert_eq!(
+        state["audit"].as_array().unwrap().last().unwrap()["outcome"],
+        "budget_exhausted"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
