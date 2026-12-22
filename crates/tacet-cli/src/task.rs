@@ -355,7 +355,7 @@ impl TaskRunReport {
     }
 }
 
-fn parse_driver(raw: &str) -> Result<DriverKind, String> {
+pub(crate) fn parse_driver(raw: &str) -> Result<DriverKind, String> {
     Ok(match raw.trim().to_ascii_lowercase().as_str() {
         "api" => DriverKind::Api,
         "opencode" => DriverKind::Opencode,
@@ -384,16 +384,45 @@ pub(crate) fn is_subscription_driver(kind: DriverKind) -> bool {
     kind != DriverKind::Api
 }
 
+pub(crate) fn validate_model_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err("--model expects 1..=128 trimmed printable characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates an explicit session id used for deterministic routing. Session ids
+/// never contain path separators, control characters, or `.`/`..` components.
+pub(crate) fn validate_session_id_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || matches!(trimmed, "." | "..")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(
+            "--session-id expects 1..=128 trimmed printable characters without path separators"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) type DriverEvents = Arc<std::sync::Mutex<Vec<DriverEvent>>>;
 
 pub(crate) struct DriverProvider {
     driver: Box<dyn Driver>,
     events: DriverEvents,
+    model: Option<String>,
 }
 
 pub(crate) fn driver_provider(
     kind: DriverKind,
     bin: Option<&Path>,
+    model: Option<&str>,
 ) -> (DriverProvider, DriverEvents) {
     let events: DriverEvents = Arc::new(std::sync::Mutex::new(Vec::new()));
     let config = DriverConfig {
@@ -401,7 +430,7 @@ pub(crate) fn driver_provider(
         executable: bin
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| driver_name(kind).to_string()),
-        model: None,
+        model: model.map(str::to_string),
         extra_args: Vec::new(),
         env: std::collections::BTreeMap::new(),
         sandbox: None,
@@ -416,6 +445,7 @@ pub(crate) fn driver_provider(
     let provider = DriverProvider {
         driver,
         events: Arc::clone(&events),
+        model: model.map(str::to_string),
     };
     (provider, events)
 }
@@ -453,7 +483,7 @@ impl LlmProvider for DriverProvider {
             let request = DriverRunRequest {
                 prompt,
                 workdir: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                model: None,
+                model: self.model.clone(),
                 session_id: None,
             };
             let result = self.driver.run(request, sender).await;
@@ -485,6 +515,8 @@ pub(crate) struct TaskOptions {
     pub checks: Vec<CheckSpec>,
     pub driver: DriverKind,
     pub driver_bin: Option<PathBuf>,
+    pub model: Option<String>,
+    pub session_id: Option<String>,
 }
 
 pub(crate) fn usage() -> &'static str {
@@ -508,6 +540,8 @@ pub(crate) fn print_help() {
         "  --driver <opencode|claude|codex|agy|api>  Agent backend (default: api; subscription drivers need no API key)"
     );
     println!("  --driver-bin <path>  Override the subscription driver CLI executable");
+    println!("  --model <name>  Optional model override for the selected driver");
+    println!("  --session-id <id>  Reuse or create a deterministic persisted session id");
     println!("  -h, --help  Show this help");
     println!();
     println!(
@@ -527,6 +561,8 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
     let mut checks = Vec::new();
     let mut driver = DriverKind::Api;
     let mut driver_bin = None;
+    let mut model = None;
+    let mut session_id = None;
     let mut index = 0;
 
     while index < args.len() {
@@ -616,6 +652,22 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
                     driver_bin = Some(PathBuf::from(raw.trim()));
                     continue;
                 }
+                "--model" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--model expects a name".to_string())?;
+                    index += 1;
+                    model = Some(validate_model_value(raw)?);
+                    continue;
+                }
+                "--session-id" | "--session" => {
+                    let raw = args
+                        .get(index)
+                        .ok_or_else(|| "--session-id expects an id".to_string())?;
+                    index += 1;
+                    session_id = Some(validate_session_id_value(raw)?);
+                    continue;
+                }
                 value if value.starts_with('-') => {
                     return Err(format!("unknown option '{value}'"));
                 }
@@ -647,6 +699,8 @@ pub(crate) fn parse_task_options(args: &[String]) -> Result<TaskOptions, String>
         checks,
         driver,
         driver_bin,
+        model,
+        session_id,
     })
 }
 
@@ -1475,7 +1529,11 @@ async fn run_task_inner<P: LlmProvider + 'static>(
         &context.root,
         engine_config.context_token_budget,
     );
-    let session_id = match crate::session::create_persisted_session(&mut store, &system_prompt) {
+    let session_id = match crate::session::ensure_persisted_session(
+        &mut store,
+        options.session_id.as_deref(),
+        &system_prompt,
+    ) {
         Ok(id) => id,
         Err(err) => {
             return preflight_failure(
@@ -1530,7 +1588,7 @@ async fn run_task_inner<P: LlmProvider + 'static>(
         engine_config.clone(),
     )));
     let mut engine = TacetEngine::new(budgeted_client, system_prompt, tools, engine_config);
-    let mut turn_index = 0u32;
+    let mut turn_index = crate::session::next_turn_index(&store, &session_id).unwrap_or_default();
     let turn_result = crate::session::run_turn_and_persist(
         &mut engine,
         &mut store,
@@ -2912,10 +2970,29 @@ mod tests {
 
     #[test]
     fn parse_driver_flags() {
-        let flags = ["--driver", "opencode", "--driver-bin", "fake-cli", "go"];
+        let flags = [
+            "--driver",
+            "opencode",
+            "--driver-bin",
+            "fake-cli",
+            "--model",
+            "deepseek-v4",
+            "--session-id",
+            "session-trigger",
+            "go",
+        ];
         let options = parse_task_options(&args(&flags)).unwrap();
         assert_eq!(options.driver, DriverKind::Opencode);
+        assert_eq!(options.model.as_deref(), Some("deepseek-v4"));
+        assert_eq!(options.session_id.as_deref(), Some("session-trigger"));
         assert!(parse_task_options(&args(&["--driver", "nope", "go"])).is_err());
+        assert!(parse_task_options(&args(&["--model", " ", "go"])).is_err());
+        for bad in ["../escape", "s/t", "s\\t", "s\u{7}t", ".."] {
+            assert!(
+                parse_task_options(&args(&["--session-id", bad, "go"])).is_err(),
+                "invalid session id must be rejected: {bad}"
+            );
+        }
     }
 
     #[test]

@@ -112,7 +112,7 @@ Served directly by `tacet-daemon` on `http://127.0.0.1:7878/` (loopback-only, st
 - **Mobile-ready PWA**: installable on iOS/Android over a private Tailnet (`Tailscale Serve`).
 
 ### Triggers & Tool Guardrails
-- **GitHub trigger wakeups** (`tacet triggers status|poll|run`): poll `ready` issues, PR comments and failing CI via `gh` (or an offline snapshot), deduplicate into a bounded queue, apply `.tacet/triggers.json` rules/action policy, and drain FIFO with per-step timeouts, process-group cleanup, retained remaining triggers and redacted audit state in `.tacet/triggers-state.json`.
+- **GitHub trigger wakeups** (`tacet triggers status|poll|run`): poll `ready` issues, PR comments and failing CI via `gh` (or an offline snapshot), deduplicate into a bounded queue, apply `.tacet/triggers.json` rules/action policy, route wakeups through matching `.tacet/agents/*.json` profiles (driver/model) and optional deterministic `session_id` (legacy default launch is recorded in audit when no profile matches), and drain FIFO with per-step timeouts, process-group cleanup, retained remaining triggers and redacted audit state in `.tacet/triggers-state.json`.
 - **Network restrictions & per-call limits**: `http_fetch` allows public addresses only by default (loopback, private, link-local/metadata, multicast and reserved ranges are denied), configurable with `.tacet/tool-network.json` or `TACET_TOOL_NETWORK_POLICY`, with a 10-second timeout, 5 redirects and a 256 KiB response cap. MCP servers in `.tacet/mcp.json` default to `network: "none"` under `bwrap --unshare-net` and enforce `timeout_ms` and `max_response_bytes` (256 KiB default, max 4 MiB).
 
 ### Gateways & Desktop Dashboard
