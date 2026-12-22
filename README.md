@@ -17,7 +17,7 @@ Most developers already pay for AI subscriptions (Claude Max, Gemini, ChatGPT, o
 
 ## Why Tacet?
 
-- **Your subscriptions, your CLIs**: Drive already-authenticated CLIs (`claude`, `codex`, `agy`, `opencode`) in headless mode with streaming JSON events, clean cancellation, and quota-aware stops — no separate API keys required.
+- **Your subscriptions, your CLIs**: Drive already-authenticated CLIs (`claude`, `codex`, `agy`, `opencode`) in headless mode with streaming JSON events, whole-process-tree cancellation, and quota-aware stops — no separate API keys required. An optional `api` driver (same `run`/events/cancel contract, selectable with `TACET_DRIVER=api` or a driver profile) covers 24/7 use without subscription quotas.
 - **Multi-model collaboration**: Run agents on different subscriptions side by side (for example, one model writes a patch and another reviews it) using structured artifacts and isolated worktrees, without polluting each other's context.
 - **Controlled autonomy by default**: Every task runs in an isolated git branch/worktree (never `main`, never force-push, never auto-merge), behind Linux `bwrap` sandboxing (including `--unshare-net` during checks), dry-run defaults, daily caps, an emergency stop, and a redacted SQLite audit log.
 - **Silent-context orchestration**: Deterministic prep and verification (`cargo fmt`, `clippy`, `test`, issue reads, output filtering) happen in Rust outside the LLM. Intermediate noise is archived and purged between turns.
@@ -151,7 +151,7 @@ See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability re
 
 | Crate | Description |
 |---|---|
-| `crates/tacet-drivers` | Subscription CLI driver trait and implementations (`claude`, `codex`, `agy`, `opencode`), quota-limit parsing, and multi-agent profiles. |
+| `crates/tacet-drivers` | Driver trait and implementations (`claude`, `codex`, `agy`, `opencode`, optional `api`), quotas, and multi-agent profiles. |
 | `crates/tacet-core` | Core domain types, session history, turn metrics, and headless `EngineEvent` bus. |
 | `crates/tacet-tools` | Native Rust tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) and stdio MCP client. |
 | `crates/tacet-cli` | CLI binary: `init`, `task`, `queue`, `triggers`, `archive`, `ask`, `resume`, `models`, `eval`, `update`, `restore`, and interactive chat. |

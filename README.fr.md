@@ -17,7 +17,7 @@ La plupart des développeurs paient déjà des abonnements IA (Claude Max, Gemin
 
 ## Pourquoi Tacet ?
 
-- **Vos abonnements, vos CLI** : pilote des CLI déjà authentifiés (`claude`, `codex`, `agy`, `opencode`) en mode headless avec flux JSON, annulation propre et arrêt propre sur limite de quota — sans clé API séparée.
+- **Vos abonnements, vos CLI** : pilote des CLI déjà authentifiés (`claude`, `codex`, `agy`, `opencode`) en mode headless avec flux JSON, annulation de tout l'arbre de processus et arrêt propre sur limite de quota — sans clé API séparée. Un driver `api` optionnel (même contrat `run`/events/annuler, sélectionnable via `TACET_DRIVER=api` ou un profil) couvre le 24/7 sans quota d'abonnement.
 - **Collaboration multi-modèles** : faites tourner côte à côte des agents sur des abonnements différents (par exemple un modèle écrit le correctif et un autre le relit) via des artéfacts structurés et des worktrees isolés, sans polluer leurs contextes respectifs.
 - **Autonomie contrôlée par défaut** : chaque tâche tourne sur une branche/un worktree git isolé (jamais `main`, jamais de force-push, jamais de fusion automatique), dans une sandbox Linux `bwrap` (dont `--unshare-net` pendant les tests), en mode dry-run par défaut, avec plafonds journaliers, arrêt d'urgence et journal d'audit SQLite caviardé.
 - **Orchestration à contexte silencieux** : la préparation et les vérifications déterministes (`cargo fmt`, `clippy`, `test`, lecture d'issues, filtrage des sorties) tournent en Rust hors du LLM. Le bruit intermédiaire est archivé et purgé entre les tours.
@@ -151,7 +151,7 @@ Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalemen
 
 | Crate | Description |
 |---|---|
-| `crates/tacet-drivers` | Trait de drivers CLI d'abonnement et implémentations (`claude`, `codex`, `agy`, `opencode`), parsing des limites de quota et profils multi-agents. |
+| `crates/tacet-drivers` | Trait driver et implémentations (`claude`, `codex`, `agy`, `opencode`, optionnel `api`), quotas et profils multi-agents. |
 | `crates/tacet-core` | Types métier, historique de session, métriques de tour et bus d'événements `EngineEvent`. |
 | `crates/tacet-tools` | Outils Rust natifs (`read_file`, `write_file`, `edit_file`, `list_files`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) et client MCP stdio. |
 | `crates/tacet-cli` | Binaire CLI : `init`, `task`, `queue`, `triggers`, `archive`, `ask`, `resume`, `models`, `eval`, `update`, `restore` et chat interactif. |

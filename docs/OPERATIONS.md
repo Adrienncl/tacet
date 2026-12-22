@@ -35,6 +35,8 @@ Replace the placeholder key in `.env` with your real OpenAI-compatible key if yo
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `TACET_API_KEY` | required for `api` driver | API key for the optional OpenAI-compatible `api` driver. The daemon prefers a detected authenticated subscription CLI driver (or `TACET_DRIVER`); this key is used only when it falls back to the API path. Empty, whitespace-only, or `.env.example` placeholder values containing `colle_ta_cle` fail fallback startup with `missing_driver`. Never logged and never stored in SQLite. |
+| `TACET_DRIVER` | auto-detect | Explicit driver selection (`claude`, `codex`, `agy`, `opencode`, or `api`). Explicit `api` always selects the built-in API driver when `TACET_API_KEY` is configured, even if subscription CLIs are installed; without it the daemon prefers configured subscription profiles, then authenticated CLIs on `PATH`, then falls back to `api`. |
+| `TACET_DRIVERS_CONFIG` | `.tacet/drivers.toml` | Optional JSON driver profiles (`.tacet/drivers.toml` uses JSON syntax); profiles may be subscription CLIs or an `api` profile with optional `env` overrides. Subscription profiles are preferred in automatic selection; an explicit profile name or `TACET_DRIVER=api` selects `api`. |
 | `TACET_API_BASE_URL` | `https://opencode.ai/zen/go/v1` | Provider base URL; the client posts to `<base>/chat/completions`. |
 | `TACET_MODEL` | `deepseek-v4.1-flash` | Model name sent to the provider. |
 | `TACET_DB_PATH` | `.tacet/tacet.sqlite` | SQLite database path for daemon sessions, archives, scheduler state, and daily usage (session, task, and per-agent counters). |

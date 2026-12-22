@@ -1,6 +1,6 @@
 //! Shared headless CLI process runner for subscription drivers.
 use crate::cli_runner::build_driver_command;
-use crate::process::{kill_process_group, terminate_child, ProcessGroupGuard};
+use crate::process::{kill_process_tree, terminate_child, ProcessGroupGuard};
 use crate::{
     parse_quota_error, DriverConfig, DriverError, DriverEvent, DriverEventSender, DriverRunRequest,
 };
@@ -28,13 +28,16 @@ impl CliDriver {
             cancelled: AtomicBool::new(false),
         }
     }
+    pub(crate) fn cancel_now(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pid = self.pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            kill_process_tree(pid);
+        }
+    }
     pub(crate) fn cancel<'a>(&'a self) -> DriverFuture<'a> {
         Box::pin(async move {
-            self.cancelled.store(true, Ordering::SeqCst);
-            let pid = self.pid.swap(0, Ordering::SeqCst);
-            if pid != 0 {
-                kill_process_group(pid);
-            }
+            self.cancel_now();
             Ok(())
         })
     }
@@ -54,10 +57,12 @@ impl CliDriver {
                 message: error.to_string(),
             })?;
             let pid = child.id().unwrap_or(0);
-            let _guard = ProcessGroupGuard::new((pid != 0).then_some(pid));
+            let mut guard = ProcessGroupGuard::new((pid != 0).then_some(pid));
             self.pid.store(pid, Ordering::SeqCst);
             if self.cancelled.load(Ordering::SeqCst) {
                 let _ = terminate_child(&mut child).await;
+                guard.kill();
+                self.pid.store(0, Ordering::SeqCst);
                 return Err(DriverError::Cancelled);
             }
             let mut stderr_pipe = child.stderr.take().expect("stderr piped");
@@ -68,7 +73,26 @@ impl CliDriver {
             });
             let stdout = child.stdout.take().expect("stdout piped");
             let mut lines = BufReader::new(stdout).lines();
-            while let Some(line) = lines.next_line().await.map_err(io_error)? {
+            loop {
+                let line = match lines.next_line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = terminate_child(&mut child).await;
+                        let _ = stderr_task.await;
+                        guard.kill();
+                        self.pid.store(0, Ordering::SeqCst);
+                        let error = if self.cancelled.load(Ordering::SeqCst) {
+                            DriverError::Cancelled
+                        } else {
+                            io_error(error)
+                        };
+                        if !matches!(error, DriverError::Cancelled) {
+                            fail(&events, error.to_string()).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 match parse_line(self.plain_text, &line) {
                     Ok(parsed) => {
                         for event in parsed {
@@ -78,13 +102,34 @@ impl CliDriver {
                     Err(error) => {
                         let _ = terminate_child(&mut child).await;
                         let _ = stderr_task.await;
+                        guard.kill();
                         self.pid.store(0, Ordering::SeqCst);
                         fail(&events, error.to_string()).await;
                         return Err(error);
                     }
                 }
+                if self.cancelled.load(Ordering::SeqCst) {
+                    let _ = terminate_child(&mut child).await;
+                    let _ = stderr_task.await;
+                    guard.kill();
+                    self.pid.store(0, Ordering::SeqCst);
+                    return Err(DriverError::Cancelled);
+                }
             }
-            let status = child.wait().await.map_err(io_error)?;
+            let status = match child.wait().await {
+                Ok(status) => status,
+                Err(_error) if self.cancelled.load(Ordering::SeqCst) => {
+                    guard.kill();
+                    self.pid.store(0, Ordering::SeqCst);
+                    return Err(DriverError::Cancelled);
+                }
+                Err(error) => {
+                    guard.kill();
+                    self.pid.store(0, Ordering::SeqCst);
+                    return Err(io_error(error));
+                }
+            };
+            guard.kill();
             self.pid.store(0, Ordering::SeqCst);
             let stderr = stderr_task.await.unwrap_or_default();
             if self.cancelled.load(Ordering::SeqCst) {

@@ -24,4 +24,7 @@ impl Driver for AgyDriver {
     fn cancel<'a>(&'a self) -> DriverFuture<'a> {
         self.0.cancel()
     }
+    fn request_cancel(&self) {
+        self.0.cancel_now();
+    }
 }

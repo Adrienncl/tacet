@@ -1,7 +1,7 @@
 //! Shared headless CLI runner: process groups, streaming lines, quota, cancel.
 use crate::sandbox::{build_driver_bwrap_command, sanitized_driver_env};
 use crate::{
-    configure_process_group, kill_process_group, parse_quota_error, terminate_child, DriverConfig,
+    configure_process_group, kill_process_tree, parse_quota_error, terminate_child, DriverConfig,
     DriverError, DriverEvent, DriverEventSender, DriverRunRequest, ProcessGroupGuard,
 };
 use serde_json::Value;
@@ -40,12 +40,15 @@ impl RunState {
     fn set_pid(&self, pid: Option<u32>) {
         *self.pid.lock().unwrap_or_else(|err| err.into_inner()) = pid;
     }
-    pub(crate) fn cancel(&self) -> Result<(), DriverError> {
+    pub(crate) fn cancel_now(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         let mut pid = self.pid.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(pid) = pid.take() {
-            kill_process_group(pid);
+            kill_process_tree(pid);
         }
+    }
+    pub(crate) fn cancel(&self) -> Result<(), DriverError> {
+        self.cancel_now();
         Ok(())
     }
 }
@@ -119,7 +122,11 @@ pub(crate) async fn run_cli(
     let pid = child.id();
     state.set_pid(pid);
     let _clear = PidClear(state);
-    let _group = ProcessGroupGuard::new(pid);
+    let mut group = ProcessGroupGuard::new(pid);
+    if state.cancelled.load(Ordering::SeqCst) {
+        let _ = terminate_child(&mut child).await;
+        return Err(DriverError::Cancelled);
+    }
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let stderr_task = tokio::spawn(async move {
@@ -134,7 +141,12 @@ pub(crate) async fn run_cli(
         let line = match lines.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) => break Ok(()),
-            Err(err) => break Err(DriverError::Io(err.to_string())),
+            Err(err) => {
+                if state.cancelled.load(Ordering::SeqCst) {
+                    break Err(DriverError::Cancelled);
+                }
+                break Err(DriverError::Io(err.to_string()));
+            }
         };
         if state.cancelled.load(Ordering::SeqCst) {
             break Err(DriverError::Cancelled);
@@ -161,7 +173,12 @@ pub(crate) async fn run_cli(
         return Err(err);
     }
     let waited = child.wait().await;
-    let status = waited.map_err(|err| DriverError::Io(err.to_string()))?;
+    group.kill();
+    let status = match waited {
+        Ok(status) => status,
+        Err(_err) if state.cancelled.load(Ordering::SeqCst) => return Err(DriverError::Cancelled),
+        Err(err) => return Err(DriverError::Io(err.to_string())),
+    };
     let stderr = stderr_task.await.unwrap_or_default();
     if state.cancelled.load(Ordering::SeqCst) {
         return Err(DriverError::Cancelled);
@@ -218,6 +235,9 @@ macro_rules! cli_driver {
             }
             fn cancel<'a>(&'a self) -> $crate::cli_runner::DriverFuture<'a> {
                 Box::pin(async move { self.1.cancel() })
+            }
+            fn request_cancel(&self) {
+                self.1.cancel_now();
             }
         }
     };

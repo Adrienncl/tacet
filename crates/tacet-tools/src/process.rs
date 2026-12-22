@@ -24,6 +24,56 @@ pub fn kill_process_group(pid: u32) {
     let _ = pid;
 }
 
+#[cfg(target_os = "linux")]
+fn collect_process_tree(
+    pid: u32,
+    visited: &mut std::collections::HashSet<u32>,
+    out: &mut Vec<u32>,
+) {
+    let task_dir = format!("/proc/{pid}/task");
+    let Ok(entries) = std::fs::read_dir(task_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(raw) = std::fs::read_to_string(entry.path().join("children")) else {
+            continue;
+        };
+        for token in raw.split_whitespace() {
+            let Ok(child) = token.parse::<u32>() else {
+                continue;
+            };
+            if child == 0 || !visited.insert(child) {
+                continue;
+            }
+            out.push(child);
+            collect_process_tree(child, visited, out);
+        }
+    }
+}
+
+/// Kills the process group led by `pid` and all process-tree descendants found
+/// before signalling, covering children such as drivers that created their own
+/// process group or session.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        {
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(pid);
+            let mut descendants = Vec::new();
+            collect_process_tree(pid, &mut visited, &mut descendants);
+            for child in descendants {
+                // Safety: plain `kill(pid, SIGKILL)`; ESRCH is expected.
+                let _ = unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+            }
+        }
+        kill_process_group(pid);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// Kills the process group when dropped, unless disarmed by [`Self::kill`].
 ///
 /// This covers cancellation paths where the awaited future or monitor task is
@@ -42,11 +92,11 @@ impl ProcessGroupGuard {
         }
     }
 
-    /// Kills the whole process group now and disarms the drop guard.
+    /// Kills the whole process tree/group now and disarms the drop guard.
     pub fn kill(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.take() {
-            kill_process_group(pid);
+            kill_process_tree(pid);
         }
     }
 }

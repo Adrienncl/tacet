@@ -56,6 +56,7 @@ const MAX_COMMIT_SUMMARY_CHARS: usize = 72;
 const PREFLIGHT_STEP: &str = "preflight";
 const DRIVER_QUOTA_MARKER: &str = "TACET_DRIVER_QUOTA_EXHAUSTED:";
 const DRIVER_ERROR_MARKER: &str = "TACET_DRIVER_ERROR:";
+const DRIVER_CANCELLED_MARKER: &str = "TACET_DRIVER_CANCELLED:";
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -135,6 +136,7 @@ pub(crate) enum RunStatus {
     Success,
     Failed,
     QuotaExhausted,
+    Cancelled,
 }
 
 impl RunStatus {
@@ -144,6 +146,7 @@ impl RunStatus {
             RunStatus::Success => "success",
             RunStatus::Failed => "failed",
             RunStatus::QuotaExhausted => "quota_exhausted",
+            RunStatus::Cancelled => "cancelled",
         }
     }
 }
@@ -497,6 +500,9 @@ impl LlmProvider for DriverProvider {
                     "{DRIVER_QUOTA_MARKER}{}\n{message}",
                     reset_at.unwrap_or_default()
                 )),
+                Err(DriverError::Cancelled) => {
+                    Err(format!("{DRIVER_CANCELLED_MARKER}driver run cancelled"))
+                }
                 Err(err) => Err(format!("{DRIVER_ERROR_MARKER}{err}")),
             }
         })
@@ -2084,6 +2090,9 @@ fn finish_failure_with_code(
     if error_code == Some("quota_exhausted") {
         report.status = RunStatus::QuotaExhausted;
     }
+    if error_code == Some("cancelled") {
+        report.status = RunStatus::Cancelled;
+    }
     if !is_daemon_launched() {
         let marker = match report.error_code.as_deref() {
             Some("budget_exceeded") => " marker=TACET_BUDGET_EXCEEDED",
@@ -2128,6 +2137,8 @@ fn finish_agent_error(
         let (reset, msg) = rest.split_once('\n').unwrap_or((rest, "quota exhausted"));
         report.reset_at = (!reset.trim().is_empty()).then(|| reset.trim().to_string());
         (Some("quota_exhausted"), msg.trim().to_string())
+    } else if let Some(rest) = err_text.split_once(DRIVER_CANCELLED_MARKER).map(|r| r.1) {
+        (Some("cancelled"), rest.trim().to_string())
     } else if let Some(rest) = err_text
         .split_once(tacet_core::engine::BUDGET_EXCEEDED_MARKER)
         .map(|r| r.1)
