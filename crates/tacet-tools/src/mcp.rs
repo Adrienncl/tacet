@@ -17,20 +17,72 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const MAX_TIMEOUT_MS: u64 = 120_000;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Default maximum bytes returned by one MCP `tools/call` invocation.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+/// Hard upper bound accepted for a per-server `max_response_bytes` setting.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
 }
 
+fn default_max_response_bytes() -> usize {
+    DEFAULT_MAX_RESPONSE_BYTES
+}
+
+/// Network policy for a stdio MCP server. Denied (`none`) is the default and
+/// runs the server under `bwrap --unshare-net`; `host` explicitly opts out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpNetworkPolicy {
+    #[default]
+    None,
+    Host,
+}
+
 /// Configuration for spawning a stdio MCP server process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpServerConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub network: McpNetworkPolicy,
+    #[serde(default = "default_max_response_bytes")]
+    pub max_response_bytes: usize,
+}
+
+impl McpServerConfig {
+    /// Validates bounded config fields before spawning or loading tools.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.command.trim().is_empty() {
+            return Err("MCP server command must not be empty".to_string());
+        }
+        if self.command.contains('\0') || self.args.iter().any(|arg| arg.contains('\0')) {
+            return Err("MCP server config must not contain NUL bytes".to_string());
+        }
+        let timeout_ms = if self.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            self.timeout_ms
+        };
+        if timeout_ms > MAX_TIMEOUT_MS {
+            return Err(format!(
+                "MCP timeout_ms must be between 1 and {MAX_TIMEOUT_MS}"
+            ));
+        }
+        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "MCP max_response_bytes must be between 1 and {MAX_RESPONSE_BYTES}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Metadata describing a tool exposed by an MCP server.
@@ -43,6 +95,38 @@ pub struct McpToolInfo {
     pub input_schema: Value,
 }
 
+/// Builds the spawn command for an MCP server. Network-denied servers (the
+/// default) are wrapped in `bwrap --unshare-net`; this fails closed if the
+/// sandbox is unavailable. Only `network: "host"` spawns directly.
+pub fn build_mcp_command(config: &McpServerConfig) -> Result<Command, String> {
+    config.validate()?;
+    match config.network {
+        McpNetworkPolicy::Host => {
+            let mut cmd = Command::new(&config.command);
+            cmd.args(&config.args);
+            Ok(cmd)
+        }
+        McpNetworkPolicy::None => {
+            crate::shell::sandboxed_program_command(&config.command, &config.args, true)
+        }
+    }
+}
+
+/// Builds the `bwrap` argv for a network-denied MCP server in `workspace`.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_mcp_bwrap_args(
+    workspace: &Path,
+    config: &McpServerConfig,
+    env: &[(String, String)],
+) -> Result<Vec<std::ffi::OsString>, String> {
+    config.validate()?;
+    if config.network != McpNetworkPolicy::None {
+        return Err("MCP server network policy is not 'none'".to_string());
+    }
+    let args: Vec<std::ffi::OsString> = config.args.iter().map(Into::into).collect();
+    crate::shell::build_bwrap_program_args(workspace, &config.command, &args, env, true)
+}
+
 /// Stdio JSON-RPC 2.0 client for communicating with a single MCP server process.
 pub struct McpClient {
     child: Child,
@@ -50,13 +134,15 @@ pub struct McpClient {
     stdout: Lines<BufReader<ChildStdout>>,
     next_id: u64,
     timeout: Duration,
+    max_response_bytes: usize,
 }
 
 impl McpClient {
     /// Spawns the configured MCP server and completes the `initialize` handshake.
     pub async fn connect(config: McpServerConfig) -> Result<Self, String> {
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
+        config.validate()?;
+        let mut command = build_mcp_command(&config)?;
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -85,6 +171,7 @@ impl McpClient {
             stdout: BufReader::new(stdout).lines(),
             next_id: 1,
             timeout: Duration::from_millis(timeout_ms),
+            max_response_bytes: config.max_response_bytes,
         };
 
         client
@@ -137,6 +224,12 @@ impl McpClient {
             .unwrap_or(false);
 
         let text = extract_text_content(&result);
+        if text.len() > self.max_response_bytes {
+            return Err(format!(
+                "MCP tool '{name}' response exceeds the {} byte limit",
+                self.max_response_bytes
+            ));
+        }
         if is_error {
             Err(text)
         } else {
@@ -266,6 +359,7 @@ fn extract_text_content(result: &Value) -> String {
 
 /// Root configuration parsed from `.tacet/mcp.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpConfig {
     #[serde(rename = "mcpServers", default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -274,9 +368,19 @@ pub struct McpConfig {
 /// Loads an MCP configuration file if present, returning `Ok(None)` when missing.
 pub fn load_mcp_config(path: &Path) -> Result<Option<McpConfig>, String> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map(Some)
-            .map_err(|e| format!("Failed to parse MCP config '{}': {e}", path.display())),
+        Ok(raw) => {
+            let config: McpConfig = serde_json::from_str(&raw)
+                .map_err(|e| format!("Failed to parse MCP config '{}': {e}", path.display()))?;
+            for (name, server) in &config.mcp_servers {
+                server.validate().map_err(|e| {
+                    format!(
+                        "Invalid MCP config '{}' for server '{name}': {e}",
+                        path.display()
+                    )
+                })?;
+            }
+            Ok(Some(config))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!(
             "Failed to read MCP config '{}': {err}",
@@ -437,6 +541,8 @@ done
             command: "sh".to_string(),
             args: vec!["-c".to_string(), MOCK_SERVER_SCRIPT.to_string()],
             timeout_ms,
+            network: McpNetworkPolicy::Host,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         }
     }
 
@@ -512,6 +618,102 @@ done
         assert_eq!(demo.command, "sh");
         assert_eq!(demo.args, vec!["-c", "echo ok"]);
         assert_eq!(demo.timeout_ms, 2500);
+        assert_eq!(demo.network, McpNetworkPolicy::None);
+        assert_eq!(demo.max_response_bytes, DEFAULT_MAX_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn load_mcp_config_rejects_unknown_fields_and_invalid_values() {
+        let cases = [
+            r#"{"mcpServers":{"demo":{"command":"sh","unknown":true}}}"#,
+            r#"{"mcpServers":{"demo":{"command":"sh","network":"internet"}}}"#,
+            r#"{"mcpServers":{"demo":{"command":"sh","timeout_ms":9999999}}}"#,
+            r#"{"mcpServers":{"demo":{"command":"sh","max_response_bytes":0}}}"#,
+            r#"{"unknownRoot":{},"mcpServers":{}}"#,
+        ];
+        for (idx, raw) in cases.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "tacet_test_invalid_mcp_config_{}_{idx}.json",
+                std::process::id()
+            ));
+            std::fs::write(&path, raw).unwrap();
+            let result = load_mcp_config(&path);
+            let _ = std::fs::remove_file(&path);
+            assert!(result.is_err(), "case {idx} should be rejected: {raw}");
+        }
+    }
+
+    #[test]
+    fn load_mcp_config_accepts_explicit_network_policies() {
+        let path = std::env::temp_dir().join(format!(
+            "tacet_test_network_policy_mcp_{}.json",
+            std::process::id()
+        ));
+        let raw = r#"{
+            "mcpServers": {
+                "denied": {"command": "sh", "network": "none"},
+                "allowed": {"command": "sh", "network": "host", "max_response_bytes": 1024}
+            }
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load_mcp_config(&path).unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.mcp_servers["denied"].network, McpNetworkPolicy::None);
+        assert_eq!(cfg.mcp_servers["allowed"].network, McpNetworkPolicy::Host);
+        assert_eq!(cfg.mcp_servers["allowed"].max_response_bytes, 1024);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mcp_network_denied_uses_bwrap_unshare_net() {
+        let ws = std::env::temp_dir().join(format!("tacet_test_mcp_bwrap_{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let config = McpServerConfig {
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), "echo ok".to_string()],
+            timeout_ms: 1_000,
+            network: McpNetworkPolicy::None,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        };
+        let env = crate::shell::sanitized_env([("PATH", "/usr/bin:/bin")], true);
+        let args = build_mcp_bwrap_args(&ws, &config, &env).unwrap();
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let _ = std::fs::remove_dir_all(&ws);
+        assert!(
+            rendered.iter().any(|a| a == "--unshare-net"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered
+                .windows(4)
+                .any(|w| w == ["--", "sh", "-c", "echo ok"]),
+            "{rendered:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enforces_max_tool_response_bytes() {
+        let mut config = mock_config(2_000);
+        config.max_response_bytes = 4;
+        let mut client = McpClient::connect(config).await.unwrap();
+        let _ = client.list_tools().await.unwrap();
+        let err = client.call_tool("echo", json!({})).await.unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
+        let _ = client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_command_before_spawn() {
+        let mut config = mock_config(1_000);
+        config.command = "   ".to_string();
+        let err = match McpClient::connect(config).await {
+            Ok(_) => panic!("blank command must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("must not be empty"), "unexpected error: {err}");
     }
 
     #[tokio::test]
@@ -542,6 +744,8 @@ done
             command: "sh".to_string(),
             args: vec!["-c".to_string(), script],
             timeout_ms: 2_000,
+            network: McpNetworkPolicy::Host,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
         .await
         .unwrap();
@@ -575,7 +779,8 @@ done
                 "working": {
                     "command": "sh",
                     "args": ["-c", MOCK_SERVER_SCRIPT],
-                    "timeout_ms": 2000
+                    "timeout_ms": 2000,
+                    "network": "host"
                 }
             }
         });
