@@ -345,6 +345,12 @@
                 <button id="audit-refresh" type="button" class="secondary small">Actualiser</button>
               </div>
               <p class="muted small">Événements récents (50 max, caviardés et bornés côté serveur ; l'ordre est du plus récent au plus ancien via <code>/v1/audit</code>). Aucun contenu n'est interprété comme du HTML.</p>
+              <div class="form-actions">
+                <button id="audit-export" type="button" class="secondary small" aria-label="Exporter le journal d'audit en JSON">Exporter l'audit (JSON)</button>
+                <button id="audit-verify" type="button" class="secondary small" aria-label="Vérifier l'intégrité de la chaîne d'audit">Vérifier l'intégrité</button>
+              </div>
+              <p id="audit-integrity" class="status-line" role="status" aria-live="polite">Intégrité non vérifiée.</p>
+              <p id="audit-notice" class="notice" role="status" aria-live="polite" hidden></p>
               <ol id="audit-list" class="event-list" aria-live="polite"></ol>
             </section>
           </div>

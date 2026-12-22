@@ -50,6 +50,9 @@ const state = {
   auditEvents: [],
   auditLoading: false,
   auditError: null,
+  auditIntegrity: null,
+  auditIntegrityLoading: false,
+  auditIntegrityError: null,
   activity: [],
   eventSource: null,
   sseState: "connecting",
@@ -146,6 +149,10 @@ const els = {
   emergencyReset: document.getElementById("emergency-reset"),
   emergencyNotice: document.getElementById("emergency-notice"),
   auditRefresh: document.getElementById("audit-refresh"),
+  auditExport: document.getElementById("audit-export"),
+  auditVerify: document.getElementById("audit-verify"),
+  auditIntegrity: document.getElementById("audit-integrity"),
+  auditNotice: document.getElementById("audit-notice"),
   auditList: document.getElementById("audit-list"),
   activityClear: document.getElementById("activity-clear"),
   activityList: document.getElementById("activity-list"),
@@ -430,6 +437,42 @@ async function apiRequest(path, options) {
 
 function apiGet(path) {
   return apiRequest(path, { method: "GET" });
+}
+
+async function apiGetText(path) {
+  let response;
+  try {
+    response = await fetch(path, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+  } catch (networkError) {
+    throw new ApiError(0, "network_error", "Daemon injoignable : " + (networkError && networkError.message ? networkError.message : "erreur réseau"));
+  }
+  const text = await response.text();
+  if (!response.ok) {
+    let code = "http_error";
+    let message = "Erreur HTTP " + response.status;
+    if (text) {
+      try {
+        const payload = JSON.parse(text);
+        if (payload && payload.error && typeof payload.error === "object") {
+          if (typeof payload.error.code === "string") {
+            code = payload.error.code;
+          }
+          if (typeof payload.error.message === "string") {
+            message = payload.error.message;
+          }
+        }
+      } catch (_err) {
+        // Keep the generic HTTP message when the error body is not JSON.
+      }
+    }
+    throw new ApiError(response.status, code, message);
+  }
+  return text;
 }
 
 function apiPost(path, body) {
@@ -2315,6 +2358,90 @@ async function loadAudit() {
   }
 }
 
+function showAuditNotice(kind, text) {
+  if (!text) {
+    els.auditNotice.hidden = true;
+    els.auditNotice.textContent = "";
+    return;
+  }
+  els.auditNotice.hidden = false;
+  els.auditNotice.className = "notice" + (kind === "ok" ? " notice-ok" : kind === "error" ? " notice-error" : "");
+  els.auditNotice.textContent = text;
+}
+
+async function exportAudit() {
+  showAuditNotice("", "");
+  els.auditExport.disabled = true;
+  try {
+    const text = await apiGetText("/v1/audit/export");
+    const blob = new Blob([text], { type: "application/json" });
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "tacet-audit-export.json";
+    link.rel = "noopener";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.URL.revokeObjectURL(url);
+    showAuditNotice("ok", "Export du journal d'audit téléchargé.");
+  } catch (error) {
+    showAuditNotice("error", "Export impossible : " + formatApiError(error));
+  } finally {
+    els.auditExport.disabled = false;
+  }
+}
+
+function renderAuditIntegrity() {
+  clear(els.auditIntegrity);
+  if (state.auditIntegrityError) {
+    els.auditIntegrity.appendChild(el("span", "badge status-error", "erreur"));
+    els.auditIntegrity.appendChild(document.createTextNode(" " + state.auditIntegrityError));
+    return;
+  }
+  if (state.auditIntegrityLoading) {
+    els.auditIntegrity.appendChild(el("span", "badge status-warn", "vérification"));
+    els.auditIntegrity.appendChild(document.createTextNode(" Vérification de l'intégrité…"));
+    return;
+  }
+  const result = state.auditIntegrity;
+  if (!result || typeof result !== "object") {
+    els.auditIntegrity.textContent = "Intégrité non vérifiée.";
+    return;
+  }
+  const valid = result.valid === true;
+  els.auditIntegrity.appendChild(
+    el("span", "badge " + (valid ? "status-ok" : "status-error"), valid ? "valide" : "invalide")
+  );
+  let text = " · " + String(result.checked === undefined || result.checked === null ? "?" : result.checked) + " événement(s) vérifié(s)";
+  if (!valid) {
+    if (result.first_bad_id !== null && result.first_bad_id !== undefined) {
+      text += " · premier identifiant invalide : " + String(result.first_bad_id);
+    }
+    if (typeof result.reason === "string" && result.reason) {
+      text += " · raison : " + result.reason;
+    }
+  }
+  els.auditIntegrity.appendChild(document.createTextNode(text));
+}
+
+async function verifyAuditIntegrity() {
+  state.auditIntegrityLoading = true;
+  state.auditIntegrityError = null;
+  renderAuditIntegrity();
+  try {
+    const data = await apiGet("/v1/audit/integrity");
+    state.auditIntegrity = data && typeof data === "object" ? data : null;
+    state.auditIntegrityError = null;
+  } catch (error) {
+    state.auditIntegrity = null;
+    state.auditIntegrityError = formatApiError(error);
+  } finally {
+    state.auditIntegrityLoading = false;
+    renderAuditIntegrity();
+  }
+}
+
 function renderAudit() {
   clear(els.auditList);
   if (state.auditError) {
@@ -2579,6 +2706,8 @@ function wireEvents() {
   els.planningRefresh.addEventListener("click", loadPlanning);
   els.settingsRefresh.addEventListener("click", loadSettings);
   els.auditRefresh.addEventListener("click", loadAudit);
+  els.auditExport.addEventListener("click", exportAudit);
+  els.auditVerify.addEventListener("click", verifyAuditIntegrity);
   els.activityClear.addEventListener("click", function () {
     state.activity = [];
     renderActivity();
