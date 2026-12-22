@@ -30,6 +30,8 @@ const MAX_SESSION_ID_BYTES: usize = 2048;
 const MAX_CURSOR_BYTES: usize = 1024;
 const DEFAULT_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
 const TURN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Timeout for `POST /v1/prs/{number}/validate`, exceeding the daemon's 60s merge timeout.
+pub const PR_VALIDATE_TIMEOUT: Duration = Duration::from_secs(70);
 
 /// In-memory authentication credentials attached to daemon API requests.
 #[derive(Debug, Default, Clone)]
@@ -78,6 +80,7 @@ impl Default for ClientLimits {
 pub struct ApiClient {
     base_url: String,
     http: Client,
+    pr_validate_http: Client,
     turn_http: Client,
     stream_http: Client,
     limits: ClientLimits,
@@ -93,6 +96,10 @@ impl ApiClient {
     /// Builds a client with explicit bounds (used by tests as well).
     pub fn with_limits(config: &ApiConfig, limits: ClientLimits) -> Result<Self, DashboardError> {
         let http = build_client(limits.request_timeout, limits.connect_timeout)?;
+        let pr_validate_http = build_client(
+            PR_VALIDATE_TIMEOUT.max(limits.request_timeout),
+            limits.connect_timeout,
+        )?;
         let turn_http = build_client(TURN_TIMEOUT, limits.connect_timeout)?;
         // Streaming responses outlive normal request timeouts; cancellation is
         // driven explicitly by the live controller.
@@ -103,6 +110,7 @@ impl ApiClient {
         Ok(Self {
             base_url: config.base_url().to_string(),
             http,
+            pr_validate_http,
             turn_http,
             stream_http,
             limits,
@@ -238,17 +246,21 @@ impl ApiClient {
     }
 
     /// Performs a bounded `POST` with a JSON body returning a JSON value.
+    /// Defaults to an empty JSON object (`{}`) when `body` is `None` so daemon
+    /// write routes expecting `read_json_body` always receive `application/json`.
     pub async fn post_json_value(
         &self,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, DashboardError> {
+        let empty = json!({});
+        let payload = body.unwrap_or(&empty);
         let (bytes, _) = self
             .send_json_request(
                 &self.http,
                 reqwest::Method::POST,
                 path,
-                body,
+                Some(payload),
                 DEFAULT_JSON_MAX_BYTES,
             )
             .await?;
@@ -256,17 +268,20 @@ impl ApiClient {
     }
 
     /// Performs a bounded `POST` using the long-running turn/task timeout.
+    /// Defaults to an empty JSON object (`{}`) when `body` is `None`.
     pub async fn post_long_json_value(
         &self,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, DashboardError> {
+        let empty = json!({});
+        let payload = body.unwrap_or(&empty);
         let (bytes, _) = self
             .send_json_request(
                 &self.turn_http,
                 reqwest::Method::POST,
                 path,
-                body,
+                Some(payload),
                 self.limits.max_session_detail_bytes,
             )
             .await?;
@@ -332,7 +347,10 @@ impl ApiClient {
 
     /// Logs out of the paired session on the daemon and clears local auth.
     pub async fn logout(&self) -> Result<AuthStatus, DashboardError> {
-        let _ = self.post_json_value("/v1/auth/logout", None).await;
+        let payload = json!({});
+        let _ = self
+            .post_json_value("/v1/auth/logout", Some(&payload))
+            .await;
         self.clear_auth();
         Ok(self.auth_status())
     }
@@ -366,7 +384,8 @@ impl ApiClient {
     pub async fn interrupt_session(&self, session_id: &str) -> Result<Value, DashboardError> {
         let segment = encode_session_id(session_id)?;
         let path = format!("/v1/sessions/{segment}/interrupt");
-        self.post_json_value(&path, None).await
+        let payload = json!({});
+        self.post_json_value(&path, Some(&payload)).await
     }
 
     /// Fetches `GET /v1/approvals`.
@@ -379,7 +398,8 @@ impl ApiClient {
         let segment = encode_session_id(id)?;
         let action = if approve { "approve" } else { "deny" };
         let path = format!("/v1/approvals/{segment}/{action}");
-        self.post_json_value(&path, None).await
+        let payload = json!({});
+        self.post_json_value(&path, Some(&payload)).await
     }
 
     /// Fetches `GET /v1/tasks`.
@@ -416,8 +436,17 @@ impl ApiClient {
 
     /// Validates and merges a PR via `POST /v1/prs/{number}/validate`.
     pub async fn validate_pr(&self, number: u64) -> Result<Value, DashboardError> {
-        self.post_json_value(&format!("/v1/prs/{number}/validate"), None)
-            .await
+        let payload = json!({});
+        let (bytes, _) = self
+            .send_json_request(
+                &self.pr_validate_http,
+                reqwest::Method::POST,
+                &format!("/v1/prs/{number}/validate"),
+                Some(&payload),
+                DEFAULT_JSON_MAX_BYTES,
+            )
+            .await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
     }
 
     /// Lists memory entries via `GET /v1/memory`.
@@ -520,13 +549,15 @@ impl ApiClient {
 
     /// Stops all active agents via `POST /v1/team/stop`.
     pub async fn stop_team(&self) -> Result<Value, DashboardError> {
-        self.post_json_value("/v1/team/stop", None).await
+        let payload = json!({ "source": "ui" });
+        self.post_json_value("/v1/team/stop", Some(&payload)).await
     }
 
     /// Stops one agent via `POST /v1/agents/{name}/stop`.
     pub async fn stop_agent(&self, name: &str) -> Result<Value, DashboardError> {
         let segment = encode_session_id(name)?;
-        self.post_json_value(&format!("/v1/agents/{segment}/stop"), None)
+        let payload = json!({ "source": "ui" });
+        self.post_json_value(&format!("/v1/agents/{segment}/stop"), Some(&payload))
             .await
     }
 
@@ -544,14 +575,14 @@ impl ApiClient {
 
     /// Activates persistent emergency stop via `POST /v1/emergency-stop`.
     pub async fn emergency_stop(&self) -> Result<Value, DashboardError> {
-        let payload = json!({ "source": "tacet-app" });
+        let payload = json!({ "source": "ui" });
         self.post_json_value("/v1/emergency-stop", Some(&payload))
             .await
     }
 
     /// Resets persistent emergency stop via `POST /v1/emergency-stop/reset`.
     pub async fn emergency_reset(&self) -> Result<Value, DashboardError> {
-        let payload = json!({ "source": "tacet-app" });
+        let payload = json!({ "source": "ui" });
         self.post_json_value("/v1/emergency-stop/reset", Some(&payload))
             .await
     }
