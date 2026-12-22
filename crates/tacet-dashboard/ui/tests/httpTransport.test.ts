@@ -1,0 +1,436 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { LiveUpdate } from "../src/types.ts";
+import {
+  createHttpTransport,
+  type EventSourceLike,
+  mapStreamEventToLiveView,
+} from "../src/lib/httpTransport.ts";
+import { api, isTauriRuntime, listenLiveUpdates } from "../src/lib/tauri.ts";
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  credentials?: RequestCredentials;
+  headers: Record<string, string>;
+  body: string | null;
+}
+
+function createMockFetch(
+  handler: (req: RecordedRequest) => { status?: number; body?: unknown },
+) {
+  const requests: RecordedRequest[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : String(input);
+    const headers: Record<string, string> = {};
+    if (init?.headers && typeof init.headers === "object") {
+      for (const [k, v] of Object.entries(
+        init.headers as Record<string, string>,
+      )) {
+        headers[k.toLowerCase()] = v;
+      }
+    }
+    const recorded: RecordedRequest = {
+      url,
+      method: init?.method ?? "GET",
+      credentials: init?.credentials,
+      headers,
+      body: typeof init?.body === "string" ? init.body : null,
+    };
+    requests.push(recorded);
+    const res = handler(recorded);
+    const status = res.status ?? 200;
+    const text = res.body === undefined ? "{}" : JSON.stringify(res.body);
+    return new Response(text, {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  return { fetchImpl, requests };
+}
+
+class MockEventSource implements EventSourceLike {
+  static instances: MockEventSource[] = [];
+  url: string;
+  closed = false;
+  onopen: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: string }) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  listeners = new Map<string, ((ev: { data?: string }) => void)[]>();
+
+  constructor(url: string) {
+    this.url = url;
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (ev: { data?: string }) => void) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+
+  emitNamed(type: string, data?: string) {
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn({ data });
+    }
+  }
+
+  close() {
+    this.closed = true;
+  }
+}
+
+describe("httpTransport", () => {
+  it("maps health, sessions, and session detail from daemon /v1/* endpoints with same-origin credentials", async () => {
+    const { fetchImpl, requests } = createMockFetch((req) => {
+      if (req.url === "/v1/health") {
+        return {
+          body: {
+            pid: 4242,
+            started_at: 1700000000,
+            state: "ready",
+            turns_completed: 7,
+            turns_failed: 1,
+            last_turn_at: 1700000100,
+            scheduler: {
+              enabled_jobs: 2,
+              next_due_at: 1700000500,
+              last_run_at: null,
+              max_turns_per_day: 50,
+              max_tokens_per_day: 250000,
+            },
+          },
+        };
+      }
+      if (req.url === "/v1/sessions?limit=50") {
+        return {
+          body: {
+            limit: 50,
+            next_before: "cursor_1",
+            sessions: [
+              {
+                id: "sess-1",
+                created_at: 1700000000,
+                updated_at: 1700000200,
+                message_count: 4,
+                archived_count: 1,
+              },
+            ],
+          },
+        };
+      }
+      if (req.url === "/v1/sessions/sess%2F1") {
+        return {
+          body: {
+            session: {
+              id: "sess/1",
+              created_at: 1700000000,
+              updated_at: 1700000200,
+            },
+            messages: [
+              {
+                position: 2,
+                role: "assistant",
+                content: "Bonjour !",
+                created_at: 1700000120,
+              },
+              {
+                position: 1,
+                role: "user",
+                content: "Salut",
+                created_at: 1700000100,
+              },
+            ],
+          },
+        };
+      }
+      return { body: { ok: true } };
+    });
+
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "https://tacet.example.com",
+    });
+
+    const health = await transport.api.fetchHealth();
+    assert.equal(health.pid, 4242);
+    assert.equal(health.state_label, "Prêt");
+    assert.equal(health.scheduler_enabled_jobs, 2);
+    assert.equal(health.scheduler_last_run, "jamais");
+
+    const page = await transport.api.fetchSessions(50);
+    assert.equal(page.next_before, "cursor_1");
+    assert.equal(page.sessions.length, 1);
+    assert.equal(page.sessions[0].id, "sess-1");
+    assert.match(page.sessions[0].updated_at, /UTC$/);
+
+    const detail = await transport.api.fetchSession("sess/1");
+    assert.equal(detail.id, "sess/1");
+    assert.equal(detail.messages.length, 2);
+    assert.equal(detail.messages[0].position, 1);
+    assert.equal(detail.messages[0].role_label, "Utilisateur");
+    assert.equal(detail.messages[1].role_label, "Assistant");
+
+    for (const req of requests) {
+      assert.equal(req.credentials, "same-origin");
+    }
+  });
+
+  it("supports pairing code login, cookie auth status, bearer token, and logout", async () => {
+    let hasCookie = false;
+    const { fetchImpl, requests } = createMockFetch((req) => {
+      if (req.url === "/v1/auth/sessions") {
+        return {
+          body: {
+            sessions: [],
+            current_session_id: hasCookie ? "auth-sess-1" : null,
+          },
+        };
+      }
+      if (req.url === "/v1/auth/pair" && req.method === "POST") {
+        hasCookie = true;
+        return { body: { ok: true } };
+      }
+      if (req.url === "/v1/auth/logout" && req.method === "POST") {
+        hasCookie = false;
+        return { body: { ok: true, revoked: true } };
+      }
+      return { body: { ok: true } };
+    });
+
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+
+    assert.deepEqual(await transport.api.authStatus(), {
+      authenticated: false,
+      mode: "none",
+    });
+
+    const paired = await transport.api.pairWithCode("  pair-code-123  ");
+    assert.deepEqual(paired, { authenticated: true, mode: "paired" });
+    assert.equal(
+      requests.find((r) => r.url === "/v1/auth/pair")?.body,
+      JSON.stringify({ code: "pair-code-123" }),
+    );
+
+    assert.deepEqual(await transport.api.authStatus(), {
+      authenticated: true,
+      mode: "paired",
+    });
+
+    const loggedOut = await transport.api.logoutAuth();
+    assert.deepEqual(loggedOut, { authenticated: false, mode: "none" });
+
+    const withToken = await transport.api.setBearerToken("local-token-xyz");
+    assert.deepEqual(withToken, { authenticated: true, mode: "token" });
+
+    await transport.api.createSession("Test");
+    const createReq = requests.find((r) => r.url === "/v1/sessions");
+    assert.equal(createReq?.headers.authorization, "Bearer local-token-xyz");
+    assert.equal(createReq?.body, JSON.stringify({ title: "Test" }));
+  });
+
+  it("routes write, memory, task, approval, team, and emergency endpoints accurately", async () => {
+    const { fetchImpl, requests } = createMockFetch(() => ({
+      body: { ok: true },
+    }));
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+
+    await transport.api.sendTurn("s1", "hello", "dev");
+    await transport.api.interruptSession("s1");
+    await transport.api.decideApproval("ap-1", true);
+    await transport.api.decideApproval("ap-2", false);
+    await transport.api.launchTask("fix bug", { push: true, pr: false });
+    await transport.api.validatePr(42);
+    await transport.api.fetchMemory("rust lang", "rule");
+    await transport.api.createMemory("fact", "prefers fr", "user");
+    await transport.api.updateMemory(9, "rule", "updated", "user");
+    await transport.api.deleteMemory(9);
+    await transport.api.purgeMemory("lesson");
+    await transport.api.savePermissions({ allow: ["read_file"], deny: [] });
+    await transport.api.stopAgent("reviewer");
+    await transport.api.stopTeam();
+    await transport.api.fetchAudit(25);
+    await transport.api.emergencyStop();
+    await transport.api.emergencyReset();
+
+    const summary = requests.map((r) => `${r.method} ${r.url}`);
+    assert.deepEqual(summary, [
+      "POST /v1/sessions/s1/turns",
+      "POST /v1/sessions/s1/interrupt",
+      "POST /v1/approvals/ap-1/approve",
+      "POST /v1/approvals/ap-2/deny",
+      "POST /v1/tasks",
+      "POST /v1/prs/42/validate",
+      "GET /v1/memory?q=rust%20lang&category=rule",
+      "POST /v1/memory",
+      "PUT /v1/memory/9",
+      "DELETE /v1/memory/9",
+      "POST /v1/memory/purge",
+      "PUT /v1/permissions",
+      "POST /v1/agents/reviewer/stop",
+      "POST /v1/team/stop",
+      "GET /v1/audit?limit=25",
+      "POST /v1/emergency-stop",
+      "POST /v1/emergency-stop/reset",
+    ]);
+  });
+
+  it("surfaces clean daemon error messages and validates connectDaemon URLs", async () => {
+    const { fetchImpl } = createMockFetch(() => ({
+      status: 401,
+      body: {
+        error: {
+          code: "unauthorized",
+          message: "invalid or expired pairing code",
+        },
+      },
+    }));
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "https://tacet.example.com",
+    });
+
+    await assert.rejects(
+      () => transport.api.pairWithCode("bad"),
+      /invalid or expired pairing code/,
+    );
+
+    await assert.rejects(
+      () => transport.api.connectDaemon("ftp://example.com"),
+      /Protocole non pris en charge/,
+    );
+
+    const cfg = await transport.api.connectDaemon("https://tacet.example.com/");
+    assert.equal(cfg.api_url, "https://tacet.example.com");
+    assert.equal(cfg.valid, true);
+  });
+
+  it("streams /v1/events via EventSource, maps LiveUpdate payloads, and cleans up", async () => {
+    MockEventSource.instances = [];
+    const transport = createHttpTransport({
+      eventSourceCtor: MockEventSource,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+
+    const updates: LiveUpdate[] = [];
+    const unlisten = await transport.listenLiveUpdates((u) => updates.push(u));
+    await transport.api.startLive();
+
+    assert.equal(MockEventSource.instances.length, 1);
+    const es = MockEventSource.instances[0];
+    assert.equal(es.url, "/v1/events");
+
+    es.onopen?.({});
+    es.onmessage?.({
+      data: JSON.stringify({
+        schema_version: 1,
+        cursor: 12,
+        timestamp: 1700000300,
+        session_id: "sess-1",
+        type: "tool_completed",
+        tool_name: "read_file",
+        duration_ms: 42,
+        raw_chars: 1200,
+        sent_chars: 300,
+        vault_id: 3,
+      }),
+    });
+    es.emitNamed(
+      "error",
+      JSON.stringify({
+        error: {
+          code: "subscriber_lagged",
+          message: "subscriber fell behind",
+        },
+      }),
+    );
+
+    const eventUpdate = updates.find((u) => u.event !== null);
+    assert.ok(eventUpdate?.event);
+    assert.equal(eventUpdate.event.cursor, 12);
+    assert.equal(eventUpdate.event.event_type, "tool_completed");
+    assert.equal(eventUpdate.event.event_label, "Outil terminé");
+    assert.match(eventUpdate.event.summary, /read_file.*vault#3/);
+    assert.equal(updates.at(-1)?.status.dropped_events, 1);
+
+    unlisten();
+    assert.equal(es.closed, true);
+    const stopped = await transport.api.stopLive();
+    assert.equal(stopped.state, "stopped");
+  });
+
+  it("maps turn_completed metrics payloads cleanly", () => {
+    const view = mapStreamEventToLiveView(
+      JSON.stringify({
+        schema_version: 1,
+        cursor: 5,
+        timestamp: 1700000400,
+        session_id: "s-2",
+        type: "turn_completed",
+        metrics: {
+          prompt_tokens: 100,
+          completion_tokens: 50,
+          total_tokens: 150,
+          tool_calls_count: 2,
+          tool_rust_ms: 15,
+          llm_ms: 1250,
+        },
+      }),
+    );
+    assert.ok(view);
+    assert.equal(view.event_label, "Tour terminé");
+    assert.match(view.summary, /150 tokens/);
+    assert.match(view.summary, /2 outils/);
+  });
+
+  it("dispatches to Tauri IPC when window.__TAURI__.core is present", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+    let unlistened = false;
+
+    (globalThis as { window?: unknown }).window = {
+      __TAURI__: {
+        core: {
+          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            calls.push({ cmd, args });
+            return { authenticated: true, mode: "paired" } as T;
+          },
+        },
+        event: {
+          listen: async (_event: string, _handler: unknown) => {
+            return () => {
+              unlistened = true;
+            };
+          },
+        },
+      },
+    };
+
+    try {
+      assert.equal(isTauriRuntime(), true);
+      const auth = await api.authStatus();
+      assert.deepEqual(auth, { authenticated: true, mode: "paired" });
+      assert.equal(calls[0]?.cmd, "auth_status");
+
+      const unlisten = await listenLiveUpdates(() => {});
+      unlisten();
+      assert.equal(unlistened, true);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
+});

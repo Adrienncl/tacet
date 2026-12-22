@@ -7,6 +7,7 @@ import type {
   SessionDetailView,
   SessionsPageView,
 } from "../types";
+import { httpTransport } from "./httpTransport.ts";
 
 interface TauriCore {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -31,7 +32,7 @@ declare global {
 }
 
 function getTauri(): GlobalTauri {
-  if (!window.__TAURI__?.core) {
+  if (typeof window === "undefined" || !window.__TAURI__?.core) {
     throw new Error(
       "L'interface Tauri n'est pas disponible dans cet environnement.",
     );
@@ -40,7 +41,7 @@ function getTauri(): GlobalTauri {
 }
 
 export function isTauriRuntime(): boolean {
-  return Boolean(window.__TAURI__?.core);
+  return typeof window !== "undefined" && Boolean(window.__TAURI__?.core);
 }
 
 export async function invoke<T>(
@@ -53,114 +54,206 @@ export async function invoke<T>(
 export async function listenLiveUpdates(
   onUpdate: (update: LiveUpdate) => void,
 ): Promise<() => void> {
-  if (!window.__TAURI__?.event) {
-    return () => {};
+  if (isTauriRuntime()) {
+    if (!window.__TAURI__?.event) {
+      return () => {};
+    }
+    return window.__TAURI__.event.listen<LiveUpdate>("live-update", (ev) => {
+      onUpdate(ev.payload);
+    });
   }
-  return window.__TAURI__.event.listen<LiveUpdate>("live-update", (ev) => {
-    onUpdate(ev.payload);
-  });
+  return httpTransport.listenLiveUpdates(onUpdate);
 }
 
 export const api = {
-  dashboardConfig: () => invoke<DashboardConfigView>("dashboard_config"),
+  dashboardConfig: () =>
+    isTauriRuntime()
+      ? invoke<DashboardConfigView>("dashboard_config")
+      : httpTransport.api.dashboardConfig(),
   connectDaemon: (url: string) =>
-    invoke<DashboardConfigView>("connect_daemon", { url }),
-  authStatus: () => invoke<AuthStatus>("auth_status"),
+    isTauriRuntime()
+      ? invoke<DashboardConfigView>("connect_daemon", { url })
+      : httpTransport.api.connectDaemon(url),
+  authStatus: () =>
+    isTauriRuntime()
+      ? invoke<AuthStatus>("auth_status")
+      : httpTransport.api.authStatus(),
   setBearerToken: (token: string | null) =>
-    invoke<AuthStatus>("set_bearer_token", { token }),
+    isTauriRuntime()
+      ? invoke<AuthStatus>("set_bearer_token", { token })
+      : httpTransport.api.setBearerToken(token),
   pairWithCode: (code: string) =>
-    invoke<AuthStatus>("pair_with_code", { code }),
-  logoutAuth: () => invoke<AuthStatus>("logout_auth"),
+    isTauriRuntime()
+      ? invoke<AuthStatus>("pair_with_code", { code })
+      : httpTransport.api.pairWithCode(code),
+  logoutAuth: () =>
+    isTauriRuntime()
+      ? invoke<AuthStatus>("logout_auth")
+      : httpTransport.api.logoutAuth(),
 
-  fetchHealth: () => invoke<HealthView>("fetch_health"),
+  fetchHealth: () =>
+    isTauriRuntime()
+      ? invoke<HealthView>("fetch_health")
+      : httpTransport.api.fetchHealth(),
   fetchSessions: (limit = 50, before?: string | null) =>
-    invoke<SessionsPageView>("fetch_sessions", {
-      limit,
-      before: before ?? undefined,
-    }),
+    isTauriRuntime()
+      ? invoke<SessionsPageView>("fetch_sessions", {
+          limit,
+          before: before ?? undefined,
+        })
+      : httpTransport.api.fetchSessions(limit, before),
   createSession: (title?: string) =>
-    invoke<Record<string, unknown>>("create_session", {
-      title: title || undefined,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("create_session", {
+          title: title || undefined,
+        })
+      : httpTransport.api.createSession(title),
   fetchSession: (session: string) =>
-    invoke<SessionDetailView>("fetch_session", { session }),
+    isTauriRuntime()
+      ? invoke<SessionDetailView>("fetch_session", { session })
+      : httpTransport.api.fetchSession(session),
   sendTurn: (session: string, prompt: string, agent?: string) =>
-    invoke<Record<string, unknown>>("send_turn", {
-      session,
-      prompt,
-      agent: agent || undefined,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("send_turn", {
+          session,
+          prompt,
+          agent: agent || undefined,
+        })
+      : httpTransport.api.sendTurn(session, prompt, agent),
   interruptSession: (session: string) =>
-    invoke<Record<string, unknown>>("interrupt_session", { session }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("interrupt_session", { session })
+      : httpTransport.api.interruptSession(session),
 
-  fetchApprovals: () => invoke<Record<string, unknown>>("fetch_approvals"),
+  fetchApprovals: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_approvals")
+      : httpTransport.api.fetchApprovals(),
   decideApproval: (id: string, approve: boolean) =>
-    invoke<Record<string, unknown>>("decide_approval", { id, approve }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("decide_approval", { id, approve })
+      : httpTransport.api.decideApproval(id, approve),
 
   fetchTasks: (limit = 30) =>
-    invoke<Record<string, unknown>>("fetch_tasks", { limit }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_tasks", { limit })
+      : httpTransport.api.fetchTasks(limit),
   fetchTask: (id: string) =>
-    invoke<Record<string, unknown>>("fetch_task", { id }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_task", { id })
+      : httpTransport.api.fetchTask(id),
   launchTask: (
     input: string,
     options?: { push?: boolean; pr?: boolean; agent?: string },
   ) =>
-    invoke<Record<string, unknown>>("launch_task", {
-      input,
-      push: options?.push ?? false,
-      pr: options?.pr ?? false,
-      agent: options?.agent || undefined,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("launch_task", {
+          input,
+          push: options?.push ?? false,
+          pr: options?.pr ?? false,
+          agent: options?.agent || undefined,
+        })
+      : httpTransport.api.launchTask(input, options),
   validatePr: (number: number) =>
-    invoke<Record<string, unknown>>("validate_pr", { number }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("validate_pr", { number })
+      : httpTransport.api.validatePr(number),
 
   fetchMemory: (query?: string, category?: string) =>
-    invoke<Record<string, unknown>>("fetch_memory", {
-      query: query || undefined,
-      category: category || undefined,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_memory", {
+          query: query || undefined,
+          category: category || undefined,
+        })
+      : httpTransport.api.fetchMemory(query, category),
   createMemory: (category: string, content: string, source: string) =>
-    invoke<Record<string, unknown>>("create_memory", {
-      category,
-      content,
-      source,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("create_memory", {
+          category,
+          content,
+          source,
+        })
+      : httpTransport.api.createMemory(category, content, source),
   updateMemory: (
     id: number,
     category: string,
     content: string,
     source: string,
   ) =>
-    invoke<Record<string, unknown>>("update_memory", {
-      id,
-      category,
-      content,
-      source,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("update_memory", {
+          id,
+          category,
+          content,
+          source,
+        })
+      : httpTransport.api.updateMemory(id, category, content, source),
   deleteMemory: (id: number) =>
-    invoke<Record<string, unknown>>("delete_memory", { id }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("delete_memory", { id })
+      : httpTransport.api.deleteMemory(id),
   purgeMemory: (category?: string) =>
-    invoke<Record<string, unknown>>("purge_memory", {
-      category: category || undefined,
-    }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("purge_memory", {
+          category: category || undefined,
+        })
+      : httpTransport.api.purgeMemory(category),
 
-  fetchDrivers: () => invoke<Record<string, unknown>>("fetch_drivers"),
-  fetchPlanning: () => invoke<Record<string, unknown>>("fetch_planning"),
-  fetchSettings: () => invoke<Record<string, unknown>>("fetch_settings"),
-  fetchPermissions: () => invoke<Record<string, unknown>>("fetch_permissions"),
+  fetchDrivers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_drivers")
+      : httpTransport.api.fetchDrivers(),
+  fetchPlanning: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_planning")
+      : httpTransport.api.fetchPlanning(),
+  fetchSettings: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_settings")
+      : httpTransport.api.fetchSettings(),
+  fetchPermissions: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_permissions")
+      : httpTransport.api.fetchPermissions(),
   savePermissions: (rules: Record<string, unknown>) =>
-    invoke<Record<string, unknown>>("save_permissions", { rules }),
-  fetchTeam: () => invoke<Record<string, unknown>>("fetch_team"),
-  stopTeam: () => invoke<Record<string, unknown>>("stop_team"),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("save_permissions", { rules })
+      : httpTransport.api.savePermissions(rules),
+  fetchTeam: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_team")
+      : httpTransport.api.fetchTeam(),
+  stopTeam: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("stop_team")
+      : httpTransport.api.stopTeam(),
   stopAgent: (name: string) =>
-    invoke<Record<string, unknown>>("stop_agent", { name }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("stop_agent", { name })
+      : httpTransport.api.stopAgent(name),
   fetchAudit: (limit = 50) =>
-    invoke<Record<string, unknown>>("fetch_audit", { limit }),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_audit", { limit })
+      : httpTransport.api.fetchAudit(limit),
   fetchAuditIntegrity: () =>
-    invoke<Record<string, unknown>>("fetch_audit_integrity"),
-  emergencyStop: () => invoke<Record<string, unknown>>("emergency_stop"),
-  emergencyReset: () => invoke<Record<string, unknown>>("emergency_reset"),
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_audit_integrity")
+      : httpTransport.api.fetchAuditIntegrity(),
+  emergencyStop: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("emergency_stop")
+      : httpTransport.api.emergencyStop(),
+  emergencyReset: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("emergency_reset")
+      : httpTransport.api.emergencyReset(),
 
-  startLive: () => invoke<LiveStatusView>("start_live"),
-  stopLive: () => invoke<LiveStatusView>("stop_live"),
+  startLive: () =>
+    isTauriRuntime()
+      ? invoke<LiveStatusView>("start_live")
+      : httpTransport.api.startLive(),
+  stopLive: () =>
+    isTauriRuntime()
+      ? invoke<LiveStatusView>("stop_live")
+      : httpTransport.api.stopLive(),
 };

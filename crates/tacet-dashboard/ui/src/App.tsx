@@ -22,7 +22,7 @@ import type {
   TeamAgent,
   ToastMessage,
 } from "./types";
-import { api, isTauriRuntime, listenLiveUpdates } from "./lib/tauri";
+import { api, listenLiveUpdates } from "./lib/tauri";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
@@ -122,7 +122,6 @@ export function App() {
   }, []);
 
   const refreshCore = useCallback(async () => {
-    if (!isTauriRuntime()) return;
     try {
       const [cfg, auth] = await Promise.all([
         api.dashboardConfig(),
@@ -255,8 +254,6 @@ export function App() {
   }, [refreshCore]);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
-
     let unlisten: (() => void) | null = null;
     void (async () => {
       unlisten = await listenLiveUpdates((update) => {
@@ -354,30 +351,87 @@ export function App() {
   const navItems: {
     id: NavSection;
     label: string;
+    mobileLabel: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
   }[] = [
     {
       id: "chat",
       label: "Chat",
+      mobileLabel: "Chat",
       icon: MessageSquare,
       badge: approvals.length > 0 ? approvals.length : undefined,
     },
-    { id: "tasks", label: "Tâches & Routines", icon: CalendarCheck2 },
-    { id: "memory", label: "Mémoire & Outils", icon: Brain },
-    { id: "settings", label: "Réglages", icon: Settings },
+    {
+      id: "tasks",
+      label: "Tâches & Routines",
+      mobileLabel: "Tâches",
+      icon: CalendarCheck2,
+    },
+    {
+      id: "memory",
+      label: "Mémoire & Outils",
+      mobileLabel: "Mémoire",
+      icon: Brain,
+    },
+    {
+      id: "settings",
+      label: "Réglages",
+      mobileLabel: "Réglages",
+      icon: Settings,
+    },
   ];
 
   if (devMode) {
-    navItems.push({ id: "dev", label: "Développeur", icon: Code2 });
+    navItems.push({
+      id: "dev",
+      label: "Développeur",
+      mobileLabel: "Dev",
+      icon: Code2,
+    });
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
-      {/* Main left navigation rail */}
+    <div className="flex h-dvh w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100 md:flex-row">
+      {/* Mobile top bar */}
+      <header className="safe-top safe-x flex shrink-0 items-center justify-between border-b border-zinc-800/80 bg-zinc-950/95 px-4 py-2.5 backdrop-blur-sm md:hidden">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/30">
+            <Sparkles className="h-4 w-4" />
+          </div>
+          <div>
+            <div className="text-sm font-semibold leading-tight tracking-tight text-white">
+              Tacet
+            </div>
+            <div className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+              <span
+                className={
+                  connected
+                    ? "h-1.5 w-1.5 rounded-full bg-emerald-400"
+                    : "h-1.5 w-1.5 rounded-full bg-zinc-600"
+                }
+              />
+              <span>{connected ? "Connecté" : "Hors ligne"}</span>
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setSection("settings")}
+          className={
+            authStatus.authenticated
+              ? "min-h-[36px] rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300"
+              : "min-h-[36px] rounded-full bg-zinc-800 px-3 py-1 text-xs font-medium text-zinc-300"
+          }
+        >
+          {authStatus.authenticated ? "Session active" : "Connexion"}
+        </button>
+      </header>
+
+      {/* Main left navigation rail (desktop) */}
       <nav
         aria-label="Navigation principale"
-        className="flex w-56 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950"
+        className="hidden w-56 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950 md:flex"
       >
         <div className="flex items-center gap-2.5 border-b border-zinc-800/80 px-5 py-4">
           <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/30">
@@ -442,7 +496,7 @@ export function App() {
       </nav>
 
       {/* Active view */}
-      <main className="min-w-0 flex-1 bg-zinc-950">
+      <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-zinc-950">
         {section === "chat" && (
           <ChatView
             sessions={sessions}
@@ -674,10 +728,44 @@ export function App() {
         )}
       </main>
 
+      {/* Mobile bottom navigation bar */}
+      <nav
+        aria-label="Navigation mobile"
+        className="safe-bottom safe-x flex shrink-0 items-stretch border-t border-zinc-800/80 bg-zinc-950/95 backdrop-blur-sm md:hidden"
+      >
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const active = section === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSection(item.id)}
+              aria-current={active ? "page" : undefined}
+              className={
+                active
+                  ? "relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[11px] font-medium text-amber-400 transition"
+                  : "relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[11px] font-medium text-zinc-400 transition active:bg-zinc-900"
+              }
+            >
+              <span className="relative">
+                <Icon className="h-5 w-5" />
+                {item.badge !== undefined && (
+                  <span className="absolute -top-1.5 -right-2.5 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] leading-none font-bold text-zinc-950">
+                    {item.badge}
+                  </span>
+                )}
+              </span>
+              <span className="truncate">{item.mobileLabel}</span>
+            </button>
+          );
+        })}
+      </nav>
+
       {/* Toasts */}
       {toasts.length > 0 && (
         <div
-          className="fixed right-4 bottom-4 z-40 flex max-w-sm flex-col gap-2"
+          className="fixed right-4 bottom-20 left-4 z-40 flex flex-col gap-2 md:bottom-4 md:left-auto md:max-w-sm"
           role="status"
           aria-live="polite"
         >
