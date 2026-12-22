@@ -483,6 +483,10 @@ Bounded retention applies automatically inside the same transaction as each writ
 
 The in-memory `OutputVault` is bounded and is not persisted; raw vaulted tool outputs do not survive a restart. Old turns older than retention are gone from the database and cannot be recovered from a later backup. If you need longer history, schedule backups before it is evicted.
 
+### Automatic pre-migration backups
+
+Migrations still run automatically and transactionally, but before a file-backed, non-empty database with `PRAGMA user_version` below the current schema version is migrated, Tacet writes and verifies a consistent SQLite copy next to it: `<database>.pre-migration-v<old>-<timestamp>.bak`. The copy is created with `VACUUM INTO` inside an owner-only temporary directory, checked with `PRAGMA integrity_check` and the old schema version, given mode `0600` on Unix, and published without overwriting any existing file. The newest 5 pre-migration backups per database are kept; older ones are pruned. New databases, in-memory databases and databases already at the current schema version create no backup. If the backup or its integrity check fails, the open aborts before any migration runs and the original database is left untouched.
+
 ### Online backup
 
 Do not copy the live database file with `cp` (and do not copy only a sidecar journal) while the daemon may be writing; that can produce an inconsistent copy. Use the SQLite online backup API through the `sqlite3` command-line tool (install the `sqlite3` package if needed). Both `.backup` and `VACUUM INTO` read a consistent snapshot while the daemon keeps serving writes.
@@ -558,7 +562,20 @@ Run backups on a schedule that matches your recovery point objective, for exampl
 
 ### Restore with the daemon stopped
 
-Never swap the database or restore files while the daemon is running. Restore while it is cleanly stopped:
+Never swap the database or restore files while the daemon is running. Restore while it is cleanly stopped.
+
+#### Guided restore with `tacet restore`
+
+After stopping the daemon (step 1 below), the CLI can validate a backup and restore it atomically:
+
+```bash
+tacet restore --backup /var/lib/tacet/backups/tacet-20261214T000000Z.sqlite \
+  --database /var/lib/tacet/tacet.sqlite
+```
+
+It validates that the backup is a readable SQLite database with a supported schema version (`1` through the current version) and a passing `PRAGMA integrity_check`, refusing newer or corrupt backups. It also refuses a target database with an active transaction lock or leftover `-journal`/`-wal`/`-shm` sidecars, saves the current target as a verified, owner-only `<database>.pre-restore-<timestamp>.bak` (newest 5 kept), copies the backup to a temporary file next to the target, verifies it again, replaces the target with an atomic rename, removes stale sidecars and prints concise next steps. The command asks for confirmation before touching anything unless `--yes` is passed; error messages are bounded and never include database contents. An older supported backup is accepted and migrated on the next open, which first creates the automatic pre-migration backup described above. Stop the daemon first and verify the restored data after restarting it.
+
+#### Manual restore steps
 
 1. **Stop the daemon and verify it exited cleanly.**
 
@@ -642,7 +659,7 @@ Check `TACET_API_BASE_URL` (the base URL must include the API version path expec
 Symptoms include startup `daemon_failed` with `store_error` or `io_error`, turns failing with `persistence_error`, logs `health_write_failed` or `turn_failed`, or `sqlite3` exiting non-zero during backup.
 
 - Free space on the filesystem holding the database and socket/health files (`df -h /var/lib/tacet /run/tacet`). The daemon's store writes inside one transaction, so a failed turn rolls back and leaves no partial messages, archive, or daily usage.
-- If a backup command fails, remove any partial `.tmp` file, verify free space for a copy roughly the size of the database, and retry using a unique destination. Do not delete the live database or its `-journal` file while the daemon is running.
+- If a backup command fails, remove any partial `.tmp` file, verify free space for a copy roughly the size of the database, and retry using a unique destination. Do not delete the live database or its `-journal` file while the daemon is running. If an automatic pre-migration backup fails, the database is not migrated and stays at its previous schema version; free space in the database directory and retry startup or `tacet restore`.
 - If the health file cannot be written, the daemon logs `health_write_failed`; turns may fail with `internal_error` or `persistence_error` depending on where the write fails. Restore write permissions and disk space for the health path and data directory, then restart if the process cannot recover.
 - An oversized single archived turn logs `archive_too_large` and is rejected before any write; split the work into smaller turns or lower tool output size if this recurs.
 

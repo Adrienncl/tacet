@@ -174,7 +174,7 @@ Only after backing up anything you need, remove the configuration and data direc
 rm -rf "$HOME/.tacet" "$HOME/.config/tacet"
 ```
 
-For online SQLite backup, restore steps, retention limits and log/health troubleshooting, use the [Operations guide](OPERATIONS.md).
+For online SQLite backup, guided restore (`tacet restore`), retention limits and log/health troubleshooting, use the [Operations guide](OPERATIONS.md).
 
 ## 8. Known limits
 

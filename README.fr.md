@@ -80,6 +80,9 @@ cargo run -p tacet-cli -- ask "Résume ARCHITECTURE.md"
 # Sonder les événements GitHub et inspecter ou exécuter la file de déclencheurs bornée
 cargo run -p tacet-cli -- triggers poll --repo example/repo
 cargo run -p tacet-cli -- triggers run --dry-run
+
+# Restaurer une sauvegarde SQLite vérifiée (arrêter d'abord le daemon)
+cargo run -p tacet-cli -- restore --backup backup.sqlite --database .tacet/tacet.sqlite
 ```
 
 ### 3. Installation sur VPS Linux / systemd
@@ -143,9 +146,9 @@ Voir [SECURITY.md](SECURITY.md) pour la politique de sécurité et le signalemen
 | `crates/tacet-drivers` | Trait de drivers CLI d'abonnement et implémentations (`claude`, `codex`, `agy`, `opencode`), parsing des limites de quota et profils multi-agents. |
 | `crates/tacet-core` | Types métier, historique de session, métriques de tour et bus d'événements `EngineEvent`. |
 | `crates/tacet-tools` | Outils Rust natifs (`read_file`, `write_file`, `edit_file`, `list_files`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) et client MCP stdio. |
-| `crates/tacet-cli` | Binaire CLI : `init`, `task`, `queue`, `triggers`, `ask`, `resume`, `models`, `eval`, `update` et chat interactif. |
+| `crates/tacet-cli` | Binaire CLI : `init`, `task`, `queue`, `triggers`, `ask`, `resume`, `models`, `eval`, `update`, `restore` et chat interactif. |
 | `crates/tacet-daemon` | Daemon headless : socket Unix, API HTTP/SSE loopback, Panneau Web/PWA embarqué, planificateur cron UTC, poller GitHub et arrêt d'urgence. |
-| `crates/tacet-store` | Persistance SQLite synchrone pour sessions, messages, archives, métriques, tâches, checkpoints, mémoire long terme et journal d'audit. |
+| `crates/tacet-store` | Persistance SQLite synchrone pour sessions, messages, archives, métriques, tâches, checkpoints, mémoire long terme, journal d'audit, sauvegardes vérifiées avant migration et restauration atomique. |
 | `crates/tacet-dashboard` | Dashboard desktop Tauri 2 en lecture seule connecté à l'API HTTP/SSE loopback du daemon. |
 | `crates/tacet-telegram` | Passerelle Telegram long-polling sur liste blanche via la socket Unix du daemon. |
 | `crates/tacet-discord` | Passerelle Discord Gateway v10 WebSocket sur liste blanche via la socket Unix du daemon. |
