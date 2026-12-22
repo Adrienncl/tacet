@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Tacet daemon health check
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=tacet-healthcheck.service
+
+[Install]
+WantedBy=timers.target

@@ -156,7 +156,28 @@ L'échange pose un cookie de session `HttpOnly; SameSite=Strict` (`Secure` quand
 
 ## 6. Mise à jour
 
-Les données sous `~/.tacet/`, `~/.config/tacet/tacet.env` et un éventuel `~/.env` ne sont pas modifiées par le script d'installation. Sauvegardez d'abord la base SQLite si elle compte (voir [guide d'exploitation](OPERATIONS.md), section 4), puis :
+Les données sous `~/.tacet/`, `~/.config/tacet/tacet.env` et un éventuel `~/.env` ne sont pas modifiées par les mises à jour. Sauvegardez d'abord la base SQLite si elle compte (voir [guide d'exploitation](OPERATIONS.md), section 4).
+
+### Mise à jour vérifiée (`tacet update`)
+
+Les tags de version publient une archive par cible Linux :
+
+- `tacet-x86_64-unknown-linux-gnu.tar.gz`
+- `tacet-aarch64-unknown-linux-gnu.tar.gz`
+
+Chaque archive contient `tacet` et `tacet-daemon`, et un seul fichier `SHA256SUMS` couvre les deux archives. Avec `tacet` déjà installé (depuis un dépôt via `scripts/install.sh` ou extrait d'une archive de version), mettez à jour les deux binaires en place :
+
+```bash
+tacet update --check    # contrôle en lecture seule d'une version plus récente
+tacet update            # télécharge, vérifie SHA256SUMS, remplace les deux binaires
+tacet update --rollback # restaure les binaires précédents tacet et tacet-daemon
+systemctl --user restart tacet-daemon
+systemctl --user status tacet-daemon
+```
+
+`tacet update` choisit l'archive correspondant à l'architecture courante (`x86_64` ou `aarch64` ; les autres architectures échouent avec un message clair), vérifie l'archive avec `SHA256SUMS` et installe `tacet-daemon` à côté du binaire `tacet` en cours d'exécution. Les binaires précédents sont conservés sous `tacet.bak` et `tacet-daemon.bak` ; `--rollback` restaure les deux ensemble. Redémarrez le daemon après une mise à jour ou un rollback pour qu'il charge les nouveaux binaires. Il n'y a pas de mise à jour automatique en arrière-plan : les mises à jour sont des commandes explicites. Pour installer une version manuellement, téléchargez l'archive et `SHA256SUMS` depuis la release GitHub, vérifiez avec `sha256sum -c SHA256SUMS --ignore-missing` dans le dossier de téléchargement, puis extrayez les deux binaires dans `~/.local/bin`.
+
+### Depuis un dépôt Git
 
 ```bash
 cd tacet
@@ -167,9 +188,34 @@ systemctl --user restart tacet-daemon
 systemctl --user status tacet-daemon
 ```
 
-Il n'y a pas de mise à jour automatique ni de binaire de version publié dans ce guide : les mises à jour recompilent depuis le dépôt.
+## 7. Windows via WSL
 
-## 7. Désinstallation et sauvegarde
+Windows est pris en charge via WSL2 avec une distribution Linux (Ubuntu sert de référence). La cible Linux reste la seule plateforme prise en charge : les releases sont des binaires Linux (`x86_64` ou `aarch64`) et il n'existe pas de build natif Windows.
+
+1. Depuis PowerShell élevé sous Windows, installez WSL2 avec Ubuntu puis ouvrez le shell Ubuntu :
+
+   ```powershell
+   wsl --install -d Ubuntu
+   ```
+
+2. Activez systemd dans WSL. Ajoutez ceci à `/etc/wsl.conf` dans le shell Ubuntu :
+
+   ```ini
+   [boot]
+   systemd=true
+   ```
+
+   Lancez ensuite `wsl --shutdown` depuis PowerShell, rouvrez Ubuntu et vérifiez le gestionnaire utilisateur avec `systemctl --user is-system-running`. Si le service utilisateur s'arrête à la fermeture du terminal, lancez `loginctl enable-linger "$USER"`.
+
+3. Compilez et installez dans WSL sur le système de fichiers Linux (par exemple dans le dossier personnel WSL, pas sous `/mnt/c`, pour des permissions fiables et de bonnes performances Cargo). Suivez les sections 2 à 5 dans le shell WSL : clonez le dépôt, lancez `sh scripts/install.sh`, créez `~/.config/tacet/tacet.env`, installez `deploy/tacet-daemon.service` et démarrez le service utilisateur. Les archives Linux `x86_64`/`aarch64` publiées peuvent aussi être extraites ou mises à jour sur place avec `tacet update`.
+
+4. Ouvrez le panneau local depuis le navigateur Windows à `http://127.0.0.1:7878/` ; WSL2 relaie les ports de la boucle locale vers Windows par défaut, tandis que le daemon n'écoute toujours que sur la boucle locale. Les ressources du panneau sont compilées dans `tacet-daemon`, sans dépendance Node/npm.
+
+5. Pour un accès téléphone ou distant, faites tourner Tailscale dans l'environnement WSL/Linux et exposez l'écouteur local avec `Tailscale Serve` (tailnet HTTPS privé), en définissant `TACET_DAEMON_API_PUBLIC_URL` sur cette origine HTTPS exacte dans `~/.config/tacet/tacet.env` comme à la section 5. Gardez `TACET_DAEMON_API_BIND` sur la boucle locale.
+
+6. `tacet update` choisit l'archive Linux correspondant à l'architecture WSL (`x86_64` ou `aarch64`), vérifie `SHA256SUMS`, remplace les deux binaires et accepte `--rollback` comme à la section 6. Redémarrez ensuite le service utilisateur.
+
+## 8. Désinstallation et sauvegarde
 
 Arrêtez et retirez le service utilisateur, les binaires et éventuellement les données locales :
 
@@ -188,11 +234,11 @@ rm -rf "$HOME/.tacet" "$HOME/.config/tacet"
 
 Pour la sauvegarde SQLite en ligne, la restauration guidée (`tacet restore`), les limites de rétention et le dépannage logs/santé, utilisez le [guide d'exploitation](OPERATIONS.md).
 
-## 8. Limites connues
+## 9. Limites connues
 
-- **Cible Linux** : le script d'installation et l'unité utilisateur systemd ciblent Linux. macOS et Windows ne sont pas pris en charge par le script ni par l'unité ; aucun installateur web ni dépôt de paquets tiers n'est fourni.
-- **API limitée à la boucle locale** : l'API HTTP et le panneau web écoutent sur la boucle locale (`127.0.0.1`) et refusent les binds ou origines non locaux. Un accès distant demande votre propre tunnel ou proxy, non fourni ici.
+- **Cible Linux** : le script d'installation, l'unité utilisateur systemd et les releases précompilées ciblent Linux. Windows n'est pris en charge que via WSL2 (section 7) ; macOS n'est pas pris en charge. Aucun binaire natif Windows, installateur web ni dépôt de paquets tiers n'est fourni.
+- **API limitée à la boucle locale** : l'API HTTP et le panneau web écoutent sur la boucle locale (`127.0.0.1`) et refusent les binds ou origines non locaux. Un accès distant demande votre propre tunnel ou proxy, comme `Tailscale Serve`.
 - **Risque de l'outil shell local** : l'outil `run_shell` exécute des commandes sur la machine avec délais et garde-fous. Utilisez un compte non-root dédié, relisez les prompts avant de lancer des tâches non surveillées, et n'exposez pas l'agent à des entrées non fiables sans supervision.
 - **Pas d'application mobile native** : le panneau web est une PWA installable servie par le daemon dans un navigateur ; il n'existe pas d'application native séparée.
-- **Pas de mise à jour automatique ni d'artefacts v1.0** : le script compile depuis les sources ; les tags de version, les binaires de version et les décisions v1.0 restent des éléments distincts de la feuille de route.
+- **Mises à jour explicites uniquement** : `tacet update` est manuelle (pas de mise à jour automatique en arrière-plan) ; les binaires de version et `SHA256SUMS` sont publiés à chaque tag de version, et la décision de release v1.0 reste distincte.
 - **Droits du service utilisateur** : le service systemd utilisateur tourne avec votre compte. Pour un utilisateur de service dédié avec un isolement plus strict, suivez le [guide d'exploitation](OPERATIONS.md).

@@ -17,6 +17,12 @@ install -m 0755 target/release/tacet-daemon /usr/local/bin/tacet-daemon
 
 The daemon is `tacet-daemon`. Optional messaging gateways are separate binaries: `tacet-telegram` and `tacet-discord`.
 
+### Prebuilt release archives and updates
+
+Tagged releases publish `tacet-x86_64-unknown-linux-gnu.tar.gz` and `tacet-aarch64-unknown-linux-gnu.tar.gz`; each archive contains both `tacet` and `tacet-daemon`, and a single `SHA256SUMS` covers both archives. Checkout installs with `scripts/install.sh` still build locally.
+
+`tacet update --check` queries the latest GitHub release without writing anything. `tacet update` selects the archive for the current architecture (`x86_64` or `aarch64`; other architectures fail with a clear error), verifies the archive digest against `SHA256SUMS`, extracts both binaries, atomically replaces the running `tacet` and its sibling `tacet-daemon`, and keeps the previous binaries as `tacet.bak` and `tacet-daemon.bak`. `tacet update --rollback` restores both backups together. Updates never touch `.env`, `~/.tacet/` data, or the SQLite database. Restart the daemon afterwards (`systemctl restart tacet-daemon` for the system unit, or `systemctl --user restart tacet-daemon` for the user unit) so it loads the new `tacet-daemon`.
+
 ### Environment variables
 
 The daemon reads configuration from its process environment, then falls back to a `.env` file in its current working directory (or `../../.env` if `.env` is absent). Existing process variables win over `.env` values. The `.env` parser accepts plain `KEY=VALUE` lines, ignores blank lines and lines starting with `#`, and strips matching surrounding quotes. It does not expand variables or accept `export KEY=VALUE`.
@@ -520,6 +526,33 @@ test -S /run/tacet/daemon.sock
 ```
 
 A `stopped` or missing health file, a refused socket connection, or a non-zero exit from the `jq` checks means the daemon is not available. The socket check is authoritative because it proves the process is accepting requests; the file can be read even if the process is hung. Grant monitoring access by running the check as the daemon user (or as a privileged monitoring agent); do not widen socket permissions.
+
+### Automated health check (systemd user timer)
+
+`scripts/healthcheck.sh` wraps the live socket check above: it sends `{"op":"health"}` with `socat` under a bounded `timeout`, validates the reply with `jq`, and exits `0` only when the daemon answers `ready` or `busy`. A missing socket, timeout, invalid reply or any other state exits non-zero. It reads no secret and does not print the raw response. It requires `socat`, `jq` and coreutils `timeout`. The socket defaults to `$HOME/.tacet/daemon.sock` (override with `TACET_DAEMON_SOCKET`), and `TACET_HEALTHCHECK_TIMEOUT_SECS` sets the timeout in seconds (default `5`, positive integer).
+
+For the per-user install from the [Installation guide](INSTALL.md), install the script and the example units:
+
+```bash
+install -d "$HOME/.config/tacet"
+install -m 0755 scripts/healthcheck.sh "$HOME/.config/tacet/healthcheck.sh"
+mkdir -p "$HOME/.config/systemd/user"
+cp deploy/tacet-healthcheck.service "$HOME/.config/systemd/user/tacet-healthcheck.service"
+cp deploy/tacet-healthcheck.timer "$HOME/.config/systemd/user/tacet-healthcheck.timer"
+systemctl --user daemon-reload
+systemctl --user enable --now tacet-healthcheck.timer
+systemctl --user list-timers tacet-healthcheck.timer
+```
+
+The timer triggers the `Type=oneshot` service two minutes after boot and every five minutes afterwards (`OnUnitActiveSec=5min`). A failed check leaves `tacet-healthcheck.service` failed and visible in `systemctl --user status tacet-healthcheck.service` and `journalctl --user -u tacet-healthcheck.service`; the next timer run executes it again. To customize the socket or timeout, add a drop-in with `systemctl --user edit tacet-healthcheck.service`, for example:
+
+```ini
+[Service]
+Environment=TACET_DAEMON_SOCKET=/run/tacet/daemon.sock
+Environment=TACET_HEALTHCHECK_TIMEOUT_SECS=5
+```
+
+For a system-wide daemon, create an equivalent system service/timer (or cron entry) running the script as the daemon user, pass that user's socket path through `TACET_DAEMON_SOCKET`, and do not widen the `0600` socket permissions.
 
 ## 4. SQLite backup, restore, and retention
 

@@ -1,22 +1,29 @@
 //! Verified self-update and rollback (`tacet update`).
 //!
-//! Downloads the latest Linux release archive and its `SHA256SUMS`, verifies
-//! the archive digest before extracting, atomically swaps the current binary
-//! while keeping the previous one as `<binary>.bak`, and restores that backup
-//! on `--rollback`.
+//! Downloads the latest Linux release archive for the current architecture
+//! (x86_64 or aarch64) and its `SHA256SUMS`, verifies the archive digest before
+//! extracting, atomically installs both `tacet` and `tacet-daemon` next to each
+//! other while keeping the previous binaries as `<binary>.bak`, and restores
+//! them together on `--rollback`.
 
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
 const REPO: &str = "Adrienncl/tacet";
-const RELEASE_ASSET: &str = "tacet-x86_64-unknown-linux-gnu.tar.gz";
+const X86_64_ASSET: &str = "tacet-x86_64-unknown-linux-gnu.tar.gz";
+const AARCH64_ASSET: &str = "tacet-aarch64-unknown-linux-gnu.tar.gz";
 const CHECKSUM_ASSET: &str = "SHA256SUMS";
 const BACKUP_SUFFIX: &str = ".bak";
+const TACET_BIN: &str = "tacet";
+const DAEMON_BIN: &str = "tacet-daemon";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct UpdateOptions {
@@ -26,7 +33,7 @@ pub(crate) struct UpdateOptions {
 
 pub(crate) fn print_help() {
     println!(
-        "Usage: tacet update [--check | --rollback]\n  --check     Check whether a newer release is available (read-only)\n  --rollback  Restore the previous binary saved by the last update\n  -h, --help  Show this help\nDownloads the latest Linux x86_64 release archive, verifies {CHECKSUM_ASSET}, swaps the binary atomically and keeps the previous one as {BACKUP_SUFFIX}. Restart the daemon after updating if it is running."
+        "Usage: tacet update [--check | --rollback]\n  --check     Check whether a newer release is available (read-only)\n  --rollback  Restore the previous tacet and tacet-daemon binaries saved by the last update\n  -h, --help  Show this help\nDownloads the latest Linux release archive matching the current architecture (x86_64 or aarch64), verifies {CHECKSUM_ASSET}, atomically installs both tacet and tacet-daemon next to each other, and keeps the previous binaries as <binary>{BACKUP_SUFFIX}. Restart the daemon after updating if it is running."
     );
 }
 
@@ -43,6 +50,26 @@ pub(crate) fn parse_options(args: &[String]) -> Result<UpdateOptions, String> {
         return Err("--rollback and --check cannot be combined".to_string());
     }
     Ok(options)
+}
+
+fn release_asset_for_arch(arch: &str) -> Result<&'static str, String> {
+    match arch {
+        "x86_64" => Ok(X86_64_ASSET),
+        "aarch64" => Ok(AARCH64_ASSET),
+        other => Err(format!(
+            "unsupported architecture `{other}`: Tacet prebuilt updates are only available for Linux x86_64 and aarch64"
+        )),
+    }
+}
+
+fn current_archive_asset() -> Result<&'static str, String> {
+    if env::consts::OS != "linux" {
+        return Err(format!(
+            "unsupported operating system `{}`: Tacet prebuilt updates are only available for Linux",
+            env::consts::OS
+        ));
+    }
+    release_asset_for_arch(env::consts::ARCH)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -84,20 +111,33 @@ fn backup_path(target: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Writes the new binary next to the target, keeps the old binary as a backup
-/// and swaps the new one into place. Refuses to touch anything when the write
-/// or permissions step fails.
-fn atomic_install(target: &Path, new_bytes: &[u8]) -> Result<PathBuf, String> {
+fn daemon_target_for(tacet_target: &Path) -> Result<PathBuf, String> {
+    let parent = tacet_target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.join(DAEMON_BIN))
+}
+
+fn unique_temp_path(target: &Path, label: &str) -> Result<PathBuf, String> {
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
-        .ok_or_else(|| "target path has no file name".to_string())?
+        .ok_or_else(|| format!("target path `{}` has no file name", target.display()))?
         .to_string_lossy();
-    let temp = parent.join(format!(".{file_name}.update-{}.tmp", std::process::id()));
-    let backup = backup_path(target);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(
+        ".{file_name}.{label}-{}-{seq}.tmp",
+        std::process::id()
+    )))
+}
+
+/// Writes a new binary next to its target with executable permissions.
+fn stage_binary(target: &Path, new_bytes: &[u8]) -> Result<PathBuf, String> {
+    let temp = unique_temp_path(target, "update")?;
     let write_result = fs::File::create(&temp)
         .and_then(|mut file| {
             use std::io::Write as _;
@@ -122,21 +162,133 @@ fn atomic_install(target: &Path, new_bytes: &[u8]) -> Result<PathBuf, String> {
             return Err(format!("make temporary binary executable: {err}"));
         }
     }
-    let had_target = target.exists();
-    if had_target {
-        if let Err(err) = fs::rename(target, &backup) {
-            let _ = fs::remove_file(&temp);
-            return Err(format!("backup previous binary: {err}"));
+    Ok(temp)
+}
+
+/// Atomically installs a set of binaries next to their targets, backing up the
+/// previous binaries as `<binary>.bak`. If any staging, backup or replace step
+/// fails, all earlier targets and backups are restored and temporary files are
+/// removed.
+fn install_binaries(entries: &[(&Path, &[u8])]) -> Result<Vec<PathBuf>, String> {
+    let mut temps = Vec::with_capacity(entries.len());
+    for (target, bytes) in entries {
+        match stage_binary(target, bytes) {
+            Ok(temp) => temps.push(temp),
+            Err(err) => {
+                for temp in &temps {
+                    let _ = fs::remove_file(temp);
+                }
+                return Err(err);
+            }
         }
     }
-    if let Err(err) = fs::rename(&temp, target) {
-        if had_target {
-            let _ = fs::rename(&backup, target);
+
+    let backups: Vec<PathBuf> = entries
+        .iter()
+        .map(|(target, _)| backup_path(target))
+        .collect();
+    let had_targets: Vec<bool> = entries.iter().map(|(target, _)| target.exists()).collect();
+    let mut backed_up = vec![false; entries.len()];
+
+    for (index, (target, _)) in entries.iter().enumerate() {
+        if !had_targets[index] {
+            continue;
         }
-        let _ = fs::remove_file(&temp);
-        return Err(format!("replace binary: {err}"));
+        if let Err(err) = fs::rename(target, &backups[index]) {
+            for rollback_index in (0..index).rev() {
+                if backed_up[rollback_index] {
+                    let _ = fs::rename(&backups[rollback_index], entries[rollback_index].0);
+                }
+            }
+            for temp in &temps {
+                let _ = fs::remove_file(temp);
+            }
+            return Err(format!(
+                "backup previous binary `{}`: {err}",
+                target.display()
+            ));
+        }
+        backed_up[index] = true;
     }
-    Ok(backup)
+
+    let mut moved = vec![false; entries.len()];
+    for (index, (target, _)) in entries.iter().enumerate() {
+        if let Err(err) = fs::rename(&temps[index], target) {
+            for rollback_index in 0..entries.len() {
+                if moved[rollback_index] {
+                    let _ = fs::remove_file(entries[rollback_index].0);
+                } else {
+                    let _ = fs::remove_file(&temps[rollback_index]);
+                }
+                if backed_up[rollback_index] {
+                    let _ = fs::rename(&backups[rollback_index], entries[rollback_index].0);
+                }
+            }
+            return Err(format!("replace binary `{}`: {err}", target.display()));
+        }
+        moved[index] = true;
+    }
+    Ok(backups)
+}
+
+/// Restores every `<binary>.bak` over its target atomically as one transaction.
+fn rollback_binaries(targets: &[&Path]) -> Result<(), String> {
+    let backups: Vec<PathBuf> = targets.iter().map(|target| backup_path(target)).collect();
+    for (target, backup) in targets.iter().zip(&backups) {
+        if !backup.is_file() {
+            return Err(format!(
+                "no backup binary found at `{}` for `{}`",
+                backup.display(),
+                target.display()
+            ));
+        }
+    }
+
+    let mut old_paths: Vec<Option<PathBuf>> = vec![None; targets.len()];
+    for (index, target) in targets.iter().enumerate() {
+        if !target.exists() {
+            continue;
+        }
+        let old_path = unique_temp_path(target, "rollback")?;
+        if let Err(err) = fs::rename(target, &old_path) {
+            for rollback_index in 0..index {
+                if let Some(saved) = old_paths[rollback_index].take() {
+                    let _ = fs::rename(saved, targets[rollback_index]);
+                }
+            }
+            return Err(format!(
+                "move current binary `{}` aside: {err}",
+                target.display()
+            ));
+        }
+        old_paths[index] = Some(old_path);
+    }
+
+    let mut restored = vec![false; targets.len()];
+    for (index, target) in targets.iter().enumerate() {
+        if let Err(err) = fs::rename(&backups[index], target) {
+            for restored_index in 0..index {
+                if restored[restored_index] {
+                    let _ = fs::rename(targets[restored_index], &backups[restored_index]);
+                }
+            }
+            for rollback_index in 0..targets.len() {
+                if let Some(saved) = old_paths[rollback_index].take() {
+                    let _ = fs::rename(saved, targets[rollback_index]);
+                }
+            }
+            return Err(format!(
+                "restore backup binary `{}`: {err}",
+                target.display()
+            ));
+        }
+        restored[index] = true;
+    }
+
+    for old_path in old_paths.into_iter().flatten() {
+        let _ = fs::remove_file(old_path);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -146,15 +298,13 @@ fn install_verified(
     expected_sha: &str,
 ) -> Result<PathBuf, String> {
     verify_checksum(new_bytes, expected_sha)?;
-    atomic_install(target, new_bytes)
+    let backups = install_binaries(&[(target, new_bytes)])?;
+    backups
+        .into_iter()
+        .next()
+        .ok_or_else(|| "missing backup path".to_string())
 }
-fn rollback_binary(target: &Path) -> Result<(), String> {
-    let backup = backup_path(target);
-    if !backup.is_file() {
-        return Err(format!("no backup binary found at `{}`", backup.display()));
-    }
-    fs::rename(&backup, target).map_err(|err| format!("restore backup binary: {err}"))
-}
+
 async fn fetch_latest_tag(client: &reqwest::Client) -> Result<String, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let response = client
@@ -195,11 +345,19 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String
         .map(|bytes| bytes.to_vec())
         .map_err(|err| format!("read `{url}`: {err}"))
 }
-fn extract_binary_from_archive(archive: &[u8]) -> Result<Vec<u8>, String> {
-    let dir = env::temp_dir().join(format!("tacet_update_extract_{}", std::process::id()));
+
+#[derive(Debug)]
+struct ExtractedBinaries {
+    tacet: Vec<u8>,
+    daemon: Vec<u8>,
+}
+
+fn extract_binaries_from_archive(archive: &[u8]) -> Result<ExtractedBinaries, String> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("tacet_update_extract_{}_{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|err| format!("create extraction dir: {err}"))?;
-    let archive_path = dir.join(RELEASE_ASSET);
+    let archive_path = dir.join("release.tar.gz");
     let result = (|| {
         fs::write(&archive_path, archive).map_err(|err| format!("write archive: {err}"))?;
         let output = Command::new("tar")
@@ -207,15 +365,28 @@ fn extract_binary_from_archive(archive: &[u8]) -> Result<Vec<u8>, String> {
             .arg(&archive_path)
             .arg("-C")
             .arg(&dir)
+            .arg(TACET_BIN)
+            .arg(DAEMON_BIN)
             .output()
             .map_err(|err| format!("run tar: {err}"))?;
         if !output.status.success() {
-            return Err(format!(
-                "extract archive: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            if !dir.join(TACET_BIN).is_file() {
+                return Err(format!("archive is missing `{TACET_BIN}` binary: {stderr}"));
+            }
+            if !dir.join(DAEMON_BIN).is_file() {
+                return Err(format!(
+                    "archive is missing `{DAEMON_BIN}` binary: {stderr}"
+                ));
+            }
+            return Err(format!("extract archive: {stderr}"));
         }
-        fs::read(dir.join("tacet")).map_err(|err| format!("read extracted binary: {err}"))
+        let tacet = fs::read(dir.join(TACET_BIN))
+            .map_err(|err| format!("read extracted `{TACET_BIN}` binary: {err}"))?;
+        let daemon = fs::read(dir.join(DAEMON_BIN))
+            .map_err(|err| format!("read extracted `{DAEMON_BIN}` binary: {err}"))?;
+        Ok(ExtractedBinaries { tacet, daemon })
     })();
     let _ = fs::remove_dir_all(&dir);
     result
@@ -224,10 +395,15 @@ fn extract_binary_from_archive(archive: &[u8]) -> Result<Vec<u8>, String> {
 async fn run_inner(args: &[String]) -> Result<(), String> {
     let options = parse_options(args).map_err(|err| format!("{err}\nTry `tacet update --help`"))?;
     let target = env::current_exe().map_err(|err| format!("locate current binary: {err}"))?;
+    let daemon_target = daemon_target_for(&target)?;
 
     if options.rollback {
-        rollback_binary(&target)?;
-        println!("Rolled back `{}` to the previous binary.", target.display());
+        rollback_binaries(&[&target, &daemon_target])?;
+        println!(
+            "Rolled back `{}` and `{}` to the previous binaries.",
+            target.display(),
+            daemon_target.display()
+        );
         return Ok(());
     }
     let client = reqwest::Client::builder()
@@ -244,19 +420,25 @@ async fn run_inner(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
+    let asset = current_archive_asset()?;
     let base = format!("https://github.com/{REPO}/releases/download/{latest}");
     let sums = download(&client, &format!("{base}/{CHECKSUM_ASSET}")).await?;
     let checksums = String::from_utf8_lossy(&sums);
-    let expected = parse_checksums(&checksums, RELEASE_ASSET)
-        .ok_or_else(|| format!("no checksum entry for {RELEASE_ASSET} in {CHECKSUM_ASSET}"))?;
-    let archive = download(&client, &format!("{base}/{RELEASE_ASSET}")).await?;
+    let expected = parse_checksums(&checksums, asset)
+        .ok_or_else(|| format!("no checksum entry for {asset} in {CHECKSUM_ASSET}"))?;
+    let archive = download(&client, &format!("{base}/{asset}")).await?;
     verify_checksum(&archive, &expected)?;
-    let binary = extract_binary_from_archive(&archive)?;
-    let backup = atomic_install(&target, &binary)?;
+    let binaries = extract_binaries_from_archive(&archive)?;
+    let backups = install_binaries(&[
+        (&target, &binaries.tacet),
+        (&daemon_target, &binaries.daemon),
+    ])?;
     println!(
-        "Updated `{}` to {latest}. Previous binary saved at `{}`. Restart the daemon to use the new binary.",
+        "Updated `{}` and `{}` to {latest}. Previous binaries saved at `{}` and `{}`. Restart the daemon to use the new binaries.",
         target.display(),
-        backup.display()
+        daemon_target.display(),
+        backups[0].display(),
+        backups[1].display()
     );
     Ok(())
 }
@@ -274,11 +456,55 @@ pub(crate) async fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn temp_target(label: &str) -> PathBuf {
+
+    fn temp_dir(label: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!("tacet_update_{label}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.join("tacet")
+        dir
+    }
+
+    fn temp_target(label: &str) -> PathBuf {
+        temp_dir(label).join(TACET_BIN)
+    }
+
+    fn make_archive(label: &str, entries: &[(&str, &[u8])]) -> (PathBuf, Vec<u8>) {
+        let dir = temp_dir(label);
+        for (name, bytes) in entries {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let archive = dir.join("archive.tar.gz");
+        let mut command = Command::new("tar");
+        command.arg("-czf").arg(&archive).arg("-C").arg(&dir);
+        for (name, _) in entries {
+            command.arg(name);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "tar failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bytes = fs::read(&archive).unwrap();
+        (dir, bytes)
+    }
+
+    #[test]
+    fn selects_release_asset_per_architecture_and_rejects_unsupported() {
+        assert_eq!(
+            release_asset_for_arch("x86_64").unwrap(),
+            "tacet-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            release_asset_for_arch("aarch64").unwrap(),
+            "tacet-aarch64-unknown-linux-gnu.tar.gz"
+        );
+        for arch in ["i686", "arm", "riscv64", "unknown"] {
+            let err = release_asset_for_arch(arch).unwrap_err();
+            assert!(err.contains("unsupported architecture"), "{err}");
+            assert!(err.contains(arch), "{err}");
+            assert!(err.contains("x86_64") && err.contains("aarch64"), "{err}");
+        }
     }
 
     #[test]
@@ -292,6 +518,7 @@ mod tests {
         assert!(!backup_path(&target).exists());
         let _ = fs::remove_dir_all(target.parent().unwrap());
     }
+
     #[test]
     fn atomic_upgrade_replaces_binary_and_keeps_backup() {
         let target = temp_target("upgrade");
@@ -310,28 +537,192 @@ mod tests {
         }
         let _ = fs::remove_dir_all(target.parent().unwrap());
     }
+
     #[test]
     fn rollback_restores_previous_binary() {
         let target = temp_target("rollback");
         fs::write(&target, b"old-binary").unwrap();
         let new_bytes = b"new-binary";
         install_verified(&target, new_bytes, &sha256_hex(new_bytes)).unwrap();
-        rollback_binary(&target).unwrap();
+        rollback_binaries(&[&target]).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"old-binary");
         assert!(!backup_path(&target).exists());
         let _ = fs::remove_dir_all(target.parent().unwrap());
     }
+
     #[test]
     fn parses_checksum_entry_for_asset() {
         let sums = format!(
-            "{}  another.tar.gz\n{}  {RELEASE_ASSET}\n",
+            "{}  {X86_64_ASSET}\n{}  {AARCH64_ASSET}\n",
+            sha256_hex(b"x86"),
+            sha256_hex(b"arm64")
+        );
+        assert_eq!(
+            parse_checksums(&sums, X86_64_ASSET),
+            Some(sha256_hex(b"x86"))
+        );
+        assert_eq!(
+            parse_checksums(&sums, AARCH64_ASSET),
+            Some(sha256_hex(b"arm64"))
+        );
+        let sums = format!(
+            "{}  another.tar.gz\n{}  {X86_64_ASSET}\n",
             sha256_hex(b"other"),
             sha256_hex(b"asset")
         );
         assert_eq!(
-            parse_checksums(&sums, RELEASE_ASSET),
+            parse_checksums(&sums, X86_64_ASSET),
             Some(sha256_hex(b"asset"))
         );
         assert_eq!(parse_checksums(&sums, "missing.tar.gz"), None);
+    }
+
+    #[test]
+    fn extracts_both_binaries_and_refuses_archive_missing_daemon() {
+        let (dir, archive) = make_archive(
+            "extract_both",
+            &[(TACET_BIN, b"tacet-bytes"), (DAEMON_BIN, b"daemon-bytes")],
+        );
+        let extracted = extract_binaries_from_archive(&archive).unwrap();
+        assert_eq!(extracted.tacet, b"tacet-bytes");
+        assert_eq!(extracted.daemon, b"daemon-bytes");
+        let _ = fs::remove_dir_all(dir);
+
+        let (dir, archive) = make_archive("extract_missing_daemon", &[(TACET_BIN, b"tacet-bytes")]);
+        let err = extract_binaries_from_archive(&archive).unwrap_err();
+        assert!(err.contains("tacet-daemon"), "{err}");
+        assert!(err.contains("missing"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dual_install_and_rollback_keep_backups_and_executable_permissions() {
+        let dir = temp_dir("dual");
+        let tacet = dir.join(TACET_BIN);
+        let daemon = dir.join(DAEMON_BIN);
+        fs::write(&tacet, b"old-tacet").unwrap();
+        fs::write(&daemon, b"old-daemon").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tacet, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let backups =
+            install_binaries(&[(&tacet, b"new-tacet"), (&daemon, b"new-daemon")]).unwrap();
+        assert_eq!(backups, vec![backup_path(&tacet), backup_path(&daemon)]);
+        assert_eq!(fs::read(&tacet).unwrap(), b"new-tacet");
+        assert_eq!(fs::read(&daemon).unwrap(), b"new-daemon");
+        assert_eq!(fs::read(backup_path(&tacet)).unwrap(), b"old-tacet");
+        assert_eq!(fs::read(backup_path(&daemon)).unwrap(), b"old-daemon");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(&tacet).unwrap().permissions().mode() & 0o111,
+                0
+            );
+            assert_ne!(
+                fs::metadata(&daemon).unwrap().permissions().mode() & 0o111,
+                0
+            );
+        }
+
+        rollback_binaries(&[&tacet, &daemon]).unwrap();
+        assert_eq!(fs::read(&tacet).unwrap(), b"old-tacet");
+        assert_eq!(fs::read(&daemon).unwrap(), b"old-daemon");
+        assert!(!backup_path(&tacet).exists());
+        assert!(!backup_path(&daemon).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(&tacet).unwrap().permissions().mode() & 0o111,
+                0
+            );
+            assert_ne!(
+                fs::metadata(&daemon).unwrap().permissions().mode() & 0o111,
+                0
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_second_backup_restores_first_binary_and_removes_temp_files() {
+        let dir = temp_dir("dual_failure");
+        let tacet = dir.join(TACET_BIN);
+        let daemon = dir.join(DAEMON_BIN);
+        fs::write(&tacet, b"old-tacet").unwrap();
+        fs::write(&daemon, b"old-daemon").unwrap();
+        // A non-empty directory at the daemon backup path makes its backup rename fail
+        // after the first binary has already been backed up.
+        let blocked_backup = backup_path(&daemon);
+        fs::create_dir_all(blocked_backup.join("nested")).unwrap();
+
+        let err =
+            install_binaries(&[(&tacet, b"new-tacet"), (&daemon, b"new-daemon")]).unwrap_err();
+        assert!(err.contains("backup previous binary"), "{err}");
+        assert_eq!(fs::read(&tacet).unwrap(), b"old-tacet");
+        assert_eq!(fs::read(&daemon).unwrap(), b"old-daemon");
+        assert!(!backup_path(&tacet).exists());
+        let temp_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(temp_files.is_empty(), "leftover temp files: {temp_files:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_requires_both_backups_before_touching_any_binary() {
+        let dir = temp_dir("rollback_missing");
+        let tacet = dir.join(TACET_BIN);
+        let daemon = dir.join(DAEMON_BIN);
+        fs::write(&tacet, b"current-tacet").unwrap();
+        fs::write(&daemon, b"current-daemon").unwrap();
+        fs::write(backup_path(&tacet), b"old-tacet").unwrap();
+
+        let err = rollback_binaries(&[&tacet, &daemon]).unwrap_err();
+        assert!(err.contains("tacet-daemon.bak"), "{err}");
+        assert_eq!(fs::read(&tacet).unwrap(), b"current-tacet");
+        assert_eq!(fs::read(&daemon).unwrap(), b"current-daemon");
+        assert_eq!(fs::read(backup_path(&tacet)).unwrap(), b"old-tacet");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_target_is_sibling_of_tacet_binary() {
+        let target = Path::new("/opt/tacet/bin/tacet");
+        assert_eq!(
+            daemon_target_for(target).unwrap(),
+            Path::new("/opt/tacet/bin/tacet-daemon")
+        );
+        assert_eq!(
+            daemon_target_for(Path::new("tacet")).unwrap(),
+            Path::new("./tacet-daemon")
+        );
+    }
+
+    #[test]
+    fn parse_options_rejects_conflicting_or_unknown_flags() {
+        assert!(parse_options(&["--rollback".to_string(), "--check".to_string()]).is_err());
+        assert!(parse_options(&["--bogus".to_string()]).is_err());
+        assert_eq!(
+            parse_options(&["--rollback".to_string()]).unwrap(),
+            UpdateOptions {
+                rollback: true,
+                check: false
+            }
+        );
+        assert_eq!(
+            parse_options(&["--check".to_string()]).unwrap(),
+            UpdateOptions {
+                rollback: false,
+                check: true
+            }
+        );
     }
 }
