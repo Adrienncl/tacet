@@ -11,6 +11,7 @@ mod daemon;
 mod driver_provider;
 mod error;
 mod health;
+mod notifications;
 mod protocol;
 mod scheduler;
 mod web;
@@ -44,6 +45,12 @@ pub use driver_provider::{
 pub use error::DaemonError;
 pub use health::{
     EmergencyStopHealth, HealthSnapshot, HealthState, SchedulerHealth, TaskBudgetHealth,
+};
+pub use notifications::{
+    notification_text, resolve_notification_config, DiscordNotificationConfig, NotificationConfig,
+    NotificationConfigStatus, NotificationDispatcher, NotificationToken,
+    TelegramNotificationConfig, DEFAULT_DISCORD_API_BASE_URL, DEFAULT_NOTIFICATION_TIMEOUT,
+    DEFAULT_TELEGRAM_API_BASE_URL,
 };
 pub use protocol::{
     DaemonResponse, ErrorInfo, EventRecord, MetricsSummary, TurnRequest, MAX_EVENT_TEXT_BYTES,

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 
 use tacet_core::cancellation::CancellationToken;
@@ -36,7 +36,7 @@ use tacet_store::{
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
-use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub};
+use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
 use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
@@ -45,6 +45,7 @@ use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
 };
+use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
 
@@ -572,6 +573,25 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         );
 
         let mut tasks = JoinSet::new();
+        if !state.config.notifications.is_disabled() {
+            match NotificationDispatcher::new(state.config.notifications.clone()) {
+                Ok(dispatcher) => {
+                    let observer_state = Arc::clone(&state);
+                    let receiver = state.events.subscribe();
+                    let mut observer_shutdown = shutdown_rx.clone();
+                    tasks.spawn(async move {
+                        observe_notifications(
+                            observer_state,
+                            dispatcher,
+                            receiver,
+                            &mut observer_shutdown,
+                        )
+                        .await;
+                    });
+                }
+                Err(code) => log_event("warn", "notification_config", json!({"code": code})),
+            }
+        }
         {
             let scheduler_state = Arc::clone(&state);
             let scheduler_jobs = schedules.clone();
@@ -2412,6 +2432,70 @@ impl<P: LlmProvider> LlmProvider for SharedProvider<P> {
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         self.0
             .complete(history, current_user_input, scratchpad, tools, nudge)
+    }
+}
+
+async fn observe_notifications<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    dispatcher: NotificationDispatcher,
+    mut receiver: broadcast::Receiver<StreamEvent>,
+    shutdown_rx: &mut watch::Receiver<ShutdownPhase>,
+) {
+    let mut watch_open = true;
+    loop {
+        if current_shutdown_phase(shutdown_rx).is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed(), if watch_open => {
+                match changed {
+                    Ok(()) => {
+                        if current_shutdown_phase(shutdown_rx).is_some() {
+                            break;
+                        }
+                    }
+                    Err(_) => watch_open = false,
+                }
+            }
+            received = receiver.recv() => {
+                match received {
+                    Ok(stream_event) => {
+                        let event = stream_event.event;
+                        let report = match &event {
+                            EventRecord::TaskStatusChanged { task_id, status, .. }
+                                if status == "success" =>
+                            {
+                                let store = state.store.lock().await;
+                                store
+                                    .load_task_run(task_id)
+                                    .ok()
+                                    .flatten()
+                                    .map(|task| task.payload)
+                            }
+                            _ => None,
+                        };
+                        if watch_open {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_rx.changed() => break,
+                                _ = dispatcher.notify_event(&event, report.as_ref()) => {}
+                            }
+                        } else {
+                            dispatcher.notify_event(&event, report.as_ref()).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        log_event(
+                            "warn",
+                            "notification_events_lagged",
+                            json!({"kind": "lagged"}),
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
     }
 }
 
