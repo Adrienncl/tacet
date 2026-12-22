@@ -43,6 +43,8 @@ Replace the placeholder key in `.env` with your real OpenAI-compatible key. Neve
 | `TACET_DAEMON_API_BIND` | `127.0.0.1:7878` | Loopback TCP address for the local HTTP/SSE API. Non-loopback or invalid addresses fail startup. |
 | `TACET_DAEMON_API_TOKEN` | unset | Local bearer token required by write routes. When unset or empty, `tacet-daemon` reads or generates `TACET_DAEMON_API_TOKEN_PATH`. Never logged, never accepted in URLs or query strings. |
 | `TACET_DAEMON_API_TOKEN_PATH` | `.tacet/api-token` | Owner-only (`0600`) token file used when `TACET_DAEMON_API_TOKEN` is unset. Missing files are generated with a random 32-byte token; files readable by group or others fail startup. |
+| `TACET_DAEMON_API_PAIRING_TTL_SECS` | `600` | Lifetime in seconds for an in-memory single-use panel pairing code. Must be positive; values above `3600` are clamped to `3600`. Invalid or zero values fall back to `600`. |
+| `TACET_DAEMON_API_PAIRING_MAX_OUTSTANDING` | `16` | Maximum number of unexpired in-memory pairing codes held at once; minting beyond the bound returns `429 too_many_pairing_codes`. Values above `64` are clamped to `64`; zero or invalid values fall back to `16`. |
 | `TACET_DAEMON_API_MAX_ACTIVE_TURNS` | `4` | Maximum concurrent active turns across the daemon; excess turn requests are refused with `429 too_many_active_turns`. Zero or invalid values fail/revert per parsing rules. |
 | `TACET_DAEMON_API_MAX_TASK_PROCESSES` | `2` | Maximum concurrent API-launched `tacet task` child processes; excess requests are refused with `429 too_many_task_runs`. |
 | `TACET_DAEMON_TASK_TIMEOUT_SECS` | `900` | Wall-clock timeout for one API-launched task before its whole process group is killed and the run is marked failed (`timeout`). Zero or invalid values fall back to `900`. |
@@ -131,7 +133,9 @@ Example `.tacet/mcp.json`:
 
 #### Local write API authentication and task runs
 
-Read routes stay read-only and unauthenticated on loopback. Every write route (`POST /v1/sessions`, `POST /v1/sessions/{id}/turns`, `POST /v1/sessions/{id}/interrupt`, `POST /v1/tasks`, `POST /v1/team/stop`, `POST /v1/agents/{name}/stop`, `POST /v1/prs/{number}/validate`, `POST /v1/emergency-stop`, `POST /v1/emergency-stop/reset`, `PUT /v1/permissions`, `POST /v1/memory`, `PUT /v1/memory/{id}`, `DELETE /v1/memory/{id}`, `POST /v1/memory/purge`, `POST /v1/auth/pair`, `POST /v1/auth/logout`) requires `Authorization: Bearer <token>` from `TACET_DAEMON_API_TOKEN` or the token file (or a paired session cookie). If neither exists, startup creates `.tacet/api-token` with mode `0600` and a random 32-byte hex token; keep that file owner-only and never commit, log, paste, or put it in a URL. Existing token files with group/other permissions fail startup with `invalid_api_config`. Tokens are compared in constant time and never appear in structured logs or error messages. Requests with a token in the query string are rejected (`400 query_not_allowed`).
+Read routes stay read-only and unauthenticated on loopback. Every write route (`POST /v1/sessions`, `POST /v1/sessions/{id}/turns`, `POST /v1/sessions/{id}/interrupt`, `POST /v1/tasks`, `POST /v1/team/stop`, `POST /v1/agents/{name}/stop`, `POST /v1/prs/{number}/validate`, `POST /v1/emergency-stop`, `POST /v1/emergency-stop/reset`, `POST /v1/auth/pairing-codes`, `POST /v1/auth/sessions/revoke`, `PUT /v1/permissions`, `POST /v1/memory`, `PUT /v1/memory/{id}`, `DELETE /v1/memory/{id}`, `POST /v1/memory/purge`, `POST /v1/auth/logout`) requires either `Authorization: Bearer <token>` from `TACET_DAEMON_API_TOKEN` or the token file (the static token stays accepted for API/CLI clients) or a paired session cookie; `POST /v1/auth/pair` is the pairing exchange exception and accepts only a one-time code. If neither exists, startup creates `.tacet/api-token` with mode `0600` and a random 32-byte hex token; keep that file owner-only and never commit, log, paste, or put it in a URL. Existing token files with group/other permissions fail startup with `invalid_api_config`. Tokens are compared in constant time and never appear in structured logs or error messages. Requests with a token in the query string are rejected (`400 query_not_allowed`).
+
+**Pairing codes and panel sessions.** `POST /v1/auth/pairing-codes` requires the static `Authorization: Bearer` token (not a session cookie), loopback `Host`/`Origin` checks, and accepts an empty or JSON body; it mints a random 64-hex single-use code kept in memory only, returns `{"ok":true,"code":"...","expires_at":<unix>,"ttl_secs":N}` once, and never logs or exposes codes through any read route. Codes expire after `TACET_DAEMON_API_PAIRING_TTL_SECS` (default 600 seconds) and outstanding codes are bounded by `TACET_DAEMON_API_PAIRING_MAX_OUTSTANDING` (default 16; overflow returns `429 too_many_pairing_codes`). `POST /v1/auth/pair` accepts `{"code":"..."}` only (the static token is no longer accepted in this exchange); valid codes are consumed atomically once and issue the existing `tacet_session` cookie with `HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` plus `Secure` when `TACET_DAEMON_API_PUBLIC_URL` is HTTPS. Expired, replayed, unknown, empty, or oversized codes return bounded `401 unauthorized` (`invalid or expired pairing code`) and count toward the lockout: five failed pair attempts from any client return `429 too_many_attempts` for 60 seconds, and a successful pair resets the counter. Cookie sessions live in memory, are bounded to 64 entries (oldest evicted), expire after 12 hours, and record bounded metadata only: `GET /v1/auth/sessions` (read-only, unauthenticated loopback) returns `sessions` entries with `id`, `created_at`, `last_seen_at`, `expires_at` (at most 50 listed, newest first), `current_session_id` when the request carries a valid cookie, and `max_sessions`/`max_listed`; raw tokens, cookies, and pairing codes are never returned or logged. `POST /v1/auth/sessions/revoke` requires bearer or session-cookie authentication and accepts `{"session_id":"<id>"}` to revoke one session or `{"all":true}` to revoke all sessions, returning `{"ok":true,"revoked":N,"remaining":M}` and clearing the current cookie when needed. `POST /v1/auth/logout` revokes the current session cookie.
 
 Write requests also require a loopback `Host` and, when present, a loopback `Origin` (`403 forbidden_origin` otherwise), `Content-Type: application/json` (`415`), and a single `Content-Length` (`411` if absent) within the 64 KiB body cap (`413`). Missing or wrong tokens return `401 unauthorized` before route/session lookup, so callers cannot probe session existence without the token. Limits: prompt/task input 32 KiB, session title 256 bytes, body 64 KiB, active turns default 4 (`429`), concurrent task processes default 2 (`429`). Daily per-session caps and `EngineConfig` step/tool budgets are unchanged, and turns still persist atomically or not at all.
 
@@ -151,7 +155,19 @@ Dry-run is active by default (also when `.tacet/config.json` is missing, empty, 
 
 The embedded web panel is served on the same loopback listener as the API, by default at `http://127.0.0.1:7878/` (also `/app/`); assets are `/app/styles.css` and `/app/app.js`. Adjust the host/port if `TACET_DAEMON_API_BIND` differs (the panel must still be opened through a loopback `Host`: `localhost`, `127.0.0.0/8` or `[::1]`). No separate static server, Node/npm toolchain, build step or external network access is needed: the files are compiled into `tacet-daemon`. Responses carry a strict same-origin Content Security Policy, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cache-Control` headers and correct MIME types; unknown assets return structured JSON `404`, traversal attempts return `400 invalid_path`, and non-`GET` methods on assets return `405`.
 
-Token setup uses the existing write token: read it from `TACET_DAEMON_API_TOKEN` or from the owner-only token file (`TACET_DAEMON_API_TOKEN_PATH`, default `.tacet/api-token`), then paste it into the panel's “Jeton d'API” dialog. The browser keeps it only in `sessionStorage` for that tab and sends it only as `Authorization: Bearer` on write requests; the token is never embedded in served HTML/JS, never accepted in a URL or query string, and never logged. Read views (health, sessions, archives, metrics, tasks, team, planning, settings, memory, permissions, quota, audit and audit export/integrity) work without a token. Closing the tab clears the token; a missing or rejected token (`401 unauthorized`) shows a clear message and dialog instead of silently failing.
+The panel authenticates writes with a short-lived single-use pairing code exchanged for an `HttpOnly; SameSite=Strict` session cookie, never by storing the static API token in the browser. Mint a code locally with the static bearer token (`TACET_DAEMON_API_TOKEN` or the owner-only `.tacet/api-token` file), for example:
+
+```bash
+TOKEN=$(cat .tacet/api-token)
+curl -sS -X POST "http://127.0.0.1:7878/v1/auth/pairing-codes" \
+  -H "Host: 127.0.0.1:7878" \
+  -H "Origin: http://127.0.0.1:7878" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+Copy the returned `code` into the panel's “Session” dialog and choose **S'appairer**. The browser never sees or stores the static token; the exchange sets the `tacet_session` cookie (`credentials: same-origin`) and all panel writes rely on that cookie while `Host`/`Origin` CSRF checks remain enforced. The code expires quickly, works once, and codes are bounded in memory; never paste tokens, codes, or cookies into logs, URLs, or the HTML, and they are never logged or embedded by the daemon. Read views (health, sessions, archives, metrics, tasks, team, planning, settings, memory, permissions, quota, audit and audit export/integrity) work without a session. The same dialog lists active sessions with bounded id/created/last-seen metadata (no token or cookie material), lets you revoke one session, revoke all sessions, or log out the current session. A missing/expired/rejected session (`401 unauthorized`) opens the dialog with a clear message instead of silently failing.
 
 The panel provides:
 
@@ -488,6 +504,10 @@ Bounded retention applies automatically inside the same transaction as each writ
 
 The in-memory `OutputVault` is bounded and is not persisted; raw vaulted tool outputs do not survive a restart. Old turns older than retention are gone from the database and cannot be recovered from a later backup. If you need longer history, schedule backups before it is evicted.
 
+### Automatic pre-migration backups
+
+Migrations still run automatically and transactionally, but before a file-backed, non-empty database with `PRAGMA user_version` below the current schema version is migrated, Tacet writes and verifies a consistent SQLite copy next to it: `<database>.pre-migration-v<old>-<timestamp>.bak`. The copy is created with `VACUUM INTO` inside an owner-only temporary directory, checked with `PRAGMA integrity_check` and the old schema version, given mode `0600` on Unix, and published without overwriting any existing file. The newest 5 pre-migration backups per database are kept; older ones are pruned. New databases, in-memory databases and databases already at the current schema version create no backup. If the backup or its integrity check fails, the open aborts before any migration runs and the original database is left untouched.
+
 ### Online backup
 
 Do not copy the live database file with `cp` (and do not copy only a sidecar journal) while the daemon may be writing; that can produce an inconsistent copy. Use the SQLite online backup API through the `sqlite3` command-line tool (install the `sqlite3` package if needed). Both `.backup` and `VACUUM INTO` read a consistent snapshot while the daemon keeps serving writes.
@@ -563,7 +583,20 @@ Run backups on a schedule that matches your recovery point objective, for exampl
 
 ### Restore with the daemon stopped
 
-Never swap the database or restore files while the daemon is running. Restore while it is cleanly stopped:
+Never swap the database or restore files while the daemon is running. Restore while it is cleanly stopped.
+
+#### Guided restore with `tacet restore`
+
+After stopping the daemon (step 1 below), the CLI can validate a backup and restore it atomically:
+
+```bash
+tacet restore --backup /var/lib/tacet/backups/tacet-20261214T000000Z.sqlite \
+  --database /var/lib/tacet/tacet.sqlite
+```
+
+It validates that the backup is a readable SQLite database with a supported schema version (`1` through the current version) and a passing `PRAGMA integrity_check`, refusing newer or corrupt backups. It also refuses a target database with an active transaction lock or leftover `-journal`/`-wal`/`-shm` sidecars, saves the current target as a verified, owner-only `<database>.pre-restore-<timestamp>.bak` (newest 5 kept), copies the backup to a temporary file next to the target, verifies it again, replaces the target with an atomic rename, removes stale sidecars and prints concise next steps. The command asks for confirmation before touching anything unless `--yes` is passed; error messages are bounded and never include database contents. An older supported backup is accepted and migrated on the next open, which first creates the automatic pre-migration backup described above. Stop the daemon first and verify the restored data after restarting it.
+
+#### Manual restore steps
 
 1. **Stop the daemon and verify it exited cleanly.**
 
@@ -647,7 +680,7 @@ Check `TACET_API_BASE_URL` (the base URL must include the API version path expec
 Symptoms include startup `daemon_failed` with `store_error` or `io_error`, turns failing with `persistence_error`, logs `health_write_failed` or `turn_failed`, or `sqlite3` exiting non-zero during backup.
 
 - Free space on the filesystem holding the database and socket/health files (`df -h /var/lib/tacet /run/tacet`). The daemon's store writes inside one transaction, so a failed turn rolls back and leaves no partial messages, archive, or daily usage.
-- If a backup command fails, remove any partial `.tmp` file, verify free space for a copy roughly the size of the database, and retry using a unique destination. Do not delete the live database or its `-journal` file while the daemon is running.
+- If a backup command fails, remove any partial `.tmp` file, verify free space for a copy roughly the size of the database, and retry using a unique destination. Do not delete the live database or its `-journal` file while the daemon is running. If an automatic pre-migration backup fails, the database is not migrated and stays at its previous schema version; free space in the database directory and retry startup or `tacet restore`.
 - If the health file cannot be written, the daemon logs `health_write_failed`; turns may fail with `internal_error` or `persistence_error` depending on where the write fails. Restore write permissions and disk space for the health path and data directory, then restart if the process cannot recover.
 - An oversized single archived turn logs `archive_too_large` and is rejected before any write; split the work into smaller turns or lower tool output size if this recurs.
 

@@ -3,6 +3,7 @@ mod detection;
 mod eval;
 mod init;
 mod queue;
+mod restore;
 mod session;
 mod task;
 mod task_lock;
@@ -91,6 +92,18 @@ async fn main() {
             return;
         }
         let code = update::run(&args[1..]).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("restore") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            restore::print_help();
+            return;
+        }
+        let code = restore::run(&args[1..]);
         if code != 0 {
             std::process::exit(code);
         }

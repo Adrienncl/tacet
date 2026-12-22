@@ -2,10 +2,10 @@
 
 // Every daemon-provided or LLM-provided string is rendered with DOM text nodes
 // (`textContent` / `createElement`). This file never builds markup from data.
-// The API token is kept only in sessionStorage and sent only as a Bearer header
-// on write routes; it is never placed in a URL, HTML, or a log.
+// The panel never stores the API token in the browser: it exchanges a
+// short-lived single-use pairing code for an HttpOnly/SameSite session cookie.
+// The static API token stays on the server/CLI side for API clients.
 
-const TOKEN_STORAGE_KEY = "tacet.daemon.apiToken";
 const MAX_ACTIVITY_EVENTS = 100;
 const MAX_TURN_EVENTS = 200;
 const HEALTH_REFRESH_MS = 15000;
@@ -22,7 +22,10 @@ class ApiError extends Error {
 
 const state = {
   view: "chat",
-  token: "",
+  paired: false,
+  authSessions: [],
+  authCurrentSessionId: null,
+  authSessionsError: null,
   sessions: [],
   sessionsNextBefore: null,
   sessionsLoaded: false,
@@ -79,15 +82,20 @@ let teamRefreshTimer = null;
 const els = {
   globalStatus: document.getElementById("global-status"),
   sseStatus: document.getElementById("sse-status"),
-  tokenBadge: document.getElementById("token-badge"),
-  tokenOpen: document.getElementById("token-open"),
+  authBadge: document.getElementById("auth-badge"),
+  authOpen: document.getElementById("auth-open"),
   quickTask: document.getElementById("quick-task"),
-  tokenDialog: document.getElementById("token-dialog"),
-  tokenForm: document.getElementById("token-form"),
-  tokenInput: document.getElementById("token-input"),
-  tokenError: document.getElementById("token-error"),
-  tokenClear: document.getElementById("token-clear"),
-  tokenClose: document.getElementById("token-close"),
+  authDialog: document.getElementById("pair-dialog"),
+  pairForm: document.getElementById("pair-form"),
+  pairInput: document.getElementById("pair-code-input"),
+  pairSubmit: document.getElementById("pair-submit"),
+  pairError: document.getElementById("pair-error"),
+  authLogout: document.getElementById("auth-logout"),
+  authNotice: document.getElementById("auth-notice"),
+  authSessionsRefresh: document.getElementById("auth-sessions-refresh"),
+  authSessionsRevokeAll: document.getElementById("auth-sessions-revoke-all"),
+  authSessionsList: document.getElementById("auth-sessions-list"),
+  authClose: document.getElementById("auth-close"),
   viewTabs: Array.from(document.querySelectorAll("[data-view]")),
   views: {
     chat: document.getElementById("view-chat"),
@@ -302,76 +310,176 @@ function statusBadge(status, extraClass) {
   return el("span", "badge " + statusClass(label) + (extraClass ? " " + extraClass : ""), label);
 }
 
-/* Token handling: sessionStorage only, Bearer header only. */
+/* Session pairing and revocation: HttpOnly cookie only, no browser storage. */
 
-function readStoredToken() {
-  try {
-    const value = window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
-    return typeof value === "string" ? value : "";
-  } catch (_err) {
-    return "";
-  }
+function renderAuthBadge() {
+  clear(els.authBadge);
+  els.authBadge.className = "badge " + (state.paired ? "status-ok" : "status-warn");
+  els.authBadge.textContent = state.paired ? "Session appairée" : "Session non appairée";
 }
 
-function writeStoredToken(value) {
-  try {
-    if (value) {
-      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, value);
-    } else {
-      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
-  } catch (_err) {
-    // Private browsing may refuse storage; keep the token in memory only.
-  }
-}
-
-function tokenIsValidFormat(value) {
-  return value.length > 0 && /^[\x21-\x7e]+$/.test(value);
-}
-
-function renderTokenBadge() {
-  clear(els.tokenBadge);
-  els.tokenBadge.className = "badge " + (state.token ? "status-ok" : "status-warn");
-  els.tokenBadge.textContent = state.token ? "Jeton d'API enregistré" : "Jeton d'API absent";
-}
-
-function showTokenError(message) {
+function showPairError(message) {
   if (!message) {
-    els.tokenError.hidden = true;
-    els.tokenError.textContent = "";
+    els.pairError.hidden = true;
+    els.pairError.textContent = "";
     return;
   }
-  els.tokenError.hidden = false;
-  els.tokenError.textContent = message;
+  els.pairError.hidden = false;
+  els.pairError.textContent = message;
 }
 
-function openTokenDialog(message) {
-  showTokenError(message || "");
-  if (!els.tokenDialog.open) {
-    if (typeof els.tokenDialog.showModal === "function") {
-      els.tokenDialog.showModal();
+function showAuthNotice(kind, text) {
+  els.authNotice.hidden = !text;
+  els.authNotice.className = "notice " + (kind === "error" ? "notice-error" : "notice-ok");
+  els.authNotice.textContent = text || "";
+}
+
+function openAuthDialog(message) {
+  showPairError(message || "");
+  if (!els.authDialog.open) {
+    if (typeof els.authDialog.showModal === "function") {
+      els.authDialog.showModal();
     } else {
-      els.tokenDialog.setAttribute("open", "");
+      els.authDialog.setAttribute("open", "");
     }
   }
-  els.tokenInput.focus();
+  els.pairInput.focus();
 }
 
-function closeTokenDialog() {
-  if (els.tokenDialog.open) {
-    if (typeof els.tokenDialog.close === "function") {
-      els.tokenDialog.close();
+function closeAuthDialog() {
+  if (els.authDialog.open) {
+    if (typeof els.authDialog.close === "function") {
+      els.authDialog.close();
     } else {
-      els.tokenDialog.removeAttribute("open");
+      els.authDialog.removeAttribute("open");
     }
   }
 }
 
-function currentToken() {
-  if (!state.token) {
-    state.token = readStoredToken();
+function renderAuthSessions() {
+  clear(els.authSessionsList);
+  if (state.authSessionsError) {
+    appendNotice(els.authSessionsList, state.authSessionsError, "error-box");
+    return;
   }
-  return state.token;
+  if (!state.authSessions.length) {
+    appendNotice(els.authSessionsList, "Aucune session active.", "muted");
+    return;
+  }
+  for (const session of state.authSessions) {
+    const current = session.id === state.authCurrentSessionId;
+    const item = el("div", "auth-session-item");
+    item.appendChild(el("p", "auth-session-id", "Session " + String(session.id) + (current ? " (courante)" : "")));
+    item.appendChild(
+      el(
+        "p",
+        "muted small",
+        "Créée " + formatTime(session.created_at) +
+          " · dernière activité " + formatTime(session.last_seen_at) +
+          " · expire " + formatTime(session.expires_at)
+      )
+    );
+    const revoke = el("button", "secondary small", "Révoquer");
+    revoke.type = "button";
+    revoke.addEventListener("click", function () {
+      revokeAuthSession(session.id);
+    });
+    item.appendChild(revoke);
+    els.authSessionsList.appendChild(item);
+  }
+}
+
+async function loadAuthSessions() {
+  try {
+    const data = await apiGet("/v1/auth/sessions");
+    state.authSessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.authCurrentSessionId = typeof data.current_session_id === "string" ? data.current_session_id : null;
+    state.paired = Boolean(state.authCurrentSessionId);
+    state.authSessionsError = null;
+  } catch (error) {
+    state.authSessionsError = formatApiError(error);
+  }
+  renderAuthBadge();
+  renderTurnControls();
+  renderAuthSessions();
+}
+
+async function pairSession(event) {
+  event.preventDefault();
+  const code = els.pairInput.value.trim();
+  if (!code) {
+    showPairError("Le code d'appairage ne peut pas être vide.");
+    return;
+  }
+  if (code.length > 256 || !/^[\x21-\x7e]+$/.test(code)) {
+    showPairError("Code d'appairage invalide.");
+    return;
+  }
+  els.pairSubmit.disabled = true;
+  showPairError("");
+  try {
+    await apiRequest("/v1/auth/pair", { method: "POST", body: { code }, handleUnauthorized: false });
+    els.pairInput.value = "";
+    state.paired = true;
+    renderAuthBadge();
+    renderTurnControls();
+    showPairError("");
+    showAuthNotice("ok", "Session appairée : cookie HttpOnly actif pour cet onglet.");
+    setGlobalStatus("Session appairée via code à usage unique. Le jeton local n'est jamais stocké dans le navigateur.", "ok");
+    await loadAuthSessions();
+  } catch (error) {
+    showPairError("Appairage impossible : " + formatApiError(error));
+  } finally {
+    els.pairSubmit.disabled = false;
+  }
+}
+
+async function logoutSession() {
+  els.authLogout.disabled = true;
+  try {
+    await apiRequest("/v1/auth/logout", { method: "POST", body: {}, handleUnauthorized: false });
+    showAuthNotice("ok", "Session déconnectée : cookie de session révoqué.");
+    setGlobalStatus("Session déconnectée. Les lectures restent disponibles.", "ok");
+  } catch (error) {
+    showAuthNotice("error", "Déconnexion impossible : " + formatApiError(error));
+  } finally {
+    els.authLogout.disabled = false;
+    await loadAuthSessions();
+  }
+}
+
+async function revokeAuthSession(sessionId) {
+  if (!window.confirm("Révoquer la session " + String(sessionId) + " ?")) {
+    return;
+  }
+  try {
+    const result = await apiRequest("/v1/auth/sessions/revoke", {
+      method: "POST",
+      body: { session_id: sessionId },
+    });
+    const revoked = result && typeof result.revoked === "number" ? result.revoked : 0;
+    showAuthNotice("ok", revoked > 0 ? "Session révoquée." : "Session déjà absente.");
+    await loadAuthSessions();
+  } catch (error) {
+    showAuthNotice("error", "Révocation impossible : " + formatApiError(error));
+  }
+}
+
+async function revokeAllAuthSessions() {
+  if (!window.confirm("Révoquer toutes les sessions du panneau ? Vous devrez vous réappairer.")) {
+    return;
+  }
+  try {
+    const result = await apiRequest("/v1/auth/sessions/revoke", {
+      method: "POST",
+      body: { all: true },
+    });
+    const revoked = result && typeof result.revoked === "number" ? result.revoked : 0;
+    showAuthNotice("ok", "Sessions révoquées : " + String(revoked) + ".");
+    await loadAuthSessions();
+  } catch (error) {
+    showAuthNotice("error", "Révocation impossible : " + formatApiError(error));
+  }
 }
 
 /* API client */
@@ -382,15 +490,6 @@ async function apiRequest(path, options) {
   const headers = { Accept: "application/json" };
   if (method !== "GET") {
     headers["Content-Type"] = "application/json";
-    if (opts.auth !== false) {
-      const token = currentToken();
-      if (!token) {
-        const error = new ApiError(0, "missing_token", "Jeton d'API requis pour cette action.");
-        handleUnauthorized(error);
-        throw error;
-      }
-      headers["Authorization"] = "Bearer " + token;
-    }
   }
   let response;
   try {
@@ -425,7 +524,7 @@ async function apiRequest(path, options) {
       }
     }
     const error = new ApiError(response.status, code, message);
-    if (response.status === 401) {
+    if (response.status === 401 && opts.handleUnauthorized !== false) {
       handleUnauthorized(error);
     }
     throw error;
@@ -502,14 +601,14 @@ function formatApiError(error) {
 }
 
 function handleUnauthorized(error) {
-  const message = error && error.code === "missing_token"
-    ? "Jeton d'API requis : ouvrez « Jeton d'API » et collez le jeton local avant d'écrire."
-    : "Jeton d'API refusé (401 unauthorized). Vérifiez le jeton local dans « Jeton d'API ».";
+  state.paired = false;
+  renderAuthBadge();
+  renderTurnControls();
+  const detail = error && error.message ? " (" + error.message + ")" : "";
+  const message = "Session non appairée ou expirée (401)" + detail +
+    ". Ouvrez « Session » et saisissez un code d'appairage à usage unique.";
   setGlobalStatus(message, "error");
-  clear(els.tokenBadge);
-  els.tokenBadge.className = "badge status-error";
-  els.tokenBadge.textContent = "Jeton refusé (401)";
-  openTokenDialog(message);
+  openAuthDialog(message);
 }
 
 function setGlobalStatus(message, kind) {
@@ -818,8 +917,8 @@ function renderTurnControls() {
     els.turnHint.textContent = "Arrêt d'urgence actif : les nouveaux tours et tâches sont refusés jusqu'à réinitialisation.";
   } else if (!hasSession) {
     els.turnHint.textContent = "Sélectionnez ou créez une session pour discuter.";
-  } else if (!currentToken()) {
-    els.turnHint.textContent = "Un jeton d'API est requis pour envoyer un message ou arrêter un tour ; la lecture reste ouverte sans jeton.";
+  } else if (!state.paired) {
+    els.turnHint.textContent = "Une session appairée (cookie HttpOnly) est requise pour envoyer un message ou arrêter un tour ; la lecture reste ouverte.";
   } else if (turn) {
     els.turnHint.textContent = "Tour en cours : « Arrêter » demande l'interruption immédiate.";
   } else {
@@ -926,8 +1025,8 @@ async function submitPrompt(event) {
     setTurnNotice(sessionId, "error", "Le message ne peut pas être vide.");
     return;
   }
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     renderTurnControls();
     return;
   }
@@ -1587,8 +1686,8 @@ async function validatePr(event) {
     setGlobalStatus("Numéro de PR invalide.", "error");
     return;
   }
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     return;
   }
   if (!window.confirm("Valider et fusionner la PR #" + number + " ?")) {
@@ -1830,8 +1929,8 @@ async function submitMemoryForm(event) {
     showMemoryNotice("error", "La source ne peut pas être vide.");
     return;
   }
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     return;
   }
   const id = state.memory.editingId;
@@ -1854,8 +1953,8 @@ async function submitMemoryForm(event) {
 }
 
 async function deleteMemoryEntry(entry) {
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     return;
   }
   if (!window.confirm("Supprimer l'entrée mémoire #" + String(entry.id) + " ? Cette action est irréversible.")) {
@@ -1874,8 +1973,8 @@ async function deleteMemoryEntry(entry) {
 }
 
 async function purgeMemory() {
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     return;
   }
   const category = els.memoryFilterCategory.value;
@@ -2026,8 +2125,8 @@ function renderTeam() {
 }
 
 async function stopTeamAgent(name) {
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     return;
   }
   showTeamNotice("", "Arrêt de l'agent " + name + "…");
@@ -2043,8 +2142,8 @@ async function stopTeamAgent(name) {
 }
 
 async function stopTeam() {
-  if (!currentToken()) {
-    handleUnauthorized(new ApiError(0, "missing_token", "Jeton d'API requis."));
+  if (!state.paired) {
+    handleUnauthorized(new ApiError(0, "missing_session", "Session non appairée."));
     return;
   }
   if (!window.confirm("Arrêter toute l'équipe ? Tous les tours et toutes les tâches actifs seront interrompus (groupes de processus compris). L'arrêt d'urgence persistant n'est pas activé.")) {
@@ -2741,44 +2840,22 @@ function wireEvents() {
     }
   });
 
-  els.tokenOpen.addEventListener("click", function () {
-    openTokenDialog("");
+  els.authOpen.addEventListener("click", function () {
+    openAuthDialog("");
+    loadAuthSessions();
   });
   if (els.quickTask) {
     els.quickTask.addEventListener("click", openTaskLaunch);
   }
-  els.tokenClose.addEventListener("click", function () {
-    closeTokenDialog();
+  els.authClose.addEventListener("click", function () {
+    closeAuthDialog();
   });
-  els.tokenClear.addEventListener("click", function () {
-    writeStoredToken("");
-    state.token = "";
-    els.tokenInput.value = "";
-    renderTokenBadge();
-    renderTurnControls();
-    showTokenError("Jeton effacé de cet onglet.");
-    setGlobalStatus("Jeton d'API effacé. Les lectures restent disponibles.", "ok");
+  els.pairForm.addEventListener("submit", pairSession);
+  els.authLogout.addEventListener("click", logoutSession);
+  els.authSessionsRefresh.addEventListener("click", function () {
+    loadAuthSessions();
   });
-  els.tokenForm.addEventListener("submit", function (event) {
-    event.preventDefault();
-    const value = els.tokenInput.value.trim();
-    if (!value) {
-      showTokenError("Le jeton ne peut pas être vide.");
-      return;
-    }
-    if (!tokenIsValidFormat(value)) {
-      showTokenError("Le jeton ne doit contenir ni espace ni caractère de contrôle.");
-      return;
-    }
-    writeStoredToken(value);
-    state.token = value;
-    els.tokenInput.value = "";
-    renderTokenBadge();
-    renderTurnControls();
-    showTokenError("");
-    closeTokenDialog();
-    setGlobalStatus("Jeton enregistré pour cet onglet (sessionStorage). Il n'est envoyé que sur les écritures, en Bearer.", "ok");
-  });
+  els.authSessionsRevokeAll.addEventListener("click", revokeAllAuthSessions);
 
   window.addEventListener("beforeunload", function () {
     if (state.eventSource) {
@@ -2788,8 +2865,9 @@ function wireEvents() {
 }
 
 function init() {
-  state.token = readStoredToken();
-  renderTokenBadge();
+  state.paired = false;
+  renderAuthBadge();
+  renderAuthSessions();
   renderActivity();
   renderTurnControls();
   renderEmergencyControls();
@@ -2804,12 +2882,13 @@ function init() {
     setView("chat");
   }
   setSessionTab("messages");
+  loadAuthSessions();
   loadSessions(true, false);
   loadTasks();
   loadHealth();
   loadAudit();
   connectEvents();
-  setGlobalStatus("Panneau prêt. Les vues de lecture fonctionnent sans jeton ; les écritures demandent le jeton local.", "ok");
+  setGlobalStatus("Panneau prêt. Les vues de lecture fonctionnent sans session ; les écritures demandent un appairage par code à usage unique.", "ok");
   window.setInterval(function () {
     if (state.view === "health" && document.visibilityState !== "hidden") {
       loadHealth();

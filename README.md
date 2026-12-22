@@ -80,6 +80,9 @@ cargo run -p tacet-cli -- ask "Summarize ARCHITECTURE.md"
 # Poll GitHub events and inspect or run the bounded trigger queue
 cargo run -p tacet-cli -- triggers poll --repo example/repo
 cargo run -p tacet-cli -- triggers run --dry-run
+
+# Restore a verified SQLite backup (stop the daemon first)
+cargo run -p tacet-cli -- restore --backup backup.sqlite --database .tacet/tacet.sqlite
 ```
 
 ### 3. Linux VPS / systemd installation
@@ -144,9 +147,9 @@ See [SECURITY.md](SECURITY.md) for the full security policy and vulnerability re
 | `crates/tacet-drivers` | Subscription CLI driver trait and implementations (`claude`, `codex`, `agy`, `opencode`), quota-limit parsing, and multi-agent profiles. |
 | `crates/tacet-core` | Core domain types, session history, turn metrics, and headless `EngineEvent` bus. |
 | `crates/tacet-tools` | Native Rust tools (`read_file`, `write_file`, `edit_file`, `list_files`, `search_text`, `http_fetch`, `run_shell`, `git`, `github`) and stdio MCP client. |
-| `crates/tacet-cli` | CLI binary: `init`, `task`, `queue`, `triggers`, `ask`, `resume`, `models`, `eval`, `update`, and interactive chat. |
+| `crates/tacet-cli` | CLI binary: `init`, `task`, `queue`, `triggers`, `ask`, `resume`, `models`, `eval`, `update`, `restore`, and interactive chat. |
 | `crates/tacet-daemon` | Headless daemon: Unix socket, loopback HTTP/SSE API, embedded Web Panel/PWA, UTC cron scheduler, GitHub poller, and emergency stop. |
-| `crates/tacet-store` | Synchronous SQLite persistence for sessions, messages, archives, metrics, task runs, checkpoints, long-term memory, and audit events. |
+| `crates/tacet-store` | Synchronous SQLite persistence for sessions, messages, archives, metrics, task runs, checkpoints, long-term memory, audit events, verified pre-migration backups, and atomic restore. |
 | `crates/tacet-dashboard` | Read-only Tauri 2 desktop dashboard over the daemon's loopback HTTP/SSE API. |
 | `crates/tacet-telegram` | Allowlisted read-only Telegram long-polling gateway over the daemon Unix socket. |
 | `crates/tacet-discord` | Allowlisted read-only Discord Gateway v10 WebSocket bridge over the daemon Unix socket. |

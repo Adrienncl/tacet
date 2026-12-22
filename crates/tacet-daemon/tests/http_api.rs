@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -2389,7 +2389,6 @@ async fn http_public_url_guard_and_cookie_auth_lifecycle() {
     let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
     let origin = "https://tacet.example.com";
     let bearer = format!("Bearer {TEST_API_TOKEN}");
-    let pair_body = json!({"token": TEST_API_TOKEN});
     for (host, expected) in [
         ("tacet.example.com", 200),
         ("tacet.example.com.evil.example", 403),
@@ -2403,6 +2402,22 @@ async fn http_public_url_guard_and_cookie_auth_lifecycle() {
     let rejected = post(addr, "/v1/sessions", evil, &auth, &json!({})).await;
     assert_eq!(rejected.status, 403);
     assert_eq!(rejected.json()["error"]["code"], "forbidden_origin");
+    let mint = post(addr, "/v1/auth/pairing-codes", origin, &auth, &json!({})).await;
+    assert_eq!(mint.status, 200);
+    let mint_json = mint.json();
+    let code = mint_json["code"].as_str().unwrap().to_string();
+    assert!(!mint.text().contains(TEST_API_TOKEN));
+    let pair_body = json!({"code": code});
+    let legacy = post(
+        addr,
+        "/v1/auth/pair",
+        origin,
+        &[],
+        &json!({"token": TEST_API_TOKEN}),
+    )
+    .await;
+    assert_eq!(legacy.status, 400);
+    assert_eq!(legacy.json()["error"]["code"], "invalid_request");
     let pair = post(addr, "/v1/auth/pair", origin, &[], &pair_body).await;
     assert_eq!(pair.status, 200);
     let set_cookie = pair.header("set-cookie").unwrap_or_default().to_string();
@@ -2412,18 +2427,272 @@ async fn http_public_url_guard_and_cookie_auth_lifecycle() {
     let cookie_hdr = [("Cookie", cookie.as_str())];
     let with_cookie = post(addr, "/v1/sessions", origin, &cookie_hdr, &json!({})).await;
     assert_eq!(with_cookie.status, 201);
+    let replay = post(addr, "/v1/auth/pair", origin, &[], &pair_body).await;
+    assert_eq!(replay.status, 401);
+    assert_eq!(replay.json()["error"]["code"], "unauthorized");
     let logout = post(addr, "/v1/auth/logout", origin, &cookie_hdr, &json!({})).await;
     assert_eq!(logout.json()["revoked"], true);
     let after = post(addr, "/v1/sessions", origin, &cookie_hdr, &json!({})).await;
     assert_eq!(after.status, 401);
-    let wrong = json!({"token": "wrong-pairing-token"});
-    for _ in 0..5 {
+    let wrong = json!({"code": "wrong-pairing-code"});
+    // The replay above already counted as one failed attempt; four more reach the lockout.
+    for _ in 0..4 {
         let failed = post(addr, "/v1/auth/pair", origin, &[], &wrong).await;
         assert_eq!(failed.status, 401);
     }
     let locked = post(addr, "/v1/auth/pair", origin, &[], &pair_body).await;
     assert_eq!(locked.status, 429);
     assert_eq!(locked.json()["error"]["code"], "too_many_attempts");
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_pairing_code_ttl_bounds_sessions_listing_and_revocation() {
+    let tmp = TempDir::new("pairing");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_pairing_code_ttl = Duration::from_secs(60);
+    config.api_pairing_code_max_outstanding = 2;
+    let clock = Arc::new(AtomicI64::new(1_800_000_000));
+    let daemon_clock = Arc::clone(&clock);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_clock(Arc::new(move || daemon_clock.load(Ordering::SeqCst)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let origin = format!("http://{addr}");
+
+    let no_auth = http_post_json(addr, "/v1/auth/pairing-codes", None, &json!({})).await;
+    assert_eq!(no_auth.status, 401);
+    let bearer_header = format!("Bearer {TEST_API_TOKEN}");
+    let bad_origin = http_post_custom(
+        addr,
+        "/v1/auth/pairing-codes",
+        &[
+            ("Authorization", bearer_header.as_str()),
+            ("Origin", "https://evil.example"),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(bad_origin.status, 403);
+    let query = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes?token=leak",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(query.status, 400);
+
+    let first = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(first.status, 200);
+    let first_json = first.json();
+    let code1 = first_json["code"].as_str().unwrap().to_string();
+    assert_eq!(first_json["ttl_secs"], 60);
+    assert_eq!(first_json["expires_at"], 1_800_000_060_i64);
+    assert!(!first.text().contains(TEST_API_TOKEN));
+    let second = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(second.status, 200);
+    let code2 = second.json()["code"].as_str().unwrap().to_string();
+    let bounded = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(bounded.status, 429);
+    assert_eq!(bounded.json()["error"]["code"], "too_many_pairing_codes");
+
+    let unknown = http_post_json(
+        addr,
+        "/v1/auth/pair",
+        None,
+        &json!({"code": "unknown-pairing-code"}),
+    )
+    .await;
+    assert_eq!(unknown.status, 401);
+    assert_eq!(unknown.json()["error"]["code"], "unauthorized");
+    assert!(unknown.json()["error"]["message"].as_str().unwrap().len() <= 128);
+
+    let pair1 = http_post_json(addr, "/v1/auth/pair", None, &json!({"code": code1})).await;
+    assert_eq!(pair1.status, 200);
+    let set_cookie1 = pair1.header("set-cookie").unwrap().to_string();
+    assert!(set_cookie1.contains("HttpOnly; SameSite=Strict"));
+    assert!(!set_cookie1.contains("Secure"));
+    assert!(!set_cookie1.contains(TEST_API_TOKEN));
+    let cookie1 = set_cookie1.split(';').next().unwrap().to_string();
+    let cookie_token1 = cookie1.trim_start_matches("tacet_session=").to_string();
+
+    let replay = http_post_json(addr, "/v1/auth/pair", None, &json!({"code": code1})).await;
+    assert_eq!(replay.status, 401);
+
+    let list0 = http_get(addr, "/v1/auth/sessions").await;
+    assert_eq!(list0.status, 200);
+    let list0_json = list0.json();
+    let sessions0 = list0_json["sessions"].as_array().unwrap();
+    assert_eq!(sessions0.len(), 1);
+    assert_eq!(list0_json["current_session_id"], Value::Null);
+    let session_id1 = sessions0[0]["id"].as_str().unwrap().to_string();
+    assert!(sessions0[0].get("token").is_none());
+    assert!(sessions0[0].get("cookie").is_none());
+    assert!(sessions0[0]["created_at"].is_i64());
+    assert!(sessions0[0]["last_seen_at"].is_i64());
+    let list0_text = list0.text();
+    assert!(!list0_text.contains(&cookie_token1));
+    assert!(!list0_text.contains(&code1));
+    assert!(!list0_text.contains(TEST_API_TOKEN));
+    assert!(list0.body.len() <= 64 * 1024);
+
+    let raw = format!(
+        "GET /v1/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie1}\r\n\r\n"
+    );
+    let list1 = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+    assert_eq!(list1.status, 200);
+    assert_eq!(list1.json()["current_session_id"], session_id1);
+
+    clock.store(1_800_000_060, Ordering::SeqCst);
+    let expired = http_post_json(addr, "/v1/auth/pair", None, &json!({"code": code2})).await;
+    assert_eq!(expired.status, 401);
+    let after_expiry = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(after_expiry.status, 200);
+    let code3 = after_expiry.json()["code"].as_str().unwrap().to_string();
+    let pair2 = http_post_json(addr, "/v1/auth/pair", None, &json!({"code": code3})).await;
+    assert_eq!(pair2.status, 200);
+    let set_cookie2 = pair2.header("set-cookie").unwrap().to_string();
+    let cookie2 = set_cookie2.split(';').next().unwrap().to_string();
+    let cookie_token2 = cookie2.trim_start_matches("tacet_session=").to_string();
+
+    let list2 = http_get(addr, "/v1/auth/sessions").await.json();
+    assert_eq!(list2["sessions"].as_array().unwrap().len(), 2);
+    assert!(!list2.to_string().contains(&cookie_token2));
+
+    let revoke_body = serde_json::to_vec(&json!({"session_id": session_id1})).unwrap();
+    let revoke_len = revoke_body.len().to_string();
+    let revoked1 = http_post_custom(
+        addr,
+        "/v1/auth/sessions/revoke",
+        &[
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie2.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", revoke_len.as_str()),
+        ],
+        &revoke_body,
+    )
+    .await;
+    assert_eq!(revoked1.status, 200);
+    assert_eq!(revoked1.json()["ok"], true);
+    assert_eq!(revoked1.json()["revoked"], 1);
+    assert_eq!(revoked1.json()["remaining"], 1);
+    let after_revoke = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie1.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(after_revoke.status, 401);
+    let still_valid = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie2.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(still_valid.status, 201);
+
+    let invalid_revoke = http_post_json(
+        addr,
+        "/v1/auth/sessions/revoke",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(invalid_revoke.status, 400);
+    let revoked_all = http_post_json(
+        addr,
+        "/v1/auth/sessions/revoke",
+        Some(TEST_API_TOKEN),
+        &json!({"all": true}),
+    )
+    .await;
+    assert_eq!(revoked_all.status, 200);
+    assert_eq!(revoked_all.json()["revoked"], 1);
+    assert_eq!(revoked_all.json()["remaining"], 0);
+    assert!(revoked_all.header("set-cookie").is_some());
+    let after_all = http_post_custom(
+        addr,
+        "/v1/sessions",
+        &[
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie2.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(after_all.status, 401);
+    assert_eq!(
+        http_get(addr, "/v1/auth/sessions").await.json()["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let locked_code = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await
+    .json()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wrong = json!({"code": "wrong-pairing-code"});
+    for _ in 0..5 {
+        let failed = http_post_json(addr, "/v1/auth/pair", None, &wrong).await;
+        assert_eq!(failed.status, 401);
+    }
+    let locked = http_post_json(addr, "/v1/auth/pair", None, &json!({"code": locked_code})).await;
+    assert_eq!(locked.status, 429);
+    assert_eq!(locked.json()["error"]["code"], "too_many_attempts");
+
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
@@ -3389,22 +3658,77 @@ fn binary_env_token_authenticates_writes_and_is_never_logged() {
         "env token must win over generating a token file"
     );
 
+    let send = |raw: &str| -> String {
+        let mut stream = std::net::TcpStream::connect(api_addr).unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
     let body = b"{}";
     let request = format!(
         "POST /v1/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    let mut stream = std::net::TcpStream::connect(api_addr).unwrap();
-    stream.write_all(request.as_bytes()).unwrap();
-    stream.write_all(body).unwrap();
-    stream.flush().unwrap();
+    let mut response_stream = std::net::TcpStream::connect(api_addr).unwrap();
+    response_stream.write_all(request.as_bytes()).unwrap();
+    response_stream.write_all(body).unwrap();
+    response_stream.flush().unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    response_stream.read_to_string(&mut response).unwrap();
     assert!(
         response.starts_with("HTTP/1.1 201"),
         "unexpected response: {response}"
     );
     assert!(!response.contains(token));
+
+    let mint_request = format!(
+        "POST /v1/auth/pairing-codes HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+    );
+    let mint_response = send(&mint_request);
+    assert!(
+        mint_response.starts_with("HTTP/1.1 200"),
+        "unexpected mint response: {mint_response}"
+    );
+    assert!(!mint_response.contains(token));
+    let (mint_headers, mint_body) = mint_response.split_once("\r\n\r\n").unwrap();
+    assert!(!mint_headers.contains(token));
+    let mint_json: Value = serde_json::from_str(mint_body).unwrap();
+    let code = mint_json["code"].as_str().unwrap().to_string();
+    let pair_body = serde_json::to_string(&json!({"code": code})).unwrap();
+    let pair_request = format!(
+        "POST /v1/auth/pair HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nOrigin: http://localhost:3000\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{pair_body}",
+        pair_body.len()
+    );
+    let pair_response = send(&pair_request);
+    assert!(
+        pair_response.starts_with("HTTP/1.1 200"),
+        "unexpected pair response: {pair_response}"
+    );
+    assert!(!pair_response.contains(token));
+    assert!(!pair_response.contains(&code));
+    let (pair_headers, _) = pair_response.split_once("\r\n\r\n").unwrap();
+    let set_cookie = pair_headers
+        .lines()
+        .find_map(|line| {
+            line.split_once(':')
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| value.trim().to_string())
+        })
+        .expect("pair response must set a session cookie");
+    assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let cookie_secret = cookie.trim_start_matches("tacet_session=").to_string();
+    let sessions_request = format!(
+        "GET /v1/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie}\r\n\r\n"
+    );
+    let sessions_response = send(&sessions_request);
+    assert!(sessions_response.starts_with("HTTP/1.1 200"));
+    assert!(!sessions_response.contains(&cookie_secret));
+    assert!(!sessions_response.contains(&code));
+    assert!(!sessions_response.contains(token));
+    assert!(!mint_json.to_string().contains(&cookie_secret));
 
     let kill_status = Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -3430,7 +3754,16 @@ fn binary_env_token_authenticates_writes_and_is_never_logged() {
         pipe.read_to_string(&mut stderr).unwrap();
     }
     assert!(!stderr.contains(token), "token leaked to stderr: {stderr}");
+    assert!(
+        !stderr.contains(&code),
+        "pairing code leaked to stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains(&cookie_secret),
+        "session secret leaked to stderr: {stderr}"
+    );
     assert!(!stderr.contains("Authorization"));
+    assert!(!stderr.contains("tacet_session="));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

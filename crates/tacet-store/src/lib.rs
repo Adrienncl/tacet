@@ -5,7 +5,9 @@
 //! out-of-context archived turns as JSON, safe persisted turn metrics and
 //! explicit non-secret settings. Sessions, archived turns and turn metrics
 //! have bounded FIFO retention enforced in the same transaction as their writes.
+//! Pending schema migrations are preceded by a verified, owner-only backup.
 
+mod backup;
 mod error;
 mod models;
 mod retention;
@@ -20,6 +22,10 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub use backup::{
+    restore_backup, verify_backup, BackupInfo, RestoreReport, PRE_MIGRATION_BACKUP_RETENTION,
+    PRE_RESTORE_BACKUP_RETENTION,
+};
 pub use error::StoreError;
 pub use models::{
     ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,

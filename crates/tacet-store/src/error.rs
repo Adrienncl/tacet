@@ -35,6 +35,10 @@ pub enum StoreError {
         target_version: i64,
         cause: Box<StoreError>,
     },
+    /// A pre-migration or safety SQLite backup could not be created or verified.
+    BackupFailed(String),
+    /// A database restore was refused or failed.
+    RestoreFailed(String),
     /// A stored integer or payload cannot be represented by the typed model.
     InvalidStoredValue(String),
 }
@@ -73,6 +77,8 @@ impl fmt::Display for StoreError {
                 target_version,
                 cause,
             } => write!(f, "schema migration to version {target_version} failed: {cause}"),
+            StoreError::BackupFailed(reason) => write!(f, "database backup failed: {reason}"),
+            StoreError::RestoreFailed(reason) => write!(f, "database restore failed: {reason}"),
             StoreError::InvalidStoredValue(value) => write!(f, "invalid stored value: {value}"),
         }
     }

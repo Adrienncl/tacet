@@ -255,7 +255,8 @@ const MIGRATIONS: &[Migration] = &[
 ];
 
 /// Enables foreign keys on this connection and applies pending production
-/// migrations up to [`SCHEMA_VERSION`].
+/// migrations up to [`SCHEMA_VERSION`]. File-backed non-empty databases with a
+/// lower schema version are backed up and verified before any migration runs.
 pub(crate) fn configure_and_initialize(conn: &mut Connection) -> Result<(), StoreError> {
     configure_with_migrations(conn, MIGRATIONS, SCHEMA_VERSION)
 }
@@ -301,6 +302,19 @@ fn run_migrations(
         return Err(StoreError::UnsupportedSchemaVersion(current_version));
     }
 
+    if current_version < target_version {
+        let user_objects: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if current_version > 0 || user_objects > 0 {
+            if let Some(path) = database_file_path(conn)? {
+                crate::backup::backup_before_migration(conn, &path, current_version)?;
+            }
+        }
+    }
+
     for migration in migrations {
         if migration.target_version <= current_version {
             continue;
@@ -315,6 +329,23 @@ fn run_migrations(
         )));
     }
     Ok(())
+}
+
+fn database_file_path(conn: &Connection) -> Result<Option<std::path::PathBuf>, StoreError> {
+    let mut stmt = conn.prepare("PRAGMA database_list")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name != "main" {
+            continue;
+        }
+        let file: String = row.get(2)?;
+        if file.is_empty() || file == ":memory:" {
+            return Ok(None);
+        }
+        return Ok(Some(std::path::PathBuf::from(file)));
+    }
+    Ok(None)
 }
 
 fn validate_migration_plan(
