@@ -1,79 +1,14 @@
 <!doctype html>
 <html lang="fr">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Tacet Dashboard</title>
-    <link rel="stylesheet" href="styles.css" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Tacet</title>
+    <script type="module" crossorigin src="./assets/app.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index.css">
   </head>
-  <body>
-    <div class="app">
-      <header class="topbar">
-        <div class="brand">
-          <h1>Tacet Dashboard</h1>
-          <p class="tagline">Lecture seule du daemon local Tacet : sessions, archives, métriques et télémétrie en direct.</p>
-        </div>
-        <div id="config-banner" class="banner" role="status" aria-live="polite">Initialisation…</div>
-      </header>
-
-      <main class="layout">
-        <section class="panel health-panel" aria-labelledby="health-title">
-          <div class="panel-head">
-            <h2 id="health-title">Santé du daemon</h2>
-            <button id="health-refresh" type="button" class="secondary">Actualiser</button>
-          </div>
-          <div id="health-content" class="content" aria-live="polite">
-            <p class="muted">Chargement…</p>
-          </div>
-        </section>
-
-        <section class="panel live-panel" aria-labelledby="live-title">
-          <div class="panel-head">
-            <h2 id="live-title">Télémétrie en direct</h2>
-            <span id="live-status" class="badge status-stopped" role="status" aria-live="polite">Arrêté</span>
-            <div class="actions">
-              <button id="live-start" type="button">Démarrer</button>
-              <button id="live-pause" type="button" class="secondary" disabled>Pause</button>
-              <button id="live-stop" type="button" class="secondary" disabled>Arrêter</button>
-            </div>
-          </div>
-          <p id="live-detail" class="muted small">Flux arrêté.</p>
-          <div id="live-content" class="content live-feed" aria-live="polite">
-            <div id="live-list" class="live-list"></div>
-            <p id="live-empty" class="muted">Aucun événement en direct pour le moment.</p>
-          </div>
-        </section>
-
-        <section class="panel sessions-panel" aria-labelledby="sessions-title">
-          <div class="panel-head">
-            <h2 id="sessions-title">Sessions</h2>
-            <button id="sessions-refresh" type="button" class="secondary">Actualiser</button>
-          </div>
-          <div id="sessions-content" class="content sessions-list" aria-live="polite">
-            <p class="muted">Chargement…</p>
-          </div>
-        </section>
-
-        <section class="panel detail-panel" aria-labelledby="detail-title">
-          <div class="panel-head detail-head">
-            <div>
-              <h2 id="detail-title">Détail de la session</h2>
-              <p id="selected-session" class="muted small">Aucune session sélectionnée</p>
-            </div>
-            <div class="tabs" role="tablist" aria-label="Vues de la session">
-              <button id="tab-messages" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="detail-messages">Messages</button>
-              <button id="tab-archive" class="tab" type="button" role="tab" aria-selected="false" aria-controls="detail-archive">Archive &amp; vault</button>
-              <button id="tab-metrics" class="tab" type="button" role="tab" aria-selected="false" aria-controls="detail-metrics">Métriques</button>
-            </div>
-          </div>
-          <div id="detail-messages" class="content detail-content" role="tabpanel" aria-labelledby="tab-messages">
-            <p class="muted">Sélectionnez une session pour consulter ses messages.</p>
-          </div>
-          <div id="detail-archive" class="content detail-content hidden" role="tabpanel" aria-labelledby="tab-archive"></div>
-          <div id="detail-metrics" class="content detail-content hidden" role="tabpanel" aria-labelledby="tab-metrics"></div>
-        </section>
-      </main>
-    </div>
-    <script src="app.js" defer></script>
+  <body class="bg-zinc-950 text-zinc-100 antialiased selection:bg-amber-500/30">
+    <div id="root"></div>
   </body>
 </html>

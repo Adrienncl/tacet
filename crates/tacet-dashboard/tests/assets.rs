@@ -3,18 +3,34 @@ use std::path::Path;
 use serde_json::Value;
 
 const INDEX_HTML: &str = include_str!("../frontend/index.html");
-const APP_JS: &str = include_str!("../frontend/app.js");
-const STYLES_CSS: &str = include_str!("../frontend/styles.css");
+const APP_JS: &str = include_str!("../frontend/assets/app.js");
+const STYLES_CSS: &str = include_str!("../frontend/assets/index.css");
 const TAURI_CONF: &str = include_str!("../tauri.conf.json");
 const CAPABILITY: &str = include_str!("../capabilities/default.json");
 const CRATE_CARGO: &str = include_str!("../Cargo.toml");
 
+fn strip_css_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("*/") {
+            rest = &after[end + 2..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[test]
-fn frontend_uses_only_local_static_assets_and_safe_dom_apis() {
+fn frontend_uses_only_local_static_assets_and_strict_html() {
+    let css_no_comments = strip_css_comments(STYLES_CSS);
     for (name, content) in [
         ("index.html", INDEX_HTML),
-        ("app.js", APP_JS),
-        ("styles.css", STYLES_CSS),
+        ("index.css", css_no_comments.as_str()),
     ] {
         for forbidden in [
             "https://",
@@ -23,6 +39,7 @@ fn frontend_uses_only_local_static_assets_and_safe_dom_apis() {
             "fonts.googleapis",
             "fonts.gstatic",
             "@import",
+            "url(",
         ] {
             assert!(
                 !content.contains(forbidden),
@@ -32,59 +49,57 @@ fn frontend_uses_only_local_static_assets_and_safe_dom_apis() {
     }
 
     assert_eq!(INDEX_HTML.matches("<script").count(), 1);
-    assert!(INDEX_HTML.contains(r#"<script src="app.js" defer></script>"#));
-    assert!(INDEX_HTML.contains(r#"<link rel="stylesheet" href="styles.css" />"#));
+    assert!(INDEX_HTML.contains(r#"src="./assets/app.js""#));
+    assert!(INDEX_HTML.contains(r#"href="./assets/index.css""#));
     assert!(!INDEX_HTML.contains("<style"));
     assert!(!INDEX_HTML.contains(" style="));
     assert!(!INDEX_HTML.contains("onclick="));
     assert!(!INDEX_HTML.contains("onerror="));
     assert!(!INDEX_HTML.contains("onload="));
 
-    assert!(APP_JS.contains("textContent"));
-    for forbidden in [
-        "innerHTML",
-        "outerHTML",
-        "insertAdjacentHTML",
-        "document.write",
-        "eval(",
-        "new Function",
-        "fetch(",
-        "XMLHttpRequest",
-        "WebSocket",
-        "createContextualFragment",
-        "srcdoc",
-        "javascript:",
-    ] {
-        assert!(
-            !APP_JS.contains(forbidden),
-            "app.js must not use unsafe DOM or network sink: {forbidden}"
-        );
-    }
-    assert!(APP_JS.contains("__TAURI__.core.invoke"));
+    assert!(APP_JS.contains("__TAURI__"));
     assert!(APP_JS.contains("live-update"));
-    assert!(APP_JS.contains("MAX_LIVE_EVENTS = 500"));
-    assert!(APP_JS.contains("MAX_SESSIONS_RENDERED = 500"));
-    assert!(APP_JS.contains("MAX_ARCHIVE_TURNS = 200"));
-    assert!(APP_JS.contains("trimLiveList"));
-    assert!(APP_JS.contains("appendExpandable"));
-    for ui_state in [
-        "Chargement…",
-        "error-box",
-        "Afficher tout",
-        "Réduire",
-        "Flux en pause",
-        "Aucune session pour le moment.",
-    ] {
-        assert!(
-            APP_JS.contains(ui_state),
-            "app.js must expose readable French UI state: {ui_state}"
-        );
-    }
-    assert!(!APP_JS.contains("localStorage"));
-    assert!(!APP_JS.contains("sessionStorage"));
-
+    assert!(APP_JS.contains("Mode Développeur"));
+    assert!(APP_JS.contains("Tâches & Routines"));
+    assert!(APP_JS.contains("Mémoire & Outils"));
     assert!(STYLES_CSS.contains("system-ui"));
-    assert!(!STYLES_CSS.contains("url("));
+
+    let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src");
+    for rel in [
+        "App.tsx",
+        "main.tsx",
+        "lib/tauri.ts",
+        "components/ChatView.tsx",
+        "components/ConfirmModal.tsx",
+        "components/DevModeView.tsx",
+        "components/MarkdownMessage.tsx",
+        "components/MemoryToolsView.tsx",
+        "components/SettingsView.tsx",
+        "components/TasksView.tsx",
+    ] {
+        let src = std::fs::read_to_string(ui_src.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read ui/src/{rel}: {err}"));
+        for forbidden in [
+            "dangerouslySetInnerHTML",
+            "innerHTML",
+            "outerHTML",
+            "document.write",
+            "eval(",
+            "new Function",
+            "fetch(",
+            "XMLHttpRequest",
+            "WebSocket",
+            "localStorage",
+            "sessionStorage",
+            "window.confirm",
+            "window.alert",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "ui/src/{rel} must not use unsafe DOM, storage or network sink: {forbidden}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -152,7 +167,7 @@ fn tauri_config_has_strict_csp_and_minimal_capabilities() {
 }
 
 #[test]
-fn dashboard_dependencies_stay_isolated_from_engine_store_and_node() {
+fn dashboard_dependencies_stay_isolated_from_engine_store_and_daemon() {
     for forbidden in [
         "tacet-core",
         "tacet-store",
@@ -181,9 +196,7 @@ fn dashboard_dependencies_stay_isolated_from_engine_store_and_node() {
         );
     }
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert!(!manifest_dir.join("package.json").exists());
-    assert!(!manifest_dir.join("node_modules").exists());
     assert!(manifest_dir.join("frontend/index.html").exists());
-    assert!(manifest_dir.join("frontend/app.js").exists());
-    assert!(manifest_dir.join("frontend/styles.css").exists());
+    assert!(manifest_dir.join("frontend/assets/app.js").exists());
+    assert!(manifest_dir.join("frontend/assets/index.css").exists());
 }

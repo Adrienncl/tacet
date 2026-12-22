@@ -1,6 +1,8 @@
-//! Headless dashboard backend shared by the Tauri commands and tests.
+//! Headless backend shared by the Tauri commands and tests.
 
-use crate::client::ApiClient;
+use serde_json::Value;
+
+use crate::client::{ApiClient, AuthStatus};
 use crate::config::ApiConfig;
 use crate::error::DashboardError;
 use crate::sse::{spawn_live_stream, LiveControl, LiveOptions, LiveSink};
@@ -88,9 +90,158 @@ impl DashboardBackend {
         spawn_live_stream(self.config.clone(), options, sink)
     }
 
-    /// Current loopback base URL label.
+    /// Current base URL label.
     pub fn api_url(&self) -> &str {
         self.config.base_url()
+    }
+
+    pub fn auth_status(&self) -> AuthStatus {
+        self.client.auth_status()
+    }
+
+    pub fn set_bearer_token(&self, token: Option<String>) -> AuthStatus {
+        self.client.set_bearer_token(token);
+        self.client.auth_status()
+    }
+
+    pub async fn pair_with_code(&self, code: &str) -> Result<AuthStatus, DashboardError> {
+        self.client.pair_with_code(code).await
+    }
+
+    pub async fn logout(&self) -> Result<AuthStatus, DashboardError> {
+        self.client.logout().await
+    }
+
+    pub async fn create_session(&self, title: Option<&str>) -> Result<Value, DashboardError> {
+        self.client.create_session(title).await
+    }
+
+    pub async fn send_turn(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        agent: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client.send_turn(session_id, prompt, agent).await
+    }
+
+    pub async fn interrupt_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        self.client.interrupt_session(session_id).await
+    }
+
+    pub async fn list_approvals(&self) -> Result<Value, DashboardError> {
+        self.client.list_approvals().await
+    }
+
+    pub async fn decide_approval(&self, id: &str, approve: bool) -> Result<Value, DashboardError> {
+        self.client.decide_approval(id, approve).await
+    }
+
+    pub async fn list_tasks(&self, limit: usize) -> Result<Value, DashboardError> {
+        self.client.list_tasks(limit).await
+    }
+
+    pub async fn get_task(&self, task_id: &str) -> Result<Value, DashboardError> {
+        self.client.get_task(task_id).await
+    }
+
+    pub async fn launch_task(
+        &self,
+        input: &str,
+        push: bool,
+        pr: bool,
+        agent: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client.launch_task(input, push, pr, agent).await
+    }
+
+    pub async fn validate_pr(&self, number: u64) -> Result<Value, DashboardError> {
+        self.client.validate_pr(number).await
+    }
+
+    pub async fn list_memory(
+        &self,
+        query: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client.list_memory(query, category).await
+    }
+
+    pub async fn create_memory(
+        &self,
+        category: &str,
+        content: &str,
+        source: &str,
+    ) -> Result<Value, DashboardError> {
+        self.client.create_memory(category, content, source).await
+    }
+
+    pub async fn update_memory(
+        &self,
+        id: i64,
+        category: &str,
+        content: &str,
+        source: &str,
+    ) -> Result<Value, DashboardError> {
+        self.client
+            .update_memory(id, category, content, source)
+            .await
+    }
+
+    pub async fn delete_memory(&self, id: i64) -> Result<Value, DashboardError> {
+        self.client.delete_memory(id).await
+    }
+
+    pub async fn purge_memory(&self, category: Option<&str>) -> Result<Value, DashboardError> {
+        self.client.purge_memory(category).await
+    }
+
+    pub async fn drivers(&self) -> Result<Value, DashboardError> {
+        self.client.drivers().await
+    }
+
+    pub async fn planning(&self) -> Result<Value, DashboardError> {
+        self.client.planning().await
+    }
+
+    pub async fn settings(&self) -> Result<Value, DashboardError> {
+        self.client.settings().await
+    }
+
+    pub async fn permissions(&self) -> Result<Value, DashboardError> {
+        self.client.permissions().await
+    }
+
+    pub async fn save_permissions(&self, rules: &Value) -> Result<Value, DashboardError> {
+        self.client.save_permissions(rules).await
+    }
+
+    pub async fn team(&self) -> Result<Value, DashboardError> {
+        self.client.team().await
+    }
+
+    pub async fn stop_team(&self) -> Result<Value, DashboardError> {
+        self.client.stop_team().await
+    }
+
+    pub async fn stop_agent(&self, name: &str) -> Result<Value, DashboardError> {
+        self.client.stop_agent(name).await
+    }
+
+    pub async fn audit(&self, limit: usize) -> Result<Value, DashboardError> {
+        self.client.audit(limit).await
+    }
+
+    pub async fn audit_integrity(&self) -> Result<Value, DashboardError> {
+        self.client.audit_integrity().await
+    }
+
+    pub async fn emergency_stop(&self) -> Result<Value, DashboardError> {
+        self.client.emergency_stop().await
+    }
+
+    pub async fn emergency_reset(&self) -> Result<Value, DashboardError> {
+        self.client.emergency_reset().await
     }
 }
 

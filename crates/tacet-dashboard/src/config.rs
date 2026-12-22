@@ -78,6 +78,58 @@ impl ApiConfig {
         Ok(Self { base_url })
     }
 
+    /// Parses a connection URL for the desktop app: accepts local loopback
+    /// `http://` origins as well as remote `https://` origins (such as a
+    /// Tailscale Serve VPS endpoint). Plain `http://` non-loopback hosts are
+    /// always refused.
+    pub fn parse_connection(raw: &str) -> Result<Self, DashboardError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(invalid_url(
+                "la valeur est vide. Exemple : http://127.0.0.1:7878",
+            ));
+        }
+        let url = Url::parse(trimmed).map_err(|_| {
+            invalid_url(
+                "URL illisible. Exemple : http://127.0.0.1:7878 ou https://mon-serveur.example.com",
+            )
+        })?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid_url("l'URL ne doit pas contenir d'identifiants"));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(invalid_url(
+                "l'URL ne doit pas contenir de requête ni de fragment",
+            ));
+        }
+        if !matches!(url.path(), "" | "/") {
+            return Err(invalid_url("l'URL ne doit pas contenir de chemin"));
+        }
+        if url.port() == Some(0) {
+            return Err(invalid_url("le port 0 n'est pas valide"));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| invalid_url("l'hôte est manquant"))?;
+        match url.scheme() {
+            "http" => {
+                if !is_loopback_host(host) {
+                    return Err(DashboardError::invalid_config(format!(
+                        "Adresse API refusée : pour un serveur distant, utilisez https:// (ex. Tailscale). HTTP est limité aux adresses locales. Reçu : {host}"
+                    )));
+                }
+            }
+            "https" => {}
+            _ => {
+                return Err(invalid_url(
+                    "seuls http:// (local) et https:// (distant) sont acceptés",
+                ));
+            }
+        }
+        let base_url = url.origin().ascii_serialization();
+        Ok(Self { base_url })
+    }
+
     /// Normalized base URL without trailing slash.
     pub fn base_url(&self) -> &str {
         &self.base_url
@@ -167,5 +219,24 @@ mod tests {
         assert!(non_loopback.message.contains("Adresse API refusée"));
         assert!(non_loopback.message.contains("localhost"));
         assert!(non_loopback.message.contains("[::1]"));
+    }
+
+    #[test]
+    fn parse_connection_accepts_loopback_http_and_remote_https_only() {
+        assert_eq!(
+            ApiConfig::parse_connection("http://127.0.0.1:7878")
+                .unwrap()
+                .base_url(),
+            "http://127.0.0.1:7878"
+        );
+        assert_eq!(
+            ApiConfig::parse_connection("https://tacet.example.com/")
+                .unwrap()
+                .base_url(),
+            "https://tacet.example.com"
+        );
+        assert!(ApiConfig::parse_connection("http://tacet.example.com").is_err());
+        assert!(ApiConfig::parse_connection("ftp://tacet.example.com").is_err());
+        assert!(ApiConfig::parse_connection("https://tacet.example.com/v1").is_err());
     }
 }

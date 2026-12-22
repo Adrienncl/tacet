@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Tacet Dashboard",
+  "productName": "Tacet",
   "version": "0.1.0",
   "identifier": "com.tacet.dashboard",
   "build": {
@@ -11,9 +11,9 @@
     "windows": [
       {
         "label": "main",
-        "title": "Tacet Dashboard",
+        "title": "Tacet",
         "width": 1280,
-        "height": 860,
+        "height": 840,
         "minWidth": 900,
         "minHeight": 600
       }
