@@ -270,15 +270,17 @@ mod tests {
             "key={env_secret} token={ghp} openai={openai} jwt={jwt} tg={telegram} Authorization: Bearer {ghp} Cookie: tacet_session={ghp} api_key={openai}"
         );
         let redacted = redact_secrets_with(&text, &[env_secret.to_string()]);
-        for secret in [
+        let secrets = [
             env_secret,
             ghp.as_str(),
             openai.as_str(),
             jwt.as_str(),
             telegram.as_str(),
-        ] {
-            assert!(!redacted.contains(secret), "leaked {secret}: {redacted}");
-        }
+        ];
+        assert!(
+            secrets.iter().all(|secret| !redacted.contains(*secret)),
+            "redaction assertion failed"
+        );
         assert!(redacted.contains(REDACTED));
         assert!(redacted.contains("key="));
     }

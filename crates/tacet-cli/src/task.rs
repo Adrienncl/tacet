@@ -2281,11 +2281,12 @@ fn print_report(report: &TaskReport, json: bool) {
             Err(err) => eprintln!("Erreur sérialisation rapport JSON : {err}"),
         }
     } else {
-        print!("{}", format_text_report(&report.redacted()));
+        print!("{}", format_text_report(report));
     }
 }
 
-fn format_text_report(report: &TaskReport) -> String {
+fn format_text_report(input: &TaskReport) -> String {
+    let report = input.redacted();
     let mut out = String::new();
     let _ = writeln!(out, "Tacet task {}", report.task_id);
     let _ = writeln!(out, "Status: {}", report.status.as_str());
