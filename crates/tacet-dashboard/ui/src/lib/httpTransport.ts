@@ -114,6 +114,8 @@ interface RawStreamEvent {
 const MAX_SESSIONS_LIMIT = 200;
 const MAX_TASKS_LIMIT = 100;
 const MAX_AUDIT_LIMIT = 200;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const LONG_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
@@ -470,6 +472,7 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
     method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     body?: Record<string, unknown>,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<T> {
     const headers: Record<string, string> = {
       Accept: "application/json",
@@ -477,20 +480,40 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
     if (bearerToken) {
       headers.Authorization = `Bearer ${bearerToken}`;
     }
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer =
+      controller && timeoutMs > 0
+        ? setTimeout(() => controller.abort(), timeoutMs)
+        : null;
     const init: RequestInit = {
       method,
       credentials: "same-origin",
       headers,
+      signal: controller?.signal,
     };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
-    const response = await getFetch()(endpoint(path), init);
-    if (!response.ok) {
-      throw new Error(await extractErrorMessage(response));
+    try {
+      const response = await getFetch()(endpoint(path), init);
+      if (!response.ok) {
+        throw new Error(await extractErrorMessage(response));
+      }
+      return (await response.json()) as T;
+    } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") {
+        throw new Error(
+          "Délai d'attente dépassé lors de la requête vers le serveur Tacet.",
+        );
+      }
+      throw err;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
     }
-    return (await response.json()) as T;
   }
 
   function closeLiveSource() {
@@ -733,6 +756,7 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         "POST",
         `/v1/sessions/${segment}/turns`,
         payload,
+        LONG_REQUEST_TIMEOUT_MS,
       );
     },
 
@@ -741,6 +765,7 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       return requestJson<Record<string, unknown>>(
         "POST",
         `/v1/sessions/${segment}/interrupt`,
+        {},
       );
     },
 
@@ -756,6 +781,7 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       return requestJson<Record<string, unknown>>(
         "POST",
         `/v1/approvals/${segment}/${action}`,
+        {},
       );
     },
 
@@ -785,13 +811,19 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       if (trimmedAgent) {
         payload.agent = trimmedAgent;
       }
-      return requestJson<Record<string, unknown>>("POST", "/v1/tasks", payload);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        "/v1/tasks",
+        payload,
+        LONG_REQUEST_TIMEOUT_MS,
+      );
     },
 
     validatePr: (number: number): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>(
         "POST",
         `/v1/prs/${Math.trunc(number)}/validate`,
+        {},
       ),
 
     fetchMemory: (
@@ -870,13 +902,14 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       requestJson<Record<string, unknown>>("GET", "/v1/team"),
 
     stopTeam: (): Promise<Record<string, unknown>> =>
-      requestJson<Record<string, unknown>>("POST", "/v1/team/stop"),
+      requestJson<Record<string, unknown>>("POST", "/v1/team/stop", {}),
 
     stopAgent: (name: string): Promise<Record<string, unknown>> => {
       const segment = encodePathSegment(name);
       return requestJson<Record<string, unknown>>(
         "POST",
         `/v1/agents/${segment}/stop`,
+        {},
       );
     },
 
@@ -893,12 +926,12 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
 
     emergencyStop: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("POST", "/v1/emergency-stop", {
-        source: "tacet-web",
+        source: "ui",
       }),
 
     emergencyReset: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("POST", "/v1/emergency-stop/reset", {
-        source: "tacet-web",
+        source: "ui",
       }),
 
     startLive,

@@ -282,6 +282,31 @@ describe("httpTransport", () => {
       "POST /v1/emergency-stop",
       "POST /v1/emergency-stop/reset",
     ]);
+
+    const byKey = new Map(requests.map((r) => [`${r.method} ${r.url}`, r]));
+    for (const key of [
+      "POST /v1/sessions/s1/interrupt",
+      "POST /v1/approvals/ap-1/approve",
+      "POST /v1/approvals/ap-2/deny",
+      "POST /v1/prs/42/validate",
+      "POST /v1/agents/reviewer/stop",
+      "POST /v1/team/stop",
+    ]) {
+      const req = byKey.get(key);
+      assert.ok(req, `missing request ${key}`);
+      assert.equal(req.headers["content-type"], "application/json");
+      assert.equal(req.body, "{}");
+    }
+
+    for (const key of [
+      "POST /v1/emergency-stop",
+      "POST /v1/emergency-stop/reset",
+    ]) {
+      const req = byKey.get(key);
+      assert.ok(req, `missing request ${key}`);
+      assert.equal(req.headers["content-type"], "application/json");
+      assert.equal(req.body, JSON.stringify({ source: "ui" }));
+    }
   });
 
   it("surfaces clean daemon error messages and validates connectDaemon URLs", async () => {
