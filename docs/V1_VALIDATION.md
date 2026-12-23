@@ -141,9 +141,9 @@ Every lot below is closed only when **all pass criteria** are met and **all requ
   3. Test both **Wi-Fi** and **mobile 4G** (Tailnet relay) on iPhone and Android:
      - Verify `tacet_session` cookie has `HttpOnly; SameSite=Strict; Secure`.
      - Stream a chat turn over SSE; interrupt a turn.
-     - Launch a task in 2 gestures (**Nouvelle tâche** or `/?action=new-task`).
+     - Open the Tasks view directly via the PWA shortcut `/?action=new-task` (or the Tasks navigation tab) and launch a task.
      - Trigger a mutating tool and test **Approbations d'outils** from the phone: approve one, deny one, and let one expire (verify deny-by-default).
-     - Test session list and revoking a single device session from the panel.
+     - Test session list and revoking a single device session via `GET /v1/auth/sessions` and `POST /v1/auth/sessions/revoke` (and logout from Settings).
      - Test Telegram/Discord notifications (task finished, PR ready, failure/budget, emergency stop) and confirm gateways are strictly read-only.
      - Confirm zero public internet exposure (port 7878 unreachable from outside Tailnet).
 - **Pass Criteria**:

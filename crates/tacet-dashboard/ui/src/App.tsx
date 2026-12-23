@@ -40,8 +40,18 @@ interface ConfirmDialogState {
   action: () => Promise<void>;
 }
 
+function initialSection(): NavSection {
+  if (typeof window !== "undefined") {
+    const action = new URLSearchParams(window.location.search).get("action");
+    if (action === "new-task") {
+      return "tasks";
+    }
+  }
+  return "chat";
+}
+
 export function App() {
-  const [section, setSection] = useState<NavSection>("chat");
+  const [section, setSection] = useState<NavSection>(initialSection);
   const [devMode, setDevMode] = useState(false);
 
   const [config, setConfig] = useState<DashboardConfigView | null>(null);
