@@ -281,11 +281,18 @@ export function App() {
           ? res.current_session_id
           : null,
       );
-    } catch {
+    } catch (err) {
       setPairedSessions([]);
       setCurrentAuthSessionId(null);
+      const message = String(err);
+      if (
+        !message.includes("401") &&
+        !message.toLowerCase().includes("authentification")
+      ) {
+        pushToast("error", message);
+      }
     }
-  }, []);
+  }, [pushToast]);
 
   useEffect(() => {
     void refreshCore();

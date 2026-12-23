@@ -288,19 +288,34 @@ export function DevModeView({
             </div>
           </div>
 
-          {auditIntegrity && (
-            <div
-              className={
-                (auditIntegrity.valid ?? auditIntegrity.ok ?? false)
-                  ? "rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200"
-                  : "rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200"
-              }
-            >
-              {(auditIntegrity.valid ?? auditIntegrity.ok ?? false)
-                ? `Chaîne d'audit intègre (${auditIntegrity.checked_events ?? auditIntegrity.events_checked ?? auditIntegrity.total_events ?? 0} événement(s) vérifié(s)).`
-                : `Anomalie détectée dans la chaîne d'audit${auditIntegrity.first_broken_id != null ? ` (événement #${auditIntegrity.first_broken_id})` : ""}${auditIntegrity.error || auditIntegrity.detail ? ` : ${auditIntegrity.error ?? auditIntegrity.detail}` : "."}`}
-            </div>
-          )}
+          {auditIntegrity && (() => {
+            const isValid = auditIntegrity.valid ?? auditIntegrity.ok ?? false;
+            const checkedCount =
+              auditIntegrity.checked ??
+              auditIntegrity.checked_events ??
+              auditIntegrity.events_checked ??
+              auditIntegrity.total_events ??
+              0;
+            const badId =
+              auditIntegrity.first_bad_id ?? auditIntegrity.first_broken_id;
+            const reason =
+              auditIntegrity.reason ??
+              auditIntegrity.error ??
+              auditIntegrity.detail;
+            return (
+              <div
+                className={
+                  isValid
+                    ? "rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200"
+                    : "rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200"
+                }
+              >
+                {isValid
+                  ? `Chaîne d'audit intègre (${checkedCount} événement(s) vérifié(s)).`
+                  : `Anomalie détectée dans la chaîne d'audit${badId != null ? ` (événement #${badId})` : ""}${reason ? ` : ${reason}` : "."}`}
+              </div>
+            );
+          })()}
 
           {auditEvents.length === 0 ? (
             <p className="text-xs text-zinc-500">Aucun événement d'audit.</p>

@@ -167,12 +167,15 @@ export interface SessionSummaryView {
 }
 
 export interface AuditIntegrityView {
-  ok?: boolean;
   valid?: boolean;
+  ok?: boolean;
+  checked?: number;
   checked_events?: number;
   events_checked?: number;
   total_events?: number;
+  first_bad_id?: number | null;
   first_broken_id?: number | null;
+  reason?: string | null;
   error?: string | null;
   detail?: string | null;
 }
