@@ -7006,6 +7006,45 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         profile_entries[0].metadata().unwrap().permissions().mode() & 0o777,
         0o700
     );
+    let panel_cookie = paired_panel_cookie(addr).await;
+
+    // Human-only browser controls must reject the static bearer token alone.
+    let human_only_requests = vec![
+        (
+            format!("/v1/browser/sessions/research/tabs/{tab_id}/permission"),
+            json!({"granted": true}),
+        ),
+        (
+            "/v1/browser/sessions/research/takeover".to_string(),
+            json!({}),
+        ),
+        (
+            "/v1/browser/sessions/research/handback".to_string(),
+            json!({}),
+        ),
+        (
+            "/v1/browser/sessions/research/human-actions".to_string(),
+            json!({"action": "navigate", "url": "https://example.org"}),
+        ),
+    ];
+    for (path, body) in human_only_requests {
+        let rejected = http_post_json(addr, &path, Some(TEST_API_TOKEN), &body).await;
+        assert_eq!(
+            rejected.status,
+            401,
+            "bearer-only must be rejected for {path}: {}",
+            rejected.text()
+        );
+        let rejected_body = rejected.json();
+        assert_eq!(rejected_body["error"]["code"], "unauthorized");
+        assert!(rejected_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("paired panel session cookie"));
+    }
+    let detail = http_get(addr, "/v1/browser/sessions/research").await.json();
+    assert_eq!(detail["session"]["tabs"][0]["permitted"], false);
+    assert_eq!(detail["session"]["control"], "agent");
 
     let mut stream = SseConnection::open(addr, "/v1/browser/sessions/research/events").await;
     let denied = http_post_json(
@@ -7023,10 +7062,10 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
     let detail = http_get(addr, "/v1/browser/sessions/research").await.json();
     assert_eq!(detail["session"]["tabs"][0]["url"], "about:blank");
 
-    let granted = http_post_json(
+    let granted = http_post_cookie_json(
         addr,
         &format!("/v1/browser/sessions/research/tabs/{tab_id}/permission"),
-        Some(TEST_API_TOKEN),
+        &panel_cookie,
         &json!({"granted": true}),
     )
     .await;
@@ -7092,10 +7131,10 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         "browser_network_denied"
     );
 
-    let taken = http_post_json(
+    let taken = http_post_cookie_json(
         addr,
         "/v1/browser/sessions/research/takeover",
-        Some(TEST_API_TOKEN),
+        &panel_cookie,
         &json!({}),
     )
     .await;
@@ -7113,10 +7152,10 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         locked.json()["error"]["code"],
         "browser_human_takeover_active"
     );
-    let human_nav = http_post_json(
+    let human_nav = http_post_cookie_json(
         addr,
         "/v1/browser/sessions/research/human-actions",
-        Some(TEST_API_TOKEN),
+        &panel_cookie,
         &json!({"action": "navigate", "url": "https://example.org"}),
     )
     .await;
@@ -7126,10 +7165,10 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         "https://example.org/"
     );
 
-    let handed = http_post_json(
+    let handed = http_post_cookie_json(
         addr,
         "/v1/browser/sessions/research/handback",
-        Some(TEST_API_TOKEN),
+        &panel_cookie,
         &json!({}),
     )
     .await;
@@ -7148,10 +7187,10 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         .unwrap()
         .starts_with("data:image/svg+xml"));
 
-    let revoked = http_post_json(
+    let revoked = http_post_cookie_json(
         addr,
         &format!("/v1/browser/sessions/research/tabs/{tab_id}/permission"),
-        Some(TEST_API_TOKEN),
+        &panel_cookie,
         &json!({"granted": false}),
     )
     .await;

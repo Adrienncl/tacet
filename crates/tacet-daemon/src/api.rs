@@ -2920,22 +2920,41 @@ async fn handle_approvals<P: LlmProvider + 'static>(
     ))
 }
 
-fn require_paired_session_cookie<P: LlmProvider>(
+fn require_paired_session_cookie_for<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
+    message: &'static str,
 ) -> Result<String, Response> {
     let Some(token) = session_cookie_token(headers) else {
-        return Err(unauthorized_response(
-            "a paired panel session cookie is required for approval decisions",
-        ));
+        return Err(unauthorized_response(message));
     };
     let now = (state.daemon.clock)();
     match lock_auth(&state.auth).validate_session_cookie(token, now) {
         Some(session_id) => Ok(session_id),
-        None => Err(unauthorized_response(
-            "a paired panel session cookie is required for approval decisions",
-        )),
+        None => Err(unauthorized_response(message)),
     }
+}
+
+fn require_paired_session_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    require_paired_session_cookie_for(
+        state,
+        headers,
+        "a paired panel session cookie is required for approval decisions",
+    )
+}
+
+fn require_paired_browser_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    require_paired_session_cookie_for(
+        state,
+        headers,
+        "a paired panel session cookie is required for human browser controls",
+    )
 }
 
 async fn handle_post_approval_decision<P: LlmProvider + 'static>(
@@ -3114,10 +3133,20 @@ async fn handle_post_browser_action<P: LlmProvider + 'static>(
     raw_agent: &str,
     human: bool,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
-        return response;
-    }
-    let actor = browser_actor(&state, request.headers());
+    let actor = if human {
+        if let Err(response) = origin_prelude(&state, &request) {
+            return response;
+        }
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+            return response;
+        }
+        "panel"
+    } else {
+        if let Err(response) = write_prelude(&state, &request) {
+            return response;
+        }
+        browser_actor(&state, request.headers())
+    };
     let agent = match decode_agent_name(raw_agent) {
         Ok(agent) => agent,
         Err(failure) => return failure_response(failure),
@@ -3169,10 +3198,13 @@ async fn handle_post_browser_takeover<P: LlmProvider + 'static>(
     request: Request,
     raw_agent: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    let actor = browser_actor(&state, request.headers());
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
     let agent = match decode_agent_name(raw_agent) {
         Ok(agent) => agent,
         Err(failure) => return failure_response(failure),
@@ -3200,10 +3232,13 @@ async fn handle_post_browser_handback<P: LlmProvider + 'static>(
     request: Request,
     raw_agent: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    let actor = browser_actor(&state, request.headers());
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
     let agent = match decode_agent_name(raw_agent) {
         Ok(agent) => agent,
         Err(failure) => return failure_response(failure),
@@ -3263,10 +3298,13 @@ async fn handle_post_browser_tab_permission<P: LlmProvider + 'static>(
     raw_agent: &str,
     raw_tab: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    let actor = browser_actor(&state, request.headers());
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
     let agent = match decode_agent_name(raw_agent) {
         Ok(agent) => agent,
         Err(failure) => return failure_response(failure),
