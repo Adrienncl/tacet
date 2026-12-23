@@ -96,6 +96,43 @@ export interface PendingApproval {
   expires_at?: number;
 }
 
+export interface BrowserTab {
+  id: string;
+  url: string;
+  title: string;
+  permitted: boolean;
+  active: boolean;
+  created_at?: number;
+}
+
+export interface BrowserDownload {
+  id: string;
+  filename: string;
+  url?: string | null;
+  created_at?: number;
+}
+
+export interface BrowserPreviewFrame {
+  tab_id: string;
+  mime: string;
+  data_uri: string;
+  width: number;
+  height: number;
+  captured_at?: number;
+  sequence?: number;
+}
+
+export interface BrowserSession {
+  agent: string;
+  control: "agent" | "human" | string;
+  active_tab_id?: string | null;
+  tabs: BrowserTab[];
+  downloads: BrowserDownload[];
+  preview?: BrowserPreviewFrame | null;
+  created_at?: number;
+  updated_at?: number;
+}
+
 export interface TaskItem {
   id: string;
   status?: string;
@@ -109,6 +146,60 @@ export interface TaskItem {
   branch?: string;
   error?: string;
   report?: Record<string, unknown>;
+}
+
+export type RoutineTriggerMode = "manual" | "schedule" | "event";
+
+export interface RoutineStep {
+  title: string;
+  instruction: string;
+  requires_approval: boolean;
+}
+
+export interface RoutineItem {
+  id: string;
+  name: string;
+  description: string;
+  steps: RoutineStep[];
+  trigger_mode: RoutineTriggerMode | string;
+  trigger_config: string;
+  agent?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface RoutineInput {
+  name: string;
+  description: string;
+  steps: RoutineStep[];
+  trigger_mode: RoutineTriggerMode;
+  trigger_config: string;
+  agent?: string;
+}
+
+export interface RoutineRunStep {
+  index: number;
+  title?: string;
+  requires_approval?: boolean;
+  status: string;
+  answer?: string | null;
+  error?: string | null;
+}
+
+export interface RoutineRunItem {
+  id: string;
+  routine_id: string;
+  status: string;
+  trigger: string;
+  current_step: number;
+  session_id?: string | null;
+  started_at?: number;
+  finished_at?: number | null;
+  steps?: RoutineRunStep[];
+  error_code?: string | null;
+  error?: string | null;
+  created_at?: number;
+  updated_at?: number;
 }
 
 export interface MemoryEntry {

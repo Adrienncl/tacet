@@ -24,6 +24,10 @@ pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default directory holding optional per-agent JSON profiles.
 pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
+/// Default root directory holding isolated browser profiles per agent.
+pub const DEFAULT_BROWSER_PROFILES_DIR: &str = ".tacet/browser-profiles";
+/// Default browser sandbox network policy file.
+pub const DEFAULT_BROWSER_NETWORK_POLICY_PATH: &str = ".tacet/browser-network.json";
 /// Default workspace MCP config shared by unattributed and named turns.
 pub const DEFAULT_MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
 /// Default directory holding isolated per-agent connector configurations.
@@ -378,6 +382,10 @@ pub struct DaemonConfig {
     pub permissions_path: PathBuf,
     /// Optional directory of `*.json` agent profiles shown by the team view.
     pub agents_dir: PathBuf,
+    /// Root directory holding isolated per-agent browser profiles.
+    pub browser_profiles_dir: PathBuf,
+    /// Allow/deny network policy applied to browser navigation and downloads.
+    pub browser_network_policy_path: PathBuf,
     /// Shared workspace MCP config loaded for every turn.
     pub mcp_config_path: PathBuf,
     /// Isolated per-agent connector config directory managed by the daemon API.
@@ -446,6 +454,8 @@ impl DaemonConfig {
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
+            browser_profiles_dir: PathBuf::from(DEFAULT_BROWSER_PROFILES_DIR),
+            browser_network_policy_path: PathBuf::from(DEFAULT_BROWSER_NETWORK_POLICY_PATH),
             mcp_config_path: PathBuf::from(DEFAULT_MCP_CONFIG_PATH),
             connectors_dir: PathBuf::from(DEFAULT_CONNECTORS_DIR),
             triggers_rules_path: PathBuf::from(DEFAULT_TRIGGERS_RULES_PATH),

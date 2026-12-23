@@ -566,6 +566,53 @@ describe("httpTransport", () => {
     assert.match(view.summary, /2 outils/);
   });
 
+  it("routes guided routine CRUD, run and history endpoints", async () => {
+    const { fetchImpl, requests } = createMockFetch(() => ({
+      body: { ok: true },
+    }));
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+    const payload = {
+      name: "Briefing",
+      description: "Résumé quotidien",
+      steps: [
+        {
+          title: "Lire",
+          instruction: "Lire les mails",
+          requires_approval: false,
+        },
+      ],
+      trigger_mode: "schedule",
+      trigger_config: "0 9 * * 1-5",
+    };
+
+    await transport.api.fetchRoutines(500);
+    await transport.api.fetchRoutine("routine-1");
+    await transport.api.createRoutine(payload);
+    await transport.api.updateRoutine("routine-1", payload);
+    await transport.api.runRoutine("routine-1");
+    await transport.api.fetchRoutineRuns("routine-1", 999);
+    await transport.api.deleteRoutine("routine-1");
+
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      [
+        "GET /v1/routines?limit=200",
+        "GET /v1/routines/routine-1",
+        "POST /v1/routines",
+        "PUT /v1/routines/routine-1",
+        "POST /v1/routines/routine-1/run",
+        "GET /v1/routines/routine-1/runs?limit=100",
+        "DELETE /v1/routines/routine-1",
+      ],
+    );
+    assert.equal(requests[2]?.body, JSON.stringify(payload));
+    assert.equal(requests[4]?.body, JSON.stringify({}));
+  });
+
   it("dispatches to Tauri IPC when window.__TAURI__.core is present", async () => {
     const originalWindow = (globalThis as { window?: unknown }).window;
     const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
@@ -619,9 +666,178 @@ describe("httpTransport", () => {
       });
       assert.deepEqual(calls[5]?.args, { session: "s1", maxChars: 500 });
 
+      const beforeRoutines = calls.length;
+      await api.fetchRoutines(10);
+      await api.fetchRoutine("r1");
+      await api.createRoutine({ name: "Routine" });
+      await api.updateRoutine("r1", { name: "Routine 2" });
+      await api.deleteRoutine("r1");
+      await api.runRoutine("r1");
+      await api.fetchRoutineRuns("r1", 5);
+      assert.deepEqual(
+        calls.slice(beforeRoutines).map((c) => c.cmd),
+        [
+          "fetch_routines",
+          "fetch_routine",
+          "create_routine",
+          "update_routine",
+          "delete_routine",
+          "run_routine",
+          "fetch_routine_runs",
+        ],
+      );
+      assert.deepEqual(calls[beforeRoutines]?.args, { limit: 10 });
+      assert.deepEqual(calls[beforeRoutines + 2]?.args, {
+        payload: { name: "Routine" },
+      });
+      assert.deepEqual(calls[beforeRoutines + 3]?.args, {
+        id: "r1",
+        payload: { name: "Routine 2" },
+      });
+      assert.deepEqual(calls[beforeRoutines + 6]?.args, {
+        id: "r1",
+        limit: 5,
+      });
+
       const unlisten = await listenLiveUpdates(() => {});
       unlisten();
       assert.equal(unlistened, true);
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
+
+  it("routes isolated browser endpoints and maps live browser events", async () => {
+    const { fetchImpl, requests } = createMockFetch(() => ({
+      body: { ok: true },
+    }));
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+
+    await transport.api.fetchBrowserSessions();
+    await transport.api.fetchBrowserSession("research agent");
+    await transport.api.startBrowserSession("research agent");
+    await transport.api.browserAction("research agent", {
+      action: "navigate",
+      url: "https://example.com",
+    });
+    await transport.api.browserHumanAction("research agent", {
+      action: "navigate",
+      url: "https://example.org",
+    });
+    await transport.api.browserTakeover("research agent");
+    await transport.api.browserHandback("research agent");
+    await transport.api.setBrowserTabPermission("research agent", "tab-1", true);
+    await transport.api.teardownBrowserSession("research agent");
+
+    const summary = requests.map((r) => `${r.method} ${r.url}`);
+    assert.deepEqual(summary, [
+      "GET /v1/browser/sessions",
+      "GET /v1/browser/sessions/research%20agent",
+      "POST /v1/browser/sessions",
+      "POST /v1/browser/sessions/research%20agent/actions",
+      "POST /v1/browser/sessions/research%20agent/human-actions",
+      "POST /v1/browser/sessions/research%20agent/takeover",
+      "POST /v1/browser/sessions/research%20agent/handback",
+      "POST /v1/browser/sessions/research%20agent/tabs/tab-1/permission",
+      "POST /v1/browser/sessions/research%20agent/teardown",
+    ]);
+    assert.deepEqual(JSON.parse(requests[2].body ?? "{}"), {
+      agent: "research agent",
+    });
+    assert.deepEqual(JSON.parse(requests[7].body ?? "{}"), { granted: true });
+    assert.deepEqual(JSON.parse(requests[6].body ?? "{}"), {});
+    for (const req of requests.slice(2)) {
+      assert.equal(req.headers["content-type"], "application/json");
+    }
+
+    const stateView = mapStreamEventToLiveView(
+      JSON.stringify({
+        schema_version: 1,
+        cursor: 21,
+        timestamp: 1700000500,
+        session_id: "browser:research",
+        type: "browser_state_changed",
+        agent: "research",
+        control: "human",
+        reason: "human_takeover",
+      }),
+    );
+    assert.ok(stateView);
+    assert.equal(stateView.event_label, "Navigateur : état");
+    assert.match(stateView.summary, /research.*human_takeover/);
+
+    const frameView = mapStreamEventToLiveView(
+      JSON.stringify({
+        schema_version: 1,
+        cursor: 22,
+        timestamp: 1700000501,
+        session_id: "browser:research",
+        type: "browser_frame",
+        agent: "research",
+      }),
+    );
+    assert.ok(frameView);
+    assert.equal(frameView.event_label, "Navigateur : aperçu");
+    assert.match(frameView.summary, /research/);
+  });
+
+  it("dispatches browser commands to Tauri IPC with aligned arguments", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+    (globalThis as { window?: unknown }).window = {
+      __TAURI__: {
+        core: {
+          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            calls.push({ cmd, args });
+            return { ok: true } as T;
+          },
+        },
+        event: {
+          listen: async () => () => {},
+        },
+      },
+    };
+    try {
+      await api.fetchBrowserSessions();
+      await api.fetchBrowserSession("research");
+      await api.startBrowserSession("research");
+      await api.browserAction("research", { action: "screenshot" });
+      await api.browserHumanAction("research", { action: "new_tab" });
+      await api.browserTakeover("research");
+      await api.browserHandback("research");
+      await api.setBrowserTabPermission("research", "tab-1", false);
+      await api.teardownBrowserSession("research");
+      assert.deepEqual(
+        calls.map((c) => c.cmd),
+        [
+          "fetch_browser_sessions",
+          "fetch_browser_session",
+          "start_browser_session",
+          "browser_action",
+          "browser_human_action",
+          "browser_takeover",
+          "browser_handback",
+          "set_browser_tab_permission",
+          "teardown_browser_session",
+        ],
+      );
+      assert.deepEqual(calls[3]?.args, {
+        agent: "research",
+        payload: { action: "screenshot" },
+      });
+      assert.deepEqual(calls[7]?.args, {
+        agent: "research",
+        tabId: "tab-1",
+        granted: false,
+      });
     } finally {
       if (originalWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;

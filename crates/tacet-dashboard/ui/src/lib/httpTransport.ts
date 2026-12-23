@@ -114,6 +114,11 @@ interface RawStreamEvent {
   outcome?: string;
   tokens?: number;
   error_code?: string;
+  agent?: string;
+  control?: string;
+  reason?: string;
+  action?: string;
+  tab_id?: string;
   metrics?: RawMetricsSummary | null;
 }
 
@@ -216,6 +221,10 @@ export function eventLabelFr(eventType: string): string {
       return "Approbation d'outil demandée";
     case "tool_approval_resolved":
       return "Approbation d'outil traitée";
+    case "browser_state_changed":
+      return "Navigateur : état";
+    case "browser_frame":
+      return "Navigateur : aperçu";
     default:
       return `Événement ${eventType.slice(0, 48)}`;
   }
@@ -285,6 +294,19 @@ function summarizeEvent(raw: RawStreamEvent, eventType: string): {
         summary: `Job ${job} · ${outcome} · ${tokens} tokens${err}`,
         metrics: null,
       };
+    }
+    case "browser_state_changed": {
+      const agent = raw.agent || "(agent)";
+      const control = raw.control || "agent";
+      const reason = raw.reason ? ` · ${raw.reason}` : "";
+      return {
+        summary: `${agent} · contrôle ${control}${reason}`,
+        metrics: null,
+      };
+    }
+    case "browser_frame": {
+      const agent = raw.agent || "(agent)";
+      return { summary: `Aperçu en direct · ${agent}`, metrics: null };
     }
     default:
       return { summary: "", metrics: null };
@@ -880,6 +902,92 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       );
     },
 
+    fetchBrowserSessions: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/browser/sessions"),
+
+    fetchBrowserSession: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/browser/sessions/${segment}`,
+      );
+    },
+
+    startBrowserSession: (agent: string): Promise<Record<string, unknown>> => {
+      const trimmed = agent.trim();
+      if (!trimmed) {
+        throw new Error("Nom d'agent requis pour démarrer le navigateur.");
+      }
+      return requestJson<Record<string, unknown>>("POST", "/v1/browser/sessions", {
+        agent: trimmed,
+      });
+    },
+
+    browserAction: (
+      agent: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/actions`,
+        payload,
+      );
+    },
+
+    browserHumanAction: (
+      agent: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/human-actions`,
+        payload,
+      );
+    },
+
+    browserTakeover: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/takeover`,
+        {},
+      );
+    },
+
+    browserHandback: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/handback`,
+        {},
+      );
+    },
+
+    setBrowserTabPermission: (
+      agent: string,
+      tabId: string,
+      granted: boolean,
+    ): Promise<Record<string, unknown>> => {
+      const agentSegment = encodePathSegment(agent);
+      const tabSegment = encodePathSegment(tabId);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${agentSegment}/tabs/${tabSegment}/permission`,
+        { granted },
+      );
+    },
+
+    teardownBrowserSession: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/teardown`,
+        {},
+      );
+    },
+
     fetchTasks: (limit = 30): Promise<Record<string, unknown>> => {
       const bounded = clamp(limit, 1, MAX_TASKS_LIMIT);
       return requestJson<Record<string, unknown>>(
@@ -891,6 +999,68 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
     fetchTask: (id: string): Promise<Record<string, unknown>> => {
       const segment = encodePathSegment(id);
       return requestJson<Record<string, unknown>>("GET", `/v1/tasks/${segment}`);
+    },
+
+    fetchRoutines: (limit = 50): Promise<Record<string, unknown>> => {
+      const bounded = clamp(limit, 1, 200);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/routines?limit=${bounded}`,
+      );
+    },
+
+    fetchRoutine: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/routines/${segment}`,
+      );
+    },
+
+    createRoutine: (
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/routines", payload),
+
+    updateRoutine: (
+      id: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "PUT",
+        `/v1/routines/${segment}`,
+        payload,
+      );
+    },
+
+    deleteRoutine: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/routines/${segment}`,
+      );
+    },
+
+    runRoutine: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/routines/${segment}/run`,
+        {},
+      );
+    },
+
+    fetchRoutineRuns: (
+      id: string,
+      limit = 20,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      const bounded = clamp(limit, 1, 100);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/routines/${segment}/runs?limit=${bounded}`,
+      );
     },
 
     launchTask: (

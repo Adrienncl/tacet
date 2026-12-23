@@ -23,6 +23,9 @@ import type {
   PairedSessionInfo,
   PendingApproval,
   PrimaryNavTarget,
+  RoutineInput,
+  RoutineItem,
+  RoutineRunItem,
   SessionDetailView,
   SessionListItemView,
   SessionSummaryView,
@@ -132,6 +135,7 @@ export function App() {
   const [liveEvents, setLiveEvents] = useState<LiveEventView[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [routines, setRoutines] = useState<RoutineItem[]>([]);
   const [planning, setPlanning] = useState<Record<string, unknown> | null>(
     null,
   );
@@ -297,9 +301,10 @@ export function App() {
 
   const refreshTasks = useCallback(async () => {
     try {
-      const [tasksRes, planRes] = await Promise.allSettled([
+      const [tasksRes, planRes, routinesRes] = await Promise.allSettled([
         api.fetchTasks(30),
         api.fetchPlanning(),
+        api.fetchRoutines(50),
       ]);
       if (tasksRes.status === "fulfilled") {
         const list = Array.isArray(tasksRes.value.tasks)
@@ -309,6 +314,12 @@ export function App() {
       }
       if (planRes.status === "fulfilled") {
         setPlanning(planRes.value);
+      }
+      if (routinesRes.status === "fulfilled") {
+        const list = Array.isArray(routinesRes.value.routines)
+          ? (routinesRes.value.routines as RoutineItem[])
+          : [];
+        setRoutines(list);
       }
     } catch (err) {
       pushToast("error", String(err));
@@ -746,7 +757,9 @@ export function App() {
           {section === "tasks" && (
             <TasksView
               tasks={tasks}
+              routines={routines}
               planning={planning}
+              agents={agents}
               devMode={devMode}
               onRefresh={refreshTasks}
               onLaunchTask={async (input, options) => {
@@ -764,6 +777,64 @@ export function App() {
                 } catch (err) {
                   pushToast("error", String(err));
                   return null;
+                }
+              }}
+              onCreateRoutine={async (payload: RoutineInput) => {
+                try {
+                  await api.createRoutine(
+                    payload as unknown as Record<string, unknown>,
+                  );
+                  pushToast("success", "Routine guidée enregistrée.");
+                  await refreshTasks();
+                  return true;
+                } catch (err) {
+                  pushToast("error", String(err));
+                  return false;
+                }
+              }}
+              onUpdateRoutine={async (id, payload) => {
+                try {
+                  await api.updateRoutine(
+                    id,
+                    payload as unknown as Record<string, unknown>,
+                  );
+                  pushToast("success", "Routine mise à jour.");
+                  await refreshTasks();
+                  return true;
+                } catch (err) {
+                  pushToast("error", String(err));
+                  return false;
+                }
+              }}
+              onDeleteRoutine={async (id) => {
+                try {
+                  await api.deleteRoutine(id);
+                  pushToast("info", "Routine supprimée.");
+                  await refreshTasks();
+                } catch (err) {
+                  pushToast("error", String(err));
+                }
+              }}
+              onRunRoutine={async (id) => {
+                try {
+                  await api.runRoutine(id);
+                  pushToast(
+                    "success",
+                    "Routine lancée en arrière-plan. Les étapes sensibles attendent votre validation.",
+                  );
+                } catch (err) {
+                  pushToast("error", String(err));
+                }
+              }}
+              onFetchRoutineRuns={async (id) => {
+                try {
+                  const res = await api.fetchRoutineRuns(id, 20);
+                  return Array.isArray(res.runs)
+                    ? (res.runs as RoutineRunItem[])
+                    : [];
+                } catch (err) {
+                  pushToast("error", String(err));
+                  return [];
                 }
               }}
             />
@@ -937,6 +1008,7 @@ export function App() {
                   setLiveEvents([]);
                   setApprovals([]);
                   setTasks([]);
+                  setRoutines([]);
                   setPlanning(null);
                   setMemoryEntries([]);
                   setDrivers([]);
