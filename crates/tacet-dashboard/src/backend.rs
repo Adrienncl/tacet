@@ -108,6 +108,17 @@ impl DashboardBackend {
         self.client.pair_with_code(code).await
     }
 
+    pub async fn auto_authenticate_local(&self) -> Result<AuthStatus, DashboardError> {
+        self.client.auto_authenticate_local().await
+    }
+
+    pub async fn auto_authenticate_local_from_path(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<AuthStatus, DashboardError> {
+        self.client.auto_authenticate_local_from_path(path).await
+    }
+
     pub async fn logout(&self) -> Result<AuthStatus, DashboardError> {
         self.client.logout().await
     }

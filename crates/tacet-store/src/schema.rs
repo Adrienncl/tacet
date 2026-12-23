@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -248,6 +248,19 @@ CREATE INDEX idx_routine_runs_routine_created
     ON routine_runs(routine_id, created_at DESC, id DESC);
 "#;
 
+const SCHEMA_V12: &str = r#"
+CREATE TABLE auth_sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_auth_sessions_expires_at
+    ON auth_sessions(expires_at);
+"#;
+
 fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(
         "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
@@ -321,6 +334,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(9, SCHEMA_V9),
     Migration::sql(10, SCHEMA_V10),
     Migration::sql(11, SCHEMA_V11),
+    Migration::sql(12, SCHEMA_V12),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -536,6 +550,7 @@ mod tests {
         assert!(table_exists(&conn, "daily_agent_usage"));
         assert!(table_exists(&conn, "routines"));
         assert!(table_exists(&conn, "routine_runs"));
+        assert!(table_exists(&conn, "auth_sessions"));
         let sessions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE id = 'old'",
@@ -555,8 +570,8 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 11);
-        assert_eq!(MIGRATIONS.len(), 11);
+        assert_eq!(SCHEMA_VERSION, 12);
+        assert_eq!(MIGRATIONS.len(), 12);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
@@ -575,6 +590,7 @@ mod tests {
         assert!(table_exists(&conn, "daily_agent_usage"));
         assert!(table_exists(&conn, "routines"));
         assert!(table_exists(&conn, "routine_runs"));
+        assert!(table_exists(&conn, "auth_sessions"));
         assert!(table_exists(&conn, "connector_bindings"));
         assert!(table_exists(&conn, "handoffs"));
         let usage_index: i64 = conn
@@ -1023,6 +1039,7 @@ mod tests {
         assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert!(table_exists(&conn, "routines"));
         assert!(table_exists(&conn, "routine_runs"));
+        assert!(table_exists(&conn, "auth_sessions"));
         let routine_index: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_routine_runs_routine_created'",

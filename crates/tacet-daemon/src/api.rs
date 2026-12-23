@@ -8,7 +8,7 @@
 //! subscribers are disconnected with an explicit error instead of blocking
 //! turns or buffering without bound.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
@@ -294,7 +294,6 @@ pub(crate) struct ApiState<P: LlmProvider> {
     auth: Arc<StdMutex<AuthState>>,
 }
 
-const SESSION_TTL_SECS: i64 = 12 * 60 * 60;
 const AUTH_MAX_FAILED_ATTEMPTS: u32 = 5;
 const AUTH_LOCKOUT_SECS: i64 = 60;
 const MAX_AUTH_SESSIONS: usize = 64;
@@ -309,18 +308,8 @@ struct PairingCode {
     expires_at: i64,
 }
 
-#[derive(Clone)]
-struct SessionRecord {
-    id: String,
-    created_at: i64,
-    last_seen_at: i64,
-    expires_at: i64,
-}
-
 #[derive(Default)]
 struct AuthState {
-    /// Session cookie token (secret) to bounded safe metadata for display/revocation.
-    sessions: HashMap<String, SessionRecord>,
     /// Single-use pairing codes stored in memory only; consumed atomically.
     pairing_codes: Vec<PairingCode>,
     failed_attempts: u32,
@@ -329,35 +318,7 @@ struct AuthState {
 
 impl AuthState {
     fn prune_expired(&mut self, now: i64) {
-        self.sessions.retain(|_, record| record.expires_at > now);
         self.pairing_codes.retain(|entry| entry.expires_at > now);
-    }
-
-    fn issue_session(&mut self, now: i64) -> Result<String, ()> {
-        self.prune_expired(now);
-        while self.sessions.len() >= MAX_AUTH_SESSIONS {
-            let Some(oldest) = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, record)| (record.created_at, record.last_seen_at))
-                .map(|(token, _)| token.clone())
-            else {
-                break;
-            };
-            self.sessions.remove(&oldest);
-        }
-        let token = generate_hex_bytes(32)?;
-        let id = generate_hex_bytes(16)?;
-        self.sessions.insert(
-            token.clone(),
-            SessionRecord {
-                id,
-                created_at: now,
-                last_seen_at: now,
-                expires_at: now.saturating_add(SESSION_TTL_SECS),
-            },
-        );
-        Ok(token)
     }
 
     fn mint_pairing_code(
@@ -392,15 +353,6 @@ impl AuthState {
         true
     }
 
-    fn validate_session_cookie(&mut self, token: &str, now: i64) -> Option<String> {
-        self.prune_expired(now);
-        let record = self.sessions.get_mut(token)?;
-        if now > record.last_seen_at {
-            record.last_seen_at = now;
-        }
-        Some(record.id.clone())
-    }
-
     fn is_locked(&mut self, now: i64) -> bool {
         self.prune_expired(now);
         if self.locked_until != 0 && self.locked_until <= now {
@@ -421,35 +373,50 @@ impl AuthState {
         self.failed_attempts = 0;
         self.locked_until = 0;
     }
+}
 
-    fn session_summaries(&mut self, now: i64) -> Vec<SessionRecord> {
-        self.prune_expired(now);
-        let mut sessions: Vec<SessionRecord> = self.sessions.values().cloned().collect();
-        sessions.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        sessions.truncate(MAX_AUTH_SESSION_LIST);
-        sessions
-    }
+fn session_ttl_secs<P: LlmProvider>(state: &ApiState<P>) -> i64 {
+    state
+        .daemon
+        .config
+        .api_session_ttl
+        .as_secs()
+        .clamp(1, crate::config::MAX_API_SESSION_TTL_SECS) as i64
+}
 
-    fn revoke_session_by_id(&mut self, id: &str) -> usize {
-        let before = self.sessions.len();
-        self.sessions.retain(|_, record| record.id != id);
-        before.saturating_sub(self.sessions.len())
-    }
+async fn issue_persisted_session<P: LlmProvider>(
+    state: &ApiState<P>,
+    now: i64,
+) -> Result<String, ()> {
+    let token = generate_hex_bytes(32)?;
+    let id = generate_hex_bytes(16)?;
+    let token_hash = tacet_store::hash_auth_session_token(&token);
+    let expires_at = now.saturating_add(session_ttl_secs(state));
+    state
+        .daemon
+        .store
+        .lock()
+        .await
+        .create_auth_session(&id, &token_hash, now, expires_at, MAX_AUTH_SESSIONS)
+        .map_err(|_| ())?;
+    Ok(token)
+}
 
-    fn revoke_all_sessions(&mut self) -> usize {
-        let count = self.sessions.len();
-        self.sessions.clear();
-        count
-    }
-
-    fn session_id_for_token(&self, token: &str) -> Option<&str> {
-        self.sessions.get(token).map(|record| record.id.as_str())
-    }
+async fn validate_persisted_session<P: LlmProvider>(
+    state: &ApiState<P>,
+    token: &str,
+    now: i64,
+) -> Option<String> {
+    let token_hash = tacet_store::hash_auth_session_token(token);
+    let ttl_secs = session_ttl_secs(state);
+    state
+        .daemon
+        .store
+        .lock()
+        .await
+        .validate_auth_session_hash(&token_hash, now, ttl_secs)
+        .ok()
+        .flatten()
 }
 
 fn lock_auth(auth: &Arc<StdMutex<AuthState>>) -> StdMutexGuard<'_, AuthState> {
@@ -938,9 +905,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "browser", "sessions", raw_agent, "events"] => {
             decode_agent_name(raw_agent).and_then(|agent| handle_browser_stream(&state, &agent))
         }
-        ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
+        ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()).await,
         ["", "v1", "auth", "magic"] => {
-            return handle_get_auth_magic(&state, request.headers(), &params);
+            return handle_get_auth_magic(&state, request.headers(), &params).await;
         }
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
@@ -1013,10 +980,27 @@ fn unauthorized_response(message: &'static str) -> Response {
     response
 }
 
-fn write_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Result<(), Response> {
-    origin_prelude(state, request)?;
-    if !has_valid_bearer_token(request.headers(), &state.api_token)
-        && !has_valid_session_cookie(state, request.headers())
+async fn write_prelude<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<(), Response> {
+    if query.is_some_and(|value| !value.is_empty()) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "query_not_allowed",
+            "write routes do not accept query parameters, including tokens",
+        ));
+    }
+    if !has_allowed_origin(headers, state.api_public_url.as_ref()) {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "Origin must name localhost, a 127.0.0.0/8 address, [::1] or the configured public URL",
+        ));
+    }
+    if !has_valid_bearer_token(headers, &state.api_token)
+        && !has_valid_session_cookie(state, headers).await
     {
         return Err(unauthorized_response(
             "missing or invalid bearer token or session cookie",
@@ -1074,13 +1058,16 @@ fn session_cookie_token(headers: &HeaderMap) -> Option<&str> {
     found
 }
 
-fn has_valid_session_cookie<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> bool {
+async fn has_valid_session_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> bool {
     let Some(token) = session_cookie_token(headers) else {
         return false;
     };
     let now = (state.daemon.clock)();
-    lock_auth(&state.auth)
-        .validate_session_cookie(token, now)
+    validate_persisted_session(state, token, now)
+        .await
         .is_some()
 }
 
@@ -1292,7 +1279,7 @@ async fn handle_post_session<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1385,7 +1372,7 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let session_id = match decode_segment(raw_id).and_then(|id| {
@@ -1490,7 +1477,7 @@ async fn handle_post_interrupt<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let session_id = match decode_segment(raw_id).and_then(|id| {
@@ -1530,7 +1517,7 @@ async fn handle_post_task<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1678,7 +1665,7 @@ async fn handle_post_validate_pr<P: LlmProvider + 'static>(
     request: Request,
     raw_number: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let number = match parse_pr_number(raw_number) {
@@ -1715,7 +1702,7 @@ async fn handle_post_emergency_stop<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1754,7 +1741,7 @@ async fn handle_post_emergency_reset<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1791,7 +1778,7 @@ async fn handle_post_team_stop<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1828,7 +1815,7 @@ async fn handle_post_agent_stop<P: LlmProvider + 'static>(
     request: Request,
     raw_name: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let name = match decode_segment(raw_name).and_then(|raw| {
@@ -1883,18 +1870,30 @@ async fn handle_post_agent_stop<P: LlmProvider + 'static>(
     )
 }
 
-fn handle_auth_sessions<P: LlmProvider>(
+async fn handle_auth_sessions<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let now = (state.daemon.clock)();
     let cookie_token = session_cookie_token(headers).map(str::to_string);
     let (sessions, current_session_id) = {
-        let mut auth = lock_auth(&state.auth);
-        let current = cookie_token
-            .as_deref()
-            .and_then(|token| auth.validate_session_cookie(token, now));
-        let sessions = auth.session_summaries(now);
+        let current = match cookie_token.as_deref() {
+            Some(token) => validate_persisted_session(state, token, now).await,
+            None => None,
+        };
+        let sessions = state
+            .daemon
+            .store
+            .lock()
+            .await
+            .list_auth_sessions(now, MAX_AUTH_SESSION_LIST)
+            .map_err(|_| {
+                ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "could not list auth sessions",
+                )
+            })?;
         (sessions, current)
     };
     let sessions: Vec<Value> = sessions
@@ -1921,7 +1920,7 @@ async fn handle_post_pairing_codes<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     if let Err(failure) = read_empty_or_json_body(request).await {
@@ -1989,7 +1988,7 @@ fn with_magic_security_headers(mut response: Response) -> Response {
     response
 }
 
-fn handle_get_auth_magic<P: LlmProvider>(
+async fn handle_get_auth_magic<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
     params: &[(String, String)],
@@ -2022,24 +2021,24 @@ fn handle_get_auth_magic<P: LlmProvider>(
             "invalid or expired pairing code",
         ));
     }
-    let issued = {
+    let consumed = {
         let mut auth = lock_auth(&state.auth);
         if auth.consume_pairing_code(code, now) {
             auth.clear_lockout();
-            Some(auth.issue_session(now))
+            true
         } else {
             auth.record_failed_attempt(now);
-            None
+            false
         }
     };
-    let session_token = match issued {
-        None => {
-            return with_magic_security_headers(unauthorized_response(
-                "invalid or expired pairing code",
-            ))
-        }
-        Some(Ok(token)) => token,
-        Some(Err(())) => {
+    if !consumed {
+        return with_magic_security_headers(unauthorized_response(
+            "invalid or expired pairing code",
+        ));
+    }
+    let session_token = match issue_persisted_session(state, now).await {
+        Ok(token) => token,
+        Err(()) => {
             return with_magic_security_headers(failure_response(ApiFailure::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -2053,7 +2052,12 @@ fn handle_get_auth_magic<P: LlmProvider>(
     response
         .headers_mut()
         .insert(header::LOCATION, HeaderValue::from_static("/"));
-    insert_session_cookie(&mut response, &session_token, SESSION_TTL_SECS, secure);
+    insert_session_cookie(
+        &mut response,
+        &session_token,
+        session_ttl_secs(state),
+        secure,
+    );
     with_magic_security_headers(response)
 }
 
@@ -2086,20 +2090,22 @@ async fn handle_post_auth_pair<P: LlmProvider + 'static>(
         lock_auth(&state.auth).record_failed_attempt(now);
         return unauthorized_response("invalid or expired pairing code");
     }
-    let issued = {
+    let consumed = {
         let mut auth = lock_auth(&state.auth);
         if auth.consume_pairing_code(code, now) {
             auth.clear_lockout();
-            Some(auth.issue_session(now))
+            true
         } else {
             auth.record_failed_attempt(now);
-            None
+            false
         }
     };
-    let session_token = match issued {
-        None => return unauthorized_response("invalid or expired pairing code"),
-        Some(Ok(token)) => token,
-        Some(Err(())) => {
+    if !consumed {
+        return unauthorized_response("invalid or expired pairing code");
+    }
+    let session_token = match issue_persisted_session(&state, now).await {
+        Ok(token) => token,
+        Err(()) => {
             return failure_response(ApiFailure::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -2113,7 +2119,12 @@ async fn handle_post_auth_pair<P: LlmProvider + 'static>(
         &json!({"ok":true}),
         MAX_WRITE_RESPONSE_BYTES,
     );
-    insert_session_cookie(&mut response, &session_token, SESSION_TTL_SECS, secure);
+    insert_session_cookie(
+        &mut response,
+        &session_token,
+        session_ttl_secs(&state),
+        secure,
+    );
     response
 }
 
@@ -2127,17 +2138,25 @@ async fn handle_post_auth_logout<P: LlmProvider + 'static>(
     let cookie = session_cookie_token(request.headers()).map(str::to_string);
     let bearer = has_valid_bearer_token(request.headers(), &state.api_token);
     let now = (state.daemon.clock)();
-    let mut auth = lock_auth(&state.auth);
-    let cookie_valid = cookie
-        .as_deref()
-        .is_some_and(|token| auth.validate_session_cookie(token, now).is_some());
+    let cookie_valid = match cookie.as_deref() {
+        Some(token) => validate_persisted_session(&state, token, now)
+            .await
+            .is_some(),
+        None => false,
+    };
     if !cookie_valid && !bearer {
         return unauthorized_response("missing or invalid bearer token or session cookie");
     }
-    let revoked = cookie
-        .as_deref()
-        .is_some_and(|token| auth.sessions.remove(token).is_some());
-    drop(auth);
+    let revoked = match cookie.as_deref().map(tacet_store::hash_auth_session_token) {
+        Some(token_hash) => state
+            .daemon
+            .store
+            .lock()
+            .await
+            .delete_auth_session_by_hash(&token_hash)
+            .unwrap_or(false),
+        None => false,
+    };
     let secure = cookie_is_secure(&state.api_public_url);
     let mut response = respond_json(
         StatusCode::OK,
@@ -2166,7 +2185,7 @@ async fn handle_post_auth_sessions_revoke<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let cookie_token = session_cookie_token(request.headers()).map(str::to_string);
@@ -2188,9 +2207,10 @@ async fn handle_post_auth_sessions_revoke<P: LlmProvider + 'static>(
     let secure = cookie_is_secure(&state.api_public_url);
     if all {
         let (revoked, remaining) = {
-            let mut auth = lock_auth(&state.auth);
-            let revoked = auth.revoke_all_sessions();
-            (revoked, auth.sessions.len())
+            let store = state.daemon.store.lock().await;
+            let revoked = store.revoke_all_auth_sessions().unwrap_or(0);
+            let remaining = store.count_auth_sessions(now).unwrap_or(0);
+            (revoked, remaining)
         };
         let mut response = respond_json(
             StatusCode::OK,
@@ -2211,15 +2231,16 @@ async fn handle_post_auth_sessions_revoke<P: LlmProvider + 'static>(
         Err(failure) => return failure_response(failure),
     };
     let (revoked, remaining, current_revoked) = {
-        let mut auth = lock_auth(&state.auth);
-        auth.prune_expired(now);
+        let store = state.daemon.store.lock().await;
+        let _ = store.prune_expired_auth_sessions(now);
         let current_id = cookie_token
             .as_deref()
-            .and_then(|token| auth.session_id_for_token(token))
-            .map(str::to_string);
-        let revoked = auth.revoke_session_by_id(id);
+            .map(tacet_store::hash_auth_session_token)
+            .and_then(|hash| store.auth_session_id_by_hash(&hash, now).ok().flatten());
+        let revoked = store.revoke_auth_session_by_id(id).unwrap_or(0);
+        let remaining = store.count_auth_sessions(now).unwrap_or(0);
         let current_revoked = current_id.as_deref() == Some(id) && revoked > 0;
-        (revoked, auth.sessions.len(), current_revoked)
+        (revoked, remaining, current_revoked)
     };
     let mut response = respond_json(
         StatusCode::OK,
@@ -2590,7 +2611,7 @@ async fn handle_post_connector<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -2628,7 +2649,7 @@ async fn handle_delete_connector<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let id = match parse_connector_id(raw_id) {
@@ -2707,7 +2728,7 @@ async fn handle_post_memory<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -2746,7 +2767,7 @@ async fn handle_put_memory<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let id = match parse_memory_id(raw_id) {
@@ -2783,7 +2804,7 @@ async fn handle_delete_memory<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let id = match parse_memory_id(raw_id) {
@@ -2808,7 +2829,7 @@ async fn handle_post_memory_purge<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -3253,7 +3274,7 @@ async fn handle_post_routine<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -3292,7 +3313,7 @@ async fn handle_put_routine<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let id = match decode_routine_id(raw_id) {
@@ -3337,7 +3358,7 @@ async fn handle_delete_routine<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let id = match decode_routine_id(raw_id) {
@@ -3363,7 +3384,7 @@ async fn handle_post_routine_run<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let id = match decode_routine_id(raw_id) {
@@ -4064,7 +4085,7 @@ async fn handle_approvals<P: LlmProvider + 'static>(
     ))
 }
 
-fn require_paired_session_cookie_for<P: LlmProvider>(
+async fn require_paired_session_cookie_for<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
     message: &'static str,
@@ -4073,13 +4094,13 @@ fn require_paired_session_cookie_for<P: LlmProvider>(
         return Err(unauthorized_response(message));
     };
     let now = (state.daemon.clock)();
-    match lock_auth(&state.auth).validate_session_cookie(token, now) {
+    match validate_persisted_session(state, token, now).await {
         Some(session_id) => Ok(session_id),
         None => Err(unauthorized_response(message)),
     }
 }
 
-fn require_paired_session_cookie<P: LlmProvider>(
+async fn require_paired_session_cookie<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
 ) -> Result<String, Response> {
@@ -4088,9 +4109,10 @@ fn require_paired_session_cookie<P: LlmProvider>(
         headers,
         "a paired panel session cookie is required for approval decisions",
     )
+    .await
 }
 
-fn require_paired_browser_cookie<P: LlmProvider>(
+async fn require_paired_browser_cookie<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
 ) -> Result<String, Response> {
@@ -4099,6 +4121,7 @@ fn require_paired_browser_cookie<P: LlmProvider>(
         headers,
         "a paired panel session cookie is required for human browser controls",
     )
+    .await
 }
 
 async fn handle_post_approval_decision<P: LlmProvider + 'static>(
@@ -4110,7 +4133,7 @@ async fn handle_post_approval_decision<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    let panel_session_id = match require_paired_session_cookie(&state, request.headers()) {
+    let panel_session_id = match require_paired_session_cookie(&state, request.headers()).await {
         Ok(session_id) => session_id,
         Err(response) => return response,
     };
@@ -4171,13 +4194,13 @@ impl ApprovalResolveError {
     }
 }
 
-fn browser_actor<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> &'static str {
+async fn browser_actor<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> &'static str {
     let Some(token) = session_cookie_token(headers) else {
         return "api";
     };
     let now = (state.daemon.clock)();
-    if lock_auth(&state.auth)
-        .validate_session_cookie(token, now)
+    if validate_persisted_session(state, token, now)
+        .await
         .is_some()
     {
         "panel"
@@ -4240,10 +4263,10 @@ async fn handle_post_browser_session<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
-    let actor = browser_actor(&state, request.headers());
+    let actor = browser_actor(&state, request.headers()).await;
     let body = match read_json_body(request).await {
         Ok(body) => body,
         Err(failure) => return failure_response(failure),
@@ -4281,15 +4304,16 @@ async fn handle_post_browser_action<P: LlmProvider + 'static>(
         if let Err(response) = origin_prelude(&state, &request) {
             return response;
         }
-        if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
             return response;
         }
         "panel"
     } else {
-        if let Err(response) = write_prelude(&state, &request) {
+        if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await
+        {
             return response;
         }
-        browser_actor(&state, request.headers())
+        browser_actor(&state, request.headers()).await
     };
     let agent = match decode_agent_name(raw_agent) {
         Ok(agent) => agent,
@@ -4345,7 +4369,7 @@ async fn handle_post_browser_takeover<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
         return response;
     }
     let actor = "panel";
@@ -4379,7 +4403,7 @@ async fn handle_post_browser_handback<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
         return response;
     }
     let actor = "panel";
@@ -4410,10 +4434,10 @@ async fn handle_post_browser_teardown<P: LlmProvider + 'static>(
     request: Request,
     raw_agent: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
-    let actor = browser_actor(&state, request.headers());
+    let actor = browser_actor(&state, request.headers()).await;
     let agent = match decode_agent_name(raw_agent) {
         Ok(agent) => agent,
         Err(failure) => return failure_response(failure),
@@ -4445,7 +4469,7 @@ async fn handle_post_browser_tab_permission<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
         return response;
     }
     let actor = "panel";
@@ -4538,7 +4562,7 @@ async fn handle_put_permissions<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -4772,7 +4796,7 @@ async fn handle_post_agent<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -4815,7 +4839,7 @@ async fn handle_put_agent<P: LlmProvider + 'static>(
     request: Request,
     raw_name: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let name = match route_agent_name(raw_name) {
@@ -4860,7 +4884,7 @@ async fn handle_delete_agent<P: LlmProvider + 'static>(
     request: Request,
     raw_name: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
     }
     let name = match route_agent_name(raw_name) {

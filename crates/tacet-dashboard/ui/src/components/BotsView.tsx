@@ -32,7 +32,7 @@ export function BotsView({
     <div className="h-full overflow-y-auto px-5 py-6 sm:px-8 lg:px-10">
       <div className="mx-auto max-w-4xl space-y-6">
         <PageHeader
-          title="Mes Bots IA"
+          title="Mes Agents"
           description="Chaque assistant a son rôle, sa mémoire et ses limites."
           action={
             <>

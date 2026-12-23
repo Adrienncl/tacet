@@ -86,6 +86,22 @@ pub const DEFAULT_TASK_MAX_TOKENS_PER_TASK: u64 = tacet_store::DEFAULT_TASK_MAX_
 pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// Upper bound applied to an env-configured interactive approval timeout.
 pub const MAX_APPROVAL_TIMEOUT_SECS: u64 = 3600;
+/// Default sliding time-to-live for persisted panel session cookies (30 days).
+pub const DEFAULT_API_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+/// Upper bound applied to an env-configured panel session TTL (1 year).
+pub const MAX_API_SESSION_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Parses `TACET_DAEMON_SESSION_TTL_SECS`: absent/empty/invalid/zero falls back
+/// to the default 30-day TTL, and positive values are capped at 1 year.
+pub fn parse_session_ttl_secs(raw: Option<&str>) -> Duration {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS);
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs.min(MAX_API_SESSION_TTL_SECS)),
+        _ => Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS),
+    }
+}
 
 /// Parses `TACET_DAEMON_APPROVAL_TIMEOUT_SECS`: absent/invalid falls back to
 /// the default enabled timeout, `0` disables interactive approvals for
@@ -425,6 +441,8 @@ pub struct DaemonConfig {
     pub api_pairing_code_ttl: Duration,
     /// Maximum outstanding single-use pairing codes held at once.
     pub api_pairing_code_max_outstanding: usize,
+    /// Sliding time-to-live for persisted panel session cookies.
+    pub api_session_ttl: Duration,
     /// Bounded timeout for interactive approval of gated tools; `None` disables
     /// interactive approval (automation/tests).
     pub approval_timeout: Option<Duration>,
@@ -491,6 +509,7 @@ impl DaemonConfig {
             api_task_timeout: DEFAULT_API_TASK_TIMEOUT,
             api_pairing_code_ttl: Duration::from_secs(DEFAULT_API_PAIRING_CODE_TTL_SECS),
             api_pairing_code_max_outstanding: DEFAULT_API_PAIRING_MAX_OUTSTANDING,
+            api_session_ttl: Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS),
             approval_timeout: Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS)),
             task_cli_path: None,
             merge_command: None,
@@ -516,7 +535,8 @@ impl Default for DaemonConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_approval_timeout, TaskLimits, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT,
+        parse_approval_timeout, parse_session_ttl_secs, TaskLimits, DEFAULT_API_SESSION_TTL_SECS,
+        DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_SYSTEM_PROMPT, MAX_API_SESSION_TTL_SECS,
         MAX_APPROVAL_TIMEOUT_SECS,
     };
     use std::time::Duration;
@@ -560,6 +580,34 @@ mod tests {
         assert_eq!(
             parse_approval_timeout(Some("not-a-number")),
             Some(Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS))
+        );
+    }
+
+    #[test]
+    fn session_ttl_env_defaults_to_thirty_days_and_caps_at_one_year() {
+        assert_eq!(
+            parse_session_ttl_secs(None),
+            Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS)
+        );
+        assert_eq!(
+            parse_session_ttl_secs(Some("")),
+            Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS)
+        );
+        assert_eq!(
+            parse_session_ttl_secs(Some("0")),
+            Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS)
+        );
+        assert_eq!(
+            parse_session_ttl_secs(Some("not-a-number")),
+            Duration::from_secs(DEFAULT_API_SESSION_TTL_SECS)
+        );
+        assert_eq!(
+            parse_session_ttl_secs(Some("3600")),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            parse_session_ttl_secs(Some("999999999")),
+            Duration::from_secs(MAX_API_SESSION_TTL_SECS)
         );
     }
 }

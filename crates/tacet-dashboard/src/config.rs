@@ -1,6 +1,7 @@
 //! Loopback-only daemon API configuration for the dashboard.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::PathBuf;
 
 use reqwest::Url;
 
@@ -8,6 +9,12 @@ use crate::error::DashboardError;
 
 /// Environment variable selecting the daemon API base URL.
 pub const API_URL_ENV: &str = "TACET_DASHBOARD_API_URL";
+/// Environment variable overriding the owner-only daemon API token path for local auto-auth.
+pub const API_TOKEN_PATH_ENV: &str = "TACET_DASHBOARD_API_TOKEN_PATH";
+/// Daemon token path env var checked as fallback when `TACET_DASHBOARD_API_TOKEN_PATH` is unset.
+pub const DAEMON_API_TOKEN_PATH_ENV: &str = "TACET_DAEMON_API_TOKEN_PATH";
+/// Default owner-only local daemon API token path.
+pub const DEFAULT_API_TOKEN_PATH: &str = ".tacet/api-token";
 /// Default loopback daemon API URL, matching `TACET_DAEMON_API_BIND`.
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7878";
 
@@ -134,6 +141,29 @@ impl ApiConfig {
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
+
+    /// Returns `true` when this configuration targets a local loopback `http://` daemon.
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_base_url(&self.base_url)
+    }
+
+    /// Resolves the owner-only local daemon API token file path.
+    pub fn default_local_token_path() -> PathBuf {
+        for key in [API_TOKEN_PATH_ENV, DAEMON_API_TOKEN_PATH_ENV] {
+            if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+                return PathBuf::from(value);
+            }
+        }
+        PathBuf::from(DEFAULT_API_TOKEN_PATH)
+    }
+}
+
+/// Returns `true` when `raw_url` is a plain `http://` origin targeting localhost/loopback.
+pub(crate) fn is_loopback_base_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url) else {
+        return false;
+    };
+    url.scheme() == "http" && url.host_str().is_some_and(is_loopback_host)
 }
 
 fn invalid_url(reason: &str) -> DashboardError {

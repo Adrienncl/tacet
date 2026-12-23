@@ -18,14 +18,20 @@ import type {
   ToastMessage,
 } from "../types";
 import { api } from "../lib/tauri";
-import { agentInitials } from "../lib/agents";
+import { AgentAvatar } from "./AgentAvatar";
+import {
+  AVATAR_PRESET_COLORS,
+  AVATAR_PRESET_EMOJIS,
+  MAX_AVATAR_IMAGE_BYTES,
+  clearAgentAvatar,
+  saveAgentAvatar,
+} from "../lib/avatars";
 import {
   BOT_APPS,
   MAX_BOT_DESCRIPTION_BYTES,
   allowedToolsForApps,
   appsFromAllowedTools,
   botEverydayRole,
-  botGradient,
   buildAgentUpdatePayload,
   cliSubscriptions,
   driverLabelForKind,
@@ -284,13 +290,12 @@ export function BotProfileView({
 
         <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border-subtle pb-4">
           <div className="flex min-w-0 items-center gap-3">
-            <span
-              aria-hidden="true"
-              className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] text-xs font-semibold text-white shadow-xs"
-              style={{ background: botGradient(profile) }}
-            >
-              {agentInitials(profile.name)}
-            </span>
+            <AgentAvatar
+              name={profile.name}
+              memoryScope={profile.memory_scope}
+              size="lg"
+              className="shadow-xs"
+            />
             <div className="min-w-0">
               <h1 className="truncate text-base font-semibold tracking-tight text-ink">
                 {profile.name}
@@ -318,6 +323,100 @@ export function BotProfileView({
             </Button>
           </div>
         </header>
+
+        <Card>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">
+                Avatar personnalisé
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-secondary">
+                Choisissez un emoji, une couleur ou importez une image locale
+                (enregistrée sur cet appareil).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex cursor-pointer items-center rounded-lg border border-border bg-canvas px-2.5 py-1 text-[11.5px] font-medium text-ink transition-colors hover:bg-surface-2">
+                Importer une image
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (!file) return;
+                    if (file.size > MAX_AVATAR_IMAGE_BYTES) {
+                      onToast(
+                        "error",
+                        "Image trop lourde (128 Ko maximum).",
+                      );
+                      return;
+                    }
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      if (typeof reader.result === "string") {
+                        saveAgentAvatar(profile.name, {
+                          kind: "image",
+                          value: reader.result,
+                        });
+                        onToast("success", "Avatar mis à jour.");
+                      }
+                    };
+                    reader.readAsDataURL(file);
+                  }}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  clearAgentAvatar(profile.name);
+                  onToast("info", "Avatar réinitialisé.");
+                }}
+                className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
+              >
+                Réinitialiser
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {AVATAR_PRESET_EMOJIS.map((emoji) => (
+              <button
+                key={emoji}
+                type="button"
+                aria-label={`Choisir l'emoji ${emoji}`}
+                onClick={() => {
+                  saveAgentAvatar(profile.name, {
+                    kind: "emoji",
+                    value: emoji,
+                  });
+                  onToast("success", "Avatar mis à jour.");
+                }}
+                className="grid h-8 w-8 place-items-center rounded-lg border border-border bg-surface-1 text-base transition-colors hover:bg-surface-2"
+              >
+                {emoji}
+              </button>
+            ))}
+            <span className="mx-1 h-5 w-px bg-border-subtle" aria-hidden="true" />
+            {AVATAR_PRESET_COLORS.map((color) => (
+              <button
+                key={color}
+                type="button"
+                aria-label={`Choisir la couleur ${color}`}
+                onClick={() => {
+                  saveAgentAvatar(profile.name, {
+                    kind: "color",
+                    value: color,
+                  });
+                  onToast("success", "Couleur d'avatar mise à jour.");
+                }}
+                className="h-6 w-6 rounded-full border border-white/20 shadow-xs transition-transform hover:scale-110"
+                style={{ backgroundColor: color }}
+              />
+            ))}
+          </div>
+        </Card>
 
         <Card className="space-y-4 rounded-2xl border-border bg-surface-2/80">
           <div className="flex flex-wrap items-start justify-between gap-3">

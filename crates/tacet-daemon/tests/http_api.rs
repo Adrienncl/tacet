@@ -2822,6 +2822,133 @@ async fn http_pairing_code_ttl_bounds_sessions_listing_and_revocation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_paired_sessions_persist_hashed_across_daemon_restart() {
+    let tmp = TempDir::new("persistent_sessions");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_session_ttl = Duration::from_secs(7 * 24 * 60 * 60);
+    let clock = Arc::new(AtomicI64::new(1_800_000_000));
+
+    let clock_1 = Arc::clone(&clock);
+    let daemon_1 = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_clock(Arc::new(move || clock_1.load(Ordering::SeqCst)));
+    let (addr_1, shutdown_1, handle_1) = start_api_daemon(config.clone(), daemon_1).await;
+
+    let code_resp = http_post_json(
+        addr_1,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(code_resp.status, 200);
+    let code = code_resp.json()["code"].as_str().unwrap().to_string();
+
+    let pair_resp = http_post_json(addr_1, "/v1/auth/pair", None, &json!({ "code": code })).await;
+    assert_eq!(pair_resp.status, 200);
+    let set_cookie = pair_resp.header("set-cookie").unwrap().to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Max-Age=604800"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+    let raw_token = cookie_pair.strip_prefix("tacet_session=").unwrap();
+
+    // Plaintext session token must never be stored in SQLite.
+    let db_bytes = std::fs::read(&config.database_path).unwrap();
+    assert!(
+        !db_bytes
+            .windows(raw_token.len())
+            .any(|window| window == raw_token.as_bytes()),
+        "raw session token must not appear in SQLite file"
+    );
+
+    let raw_list_1 = format!(
+        "GET /v1/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie_pair}\r\n\r\n"
+    );
+    let list_1 = send_raw_http(addr_1, raw_list_1.as_bytes()).await.unwrap();
+    assert_eq!(list_1.status, 200);
+    let list_1_json = list_1.json();
+    let session_id = list_1_json["current_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(list_1_json["sessions"].as_array().unwrap().len(), 1);
+
+    // Stop the first daemon cleanly to simulate restart.
+    shutdown_1.send(()).unwrap();
+    handle_1.await.unwrap().unwrap();
+
+    // Advance the clock by 2 days (well inside the 7-day sliding TTL) and restart.
+    clock.store(1_800_000_000 + 2 * 24 * 60 * 60, Ordering::SeqCst);
+    let clock_2 = Arc::clone(&clock);
+    let daemon_2 = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_clock(Arc::new(move || clock_2.load(Ordering::SeqCst)));
+    let (addr_2, shutdown_2, handle_2) = start_api_daemon(config.clone(), daemon_2).await;
+
+    let raw_list_2 = format!(
+        "GET /v1/auth/sessions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie_pair}\r\n\r\n"
+    );
+    let list_2 = send_raw_http(addr_2, raw_list_2.as_bytes()).await.unwrap();
+    assert_eq!(list_2.status, 200);
+    let list_2_json = list_2.json();
+    assert_eq!(
+        list_2_json["current_session_id"].as_str(),
+        Some(session_id.as_str())
+    );
+    let session = &list_2_json["sessions"][0];
+    assert_eq!(
+        session["last_seen_at"].as_i64(),
+        Some(1_800_000_000 + 2 * 24 * 60 * 60)
+    );
+    assert_eq!(
+        session["expires_at"].as_i64(),
+        Some(1_800_000_000 + 9 * 24 * 60 * 60)
+    );
+
+    // Revoking by session ID removes it from SQLite.
+    let origin_2 = format!("http://{addr_2}");
+    let revoke_body = serde_json::to_vec(&json!({ "session_id": session_id })).unwrap();
+    let revoke_len = revoke_body.len().to_string();
+    let revoke = http_post_custom(
+        addr_2,
+        "/v1/auth/sessions/revoke",
+        &[
+            ("Origin", origin_2.as_str()),
+            ("Cookie", cookie_pair.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", revoke_len.as_str()),
+        ],
+        &revoke_body,
+    )
+    .await;
+    assert_eq!(revoke.status, 200);
+    assert_eq!(revoke.json()["revoked"], 1);
+    assert_eq!(revoke.json()["remaining"], 0);
+
+    let after_revoke = http_post_custom(
+        addr_2,
+        "/v1/sessions",
+        &[
+            ("Origin", origin_2.as_str()),
+            ("Cookie", cookie_pair.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(after_revoke.status, 401);
+
+    shutdown_2.send(()).unwrap();
+    handle_2.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_magic_link_consumes_code_sets_cookie_redirects_and_is_single_use() {
     let tmp = TempDir::new("magic_link_local");
     let mut config = auth_config(&tmp, EngineConfig::default());

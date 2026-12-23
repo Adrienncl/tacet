@@ -1,5 +1,8 @@
 //! Bounded HTTP client for the Tacet daemon API (read and write).
 
+use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -9,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::ApiConfig;
+use crate::config::{is_loopback_base_url, ApiConfig};
 use crate::error::{DashboardError, ErrorKind};
 use crate::models::{ArchivePage, HealthSnapshot, MetricsPage, SessionDetail, SessionsPage};
 
@@ -38,6 +41,7 @@ pub const MAX_SESSION_SUMMARY_CHARS: usize = 4_000;
 
 const MAX_SESSION_ID_BYTES: usize = 2048;
 const MAX_CURSOR_BYTES: usize = 1024;
+const MAX_LOCAL_TOKEN_BYTES: usize = 1024;
 const DEFAULT_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
 const TURN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Timeout for `POST /v1/prs/{number}/validate`, exceeding the daemon's 60s merge timeout.
@@ -48,6 +52,7 @@ pub const PR_VALIDATE_TIMEOUT: Duration = Duration::from_secs(70);
 struct AuthCredentials {
     bearer_token: Option<String>,
     session_cookie: Option<String>,
+    auto_auth_suppressed: bool,
 }
 
 /// Safe, secret-free summary of the current client authentication mode.
@@ -161,6 +166,18 @@ impl ApiClient {
         guard.bearer_token = token
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        if guard.bearer_token.is_some() {
+            guard.auto_auth_suppressed = false;
+        }
+    }
+
+    /// Returns `true` when the user explicitly logged out of this client session.
+    pub fn is_auto_auth_suppressed(&self) -> bool {
+        let guard = self
+            .auth
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.auto_auth_suppressed
     }
 
     /// Clears all in-memory credentials.
@@ -351,8 +368,66 @@ impl ApiClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.session_cookie = Some(cookie_pair);
             guard.bearer_token = None;
+            guard.auto_auth_suppressed = false;
         }
         Ok(self.auth_status())
+    }
+
+    /// Silently authenticates against a local loopback daemon by reading the
+    /// default owner-only token file and exchanging it for a paired session
+    /// cookie held only in Rust memory. Remote daemon URLs are always refused.
+    pub async fn auto_authenticate_local(&self) -> Result<AuthStatus, DashboardError> {
+        let path = ApiConfig::default_local_token_path();
+        self.auto_authenticate_local_from_path(&path).await
+    }
+
+    /// Silently authenticates against a local loopback daemon using the given
+    /// owner-only token file path. The static token is dropped immediately after
+    /// minting the single-use pairing code and is never stored or exposed to JS.
+    pub async fn auto_authenticate_local_from_path(
+        &self,
+        token_path: &Path,
+    ) -> Result<AuthStatus, DashboardError> {
+        if !is_loopback_base_url(&self.base_url) {
+            return Err(DashboardError::new(
+                ErrorKind::InvalidConfig,
+                "Authentification locale automatique refusée pour un serveur distant.",
+            ));
+        }
+        let token = read_owner_only_token(token_path)?;
+        self.auto_pair_local_with_token(&token).await
+    }
+
+    async fn auto_pair_local_with_token(
+        &self,
+        bearer_token: &str,
+    ) -> Result<AuthStatus, DashboardError> {
+        let url = self.endpoint("/v1/auth/pairing-codes");
+        let response = self
+            .http
+            .post(&url)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(AUTHORIZATION, format!("Bearer {bearer_token}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(|err| map_transport_error(&self.base_url, &err))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(self.response_error(status, response).await);
+        }
+        let bytes = read_bounded(response, self.limits.max_health_bytes, &self.base_url).await?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_json_error())?;
+        let code = body
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                DashboardError::invalid_response("Réponse d'appairage invalide : code absent.")
+            })?;
+        self.pair_with_code(code).await
     }
 
     /// Logs out of the paired session on the daemon and clears local auth.
@@ -361,7 +436,15 @@ impl ApiClient {
         let _ = self
             .post_json_value("/v1/auth/logout", Some(&payload))
             .await;
-        self.clear_auth();
+        {
+            let mut guard = self
+                .auth
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.bearer_token = None;
+            guard.session_cookie = None;
+            guard.auto_auth_suppressed = true;
+        }
         Ok(self.auth_status())
     }
 
@@ -1090,6 +1173,65 @@ fn is_cleared_session_cookie(header: &str) -> bool {
         || (pair.starts_with("tacet_session=") && header.to_ascii_lowercase().contains("max-age=0"))
 }
 
+fn read_owner_only_token(path: &Path) -> Result<String, DashboardError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        DashboardError::new(
+            ErrorKind::InvalidConfig,
+            "Jeton local introuvable pour l'authentification automatique.",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(DashboardError::new(
+            ErrorKind::InvalidConfig,
+            "Fichier de jeton local refusé (doit être un fichier régulier).",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(DashboardError::new(
+                ErrorKind::InvalidConfig,
+                "Fichier de jeton local refusé : permissions trop larges (0600 requis).",
+            ));
+        }
+    }
+    let file = fs::File::open(path).map_err(|_| {
+        DashboardError::new(
+            ErrorKind::InvalidConfig,
+            "Impossible de lire le fichier de jeton local.",
+        )
+    })?;
+    let mut raw = String::new();
+    file.take((MAX_LOCAL_TOKEN_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
+        .map_err(|_| {
+            DashboardError::new(
+                ErrorKind::InvalidConfig,
+                "Contenu du fichier de jeton local invalide.",
+            )
+        })?;
+    if raw.len() > MAX_LOCAL_TOKEN_BYTES {
+        return Err(DashboardError::new(
+            ErrorKind::InvalidConfig,
+            "Fichier de jeton local trop volumineux.",
+        ));
+    }
+    let token = raw.trim();
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(DashboardError::new(
+            ErrorKind::InvalidConfig,
+            "Jeton local vide ou mal formé.",
+        ));
+    }
+    Ok(token.to_string())
+}
+
 fn encode_query_component(raw: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(raw.len());
@@ -1342,5 +1484,124 @@ mod tests {
         client.clear_auth();
         assert!(!client.auth_status().authenticated);
         assert_eq!(client.auth_status().mode, "none");
+    }
+
+    #[tokio::test]
+    async fn auto_authenticate_local_refuses_remote_url_and_insecure_token_file() {
+        let remote = ApiConfig::parse_connection("https://tacet.example.com").unwrap();
+        let remote_client = ApiClient::new(&remote).unwrap();
+        let missing = std::env::temp_dir().join("tacet-nonexistent-token-file");
+        let err = remote_client
+            .auto_authenticate_local_from_path(&missing)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidConfig);
+        assert!(err.message.contains("distant"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unique = format!("tacet-token-perm-{}", std::process::id());
+            let dir = std::env::temp_dir().join(unique);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let insecure = dir.join("api-token");
+            fs::write(&insecure, "synthetic_token_value\n").unwrap();
+            fs::set_permissions(&insecure, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let local_client = ApiClient::new(&ApiConfig::default_config()).unwrap();
+            let err = local_client
+                .auto_authenticate_local_from_path(&insecure)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidConfig);
+            assert!(err.message.contains("permissions"));
+
+            let link = dir.join("api-token-link");
+            std::os::unix::fs::symlink(&insecure, &link).unwrap();
+            let err = local_client
+                .auto_authenticate_local_from_path(&link)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::InvalidConfig);
+            assert!(err.message.contains("régulier"));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_authenticate_local_exchanges_token_for_paired_cookie_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut saw_bearer = false;
+            let mut saw_pair_code = false;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /v1/auth/pairing-codes ") {
+                    saw_bearer = req
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer synthetic_local_token");
+                    let body = r#"{"ok":true,"code":"synthetic_pair_code"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.starts_with("POST /v1/auth/pair ") {
+                    saw_pair_code = req.contains("synthetic_pair_code");
+                    let body = r#"{"ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: tacet_session=demo_val; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+            (saw_bearer, saw_pair_code)
+        });
+
+        let unique = format!("tacet-token-ok-{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let token_file = dir.join("api-token");
+        fs::write(&token_file, "synthetic_local_token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let config = ApiConfig::parse(&format!("http://{addr}")).unwrap();
+        let client = ApiClient::new(&config).unwrap();
+        let status = client
+            .auto_authenticate_local_from_path(&token_file)
+            .await
+            .unwrap();
+        assert!(status.authenticated);
+        assert_eq!(status.mode, "paired");
+        {
+            let guard = client.auth.read().unwrap();
+            assert!(guard.bearer_token.is_none());
+            assert_eq!(
+                guard.session_cookie.as_deref(),
+                Some("tacet_session=demo_val")
+            );
+        }
+
+        let (saw_bearer, saw_pair_code) = server.await.unwrap();
+        assert!(saw_bearer);
+        assert!(saw_pair_code);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

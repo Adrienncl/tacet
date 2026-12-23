@@ -66,11 +66,17 @@ fn dashboard_config(state: State<'_, AppState>) -> DashboardConfigView {
 }
 
 #[tauri::command]
-fn connect_daemon(state: State<'_, AppState>, url: String) -> Result<DashboardConfigView, String> {
+async fn connect_daemon(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<DashboardConfigView, String> {
     let config = ApiConfig::parse_connection(&url).map_err(|error| error.message)?;
     let next_backend = DashboardBackend::from_config(config)
         .map(Arc::new)
         .map_err(|error| error.message)?;
+    if next_backend.config().is_loopback() {
+        let _ = next_backend.auto_authenticate_local().await;
+    }
     state.live_generation.fetch_add(1, Ordering::SeqCst);
     state.stop_live();
     let view = config_view(Ok(next_backend.config()));
@@ -83,8 +89,18 @@ fn connect_daemon(state: State<'_, AppState>, url: String) -> Result<DashboardCo
 }
 
 #[tauri::command]
-fn auth_status(state: State<'_, AppState>) -> Result<AuthStatus, String> {
-    Ok(state.backend()?.auth_status())
+async fn auth_status(state: State<'_, AppState>) -> Result<AuthStatus, String> {
+    let backend = state.backend()?;
+    let status = backend.auth_status();
+    if !status.authenticated
+        && !backend.client().is_auto_auth_suppressed()
+        && backend.config().is_loopback()
+    {
+        if let Ok(paired) = backend.auto_authenticate_local().await {
+            return Ok(paired);
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -829,6 +845,16 @@ fn live_status(state: State<'_, AppState>) -> LiveStatusView {
 fn main() {
     tauri::Builder::default()
         .manage(AppState::new())
+        .setup(|app| {
+            if let Ok(backend) = app.state::<AppState>().backend() {
+                if backend.config().is_loopback() {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = backend.auto_authenticate_local().await;
+                    });
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             dashboard_config,
             connect_daemon,
