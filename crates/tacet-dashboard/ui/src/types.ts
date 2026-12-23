@@ -1,4 +1,4 @@
-export type NavSection = "chat" | "tasks" | "memory" | "settings" | "dev";
+export type NavSection = "chat" | "agents" | "tasks" | "memory" | "settings" | "dev";
 export type PrimaryNavTarget =
   | "chat"
   | "agents"
@@ -207,6 +207,7 @@ export interface MemoryEntry {
   category: "fact" | "lesson" | "rule" | string;
   content: string;
   source: string;
+  scope?: string;
   created_at?: number;
   updated_at?: number;
 }
@@ -259,6 +260,11 @@ export interface ActivateConnectorPayload {
 export interface DriverInfo {
   name?: string;
   id?: string;
+  kind?: string;
+  label?: string;
+  binary?: string;
+  detected?: boolean;
+  configured?: boolean;
   available?: boolean;
   authenticated?: boolean;
   status?: string;
@@ -275,8 +281,10 @@ export interface TeamAgent {
   driver?: string;
   model?: string;
   allowed_tools?: string[];
+  quota_budget?: number;
   description?: string;
   memory_scope?: string;
+  permissions?: TeammatePermissionsView;
   active?: boolean;
   status?: string;
   usage?: {
