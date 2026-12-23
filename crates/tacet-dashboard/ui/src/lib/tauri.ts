@@ -167,21 +167,28 @@ export const api = {
       ? invoke<Record<string, unknown>>("validate_pr", { number })
       : httpTransport.api.validatePr(number),
 
-  fetchMemory: (query?: string, category?: string) =>
+  fetchMemory: (query?: string, category?: string, scope?: string) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_memory", {
           query: query || undefined,
           category: category || undefined,
+          scope: scope || undefined,
         })
-      : httpTransport.api.fetchMemory(query, category),
-  createMemory: (category: string, content: string, source: string) =>
+      : httpTransport.api.fetchMemory(query, category, scope),
+  createMemory: (
+    category: string,
+    content: string,
+    source: string,
+    scope?: string,
+  ) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("create_memory", {
           category,
           content,
           source,
+          scope: scope || undefined,
         })
-      : httpTransport.api.createMemory(category, content, source),
+      : httpTransport.api.createMemory(category, content, source, scope),
   updateMemory: (
     id: number,
     category: string,
@@ -239,6 +246,37 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("stop_agent", { name })
       : httpTransport.api.stopAgent(name),
+  fetchAgents: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_agents")
+      : httpTransport.api.fetchAgents(),
+  fetchAgentPresets: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_agent_presets")
+      : httpTransport.api.fetchAgentPresets(),
+  fetchAgent: (name: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_agent", { name })
+      : httpTransport.api.fetchAgent(name),
+  createAgent: (profile: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("create_agent", { profile })
+      : httpTransport.api.createAgent(profile),
+  updateAgent: (name: string, profile: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("update_agent", { name, profile })
+      : httpTransport.api.updateAgent(name, profile),
+  deleteAgent: (name: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("delete_agent", { name })
+      : httpTransport.api.deleteAgent(name),
+  fetchSessionHandoffs: (session: string, limit = 20) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_session_handoffs", {
+          session,
+          limit,
+        })
+      : httpTransport.api.fetchSessionHandoffs(session, limit),
   fetchAudit: (limit = 50) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_audit", { limit })

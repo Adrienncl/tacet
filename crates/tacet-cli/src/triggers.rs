@@ -134,11 +134,7 @@ fn profile_driver_label(kind: DriverKind) -> &'static str {
 }
 
 fn profile_role_label(role: ProfileAgentRole) -> &'static str {
-    match role {
-        ProfileAgentRole::Dev => "dev",
-        ProfileAgentRole::Reviewer => "reviewer",
-        ProfileAgentRole::Ops => "ops",
-    }
+    role.as_str()
 }
 
 /// Keeps profile-provided labels printable, bounded, and secret-free before

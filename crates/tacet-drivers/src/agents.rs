@@ -10,16 +10,195 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tacet_core::permissions::{AgentPermissionRules, PermissionRulesConfig};
 
 use crate::{DriverError, DriverKind};
 
+/// Maximum UTF-8 byte length of an agent profile description.
+pub const MAX_AGENT_DESCRIPTION_BYTES: usize = 512;
+/// Maximum UTF-8 byte length of a dedicated memory scope identifier.
+pub const MAX_MEMORY_SCOPE_BYTES: usize = 128;
+
 /// Role an agent plays inside a multi-model team.
+///
+/// `dev`, `reviewer` and `ops` keep their historical meaning. The remaining
+/// roles are generalist everyday teammates usable outside Developer Mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
     Dev,
     Reviewer,
     Ops,
+    Generalist,
+    Research,
+    Inbox,
+    Monitor,
+    Synthesis,
+}
+
+impl AgentRole {
+    /// Stable lowercase role label persisted in profiles and audit reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Reviewer => "reviewer",
+            Self::Ops => "ops",
+            Self::Generalist => "generalist",
+            Self::Research => "research",
+            Self::Inbox => "inbox",
+            Self::Monitor => "monitor",
+            Self::Synthesis => "synthesis",
+        }
+    }
+
+    /// Whether this role is an everyday generalist teammate rather than a
+    /// developer-only role (`dev`/`reviewer`/`ops` stay compatible).
+    pub const fn is_generalist(self) -> bool {
+        matches!(
+            self,
+            Self::Generalist | Self::Research | Self::Inbox | Self::Monitor | Self::Synthesis
+        )
+    }
+}
+
+/// Ready-to-use generalist teammate presets exposed to the UI/API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneralistPreset {
+    pub role: AgentRole,
+    pub label: String,
+    pub description: String,
+    pub memory_scope: String,
+    pub allowed_tools: Vec<String>,
+}
+
+/// Returns the built-in generalist presets (research, inbox triage, monitor,
+/// synthesis, operations) without touching the filesystem.
+pub fn generalist_presets() -> Vec<GeneralistPreset> {
+    vec![
+        GeneralistPreset {
+            role: AgentRole::Research,
+            label: "Recherche".to_string(),
+            description: "Researches topics on the web and synthesizes sources.".to_string(),
+            memory_scope: "research".to_string(),
+            allowed_tools: vec![
+                "read_file".to_string(),
+                "list_files".to_string(),
+                "search_text".to_string(),
+                "http_fetch".to_string(),
+            ],
+        },
+        GeneralistPreset {
+            role: AgentRole::Inbox,
+            label: "Tri d'inbox".to_string(),
+            description: "Triages incoming mail, extracts action items and drafts replies."
+                .to_string(),
+            memory_scope: "inbox".to_string(),
+            allowed_tools: vec![
+                "read_file".to_string(),
+                "search_text".to_string(),
+                "http_fetch".to_string(),
+            ],
+        },
+        GeneralistPreset {
+            role: AgentRole::Monitor,
+            label: "Veille".to_string(),
+            description:
+                "Monitors sources and routine schedules, surfacing only meaningful changes."
+                    .to_string(),
+            memory_scope: "monitor".to_string(),
+            allowed_tools: vec![
+                "read_file".to_string(),
+                "search_text".to_string(),
+                "http_fetch".to_string(),
+            ],
+        },
+        GeneralistPreset {
+            role: AgentRole::Synthesis,
+            label: "Synthèse".to_string(),
+            description: "Synthesizes notes, documents and team handoffs into concise briefs."
+                .to_string(),
+            memory_scope: "synthesis".to_string(),
+            allowed_tools: vec!["read_file".to_string(), "search_text".to_string()],
+        },
+        GeneralistPreset {
+            role: AgentRole::Ops,
+            label: "Opérations".to_string(),
+            description: "Handles operational follow-ups with strict permissions.".to_string(),
+            memory_scope: "ops".to_string(),
+            allowed_tools: vec![
+                "read_file".to_string(),
+                "list_files".to_string(),
+                "search_text".to_string(),
+                "run_shell".to_string(),
+            ],
+        },
+    ]
+}
+
+fn validate_profile_identifier(raw: &str, field: &str) -> Result<(), DriverError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_MEMORY_SCOPE_BYTES
+        || matches!(trimmed, "." | "..")
+        || trimmed.starts_with('.')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(DriverError::Io(format!(
+            "agent profile {field} must be non-empty, bounded and free of separators or control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// Extracts unique `@mention` recipient names from a message in first-seen
+/// order. Mentions are ASCII identifiers bounded to 128 bytes; an `@` inside
+/// an email-like token (preceded by a word character) is ignored.
+pub fn extract_mentions(text: &str) -> Vec<String> {
+    const MAX_NAME_BYTES: usize = 128;
+    let bytes = text.as_bytes();
+    let mut mentions: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'@' {
+            index += 1;
+            continue;
+        }
+        let boundary = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | '+' | '@')));
+        if !boundary {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.') {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let mut candidate = &text[start..end];
+        while let Some(stripped) = candidate.strip_suffix('.') {
+            candidate = stripped;
+        }
+        let valid = !candidate.is_empty()
+            && candidate.len() <= MAX_NAME_BYTES
+            && candidate
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        if valid && !mentions.iter().any(|existing| existing == candidate) {
+            mentions.push(candidate.to_string());
+        }
+        index = end.max(index + 1);
+    }
+    mentions
 }
 
 /// One named agent definition stored in `.tacet/agents/<name>.json`.
@@ -35,6 +214,16 @@ pub struct AgentProfile {
     /// Optional per-agent cap expressed in the driver's quota units.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_budget: Option<u64>,
+    /// Short human-readable description of the teammate's specialty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Dedicated long-term memory scope; defaults to the profile name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_scope: Option<String>,
+    /// Scoped tool permissions embedded in the profile. External per-agent
+    /// rules in `.tacet/permissions.json` keep precedence when both exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<AgentPermissionRules>,
 }
 
 impl AgentProfile {
@@ -46,13 +235,10 @@ impl AgentProfile {
         Ok(profile)
     }
 
-    /// Rejects blank names, model names, and tool entries.
+    /// Rejects blank names, model names, descriptions, memory scopes, tool
+    /// entries and invalid scoped permissions.
     pub fn validate(&self) -> Result<(), DriverError> {
-        if self.name.trim().is_empty() {
-            return Err(DriverError::Io(
-                "agent profile name must not be empty".to_string(),
-            ));
-        }
+        validate_profile_identifier(&self.name, "name")?;
         if self
             .model
             .as_deref()
@@ -69,7 +255,76 @@ impl AgentProfile {
                 self.name
             )));
         }
+        if let Some(description) = self.description.as_deref() {
+            let trimmed = description.trim();
+            if trimmed.is_empty()
+                || description.len() > MAX_AGENT_DESCRIPTION_BYTES
+                || description.chars().any(char::is_control)
+            {
+                return Err(DriverError::Io(format!(
+                    "agent profile '{}' has an invalid description",
+                    self.name
+                )));
+            }
+        }
+        if let Some(scope) = self.memory_scope.as_deref() {
+            validate_profile_identifier(scope, "memory_scope").map_err(|_| {
+                DriverError::Io(format!(
+                    "agent profile '{}' has an invalid memory_scope",
+                    self.name
+                ))
+            })?;
+        }
+        if let Some(permissions) = self.permissions.as_ref() {
+            for rule in permissions.allow.iter().chain(permissions.deny.iter()) {
+                if rule.tool.trim().is_empty()
+                    || rule.prefix.as_deref().is_some_and(|prefix| {
+                        prefix.is_empty() || prefix.chars().any(char::is_control)
+                    })
+                {
+                    return Err(DriverError::Io(format!(
+                        "agent profile '{}' has an invalid permission rule",
+                        self.name
+                    )));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Returns the dedicated long-term memory scope, defaulting to the profile
+    /// name so every teammate gets isolated memory even without an explicit
+    /// `memory_scope` field.
+    pub fn effective_memory_scope(&self) -> String {
+        self.memory_scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.name.trim().to_string())
+    }
+
+    /// Serializes this profile deterministically for `.tacet/agents/<name>.json`.
+    pub fn to_json_pretty(&self) -> Result<String, DriverError> {
+        serde_json::to_string_pretty(self)
+            .map(|json| format!("{json}\n"))
+            .map_err(|error| DriverError::Io(format!("failed to serialize agent profile: {error}")))
+    }
+
+    /// Merges the profile's scoped permissions into `rules` when no explicit
+    /// per-agent entry already exists in `.tacet/permissions.json`.
+    pub fn scoped_permission_rules(
+        &self,
+        rules: Option<PermissionRulesConfig>,
+    ) -> PermissionRulesConfig {
+        let mut rules = rules.unwrap_or_default();
+        if let Some(permissions) = self.permissions.as_ref() {
+            rules
+                .agents
+                .entry(self.name.clone())
+                .or_insert_with(|| permissions.clone());
+        }
+        rules
     }
 
     /// Validates that this profile is a `reviewer` whose driver and model
@@ -385,5 +640,83 @@ mod tests {
         let mut invalid = handoff.clone();
         invalid.from_agent = " ".to_string();
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn generalist_profile_supports_description_scope_and_scoped_permissions() {
+        let profile = AgentProfile::from_json(
+            r#"{
+                "name": "research",
+                "role": "research",
+                "driver": "opencode",
+                "model": "deepseek-v4",
+                "description": "Synthesizes web research into briefs",
+                "memory_scope": "research-memory",
+                "permissions": {
+                    "allow": [{"tool": "http_fetch", "prefix": "https://example.com"}],
+                    "deny": [{"tool": "run_shell"}]
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(profile.role, AgentRole::Research);
+        assert!(profile.role.is_generalist());
+        assert_eq!(profile.effective_memory_scope(), "research-memory");
+        let permissions = profile.permissions.as_ref().unwrap();
+        assert_eq!(permissions.allow.len(), 1);
+        assert_eq!(permissions.deny.len(), 1);
+
+        let rules = profile.scoped_permission_rules(None);
+        assert!(rules.agents.contains_key("research"));
+
+        let legacy = AgentProfile::from_json(DEV_JSON).unwrap();
+        assert_eq!(legacy.role, AgentRole::Dev);
+        assert_eq!(legacy.description, None);
+        assert_eq!(legacy.effective_memory_scope(), "deepseek-dev");
+
+        assert!(AgentProfile::from_json(
+            r#"{"name":"a","role":"research","driver":"opencode","description":" "}"#
+        )
+        .is_err());
+        assert!(AgentProfile::from_json(
+            r#"{"name":"a","role":"research","driver":"opencode","memory_scope":"../escape"}"#
+        )
+        .is_err());
+        assert!(AgentProfile::from_json(
+            r#"{"name":"a","role":"research","driver":"opencode","permissions":{"allow":[{"tool":" "}]}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mention_extraction_ignores_emails_dedupes_and_keeps_order() {
+        assert_eq!(
+            extract_mentions(
+                "Bonjour @research, demande à @inbox-triage et @research de relire @synthesis."
+            ),
+            vec![
+                "research".to_string(),
+                "inbox-triage".to_string(),
+                "synthesis".to_string()
+            ]
+        );
+        assert!(extract_mentions("contact user@example.com").is_empty());
+        assert_eq!(
+            extract_mentions("(@monitor) @@@ @_ops"),
+            vec!["monitor".to_string(), "_ops".to_string()]
+        );
+        assert!(extract_mentions("plain message").is_empty());
+    }
+
+    #[test]
+    fn generalist_presets_are_available() {
+        let presets = generalist_presets();
+        assert_eq!(presets.len(), 5);
+        for preset in &presets {
+            assert!(preset.role.is_generalist() || preset.role == AgentRole::Ops);
+            assert!(!preset.label.is_empty());
+            assert!(!preset.description.is_empty());
+            assert!(!preset.memory_scope.is_empty());
+        }
     }
 }

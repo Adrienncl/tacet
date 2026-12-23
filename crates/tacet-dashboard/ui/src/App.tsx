@@ -18,6 +18,7 @@ import type {
   AuthStatus,
   DashboardConfigView,
   DriverInfo,
+  HandoffView,
   HealthView,
   LiveEventView,
   MemoryEntry,
@@ -37,6 +38,7 @@ import { TasksView } from "./components/TasksView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
 import { SettingsView } from "./components/SettingsView";
 import { DevModeView } from "./components/DevModeView";
+import { TeammatesPanel } from "./components/TeammatesPanel";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { Badge, Button } from "./components/ui";
 
@@ -106,6 +108,8 @@ export function App() {
   const [sessionDetail, setSessionDetail] = useState<SessionDetailView | null>(
     null,
   );
+  const [handoffs, setHandoffs] = useState<HandoffView[]>([]);
+  const [teammatesOpen, setTeammatesOpen] = useState(false);
   const [loadingSession, setLoadingSession] = useState(false);
   const [sending, setSending] = useState(false);
 
@@ -155,8 +159,16 @@ export function App() {
     async (id: string) => {
       setLoadingSession(true);
       try {
-        const detail = await api.fetchSession(id);
+        const [detail, handoffRes] = await Promise.all([
+          api.fetchSession(id),
+          api.fetchSessionHandoffs(id, 20).catch(() => null),
+        ]);
         setSessionDetail(detail);
+        const list =
+          handoffRes && Array.isArray(handoffRes.handoffs)
+            ? (handoffRes.handoffs as HandoffView[])
+            : [];
+        setHandoffs(list);
       } catch (err) {
         pushToast("error", String(err));
       } finally {
@@ -165,6 +177,18 @@ export function App() {
     },
     [pushToast],
   );
+
+  const refreshAgents = useCallback(async () => {
+    try {
+      const teamRes = await api.fetchTeam();
+      const list = Array.isArray(teamRes.agents)
+        ? (teamRes.agents as TeamAgent[])
+        : [];
+      setAgents(list);
+    } catch {
+      // A profile mutation succeeded even if the background refresh failed.
+    }
+  }, []);
 
   const refreshApprovals = useCallback(async () => {
     try {
@@ -704,6 +728,7 @@ export function App() {
               liveEvents={liveEvents}
               approvals={approvals}
               agents={agents}
+              handoffs={handoffs}
               authStatus={authStatus}
               onSelectSession={handleSelectSession}
               onCreateSession={handleCreateSession}
@@ -711,6 +736,7 @@ export function App() {
               onStopTurn={handleStopTurn}
               onDecideApproval={handleDecideApproval}
               onOpenSettings={() => setSection("settings")}
+              onOpenTeammates={() => setTeammatesOpen(true)}
             />
           )}
 
@@ -1106,6 +1132,13 @@ export function App() {
           ))}
         </div>
       )}
+
+      {/* Teammates management panel */}
+      <TeammatesPanel
+        open={teammatesOpen}
+        onClose={() => setTeammatesOpen(false)}
+        onChanged={refreshAgents}
+      />
 
       {/* Confirmation modal */}
       <ConfirmModal

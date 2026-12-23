@@ -61,6 +61,19 @@ pub struct Message {
     pub position: u32,
     pub role: MessageRole,
     pub content: String,
+    /// Optional teammate attribution for assistant answers produced by a
+    /// named agent profile (never a tool payload or secret).
+    pub agent: Option<String>,
+    pub created_at: i64,
+}
+
+/// One persisted structured handoff envelope exchanged between teammates in
+/// a shared session. Payloads are bounded JSON documents built by the daemon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredHandoff {
+    pub id: i64,
+    pub session_id: String,
+    pub payload: serde_json::Value,
     pub created_at: i64,
 }
 
@@ -391,6 +404,8 @@ pub struct MemoryEntry {
     pub category: MemoryCategory,
     pub content: String,
     pub source: String,
+    /// Dedicated scope (defaults to `general`, or a teammate's memory scope).
+    pub scope: String,
     pub created_at: i64,
 }
 

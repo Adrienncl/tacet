@@ -33,12 +33,14 @@ use tacet_core::permissions::{
 };
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
+use tacet_drivers::agents::{AgentHandoff, HandoffArtifact};
 use tacet_store::{
     AuditEventInput, CompletedTurn, MemoryCategory, MemoryEntry, MessageRole, SchedulerRunUpdate,
     Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
+use crate::agents_admin::{resolve_mention_routing, MentionRouting};
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
 use crate::approval::{ApprovalManager, DaemonApprovalGate, MAX_PENDING_APPROVALS};
 use crate::config::{
@@ -52,7 +54,7 @@ use crate::health::{
 use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
-use crate::team::{load_agent_role, normalize_agent_name};
+use crate::team::{load_agent_profile, load_agent_role, normalize_agent_name};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -132,6 +134,11 @@ pub(crate) enum PrValidationError {
 /// existing read-only session row schema.
 pub(crate) fn session_title_setting_key(session_id: &str) -> String {
     format!("session.title.{session_id}")
+}
+
+/// Setting key storing the optional group-thread teammate roster.
+pub(crate) fn session_members_setting_key(session_id: &str) -> String {
+    format!("session.members.{session_id}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -909,7 +916,7 @@ impl<P: LlmProvider + 'static> State<P> {
         rows
     }
 
-    async fn audit(
+    pub(crate) async fn audit(
         &self,
         actor: &str,
         action: &str,
@@ -1280,9 +1287,10 @@ impl<P: LlmProvider + 'static> State<P> {
         )
     }
 
-    pub(crate) async fn create_api_session(
+    pub(crate) async fn create_api_session_with_members(
         &self,
         title: Option<String>,
+        members: Vec<String>,
     ) -> Result<Session, StoreError> {
         let session_id = generate_session_id();
         let system_prompt = self.effective_system_prompt();
@@ -1294,6 +1302,23 @@ impl<P: LlmProvider + 'static> State<P> {
         }
         if let Some(title) = title.as_ref() {
             if let Err(err) = store.set_setting(&session_title_setting_key(&session_id), title) {
+                let _ = store.delete_session(&session_id);
+                return Err(err);
+            }
+        }
+        if !members.is_empty() {
+            let members_json = match serde_json::to_string(&members) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ = store.delete_session(&session_id);
+                    return Err(StoreError::InvalidStoredValue(
+                        "invalid session group members".to_string(),
+                    ));
+                }
+            };
+            if let Err(err) =
+                store.set_setting(&session_members_setting_key(&session_id), &members_json)
+            {
                 let _ = store.delete_session(&session_id);
                 return Err(err);
             }
@@ -1348,15 +1373,16 @@ impl<P: LlmProvider + 'static> State<P> {
         .await;
     }
 
-    pub(crate) async fn create_memory(
+    pub(crate) async fn create_memory_scoped(
         &self,
         category: MemoryCategory,
         content: &str,
         source: &str,
+        scope: &str,
     ) -> Result<MemoryEntry, StoreError> {
         let entry = {
             let mut store = self.store.lock().await;
-            store.insert_memory(category, content, source)?
+            store.insert_memory_scoped(category, content, source, scope)?
         };
         self.audit(
             "api",
@@ -1364,7 +1390,12 @@ impl<P: LlmProvider + 'static> State<P> {
             "success",
             None,
             None,
-            &format!("id={} category={}", entry.id, category.as_str()),
+            &format!(
+                "id={} category={} scope={}",
+                entry.id,
+                category.as_str(),
+                scope
+            ),
         )
         .await;
         Ok(entry)
@@ -1399,6 +1430,44 @@ impl<P: LlmProvider + 'static> State<P> {
         Ok(updated)
     }
 
+    pub(crate) async fn update_memory_scoped(
+        &self,
+        id: i64,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+        scope: Option<&str>,
+    ) -> Result<Option<MemoryEntry>, StoreError> {
+        let Some(scope) = scope else {
+            return self.update_memory(id, category, content, source).await;
+        };
+        let updated = {
+            let mut store = self.store.lock().await;
+            if store.update_memory_scoped(id, category, content, source, scope)? {
+                store.load_memory(id)?
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = updated.as_ref() {
+            self.audit(
+                "api",
+                "memory_update",
+                "success",
+                None,
+                None,
+                &format!(
+                    "id={} category={} scope={}",
+                    entry.id,
+                    category.as_str(),
+                    scope
+                ),
+            )
+            .await;
+        }
+        Ok(updated)
+    }
+
     pub(crate) async fn delete_memory(&self, id: i64) -> Result<bool, StoreError> {
         let deleted = {
             let mut store = self.store.lock().await;
@@ -1418,22 +1487,24 @@ impl<P: LlmProvider + 'static> State<P> {
         Ok(deleted)
     }
 
-    pub(crate) async fn purge_memory(
+    pub(crate) async fn purge_memory_scoped(
         &self,
         category: Option<MemoryCategory>,
+        scope: Option<&str>,
     ) -> Result<usize, StoreError> {
         let deleted = {
             let mut store = self.store.lock().await;
-            store.purge_memory(category)?
+            store.purge_memory_scoped(category, scope)?
         };
         let category_label = category.map_or("all", MemoryCategory::as_str);
+        let scope_label = scope.unwrap_or("all");
         self.audit(
             "api",
             "memory_purge",
             "success",
             None,
             None,
-            &format!("category={category_label} deleted={deleted}"),
+            &format!("category={category_label} scope={scope_label} deleted={deleted}"),
         )
         .await;
         Ok(deleted)
@@ -1957,6 +2028,43 @@ impl<P: LlmProvider + 'static> State<P> {
             );
         }
 
+        let routing = match resolve_mention_routing(
+            &self.config.agents_dir,
+            &request.prompt,
+            request.agent.as_deref(),
+        ) {
+            Ok(routing) => routing,
+            Err(message) => {
+                let (code, detail) = match message.split_once(": ") {
+                    Some(("unknown_agent", detail)) => ("unknown_agent", detail.to_string()),
+                    Some((_, detail)) => ("invalid_agent", detail.to_string()),
+                    None => ("invalid_agent", message),
+                };
+                return (Err(TurnFailure::new(code, detail)), Vec::new());
+            }
+        };
+        let mut routed_request = request.clone();
+        routed_request.agent = routing.effective_agent.clone();
+        let request = &routed_request;
+
+        if !routing.mentions.is_empty() {
+            let summary = format!(
+                "routed_agent={} from={} mentions={}",
+                routing.effective_agent.as_deref().unwrap_or("default"),
+                routing.from_agent,
+                routing.mentions.join(",")
+            );
+            self.audit(
+                "api",
+                "mention_route",
+                "success",
+                Some(&request.session_id),
+                None,
+                &summary,
+            )
+            .await;
+        }
+
         let mut active = match self.active_turns.register(
             &request.session_id,
             request
@@ -2091,7 +2199,7 @@ impl<P: LlmProvider + 'static> State<P> {
         );
         let mut events = Vec::new();
         let outcome = self
-            .execute_turn(request, &day, scheduled, &mut events, &mut active)
+            .execute_turn(request, &routing, &day, scheduled, &mut events, &mut active)
             .await;
         match outcome {
             Ok(success) => {
@@ -2157,6 +2265,7 @@ impl<P: LlmProvider + 'static> State<P> {
     async fn execute_turn(
         &self,
         request: &TurnRequest,
+        routing: &MentionRouting,
         day: &str,
         scheduled: Option<&ScheduledRunContext>,
         events: &mut Vec<EventRecord>,
@@ -2231,13 +2340,20 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
-        let permission_rules = load_permission_rules(&self.config.permissions_path)
+        let mut permission_rules = load_permission_rules(&self.config.permissions_path)
             .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
         let permission_gate = {
             let agent = request
                 .agent
                 .as_deref()
                 .and_then(|raw| normalize_agent_name(raw).ok());
+            if let Some(name) = agent.as_deref() {
+                if let Some(profile) = load_agent_profile(&self.config.agents_dir, name) {
+                    if profile.permissions.is_some() {
+                        permission_rules = Some(profile.scoped_permission_rules(permission_rules));
+                    }
+                }
+            }
             let role = agent
                 .as_deref()
                 .and_then(|name| load_agent_role(&self.config.agents_dir, name));
@@ -2412,6 +2528,69 @@ impl<P: LlmProvider + 'static> State<P> {
             self.events.publish(&request.session_id, record);
         }
 
+        if !routing.mentions.is_empty() {
+            let from_model = if routing.from_agent == "user" {
+                None
+            } else {
+                load_agent_profile(&self.config.agents_dir, &routing.from_agent)
+                    .and_then(|profile| profile.model)
+            };
+            let summary = truncate_chars(&safe_prompt, 500);
+            let report = truncate_chars(&answer, 4_000);
+            for mention in &routing.mentions {
+                let to_model = load_agent_profile(&self.config.agents_dir, mention)
+                    .and_then(|profile| profile.model);
+                let handoff = AgentHandoff {
+                    from_agent: routing.from_agent.clone(),
+                    to_agent: mention.clone(),
+                    from_model: from_model.clone(),
+                    to_model,
+                    summary: summary.clone(),
+                    artifacts: vec![HandoffArtifact {
+                        kind: "turn".to_string(),
+                        location: format!("session/{}/turn/{next_turn_index}", request.session_id),
+                        summary: Some("Prompt routed via @mention".to_string()),
+                    }],
+                    report: Some(report.clone()),
+                };
+                let payload = match serde_json::to_value(&handoff) {
+                    Ok(payload) => payload,
+                    Err(_) => continue,
+                };
+                let stored = {
+                    let mut store = self.store.lock().await;
+                    store.append_handoff(&request.session_id, &payload)
+                };
+                match stored {
+                    Ok(record) => {
+                        self.audit(
+                            "api",
+                            "handoff_recorded",
+                            "success",
+                            Some(&request.session_id),
+                            None,
+                            &format!(
+                                "id={} from={} to={} session={}",
+                                record.id, routing.from_agent, mention, request.session_id
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        self.audit(
+                            "api",
+                            "handoff_recorded",
+                            "failed",
+                            Some(&request.session_id),
+                            None,
+                            &format!("from={} to={}", routing.from_agent, mention),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
         Ok(TurnSuccess {
             answer,
             metrics,
@@ -2425,6 +2604,13 @@ fn current_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    value.chars().take(max_chars).collect()
 }
 
 fn generate_session_id() -> String {
