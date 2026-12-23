@@ -17,6 +17,7 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Request {
@@ -25,6 +26,14 @@ impl Request {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
+    }
+
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
     }
 }
 
@@ -112,10 +121,28 @@ pub async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<Requ
                     headers.push((key.trim().to_string(), value.trim().to_string()));
                 }
             }
+            let content_length = headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(64 * 1024);
+            let mut body = buffer[pos + 4..].to_vec();
+            while body.len() < content_length {
+                let remaining = content_length - body.len();
+                let to_read = remaining.min(chunk.len());
+                let read = stream.read(&mut chunk[..to_read]).await?;
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read]);
+            }
+            body.truncate(content_length);
             return Ok(Some(Request {
                 method,
                 path,
                 headers,
+                body,
             }));
         }
         if buffer.len() > 64 * 1024 {
