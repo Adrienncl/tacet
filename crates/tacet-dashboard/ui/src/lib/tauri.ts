@@ -1,5 +1,8 @@
 import type {
+  ActivateConnectorPayload,
   AuthStatus,
+  ConnectorBinding,
+  ConnectorsView,
   DashboardConfigView,
   HealthView,
   LiveStatusView,
@@ -7,7 +10,11 @@ import type {
   SessionDetailView,
   SessionsPageView,
 } from "../types";
-import { httpTransport } from "./httpTransport.ts";
+import {
+  httpTransport,
+  mapConnectorBinding,
+  mapConnectorsView,
+} from "./httpTransport.ts";
 
 interface TauriCore {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -166,6 +173,38 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("validate_pr", { number })
       : httpTransport.api.validatePr(number),
+
+  fetchConnectors: async (): Promise<ConnectorsView> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<Record<string, unknown>>("fetch_connectors");
+      return mapConnectorsView(raw);
+    }
+    return httpTransport.api.fetchConnectors();
+  },
+  fetchConnector: async (id: string): Promise<ConnectorBinding> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<Record<string, unknown>>("fetch_connector", {
+        id,
+      });
+      return mapConnectorBinding(raw);
+    }
+    return httpTransport.api.fetchConnector(id);
+  },
+  activateConnector: async (
+    payload: ActivateConnectorPayload,
+  ): Promise<ConnectorBinding> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<Record<string, unknown>>("activate_connector", {
+        payload,
+      });
+      return mapConnectorBinding(raw);
+    }
+    return httpTransport.api.activateConnector(payload);
+  },
+  revokeConnector: (id: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("revoke_connector", { id })
+      : httpTransport.api.revokeConnector(id),
 
   fetchMemory: (query?: string, category?: string) =>
     isTauriRuntime()

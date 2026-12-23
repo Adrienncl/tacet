@@ -6948,3 +6948,264 @@ async fn http_tool_approval_wait_is_cancelled_by_turn_interrupt() {
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_connectors_guided_activation_isolation_status_redaction_and_one_click_revoke() {
+    let tmp = TempDir::new("connectors");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.mcp_config_path = tmp.path().join(".tacet/mcp.json");
+    config.connectors_dir = tmp.path().join(".tacet/connectors");
+    let connectors_dir = config.connectors_dir.clone();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let catalog = http_get(addr, "/v1/connectors").await;
+    assert_eq!(catalog.status, 200);
+    let catalog_json = catalog.json();
+    let template_ids: Vec<String> = catalog_json["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|template| template["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(template_ids, vec!["email", "calendar", "files", "custom"]);
+    assert!(catalog_json["bindings"].as_array().unwrap().is_empty());
+
+    let secret = "synthetic-email-app-password-value";
+    let payload = json!({
+        "template": "email",
+        "agent": "inbox-agent",
+        "config": {
+            "imap_host": "imap.example.com",
+            "smtp_host": "smtp.example.com",
+            "account": "assistant@example.com"
+        },
+        "credentials": { "token": secret }
+    });
+    let unauth = http_post_json(addr, "/v1/connectors", None, &payload).await;
+    assert_eq!(unauth.status, 401);
+    let wrong = http_post_json(addr, "/v1/connectors", Some("wrong-token"), &payload).await;
+    assert_eq!(wrong.status, 401);
+    assert!(!connectors_dir.join("agents").exists());
+
+    let activated = http_post_json(addr, "/v1/connectors", Some(TEST_API_TOKEN), &payload).await;
+    assert_eq!(activated.status, 201, "{}", activated.text());
+    let activated_text = activated.text();
+    assert!(
+        !activated_text.contains(secret),
+        "API leaked secret: {activated_text}"
+    );
+    let activated_json = activated.json();
+    let binding_id = activated_json["binding"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(activated_json["binding"]["template"], "email");
+    assert_eq!(activated_json["binding"]["name"], "email");
+    assert_eq!(activated_json["binding"]["agent"], "inbox-agent");
+    assert_eq!(activated_json["binding"]["network"], "host");
+    assert_eq!(activated_json["binding"]["status"], "active");
+    assert_eq!(
+        activated_json["binding"]["credential_fields"],
+        json!(["token"])
+    );
+
+    let isolated_file = connectors_dir
+        .join("agents")
+        .join("inbox-agent")
+        .join("email.json");
+    let raw_file = fs::read_to_string(&isolated_file).unwrap();
+    assert!(raw_file.contains(secret));
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&isolated_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "isolated connector file must be owner-only");
+    }
+    assert!(tmp
+        .path()
+        .join(".tacet/skills/email-assistant.md")
+        .is_file());
+
+    // A second connector bound to another agent lives in a separate isolated file.
+    let files_payload = json!({
+        "template": "files",
+        "agent": "files-agent",
+        "config": { "root": "./documents" },
+        "credentials": {}
+    });
+    let files_activated =
+        http_post_json(addr, "/v1/connectors", Some(TEST_API_TOKEN), &files_payload).await;
+    assert_eq!(files_activated.status, 201, "{}", files_activated.text());
+    let files_file = connectors_dir
+        .join("agents")
+        .join("files-agent")
+        .join("files.json");
+    assert!(files_file.is_file());
+    assert!(!raw_file.contains("files-agent"));
+    let files_raw = fs::read_to_string(&files_file).unwrap();
+    assert!(!files_raw.contains(secret));
+
+    // All read routes redact credential values.
+    let listed = http_get(addr, "/v1/connectors").await;
+    assert_eq!(listed.status, 200);
+    let listed_text = listed.text();
+    assert!(!listed_text.contains(secret));
+    assert_eq!(listed.json()["bindings"].as_array().unwrap().len(), 2);
+    let detail = http_get(addr, &format!("/v1/connectors/{binding_id}")).await;
+    assert_eq!(detail.status, 200);
+    assert!(!detail.text().contains(secret));
+    assert_eq!(detail.json()["binding"]["status"], "active");
+
+    // Invalid guided requests fail closed without creating files.
+    for (body, expected_code) in [
+        (
+            json!({"template": "missing", "agent": "a", "config": {}, "credentials": {}}),
+            "unknown_template",
+        ),
+        (
+            json!({"template": "email", "agent": "a", "config": {}, "credentials": {}}),
+            "missing_credentials",
+        ),
+        (
+            json!({"template": "files", "agent": "../escape", "config": {}, "credentials": {}}),
+            "invalid_agent",
+        ),
+        (
+            json!({"template": "files", "name": "../escape", "agent": "a", "config": {}, "credentials": {}}),
+            "invalid_connector_name",
+        ),
+        (
+            json!({"template": "files", "agent": "a", "config": {"hidden": "x"}, "credentials": {}}),
+            "invalid_config",
+        ),
+    ] {
+        let response = http_post_json(addr, "/v1/connectors", Some(TEST_API_TOKEN), &body).await;
+        assert_eq!(
+            response.status,
+            400,
+            "payload {body} -> {}",
+            response.text()
+        );
+        assert_eq!(response.json()["error"]["code"], expected_code);
+    }
+    assert!(connectors_dir.join("agents").is_dir());
+    assert!(!connectors_dir.join("agents").join("a").exists());
+    assert!(!tmp.path().join(".tacet/escape.json").exists());
+
+    let custom_secret = "synthetic-custom-mcp-secret-value";
+    let custom_payload = json!({
+        "template": "custom",
+        "name": "notes-mcp",
+        "agent": "notes-agent",
+        "config": {
+            "command": "notes-mcp-server",
+            "args": "--vault\n./notes",
+            "network": "none"
+        },
+        "credentials": { "NOTES_MCP_TOKEN": custom_secret }
+    });
+    let custom = http_post_json(
+        addr,
+        "/v1/connectors",
+        Some(TEST_API_TOKEN),
+        &custom_payload,
+    )
+    .await;
+    assert_eq!(custom.status, 201, "{}", custom.text());
+    assert!(!custom.text().contains(custom_secret));
+    assert_eq!(
+        custom.json()["binding"]["credential_fields"],
+        json!(["NOTES_MCP_TOKEN"])
+    );
+    let custom_path = connectors_dir
+        .join("agents")
+        .join("notes-agent")
+        .join("notes-mcp.json");
+    let custom_config = tacet_tools::load_mcp_config(&custom_path).unwrap().unwrap();
+    assert_eq!(
+        custom_config.mcp_servers["notes-mcp"]
+            .env
+            .get("NOTES_MCP_TOKEN")
+            .map(String::as_str),
+        Some(custom_secret)
+    );
+
+    // Audit trail records field names only, never credential values.
+    let audit = http_get(addr, "/v1/audit?limit=50").await;
+    assert_eq!(audit.status, 200);
+    let audit_text = audit.text();
+    assert!(!audit_text.contains(secret));
+    assert!(!audit_text.contains(custom_secret));
+    let actions: Vec<String> = audit.json()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap().to_string())
+        .collect();
+    assert!(actions.iter().any(|action| action == "connector_activate"));
+    let export = http_get(addr, "/v1/audit/export").await;
+    assert!(!export.text().contains(secret));
+    assert!(!export.text().contains(custom_secret));
+
+    // Missing isolated file is reported as missing status, not as an active binding.
+    fs::remove_file(&isolated_file).unwrap();
+    let missing = http_get(addr, &format!("/v1/connectors/{binding_id}")).await;
+    assert_eq!(missing.status, 200);
+    assert_eq!(missing.json()["binding"]["status"], "missing");
+
+    // One-click revocation requires auth and removes both metadata and isolated files.
+    let unauth_delete = http_delete_json(
+        addr,
+        &format!("/v1/connectors/{binding_id}"),
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unauth_delete.status, 401);
+    let revoked = http_delete_json(
+        addr,
+        &format!("/v1/connectors/{binding_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(revoked.status, 200, "{}", revoked.text());
+    assert_eq!(revoked.json()["revoked"], true);
+    assert_eq!(revoked.json()["id"], binding_id);
+    assert!(!isolated_file.exists());
+    let missing_detail = http_get(addr, &format!("/v1/connectors/{binding_id}")).await;
+    assert_eq!(missing_detail.status, 404);
+    assert_eq!(
+        missing_detail.json()["error"]["code"],
+        "connector_not_found"
+    );
+    let delete_again = http_delete_json(
+        addr,
+        &format!("/v1/connectors/{binding_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(delete_again.status, 404);
+
+    // Remaining bindings survive a daemon restart.
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+    let after_restart = http_get(addr, "/v1/connectors").await.json();
+    let bindings = after_restart["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2);
+    assert!(bindings
+        .iter()
+        .all(|binding| binding["agent"] != "inbox-agent"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

@@ -24,6 +24,10 @@ pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default directory holding optional per-agent JSON profiles.
 pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
+/// Default workspace MCP config shared by unattributed and named turns.
+pub const DEFAULT_MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
+/// Default directory holding isolated per-agent connector configurations.
+pub const DEFAULT_CONNECTORS_DIR: &str = ".tacet/connectors";
 /// Maximum UTF-8 byte length of a trimmed agent name or attribution value.
 pub const MAX_AGENT_NAME_BYTES: usize = 128;
 /// Default local write API bearer token file (owner-only, generated on first start).
@@ -370,6 +374,10 @@ pub struct DaemonConfig {
     pub permissions_path: PathBuf,
     /// Optional directory of `*.json` agent profiles shown by the team view.
     pub agents_dir: PathBuf,
+    /// Shared workspace MCP config loaded for every turn.
+    pub mcp_config_path: PathBuf,
+    /// Isolated per-agent connector config directory managed by the daemon API.
+    pub connectors_dir: PathBuf,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -430,6 +438,8 @@ impl DaemonConfig {
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
+            mcp_config_path: PathBuf::from(DEFAULT_MCP_CONFIG_PATH),
+            connectors_dir: PathBuf::from(DEFAULT_CONNECTORS_DIR),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),

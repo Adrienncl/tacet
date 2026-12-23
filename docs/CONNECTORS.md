@@ -22,6 +22,26 @@ Each pack contains two files:
 
 ---
 
+## Guided Activation in the UI & Daemon API
+
+The **Memory & Tools** view includes a guided three-step connector flow: choose a template (**Email**, **Calendar**, **Local Files**, or a **custom MCP server**), fill the guided fields and target teammate, review the summary, then activate. Active bindings show their agent, network policy, credential field names (never values), status, a **Check** action, and a one-click **Revoke** button.
+
+Daemon endpoints (all write routes require the normal Bearer token or paired session cookie; Tauri IPC exposes the same commands):
+
+| Method & Path | Purpose |
+|---|---|
+| `GET /v1/connectors` | List connector templates and active agent bindings (secret-free). |
+| `GET /v1/connectors/{id}` | Check one binding and its isolated file status (`active`, `missing`, `invalid`). |
+| `POST /v1/connectors` | Guided activation: `{template, agent, name?, config, credentials}`. |
+| `DELETE /v1/connectors/{id}` | One-click revoke: deletes metadata and the isolated per-agent credential file. |
+
+Isolation guarantees:
+- Each binding writes its own MCP config under `.tacet/connectors/agents/<agent>/<name>.json` with owner-only `0600` permissions (directory `0700`). One agent's tools and credentials are never loaded for another agent or unattributed turns.
+- Custom MCP connectors map `credentials` to isolated child-process environment variables; `network` defaults to `"none"` under `bwrap --unshare-net`.
+- Credential values are never returned by API responses, emitted over SSE, or written to audit logs; audit entries only record template, name, agent and credential field names.
+
+---
+
 ## Quick Start
 
 ### 1. List and install connectors with the CLI (recommended)
@@ -107,6 +127,7 @@ When Tacet starts a session, it exposes only the short skill names and one-line 
 
 - `command` (required, non-empty string): executable to spawn over stdio JSON-RPC 2.0.
 - `args` (optional string array): command-line arguments.
+- `env` (optional object map): explicit child environment variables (valid keys match `[A-Za-z_][A-Za-z0-9_]*`, max 64 entries, 16 KiB value cap); merged into the sanitized sandbox environment.
 - `timeout_ms` (optional integer, default `10000`, max `120000`): per-request timeout in milliseconds.
 - `network` (optional enum, default `"none"`): `"none"` or `"host"`.
 - `max_response_bytes` (optional integer, default `262144`, max `4194304`): hard byte cap per tool call response.

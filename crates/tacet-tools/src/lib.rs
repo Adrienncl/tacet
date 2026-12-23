@@ -16,8 +16,8 @@ use std::pin::Pin;
 pub use git::GitTool;
 pub use github::GithubTool;
 pub use mcp::{
-    build_mcp_command, load_mcp_config, load_mcp_tools, McpClient, McpConfig, McpNetworkPolicy,
-    McpServerConfig, McpToolAdapter, McpToolInfo,
+    build_mcp_command, load_mcp_config, load_mcp_tools, load_mcp_tools_from_config, McpClient,
+    McpConfig, McpNetworkPolicy, McpServerConfig, McpToolAdapter, McpToolInfo,
 };
 use serde_json::Value;
 pub use shell::RunShellTool;

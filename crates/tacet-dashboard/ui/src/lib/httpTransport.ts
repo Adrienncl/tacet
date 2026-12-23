@@ -1,5 +1,9 @@
 import type {
   AuthStatus,
+  ActivateConnectorPayload,
+  ConnectorBinding,
+  ConnectorTemplate,
+  ConnectorsView,
   DashboardConfigView,
   HealthView,
   LiveEventView,
@@ -363,6 +367,75 @@ export function mapSessionDetail(
     updated_at: formatTimestamp(raw.session?.updated_at),
     messages,
   };
+}
+
+function normalizeConnectorTemplate(raw: Record<string, unknown>): ConnectorTemplate {
+  const fieldsRaw = Array.isArray(raw.fields) ? raw.fields : [];
+  return {
+    id: String(raw.id ?? ""),
+    name: String(raw.name ?? raw.id ?? ""),
+    description: String(raw.description ?? ""),
+    network: String(raw.network ?? "none"),
+    requires_credentials: Boolean(raw.requires_credentials),
+    skill_filename:
+      typeof raw.skill_filename === "string" ? raw.skill_filename : null,
+    fields: fieldsRaw
+      .filter((field): field is Record<string, unknown> => Boolean(field && typeof field === "object"))
+      .map((field) => ({
+        key: String(field.key ?? ""),
+        label: String(field.label ?? field.key ?? ""),
+        kind: String(field.kind ?? "text"),
+        required: Boolean(field.required),
+        default_value:
+          typeof field.default_value === "string" ? field.default_value : null,
+        placeholder:
+          typeof field.placeholder === "string" ? field.placeholder : null,
+        options: Array.isArray(field.options)
+          ? field.options.filter((item): item is string => typeof item === "string")
+          : [],
+      })),
+  };
+}
+
+function normalizeConnectorBinding(raw: Record<string, unknown>): ConnectorBinding {
+  return {
+    id: String(raw.id ?? ""),
+    template: String(raw.template ?? ""),
+    name: String(raw.name ?? ""),
+    agent: String(raw.agent ?? ""),
+    network: String(raw.network ?? "none"),
+    status: String(raw.status ?? "missing"),
+    credential_fields: Array.isArray(raw.credential_fields)
+      ? raw.credential_fields.filter((item): item is string => typeof item === "string")
+      : [],
+    created_at: typeof raw.created_at === "number" ? raw.created_at : 0,
+    updated_at: typeof raw.updated_at === "number" ? raw.updated_at : 0,
+  };
+}
+
+export function mapConnectorsView(raw: unknown): ConnectorsView {
+  const payload =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const templatesRaw = Array.isArray(payload.templates) ? payload.templates : [];
+  const bindingsRaw = Array.isArray(payload.bindings) ? payload.bindings : [];
+  return {
+    templates: templatesRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map(normalizeConnectorTemplate),
+    bindings: bindingsRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map(normalizeConnectorBinding),
+  };
+}
+
+export function mapConnectorBinding(raw: unknown): ConnectorBinding {
+  const payload =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const binding =
+    payload.binding && typeof payload.binding === "object"
+      ? (payload.binding as Record<string, unknown>)
+      : payload;
+  return normalizeConnectorBinding(binding);
 }
 
 function defaultOrigin(): string {
@@ -843,6 +916,52 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         `/v1/prs/${Math.trunc(number)}/validate`,
         {},
       ),
+
+    fetchConnectors: async (): Promise<ConnectorsView> => {
+      const raw = await requestJson<Record<string, unknown>>(
+        "GET",
+        "/v1/connectors",
+      );
+      return mapConnectorsView(raw);
+    },
+
+    fetchConnector: async (id: string): Promise<ConnectorBinding> => {
+      const segment = encodePathSegment(id);
+      const raw = await requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/connectors/${segment}`,
+      );
+      return mapConnectorBinding(raw);
+    },
+
+    activateConnector: async (
+      payload: ActivateConnectorPayload,
+    ): Promise<ConnectorBinding> => {
+      const body: Record<string, unknown> = {
+        template: payload.template,
+        agent: payload.agent,
+        config: payload.config,
+        credentials: payload.credentials,
+      };
+      const trimmedName = payload.name?.trim() ?? "";
+      if (trimmedName) {
+        body.name = trimmedName;
+      }
+      const raw = await requestJson<Record<string, unknown>>(
+        "POST",
+        "/v1/connectors",
+        body,
+      );
+      return mapConnectorBinding(raw);
+    },
+
+    revokeConnector: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/connectors/${segment}`,
+      );
+    },
 
     fetchMemory: (
       query?: string,

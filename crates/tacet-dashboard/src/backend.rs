@@ -167,6 +167,22 @@ impl DashboardBackend {
         self.client.validate_pr(number).await
     }
 
+    pub async fn list_connectors(&self) -> Result<Value, DashboardError> {
+        self.client.list_connectors().await
+    }
+
+    pub async fn get_connector(&self, id: &str) -> Result<Value, DashboardError> {
+        self.client.get_connector(id).await
+    }
+
+    pub async fn activate_connector(&self, payload: &Value) -> Result<Value, DashboardError> {
+        self.client.activate_connector(payload).await
+    }
+
+    pub async fn revoke_connector(&self, id: &str) -> Result<Value, DashboardError> {
+        self.client.revoke_connector(id).await
+    }
+
     pub async fn list_memory(
         &self,
         query: Option<&str>,

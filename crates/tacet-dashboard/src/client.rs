@@ -496,6 +496,30 @@ impl ApiClient {
         serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
     }
 
+    /// Lists connector templates and agent bindings via `GET /v1/connectors`.
+    pub async fn list_connectors(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/connectors").await
+    }
+
+    /// Fetches one connector binding status via `GET /v1/connectors/{id}`.
+    pub async fn get_connector(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id.trim())?;
+        self.get_json_value(&format!("/v1/connectors/{segment}"))
+            .await
+    }
+
+    /// Activates a connector for one agent via `POST /v1/connectors`.
+    pub async fn activate_connector(&self, payload: &Value) -> Result<Value, DashboardError> {
+        self.post_json_value("/v1/connectors", Some(payload)).await
+    }
+
+    /// Revokes (disconnects) a connector binding via `DELETE /v1/connectors/{id}`.
+    pub async fn revoke_connector(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id.trim())?;
+        self.delete_json_value(&format!("/v1/connectors/{segment}"))
+            .await
+    }
+
     /// Lists memory entries via `GET /v1/memory`.
     pub async fn list_memory(
         &self,

@@ -49,6 +49,8 @@ pub struct McpServerConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default)]
@@ -65,6 +67,26 @@ impl McpServerConfig {
         }
         if self.command.contains('\0') || self.args.iter().any(|arg| arg.contains('\0')) {
             return Err("MCP server config must not contain NUL bytes".to_string());
+        }
+        if self.env.len() > 64 {
+            return Err("MCP server env must contain at most 64 variables".to_string());
+        }
+        for (key, value) in &self.env {
+            let valid_key = !key.is_empty()
+                && key.len() <= 128
+                && key
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid_key {
+                return Err(format!("MCP server env key `{key}` is invalid"));
+            }
+            if value.contains('\0') || value.len() > 16 * 1024 {
+                return Err(format!("MCP server env value for `{key}` is invalid"));
+            }
         }
         let timeout_ms = if self.timeout_ms == 0 {
             DEFAULT_TIMEOUT_MS
@@ -104,10 +126,23 @@ pub fn build_mcp_command(config: &McpServerConfig) -> Result<Command, String> {
         McpNetworkPolicy::Host => {
             let mut cmd = Command::new(&config.command);
             cmd.args(&config.args);
+            if !config.env.is_empty() {
+                cmd.envs(&config.env);
+            }
             Ok(cmd)
         }
         McpNetworkPolicy::None => {
-            crate::shell::sandboxed_program_command(&config.command, &config.args, true)
+            let env: Vec<(String, String)> = config
+                .env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            crate::shell::sandboxed_program_command_with_env(
+                &config.command,
+                &config.args,
+                true,
+                &env,
+            )
         }
     }
 }
@@ -478,7 +513,12 @@ pub async fn load_mcp_tools(config_path: &Path) -> (Vec<Box<dyn Tool>>, Vec<Stri
         Ok(None) => return (Vec::new(), Vec::new()),
         Err(err) => return (Vec::new(), vec![err]),
     };
+    load_mcp_tools_from_config(config).await
+}
 
+/// Connects to every server of an already loaded [`McpConfig`] and returns
+/// ready-to-register [`Tool`] adapters along with any non-fatal warnings.
+pub async fn load_mcp_tools_from_config(config: McpConfig) -> (Vec<Box<dyn Tool>>, Vec<String>) {
     let mut tools: Vec<Box<dyn Tool>> = Vec::new();
     let mut warnings = Vec::new();
 
@@ -551,6 +591,7 @@ done
         McpServerConfig {
             command: "sh".to_string(),
             args: vec!["-c".to_string(), MOCK_SERVER_SCRIPT.to_string()],
+            env: BTreeMap::new(),
             timeout_ms,
             network: McpNetworkPolicy::Host,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -674,6 +715,49 @@ done
         assert_eq!(cfg.mcp_servers["allowed"].max_response_bytes, 1024);
     }
 
+    #[test]
+    fn load_mcp_config_parses_and_validates_server_env() {
+        let path =
+            std::env::temp_dir().join(format!("tacet_test_env_mcp_{}.json", std::process::id()));
+        let raw = r#"{
+            "mcpServers": {
+                "notes": {
+                    "command": "notes-mcp",
+                    "env": {"NOTES_MCP_TOKEN": "synthetic-env-value"}
+                }
+            }
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+        let cfg = load_mcp_config(&path).unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            cfg.mcp_servers["notes"]
+                .env
+                .get("NOTES_MCP_TOKEN")
+                .map(String::as_str),
+            Some("synthetic-env-value")
+        );
+
+        for (idx, bad_env) in [r#"{"BAD-KEY":"x"}"#, r#"{"1BAD":"x"}"#, r#"{"": "x"}"#]
+            .iter()
+            .enumerate()
+        {
+            let bad_path = std::env::temp_dir().join(format!(
+                "tacet_test_bad_env_mcp_{}_{idx}.json",
+                std::process::id()
+            ));
+            let bad = format!(
+                r#"{{"mcpServers":{{"notes":{{"command":"notes-mcp","env":{bad_env}}}}}}}"#
+            );
+            std::fs::write(&bad_path, bad).unwrap();
+            assert!(
+                load_mcp_config(&bad_path).is_err(),
+                "invalid env config {idx} must be rejected"
+            );
+            let _ = std::fs::remove_file(&bad_path);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn mcp_network_denied_uses_bwrap_unshare_net() {
@@ -682,6 +766,7 @@ done
         let config = McpServerConfig {
             command: "sh".to_string(),
             args: vec!["-c".to_string(), "echo ok".to_string()],
+            env: BTreeMap::new(),
             timeout_ms: 1_000,
             network: McpNetworkPolicy::None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -754,6 +839,7 @@ done
         let mut client = McpClient::connect(McpServerConfig {
             command: "sh".to_string(),
             args: vec!["-c".to_string(), script],
+            env: BTreeMap::new(),
             timeout_ms: 2_000,
             network: McpNetworkPolicy::Host,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,

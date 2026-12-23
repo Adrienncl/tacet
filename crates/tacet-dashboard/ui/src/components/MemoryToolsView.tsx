@@ -6,7 +6,6 @@ import {
   Cpu,
   FileText,
   Globe,
-  Mail,
   Pencil,
   Plug,
   Plus,
@@ -15,11 +14,15 @@ import {
   Trash2,
 } from "lucide-react";
 import type {
+  ActivateConnectorPayload,
   ArchiveSearchMatch,
+  ConnectorBinding,
+  ConnectorsView,
   DriverInfo,
   MemoryEntry,
   SessionListItemView,
   SessionSummaryView,
+  TeamAgent,
 } from "../types";
 import { formatTimestamp } from "../lib/httpTransport";
 import {
@@ -38,6 +41,11 @@ interface MemoryToolsViewProps {
   entries: MemoryEntry[];
   drivers: DriverInfo[];
   sessions: SessionListItemView[];
+  agents: TeamAgent[];
+  connectors: ConnectorsView;
+  onActivateConnector: (payload: ActivateConnectorPayload) => Promise<void>;
+  onRevokeConnector: (id: string) => Promise<void>;
+  onCheckConnector: (id: string) => Promise<ConnectorBinding | null>;
   onRefresh: () => Promise<void>;
   onSearch: (query: string, category: string) => Promise<void>;
   onCreateMemory: (
@@ -72,6 +80,11 @@ export function MemoryToolsView({
   entries,
   drivers,
   sessions,
+  agents,
+  connectors,
+  onActivateConnector,
+  onRevokeConnector,
+  onCheckConnector,
   onRefresh,
   onSearch,
   onCreateMemory,
@@ -101,6 +114,154 @@ export function MemoryToolsView({
   const [sessionSummary, setSessionSummary] =
     useState<SessionSummaryView | null>(null);
   const [loadingSummary, setLoadingSummary] = useState(false);
+
+  const [connectorWizardOpen, setConnectorWizardOpen] = useState(false);
+  const [connectorStep, setConnectorStep] = useState<1 | 2 | 3>(1);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("");
+  const [connectorName, setConnectorName] = useState("");
+  const [connectorAgent, setConnectorAgent] = useState("");
+  const [connectorFieldValues, setConnectorFieldValues] = useState<
+    Record<string, string>
+  >({});
+  const [connectorError, setConnectorError] = useState<string | null>(null);
+  const [activatingConnector, setActivatingConnector] = useState(false);
+  const [revokingConnectorId, setRevokingConnectorId] = useState<string | null>(
+    null,
+  );
+  const [checkingConnectorId, setCheckingConnectorId] = useState<string | null>(
+    null,
+  );
+
+  const selectedTemplate = connectors.templates.find(
+    (template) => template.id === selectedTemplateId,
+  );
+
+  const openConnectorWizard = () => {
+    setConnectorWizardOpen(true);
+    setConnectorStep(1);
+    setSelectedTemplateId("");
+    setConnectorName("");
+    setConnectorAgent(agents[0]?.name ?? "");
+    setConnectorFieldValues({});
+    setConnectorError(null);
+  };
+
+  const chooseConnectorTemplate = (templateId: string) => {
+    const template = connectors.templates.find((item) => item.id === templateId);
+    if (!template) return;
+    const defaults: Record<string, string> = {};
+    for (const field of template.fields) {
+      defaults[field.key] = field.default_value ?? "";
+    }
+    setSelectedTemplateId(template.id);
+    setConnectorName(template.id);
+    setConnectorFieldValues(defaults);
+    setConnectorError(null);
+    setConnectorStep(2);
+  };
+
+  const validateConnectorStepTwo = (): boolean => {
+    if (!selectedTemplate) {
+      setConnectorError("Choisissez un modèle de connecteur.");
+      return false;
+    }
+    if (!connectorAgent.trim()) {
+      setConnectorError("Indiquez l'agent qui recevra ce connecteur.");
+      return false;
+    }
+    if (!connectorName.trim()) {
+      setConnectorError("Indiquez un nom pour ce connecteur.");
+      return false;
+    }
+    for (const field of selectedTemplate.fields) {
+      if (!field.required) continue;
+      if (!(connectorFieldValues[field.key] ?? "").trim()) {
+        setConnectorError(`Le champ « ${field.label} » est obligatoire.`);
+        return false;
+      }
+    }
+    setConnectorError(null);
+    return true;
+  };
+
+  const submitConnectorActivation = async () => {
+    if (!selectedTemplate || activatingConnector) return;
+    if (!validateConnectorStepTwo()) {
+      setConnectorStep(2);
+      return;
+    }
+    const config: Record<string, string> = {};
+    const credentials: Record<string, string> = {};
+    for (const field of selectedTemplate.fields) {
+      const value = connectorFieldValues[field.key] ?? "";
+      if (field.kind === "secret") {
+        if (value.trim()) credentials[field.key] = value.trim();
+      } else if (field.kind === "env_secret") {
+        for (const rawLine of value.split("\n")) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          const separator = line.indexOf("=");
+          if (separator <= 0) {
+            setConnectorError(
+              "Chaque variable secrète doit être au format KEY=VALUE.",
+            );
+            setConnectorStep(2);
+            return;
+          }
+          const key = line.slice(0, separator).trim();
+          const secret = line.slice(separator + 1).trim();
+          if (!key || !secret) {
+            setConnectorError(
+              "Chaque variable secrète doit être au format KEY=VALUE.",
+            );
+            setConnectorStep(2);
+            return;
+          }
+          credentials[key] = secret;
+        }
+      } else if (value.trim()) {
+        config[field.key] = value.trim();
+      }
+    }
+    setActivatingConnector(true);
+    try {
+      await onActivateConnector({
+        template: selectedTemplate.id,
+        name: connectorName.trim() || selectedTemplate.id,
+        agent: connectorAgent.trim(),
+        config,
+        credentials,
+      });
+      setConnectorWizardOpen(false);
+      setConnectorStep(1);
+      setSelectedTemplateId("");
+      setConnectorFieldValues({});
+    } catch (err) {
+      setConnectorError(String(err));
+    } finally {
+      setActivatingConnector(false);
+    }
+  };
+
+  const handleRevokeConnector = async (id: string) => {
+    if (revokingConnectorId) return;
+    setRevokingConnectorId(id);
+    try {
+      await onRevokeConnector(id);
+    } finally {
+      setRevokingConnectorId(null);
+    }
+  };
+
+  const handleCheckConnector = async (id: string) => {
+    if (checkingConnectorId) return;
+    setCheckingConnectorId(id);
+    try {
+      await onCheckConnector(id);
+    } finally {
+      setCheckingConnectorId(null);
+    }
+  };
 
   const handleArchiveSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -284,51 +445,334 @@ export function MemoryToolsView({
             <section className="space-y-3.5">
               <SectionHeading
                 icon={<Globe className="h-4 w-4" />}
-                title="Capacités & Connecteurs du quotidien"
-                description="Outils locaux et connecteurs isolés disponibles pour votre assistant."
+                title="Connecteurs guidés du quotidien"
+                description="Activez Email, Calendrier, Fichiers ou un serveur MCP personnalisé avec des identifiants isolés par agent et une révocation en un clic."
+                action={
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={openConnectorWizard}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Nouveau connecteur
+                  </Button>
+                }
               />
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <Card padding="sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 text-sm font-medium text-ink">
-                      <Globe className="h-4 w-4 text-ink-secondary" />
-                      Recherche &amp; Web
-                    </span>
-                    <Badge tone="success">Actif</Badge>
-                  </div>
-                  <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
-                    Lecture de pages web filtrées et résumées localement.
-                  </p>
-                </Card>
 
-                <Card padding="sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 text-sm font-medium text-ink">
-                      <Plug className="h-4 w-4 text-ink-secondary" />
-                      Connecteurs MCP
-                    </span>
-                    <Badge tone="success">Prêt</Badge>
+              <Card tone="subtle" className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 text-sm font-medium text-ink">
+                    <Plug className="h-4 w-4 text-ink-secondary" />
+                    Connecteurs activés par agent
+                  </span>
+                  <Badge
+                    tone={
+                      connectors.bindings.some((binding) => binding.status === "active")
+                        ? "success"
+                        : "neutral"
+                    }
+                  >
+                    {
+                      connectors.bindings.filter((binding) => binding.status === "active")
+                        .length
+                    }{" "}
+                    actif(s)
+                  </Badge>
+                </div>
+                {connectors.bindings.length === 0 ? (
+                  <EmptyState
+                    compact
+                    icon={<Plug className="h-5 w-5" />}
+                    title="Aucun connecteur activé"
+                    description="Choisissez un modèle pour le configurer pas à pas et l'attribuer à un coéquipier."
+                  />
+                ) : (
+                  <div className="space-y-2">
+                    {connectors.bindings.map((binding) => {
+                      const template = connectors.templates.find(
+                        (item) => item.id === binding.template,
+                      );
+                      const active = binding.status === "active";
+                      return (
+                        <div
+                          key={binding.id}
+                          className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-border-subtle bg-surface-1/80 p-3"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-medium text-ink">
+                                {template?.name ?? binding.template}
+                                <span className="ml-1.5 font-mono text-[11px] text-ink-muted">
+                                  {binding.name}
+                                </span>
+                              </span>
+                              <Badge tone={active ? "success" : "warning"} dot>
+                                {active
+                                  ? "Actif"
+                                  : binding.status === "invalid"
+                                    ? "Configuration invalide"
+                                    : "Fichier manquant"}
+                              </Badge>
+                              <Badge tone="neutral">Agent {binding.agent}</Badge>
+                              <Badge tone="neutral">
+                                Réseau {binding.network}
+                              </Badge>
+                            </div>
+                            <p className="text-[11px] leading-relaxed text-ink-secondary">
+                              Identifiants isolés dans le dossier de cet agent uniquement.
+                              {binding.credential_fields.length > 0
+                                ? ` Champs secrets configurés : ${binding.credential_fields.join(", ")} (valeurs jamais exposées).`
+                                : " Aucun identifiant requis."}
+                            </p>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              loading={checkingConnectorId === binding.id}
+                              onClick={() => void handleCheckConnector(binding.id)}
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              Vérifier
+                            </Button>
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              loading={revokingConnectorId === binding.id}
+                              onClick={() => void handleRevokeConnector(binding.id)}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Révoquer
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                  <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
-                    Branchez vos outils externes en sandbox sans exposer vos
-                    données.
-                  </p>
-                </Card>
+                )}
+              </Card>
 
-                <Card tone="dashed" padding="sm">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-2 text-sm font-medium text-ink">
-                      <Mail className="h-4 w-4 text-accent" />
-                      Mail &amp; Agenda
-                    </span>
-                    <Badge tone="accent">Bientôt</Badge>
+              {connectorWizardOpen && (
+                <Card tone="accent" className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-ink">
+                        Connexion guidée
+                      </h3>
+                      <p className="text-xs text-ink-secondary">
+                        Étape {connectorStep} sur 3
+                        {selectedTemplate
+                          ? ` · ${selectedTemplate.name}`
+                          : " · Choisir un modèle"}
+                      </p>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setConnectorWizardOpen(false)}
+                    >
+                      Fermer
+                    </Button>
                   </div>
-                  <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
-                    Tri, résumés et réponses préparées avec validation en 1
-                    clic.
-                  </p>
+
+                  {connectorStep === 1 && (
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {connectors.templates.length === 0 ? (
+                        <p className="text-xs text-ink-muted">
+                          Aucun modèle disponible depuis le daemon.
+                        </p>
+                      ) : (
+                        connectors.templates.map((template) => (
+                          <button
+                            key={template.id}
+                            type="button"
+                            onClick={() => chooseConnectorTemplate(template.id)}
+                            className="rounded-xl border border-border bg-surface-1/90 p-3 text-left transition-colors hover:border-accent-border hover:bg-surface-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-sm font-medium text-ink">
+                                {template.name}
+                              </span>
+                              <Badge
+                                tone={template.requires_credentials ? "warning" : "neutral"}
+                              >
+                                {template.requires_credentials
+                                  ? "Identifiants requis"
+                                  : "Sans identifiant"}
+                              </Badge>
+                            </div>
+                            <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                              {template.description}
+                            </p>
+                            <p className="mt-1.5 text-[11px] text-ink-muted">
+                              Réseau : {template.network}
+                            </p>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  {connectorStep === 2 && selectedTemplate && (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <label className="space-y-1 text-xs text-ink-secondary">
+                          <span>Agent cible</span>
+                          <Input
+                            list="tacet-connector-agent-options"
+                            value={connectorAgent}
+                            onChange={(e) => setConnectorAgent(e.target.value)}
+                            placeholder="ex. inbox-triager"
+                          />
+                          <datalist id="tacet-connector-agent-options">
+                            {agents.map((agent) => (
+                              <option key={agent.name} value={agent.name} />
+                            ))}
+                          </datalist>
+                        </label>
+                        <label className="space-y-1 text-xs text-ink-secondary">
+                          <span>Nom du connecteur</span>
+                          <Input
+                            value={connectorName}
+                            onChange={(e) => setConnectorName(e.target.value)}
+                            placeholder={selectedTemplate.id}
+                          />
+                        </label>
+                      </div>
+                      {selectedTemplate.fields.map((field) => (
+                        <label
+                          key={field.key}
+                          className="block space-y-1 text-xs text-ink-secondary"
+                        >
+                          <span>
+                            {field.label}
+                            {field.required ? " *" : ""}
+                          </span>
+                          {field.kind === "select" ? (
+                            <Select
+                              value={connectorFieldValues[field.key] ?? ""}
+                              onChange={(e) =>
+                                setConnectorFieldValues((prev) => ({
+                                  ...prev,
+                                  [field.key]: e.target.value,
+                                }))
+                              }
+                            >
+                              {(field.options ?? []).map((option) => (
+                                <option key={option} value={option}>
+                                  {option}
+                                </option>
+                              ))}
+                            </Select>
+                          ) : field.kind === "textarea" ||
+                            field.kind === "env_secret" ? (
+                            <Textarea
+                              rows={3}
+                              value={connectorFieldValues[field.key] ?? ""}
+                              onChange={(e) =>
+                                setConnectorFieldValues((prev) => ({
+                                  ...prev,
+                                  [field.key]: e.target.value,
+                                }))
+                              }
+                              placeholder={field.placeholder ?? ""}
+                              autoComplete="off"
+                              spellCheck={false}
+                            />
+                          ) : (
+                            <Input
+                              type={field.kind === "secret" ? "password" : "text"}
+                              value={connectorFieldValues[field.key] ?? ""}
+                              onChange={(e) =>
+                                setConnectorFieldValues((prev) => ({
+                                  ...prev,
+                                  [field.key]: e.target.value,
+                                }))
+                              }
+                              placeholder={field.placeholder ?? ""}
+                              autoComplete="off"
+                              spellCheck={false}
+                            />
+                          )}
+                        </label>
+                      ))}
+                      {connectorError && (
+                        <p className="text-xs text-danger">{connectorError}</p>
+                      )}
+                      <div className="flex items-center justify-between gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setConnectorStep(1)}
+                        >
+                          Modèle précédent
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => {
+                            if (validateConnectorStepTwo()) setConnectorStep(3);
+                          }}
+                        >
+                          Vérifier avant activation
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {connectorStep === 3 && selectedTemplate && (
+                    <div className="space-y-3">
+                      <div className="space-y-1.5 rounded-xl border border-border-subtle bg-surface-1/85 p-3 text-xs text-ink-secondary">
+                        <p>
+                          <span className="font-medium text-ink">Modèle :</span>{" "}
+                          {selectedTemplate.name}
+                        </p>
+                        <p>
+                          <span className="font-medium text-ink">Agent :</span>{" "}
+                          {connectorAgent.trim() || "—"}
+                        </p>
+                        <p>
+                          <span className="font-medium text-ink">Nom :</span>{" "}
+                          {connectorName.trim() || selectedTemplate.id}
+                        </p>
+                        <p>
+                          <span className="font-medium text-ink">Réseau :</span>{" "}
+                          {selectedTemplate.network}
+                        </p>
+                        <p className="leading-relaxed">
+                          Les secrets sont écrits dans un fichier isolé par agent
+                          (droits propriétaire uniquement, 0600), jamais dans les
+                          réponses API, les événements SSE ou le journal d'audit.
+                        </p>
+                      </div>
+                      {connectorError && (
+                        <p className="text-xs text-danger">{connectorError}</p>
+                      )}
+                      <div className="flex items-center justify-between gap-2">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => setConnectorStep(2)}
+                        >
+                          Modifier
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          loading={activatingConnector}
+                          onClick={() => void submitConnectorActivation()}
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Activer le connecteur
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {connectorError && connectorStep === 1 && (
+                    <p className="text-xs text-danger">{connectorError}</p>
+                  )}
                 </Card>
-              </div>
+              )}
             </section>
           </>
         )}

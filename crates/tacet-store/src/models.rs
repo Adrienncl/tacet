@@ -394,6 +394,33 @@ pub struct MemoryEntry {
     pub created_at: i64,
 }
 
+/// Input used to insert or update a connector binding metadata row.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectorBindingDraft<'a> {
+    pub id: &'a str,
+    pub template: &'a str,
+    pub name: &'a str,
+    pub agent: &'a str,
+    pub network: &'a str,
+    pub config_json: &'a str,
+    pub credential_fields: &'a [String],
+}
+
+/// Metadata of one connector binding attached to a specific agent. Secret
+/// credential values live only in the owner-only per-agent connector file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorBinding {
+    pub id: String,
+    pub template: String,
+    pub name: String,
+    pub agent: String,
+    pub network: String,
+    pub config_json: String,
+    pub credential_fields: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// Persisted checkpoint of an interrupted mission so it can resume later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissionCheckpoint {

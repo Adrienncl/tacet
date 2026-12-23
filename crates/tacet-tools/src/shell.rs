@@ -195,6 +195,17 @@ pub fn sandboxed_program_command(
     args: &[String],
     unshare_net: bool,
 ) -> Result<Command, String> {
+    sandboxed_program_command_with_env(program, args, unshare_net, &[])
+}
+
+/// Same as [`sandboxed_program_command`], additionally injecting explicit
+/// connector environment variables into the already-sanitized environment.
+pub fn sandboxed_program_command_with_env(
+    program: &str,
+    args: &[String],
+    unshare_net: bool,
+    extra_env: &[(String, String)],
+) -> Result<Command, String> {
     #[cfg(target_os = "linux")]
     {
         let is_exec = |p: &Path| {
@@ -215,7 +226,11 @@ pub fn sandboxed_program_command(
         if !bwrap_usable(&bwrap, &ws) {
             return Err("bwrap cannot create namespaces for network isolation".to_string());
         }
-        let env = sanitized_env(std::env::vars_os(), true);
+        let mut env = sanitized_env(std::env::vars_os(), true);
+        for (key, value) in extra_env {
+            env.retain(|(existing, _)| existing != key);
+            env.push((key.clone(), value.clone()));
+        }
         let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
         let argv = build_bwrap_program_args(&ws, program, &os_args, &env, unshare_net)?;
         let mut cmd = Command::new(bwrap);
@@ -224,7 +239,7 @@ pub fn sandboxed_program_command(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (program, args, unshare_net);
+        let _ = (program, args, unshare_net, extra_env);
         Err("Linux bwrap sandboxing is unavailable on this platform".to_string())
     }
 }

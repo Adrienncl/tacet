@@ -351,6 +351,42 @@ async fn purge_memory(
 }
 
 #[tauri::command]
+async fn fetch_connectors(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_connectors()
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_connector(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .get_connector(&id)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn activate_connector(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .activate_connector(&payload)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn revoke_connector(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .revoke_connector(&id)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_drivers(state: State<'_, AppState>) -> Result<Value, String> {
     let backend = state.backend()?;
     backend.drivers().await.map_err(|error| error.message)
@@ -577,6 +613,10 @@ fn main() {
             update_memory,
             delete_memory,
             purge_memory,
+            fetch_connectors,
+            fetch_connector,
+            activate_connector,
+            revoke_connector,
             fetch_drivers,
             fetch_planning,
             fetch_settings,
