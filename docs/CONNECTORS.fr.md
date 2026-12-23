@@ -22,6 +22,26 @@ Chaque pack contient deux fichiers :
 
 ---
 
+## Activation guidée dans l'UI & l'API du daemon
+
+La vue **Mémoire & Outils** propose un parcours guidé en trois étapes : choisir un modèle (**Email**, **Calendrier**, **Fichiers locaux** ou un **serveur MCP personnalisé**), renseigner les champs et le coéquipier cible, vérifier le récapitulatif, puis activer. Chaque lien actif affiche l'agent, la politique réseau, les noms des champs secrets (jamais les valeurs), son état, une action **Vérifier** et un bouton **Révoquer** en un clic.
+
+Points d'API du daemon (les écritures exigent le jeton Bearer habituel ou le cookie de session appairée ; l'IPC Tauri expose les mêmes commandes) :
+
+| Méthode & chemin | Rôle |
+|---|---|
+| `GET /v1/connectors` | Liste les modèles et les liaisons actives par agent (sans secret). |
+| `GET /v1/connectors/{id}` | Vérifie un lien et l'état de son fichier isolé (`active`, `missing`, `invalid`). |
+| `POST /v1/connectors` | Activation guidée : `{template, agent, name?, config, credentials}`. |
+| `DELETE /v1/connectors/{id}` | Révocation en un clic : supprime les métadonnées et le fichier d'identifiants isolé de l'agent. |
+
+Garanties d'isolation :
+- Chaque activation écrit sa propre configuration MCP sous `.tacet/connectors/agents/<agent>/<name>.json` avec des droits propriétaire uniquement `0600` (dossier `0700`). Les outils et identifiants d'un agent ne sont jamais chargés pour un autre agent ni pour un tour sans agent.
+- Les connecteurs MCP personnalisés placent les `credentials` dans l'environnement isolé du processus enfant ; `network` vaut `"none"` par défaut sous `bwrap --unshare-net`.
+- Les valeurs secrètes ne figurent jamais dans les réponses API, les événements SSE ou le journal d'audit ; l'audit n'enregistre que le modèle, le nom, l'agent et les noms des champs secrets.
+
+---
+
 ## Démarrage rapide
 
 ### 1. Lister et installer des connecteurs via la CLI (recommandé)
@@ -107,6 +127,7 @@ Au démarrage d'une session, Tacet n'expose dans le contexte que les noms courts
 
 - `command` (obligatoire, chaîne non vide) : exécutable lancé en JSON-RPC 2.0 sur stdio.
 - `args` (tableau de chaînes optionnel) : arguments de ligne de commande.
+- `env` (objet optionnel) : variables d'environnement explicites du processus enfant (clés valides `[A-Za-z_][A-Za-z0-9_]*`, max 64 entrées, valeur plafonnée à 16 Kio), fusionnées dans l'environnement assaini du sandbox.
 - `timeout_ms` (entier optionnel, défaut `10000`, max `120000`) : délai maximal par requête en millisecondes.
 - `network` (optionnel, défaut `"none"`) : `"none"` ou `"host"`.
 - `max_response_bytes` (entier optionnel, défaut `262144`, max `4194304`) : plafond strict en octets par réponse d'outil.

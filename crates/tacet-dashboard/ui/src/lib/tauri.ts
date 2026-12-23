@@ -1,5 +1,8 @@
 import type {
+  ActivateConnectorPayload,
   AuthStatus,
+  ConnectorBinding,
+  ConnectorsView,
   DashboardConfigView,
   HealthView,
   LiveStatusView,
@@ -7,7 +10,11 @@ import type {
   SessionDetailView,
   SessionsPageView,
 } from "../types";
-import { httpTransport } from "./httpTransport.ts";
+import {
+  httpTransport,
+  mapConnectorBinding,
+  mapConnectorsView,
+} from "./httpTransport.ts";
 
 interface TauriCore {
   invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T>;
@@ -142,6 +149,47 @@ export const api = {
       ? invoke<Record<string, unknown>>("decide_approval", { id, approve })
       : httpTransport.api.decideApproval(id, approve),
 
+  fetchBrowserSessions: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_browser_sessions")
+      : httpTransport.api.fetchBrowserSessions(),
+  fetchBrowserSession: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_browser_session", { agent })
+      : httpTransport.api.fetchBrowserSession(agent),
+  startBrowserSession: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("start_browser_session", { agent })
+      : httpTransport.api.startBrowserSession(agent),
+  browserAction: (agent: string, payload: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_action", { agent, payload })
+      : httpTransport.api.browserAction(agent, payload),
+  browserHumanAction: (agent: string, payload: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_human_action", { agent, payload })
+      : httpTransport.api.browserHumanAction(agent, payload),
+  browserTakeover: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_takeover", { agent })
+      : httpTransport.api.browserTakeover(agent),
+  browserHandback: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_handback", { agent })
+      : httpTransport.api.browserHandback(agent),
+  setBrowserTabPermission: (agent: string, tabId: string, granted: boolean) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("set_browser_tab_permission", {
+          agent,
+          tabId,
+          granted,
+        })
+      : httpTransport.api.setBrowserTabPermission(agent, tabId, granted),
+  teardownBrowserSession: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("teardown_browser_session", { agent })
+      : httpTransport.api.teardownBrowserSession(agent),
+
   fetchTasks: (limit = 30) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_tasks", { limit })
@@ -195,21 +243,60 @@ export const api = {
       ? invoke<Record<string, unknown>>("validate_pr", { number })
       : httpTransport.api.validatePr(number),
 
-  fetchMemory: (query?: string, category?: string) =>
+  fetchConnectors: async (): Promise<ConnectorsView> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<Record<string, unknown>>("fetch_connectors");
+      return mapConnectorsView(raw);
+    }
+    return httpTransport.api.fetchConnectors();
+  },
+  fetchConnector: async (id: string): Promise<ConnectorBinding> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<Record<string, unknown>>("fetch_connector", {
+        id,
+      });
+      return mapConnectorBinding(raw);
+    }
+    return httpTransport.api.fetchConnector(id);
+  },
+  activateConnector: async (
+    payload: ActivateConnectorPayload,
+  ): Promise<ConnectorBinding> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<Record<string, unknown>>("activate_connector", {
+        payload,
+      });
+      return mapConnectorBinding(raw);
+    }
+    return httpTransport.api.activateConnector(payload);
+  },
+  revokeConnector: (id: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("revoke_connector", { id })
+      : httpTransport.api.revokeConnector(id),
+
+  fetchMemory: (query?: string, category?: string, scope?: string) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_memory", {
           query: query || undefined,
           category: category || undefined,
+          scope: scope || undefined,
         })
-      : httpTransport.api.fetchMemory(query, category),
-  createMemory: (category: string, content: string, source: string) =>
+      : httpTransport.api.fetchMemory(query, category, scope),
+  createMemory: (
+    category: string,
+    content: string,
+    source: string,
+    scope?: string,
+  ) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("create_memory", {
           category,
           content,
           source,
+          scope: scope || undefined,
         })
-      : httpTransport.api.createMemory(category, content, source),
+      : httpTransport.api.createMemory(category, content, source, scope),
   updateMemory: (
     id: number,
     category: string,
@@ -267,6 +354,37 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("stop_agent", { name })
       : httpTransport.api.stopAgent(name),
+  fetchAgents: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_agents")
+      : httpTransport.api.fetchAgents(),
+  fetchAgentPresets: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_agent_presets")
+      : httpTransport.api.fetchAgentPresets(),
+  fetchAgent: (name: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_agent", { name })
+      : httpTransport.api.fetchAgent(name),
+  createAgent: (profile: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("create_agent", { profile })
+      : httpTransport.api.createAgent(profile),
+  updateAgent: (name: string, profile: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("update_agent", { name, profile })
+      : httpTransport.api.updateAgent(name, profile),
+  deleteAgent: (name: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("delete_agent", { name })
+      : httpTransport.api.deleteAgent(name),
+  fetchSessionHandoffs: (session: string, limit = 20) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_session_handoffs", {
+          session,
+          limit,
+        })
+      : httpTransport.api.fetchSessionHandoffs(session, limit),
   fetchAudit: (limit = 50) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_audit", { limit })

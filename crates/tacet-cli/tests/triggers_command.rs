@@ -1414,3 +1414,432 @@ fn invalid_agent_and_session_fields_are_rejected_at_load_and_queue_validation() 
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn email_poll_dedups_enforces_budget_runs_task_and_records_sqlite_audit() {
+    let dir = unique_dir("email_source");
+    write_file(
+        &dir,
+        ".tacet/agents/inbox-assistant.json",
+        r#"{"name":"inbox-assistant","role":"ops","driver":"opencode","model":"deepseek-v4","allowed_tools":["read_file"]}"#,
+    );
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"{
+  "rules": [
+    {"kind":"email_received","agent":"inbox-assistant","role":"ops","allowed_action":"run_task","max_retries":0,"max_dispatches":2,"session_id":"session-inbox"}
+  ],
+  "sources": {
+    "email": {"path":"fixtures/email.json","max_items":10}
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "fixtures/email.json",
+        r#"{"messages":[
+  {"id":"msg-1","from":"sender@example.com","subject":"Private subject should not leak","body":"synthetic-email-body-never-store"},
+  {"id":"msg-2","from":"sender@example.com","subject":"Second","body":"synthetic-email-body-never-store"},
+  {"id":"msg-3","from":"sender@example.com","subject":"Third","body":"synthetic-email-body-never-store"}
+]}"#,
+    );
+    let db = dir.join("audit.sqlite");
+    let db_str = db.display().to_string();
+    let poll_overrides = [("TACET_DB_PATH", db_str.as_str())];
+    let first = run_triggers(
+        &dir,
+        &["triggers", "poll", "--source", "email", "--json"],
+        &poll_overrides,
+    );
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let report: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(report["source"], "email");
+    assert_eq!(report["trigger_source"], "email");
+    assert_eq!(report["events"], 3);
+    assert_eq!(report["enqueued"], 3);
+    assert_eq!(report["trigger_budget_exhausted"], 0);
+    assert_eq!(report["queue_len"], 3);
+
+    let second = run_triggers(
+        &dir,
+        &["triggers", "poll", "--source", "email", "--json"],
+        &poll_overrides,
+    );
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    let report: Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(report["events"], 3);
+    assert_eq!(report["enqueued"], 0);
+    assert_eq!(report["duplicate"], 3);
+    assert_eq!(report["queue_len"], 3);
+
+    let state_path = dir.join(".tacet/triggers-state.json");
+    let state_raw = fs::read_to_string(&state_path).unwrap();
+    assert!(!state_raw.contains("synthetic-email-body-never-store"));
+    assert!(!state_raw.contains("Private subject should not leak"));
+    let state: Value = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(state["queue"][0]["kind"], "email_received");
+    assert_eq!(state["queue"][0]["source"], "email");
+    assert_eq!(state["queue"][0]["repo"], "email");
+    assert_eq!(
+        state["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["resource"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["msg-1", "msg-2", "msg-3"]
+    );
+
+    let status = run_triggers(&dir, &["triggers", "status", "--json"], &[]);
+    assert!(status.status.success(), "stderr: {}", stderr(&status));
+    let status: Value = serde_json::from_str(&stdout(&status)).unwrap();
+    let sources = status["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 5);
+    let email = sources
+        .iter()
+        .find(|entry| entry["source"] == "email")
+        .unwrap();
+    assert_eq!(email["configured"], true);
+    assert_eq!(email["rules"], 1);
+    let local_files = sources
+        .iter()
+        .find(|entry| entry["source"] == "local_files")
+        .unwrap();
+    assert_eq!(local_files["configured"], false);
+    assert!(
+        stdout(&run_triggers(&dir, &["triggers", "status"], &[])).contains("Sources:"),
+        "status text must list sources"
+    );
+
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" | tr '\n' ' ' >> "$TACET_LOG"
+printf '\n' >> "$TACET_LOG"
+printf '%s\n' '{"status":"success"}'
+exit 0"#,
+    );
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [
+        ("PATH", path.as_str()),
+        ("TACET_LOG", log_str.as_str()),
+        ("TACET_DB_PATH", db_str.as_str()),
+    ];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["attempted"], 3);
+    assert_eq!(report["succeeded"], 3);
+    assert_eq!(report["queue_len"], 0);
+    assert_eq!(report["results"][0]["source"], "email");
+    assert_eq!(report["results"][0]["kind"], "email_received");
+    assert_eq!(report["results"][0]["resource"], "msg-1");
+    assert_eq!(report["results"][0]["routing"], "profile");
+    assert_eq!(report["results"][0]["profile"], "inbox-assistant");
+    assert!(report["results"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("route=profile"));
+
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().count(), 3);
+    for call in calls.lines() {
+        assert!(call.contains("--agent inbox-assistant"), "call: {call}");
+        assert!(call.contains("--driver opencode"), "call: {call}");
+        assert!(call.contains("--model deepseek-v4"), "call: {call}");
+        assert!(call.contains("--session-id session-inbox"), "call: {call}");
+        assert!(call.contains("--json"), "call: {call}");
+        assert!(
+            !call.contains("--pr"),
+            "local trigger must not push/PR: {call}"
+        );
+        assert!(
+            call.contains("TACET_UNTRUSTED_TRIGGER_EVENT"),
+            "call: {call}"
+        );
+        assert!(call.contains("email_received"), "call: {call}");
+        assert!(
+            !call.contains("synthetic-email-body-never-store"),
+            "call: {call}"
+        );
+    }
+
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    let mut statement = connection
+        .prepare("SELECT action, outcome, actor, summary FROM audit_events ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, String, String, String)> = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        rows.iter().any(|(action, outcome, actor, summary)| {
+            action == "trigger_poll"
+                && outcome == "enqueued"
+                && actor == "cli"
+                && summary.contains("email_received")
+        }),
+        "rows: {rows:?}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(action, outcome, _, _)| action == "trigger_run" && outcome == "succeeded")
+            .count(),
+        3,
+        "rows: {rows:?}"
+    );
+    for (_, _, _, summary) in &rows {
+        assert!(!summary.contains("synthetic-email-body-never-store"));
+        assert!(!summary.contains("Private subject should not leak"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn calendar_poll_keeps_only_upcoming_events_and_dedups() {
+    let dir = unique_dir("calendar_source");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"{
+  "rules": [
+    {"kind":"calendar_upcoming","agent":"calendar-agent","role":"ops","allowed_action":"run_task","max_retries":0,"max_dispatches":2}
+  ],
+  "sources": {
+    "calendar": {"path":"fixtures/calendar.json","horizon_secs":3600,"lookback_secs":0,"max_items":10}
+  }
+}"#,
+    );
+    let snapshot = serde_json::json!({
+        "events": [
+            {"id": "evt-soon", "title": "Soon", "starts_at": now + 120},
+            {"id": "evt-late", "title": "Late", "starts_at": now + 7200},
+            {"id": "evt-past", "title": "Past", "starts_at": now - 120}
+        ]
+    });
+    write_file(&dir, "fixtures/calendar.json", &snapshot.to_string());
+    let first = run_triggers(
+        &dir,
+        &["triggers", "poll", "--source", "calendar", "--json"],
+        &[],
+    );
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let report: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(report["source"], "calendar");
+    assert_eq!(report["trigger_source"], "calendar");
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 1);
+    assert_eq!(report["queue_len"], 1);
+    let state: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(".tacet/triggers-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["queue"][0]["kind"], "calendar_upcoming");
+    assert_eq!(state["queue"][0]["resource"], "evt-soon");
+    assert!(state["queue"][0]["target"].as_u64().unwrap() >= 1);
+
+    let second = run_triggers(
+        &dir,
+        &["triggers", "poll", "--source", "calendar", "--json"],
+        &[],
+    );
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    let report: Value = serde_json::from_str(&stdout(&second)).unwrap();
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 0);
+    assert_eq!(report["duplicate"], 1);
+    assert_eq!(report["queue_len"], 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_files_poll_detects_changes_deletions_skips_sensitive_and_runs_read_only() {
+    let dir = unique_dir("local_files_source");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"{
+  "rules": [
+    {"kind":"local_file_changed","agent":"files-agent","role":"ops","allowed_action":"read_only","max_retries":0,"max_dispatches":2}
+  ],
+  "sources": {
+    "local_files": {"paths":["notes"],"extensions":["md"],"max_files":10}
+  }
+}"#,
+    );
+    write_file(&dir, "notes/a.md", "hello");
+    write_file(&dir, "notes/b.txt", "ignored txt");
+    write_file(&dir, "notes/.env", "SECRET_SHOULD_NOT_BE_WATCHED");
+    let poll = |json: bool| {
+        let args: Vec<&str> = if json {
+            vec!["triggers", "poll", "--source", "local_files", "--json"]
+        } else {
+            vec!["triggers", "poll", "--source", "local_files"]
+        };
+        run_triggers(&dir, &args, &[])
+    };
+    let first = poll(true);
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let report: Value = serde_json::from_str(&stdout(&first)).unwrap();
+    assert_eq!(report["source"], "local_files");
+    assert_eq!(report["trigger_source"], "local_files");
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 1);
+    let state_path = dir.join(".tacet/triggers-state.json");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["queue"][0]["resource"], "notes/a.md");
+    assert!(state["observed"]["local_files:notes/a.md"].is_string());
+    assert!(state["observed"].get("local_files:notes/b.txt").is_none());
+    assert!(state["observed"].get("local_files:notes/.env").is_none());
+    assert!(!fs::read_to_string(&state_path)
+        .unwrap()
+        .contains("SECRET_SHOULD_NOT_BE_WATCHED"));
+
+    let unchanged = poll(true);
+    assert!(unchanged.status.success(), "stderr: {}", stderr(&unchanged));
+    let report: Value = serde_json::from_str(&stdout(&unchanged)).unwrap();
+    assert_eq!(report["events"], 0);
+    assert_eq!(report["enqueued"], 0);
+    assert_eq!(report["queue_len"], 1);
+
+    write_file(&dir, "notes/a.md", "hello changed");
+    let changed = poll(true);
+    assert!(changed.status.success(), "stderr: {}", stderr(&changed));
+    let report: Value = serde_json::from_str(&stdout(&changed)).unwrap();
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 1);
+    assert_eq!(report["queue_len"], 2);
+
+    fs::remove_file(dir.join("notes/a.md")).unwrap();
+    let removed = poll(true);
+    assert!(removed.status.success(), "stderr: {}", stderr(&removed));
+    let report: Value = serde_json::from_str(&stdout(&removed)).unwrap();
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 0);
+    assert_eq!(report["trigger_budget_exhausted"], 1);
+    assert_eq!(report["queue_len"], 2);
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(state["observed"].get("local_files:notes/a.md").is_none());
+
+    let log = dir.join("tacet.log");
+    let log_str = log.display().to_string();
+    write_fake_exe(
+        &dir,
+        "tacet",
+        r#"printf '%s\n' "$*" >> "$TACET_LOG"
+printf '%s\n' '{"status":"success"}'
+exit 0"#,
+    );
+    let path = path_with_bin(&dir.join("bin"));
+    let overrides = [("PATH", path.as_str()), ("TACET_LOG", log_str.as_str())];
+    let run = run_triggers(&dir, &["triggers", "run", "--json"], &overrides);
+    assert!(run.status.success(), "stderr: {}", stderr(&run));
+    let report: Value = serde_json::from_str(&stdout(&run)).unwrap();
+    assert_eq!(report["succeeded"], 2);
+    assert_eq!(report["queue_len"], 0);
+    assert!(report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|result| result["detail"].as_str().unwrap().contains("read_only")));
+    assert!(
+        !log.exists(),
+        "read_only local trigger must not invoke the agent"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn web_watch_polls_baseline_and_changes_from_local_snapshots() {
+    let dir = unique_dir("web_watch_source");
+    write_file(
+        &dir,
+        ".tacet/triggers.json",
+        r#"{
+  "rules": [
+    {"kind":"web_page_changed","agent":"watch-agent","role":"ops","allowed_action":"run_task","max_retries":0,"max_dispatches":3}
+  ],
+  "sources": {
+    "web_watch": {
+      "urls": ["https://example.com/feed"],
+      "snapshot": "fixtures/web.json",
+      "timeout_secs": 5,
+      "max_bytes": 4096
+    }
+  }
+}"#,
+    );
+    write_file(
+        &dir,
+        "fixtures/web.json",
+        r#"{"pages":[{"url":"https://example.com/feed","content":"version one"}]}"#,
+    );
+    let poll = |args: &[&str]| run_triggers(&dir, args, &[]);
+
+    let baseline = poll(&["triggers", "poll", "--source", "web_watch", "--json"]);
+    assert!(baseline.status.success(), "stderr: {}", stderr(&baseline));
+    let report: Value = serde_json::from_str(&stdout(&baseline)).unwrap();
+    assert_eq!(report["source"], "web_watch");
+    assert_eq!(report["trigger_source"], "web_watch");
+    assert_eq!(report["events"], 0);
+    assert_eq!(report["enqueued"], 0);
+    let state_path = dir.join(".tacet/triggers-state.json");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert!(state["observed"]["web_watch:https://example.com/feed"].is_string());
+
+    write_file(
+        &dir,
+        "fixtures/web.json",
+        r#"{"pages":[{"url":"https://example.com/feed","content":"version two"}]}"#,
+    );
+    let changed = poll(&["triggers", "poll", "--source", "web_watch", "--json"]);
+    assert!(changed.status.success(), "stderr: {}", stderr(&changed));
+    let report: Value = serde_json::from_str(&stdout(&changed)).unwrap();
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 1);
+    assert_eq!(report["queue_len"], 1);
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state["queue"][0]["kind"], "web_page_changed");
+    assert_eq!(state["queue"][0]["resource"], "https://example.com/feed");
+
+    let unchanged = poll(&["triggers", "poll", "--source", "web_watch", "--json"]);
+    assert!(unchanged.status.success(), "stderr: {}", stderr(&unchanged));
+    let report: Value = serde_json::from_str(&stdout(&unchanged)).unwrap();
+    assert_eq!(report["events"], 0);
+    assert_eq!(report["enqueued"], 0);
+    assert_eq!(report["queue_len"], 1);
+
+    write_file(
+        &dir,
+        "override.json",
+        r#"{"pages":[{"url":"https://example.com/feed","content":"version three"}]}"#,
+    );
+    let override_poll = poll(&[
+        "triggers",
+        "poll",
+        "--source",
+        "web_watch",
+        "--snapshot",
+        "override.json",
+        "--json",
+    ]);
+    assert!(
+        override_poll.status.success(),
+        "stderr: {}",
+        stderr(&override_poll)
+    );
+    let report: Value = serde_json::from_str(&stdout(&override_poll)).unwrap();
+    assert_eq!(report["events"], 1);
+    assert_eq!(report["enqueued"], 1);
+    assert_eq!(report["queue_len"], 2);
+    let _ = fs::remove_dir_all(&dir);
+}

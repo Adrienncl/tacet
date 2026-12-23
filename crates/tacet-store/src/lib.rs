@@ -29,12 +29,13 @@ pub use backup::{
 pub use error::StoreError;
 pub use models::{
     ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,
-    AuditEventInput, AuditExportQuery, CompletedTurn, DailyAgentUsage, DailySessionUsage,
-    DailyTaskUsage, MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats,
-    MissionCheckpoint, Routine, RoutineRun, RoutineStep, RoutineTriggerMode, SchedulerJobState,
-    SchedulerRun, SchedulerRunUpdate, Session, SessionDigest, SessionSummary, StoredTurnMetrics,
-    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION,
-    DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
+    AuditEventInput, AuditExportQuery, CompletedTurn, ConnectorBinding, ConnectorBindingDraft,
+    DailyAgentUsage, DailySessionUsage, DailyTaskUsage, MemoryCategory, MemoryEntry, Message,
+    MessageRole, MessageStats, MissionCheckpoint, Routine, RoutineRun, RoutineStep,
+    RoutineTriggerMode, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session,
+    SessionDigest, SessionSummary, StoredHandoff, StoredTurnMetrics, TaskBudgetKind, TaskRunState,
+    TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
+    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
     DEFAULT_SESSION_SUMMARY_CHARS, MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
     MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS, MAX_SESSION_SUMMARY_CHARS,
@@ -156,12 +157,20 @@ fn insert_message(
     position: u32,
     role: MessageRole,
     content: &str,
+    agent: Option<&str>,
     now: i64,
 ) -> Result<Message, StoreError> {
     tx.execute(
-        "INSERT INTO messages (session_id, position, role, content, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![session_id, i64::from(position), role.as_str(), content, now],
+        "INSERT INTO messages (session_id, position, role, content, agent, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            session_id,
+            i64::from(position),
+            role.as_str(),
+            content,
+            agent,
+            now
+        ],
     )?;
     Ok(Message {
         id: tx.last_insert_rowid(),
@@ -169,6 +178,7 @@ fn insert_message(
         position,
         role,
         content: content.to_string(),
+        agent: agent.map(str::to_string),
         created_at: now,
     })
 }
@@ -805,7 +815,7 @@ impl Store {
         let now = now_unix();
         let tx = self.conn.transaction()?;
         let position = next_message_position(&tx, session_id)?;
-        let message = insert_message(&tx, session_id, position, role, content, now)?;
+        let message = insert_message(&tx, session_id, position, role, content, None, now)?;
         tx.execute(
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![now, session_id],
@@ -936,14 +946,31 @@ impl Store {
             "INSERT INTO sessions (id, created_at, updated_at) VALUES (?1, ?2, ?2)",
             params![session_id, now],
         )?;
-        let system = insert_message(&tx, session_id, 0, MessageRole::System, system_content, now)?;
-        let user = insert_message(&tx, session_id, 1, MessageRole::User, user_content, now)?;
+        let system = insert_message(
+            &tx,
+            session_id,
+            0,
+            MessageRole::System,
+            system_content,
+            None,
+            now,
+        )?;
+        let user = insert_message(
+            &tx,
+            session_id,
+            1,
+            MessageRole::User,
+            user_content,
+            None,
+            now,
+        )?;
         let assistant = insert_message(
             &tx,
             session_id,
             2,
             MessageRole::Assistant,
             assistant_content,
+            agent,
             now,
         )?;
         if let Some((turn_index, payload_json)) = archived_payload {
@@ -1094,6 +1121,7 @@ impl Store {
             user_position,
             MessageRole::User,
             user_content,
+            None,
             now,
         )?;
         let assistant = insert_message(
@@ -1102,6 +1130,7 @@ impl Store {
             assistant_position,
             MessageRole::Assistant,
             assistant_content,
+            agent,
             now,
         )?;
         if let Some((turn_index, payload_json)) = archived_payload {
@@ -1140,7 +1169,7 @@ impl Store {
     /// Loads a session's permanent messages in insertion order.
     pub fn load_messages(&self, session_id: &str) -> Result<Vec<Message>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session_id, position, role, content, created_at \
+            "SELECT id, session_id, position, role, content, agent, created_at \
              FROM messages WHERE session_id = ?1 ORDER BY position ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |row| {
@@ -1150,12 +1179,13 @@ impl Store {
                 row.get::<_, i64>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?;
         let mut messages = Vec::new();
         for row in rows {
-            let (id, session_id, position, role, content, created_at) = row?;
+            let (id, session_id, position, role, content, agent, created_at) = row?;
             let position = u32::try_from(position).map_err(|_| {
                 StoreError::InvalidStoredValue(format!("message position out of range: {position}"))
             })?;
@@ -1166,6 +1196,7 @@ impl Store {
                 position,
                 role,
                 content,
+                agent,
                 created_at,
             });
         }
@@ -2424,25 +2455,39 @@ impl Store {
             })
     }
 
-    /// Inserts one classified long-term memory entry and returns it.
+    /// Inserts one classified long-term memory entry in the default
+    /// `general` scope and returns it.
     pub fn insert_memory(
         &mut self,
         category: MemoryCategory,
         content: &str,
         source: &str,
     ) -> Result<MemoryEntry, StoreError> {
+        self.insert_memory_scoped(category, content, source, DEFAULT_MEMORY_SCOPE)
+    }
+
+    /// Inserts one classified long-term memory entry in a dedicated scope.
+    pub fn insert_memory_scoped(
+        &mut self,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+        scope: &str,
+    ) -> Result<MemoryEntry, StoreError> {
         validate_memory_fields(content, source)?;
+        validate_memory_scope(scope)?;
         let now = now_unix();
         self.conn.execute(
-            "INSERT INTO long_term_memory (category, content, source, created_at) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![category.as_str(), content, source, now],
+            "INSERT INTO long_term_memory (category, content, source, scope, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![category.as_str(), content, source, scope, now],
         )?;
         Ok(MemoryEntry {
             id: self.conn.last_insert_rowid(),
             category,
             content: content.to_string(),
             source: source.to_string(),
+            scope: scope.to_string(),
             created_at: now,
         })
     }
@@ -2452,7 +2497,7 @@ impl Store {
         let row = self
             .conn
             .query_row(
-                "SELECT id, category, content, source, created_at \
+                "SELECT id, category, content, source, scope, created_at \
                  FROM long_term_memory WHERE id = ?1",
                 params![id],
                 memory_row,
@@ -2478,24 +2523,58 @@ impl Store {
         Ok(affected > 0)
     }
 
+    /// Updates an existing memory entry including its dedicated scope.
+    pub fn update_memory_scoped(
+        &mut self,
+        id: i64,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+        scope: &str,
+    ) -> Result<bool, StoreError> {
+        validate_memory_fields(content, source)?;
+        validate_memory_scope(scope)?;
+        let affected = self.conn.execute(
+            "UPDATE long_term_memory SET category = ?1, content = ?2, source = ?3, scope = ?4 \
+             WHERE id = ?5",
+            params![category.as_str(), content, source, scope, id],
+        )?;
+        Ok(affected > 0)
+    }
+
     /// Searches memory by case-insensitive substring in content or source,
-    /// optionally filtered by category, newest entry first.
+    /// optionally filtered by category, across every scope, newest first.
     pub fn search_memory(
         &self,
         query: &str,
         category: Option<MemoryCategory>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, StoreError> {
+        self.search_memory_scoped(query, category, None, limit)
+    }
+
+    /// Searches memory optionally filtered by category and dedicated scope.
+    pub fn search_memory_scoped(
+        &self,
+        query: &str,
+        category: Option<MemoryCategory>,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemoryEntry>, StoreError> {
+        if let Some(scope) = scope {
+            validate_memory_scope(scope)?;
+        }
         let limit = limit_to_i64_saturating(limit);
         let needle = query.trim().to_lowercase();
         let mut stmt = self.conn.prepare(
-            "SELECT id, category, content, source, created_at FROM long_term_memory \
+            "SELECT id, category, content, source, scope, created_at FROM long_term_memory \
              WHERE (?1 IS NULL OR category = ?1) \
-             AND (instr(lower(content), ?2) > 0 OR instr(lower(source), ?2) > 0) \
-             ORDER BY created_at DESC, id DESC LIMIT ?3",
+             AND (?2 IS NULL OR scope = ?2) \
+             AND (instr(lower(content), ?3) > 0 OR instr(lower(source), ?3) > 0) \
+             ORDER BY created_at DESC, id DESC LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![category.map(MemoryCategory::as_str), needle, limit],
+            params![category.map(MemoryCategory::as_str), scope, needle, limit],
             memory_row,
         )?;
         let mut entries = Vec::new();
@@ -2515,14 +2594,246 @@ impl Store {
 
     /// Deletes all long-term memory entries, optionally restricted to one category.
     pub fn purge_memory(&mut self, category: Option<MemoryCategory>) -> Result<usize, StoreError> {
-        let deleted = match category {
-            Some(category) => self.conn.execute(
+        self.purge_memory_scoped(category, None)
+    }
+
+    /// Deletes memory entries filtered by optional category and scope.
+    pub fn purge_memory_scoped(
+        &mut self,
+        category: Option<MemoryCategory>,
+        scope: Option<&str>,
+    ) -> Result<usize, StoreError> {
+        let deleted = match (category, scope) {
+            (Some(category), Some(scope)) => self.conn.execute(
+                "DELETE FROM long_term_memory WHERE category = ?1 AND scope = ?2",
+                params![category.as_str(), scope],
+            )?,
+            (Some(category), None) => self.conn.execute(
                 "DELETE FROM long_term_memory WHERE category = ?1",
                 params![category.as_str()],
             )?,
-            None => self.conn.execute("DELETE FROM long_term_memory", [])?,
+            (None, Some(scope)) => self.conn.execute(
+                "DELETE FROM long_term_memory WHERE scope = ?1",
+                params![scope],
+            )?,
+            (None, None) => self.conn.execute("DELETE FROM long_term_memory", [])?,
         };
         Ok(deleted)
+    }
+
+    /// Inserts or updates a connector binding bound to one agent. Secret
+    /// credential values are never stored in this table; only the bound
+    /// non-secret configuration and the names of credential fields are kept.
+    pub fn upsert_connector_binding(
+        &mut self,
+        draft: &ConnectorBindingDraft<'_>,
+    ) -> Result<ConnectorBinding, StoreError> {
+        let ConnectorBindingDraft {
+            id,
+            template,
+            name,
+            agent,
+            network,
+            config_json,
+            credential_fields,
+        } = *draft;
+        for (label, value) in [
+            ("connector id", id),
+            ("connector template", template),
+            ("connector name", name),
+            ("connector agent", agent),
+            ("connector network", network),
+        ] {
+            if value.trim().is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+                return Err(StoreError::InvalidStoredValue(format!(
+                    "{label} must be non-empty, bounded and control-free"
+                )));
+            }
+        }
+        if credential_fields.len() > 32
+            || credential_fields
+                .iter()
+                .any(|field| field.trim().is_empty() || field.len() > 128)
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "connector credential field names must be bounded".to_string(),
+            ));
+        }
+        let credential_fields_json = serde_json::to_string(credential_fields)?;
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM connector_bindings WHERE agent = ?1 AND name = ?2",
+                params![agent, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let effective_id = match existing_id {
+            Some(existing) => {
+                tx.execute(
+                    "UPDATE connector_bindings SET template = ?1, network = ?2, \
+                     config_json = ?3, credential_fields_json = ?4, updated_at = ?5 \
+                     WHERE id = ?6",
+                    params![
+                        template,
+                        network,
+                        config_json,
+                        credential_fields_json,
+                        now,
+                        existing
+                    ],
+                )?;
+                existing
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO connector_bindings \
+                     (id, template, name, agent, network, config_json, credential_fields_json, \
+                      created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    params![
+                        id,
+                        template,
+                        name,
+                        agent,
+                        network,
+                        config_json,
+                        credential_fields_json,
+                        now
+                    ],
+                )?;
+                id.to_string()
+            }
+        };
+        let binding = tx.query_row(
+            "SELECT id, template, name, agent, network, config_json, \
+             credential_fields_json, created_at, updated_at \
+             FROM connector_bindings WHERE id = ?1",
+            params![effective_id],
+            connector_binding_row,
+        )?;
+        tx.commit()?;
+        connector_binding_from_tuple(binding)
+    }
+
+    /// Returns one connector binding by id, if present.
+    pub fn load_connector_binding(&self, id: &str) -> Result<Option<ConnectorBinding>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, template, name, agent, network, config_json, \
+                 credential_fields_json, created_at, updated_at \
+                 FROM connector_bindings WHERE id = ?1",
+                params![id],
+                connector_binding_row,
+            )
+            .optional()?;
+        row.map(connector_binding_from_tuple).transpose()
+    }
+
+    /// Lists every connector binding ordered by agent and name.
+    pub fn list_connector_bindings(&self) -> Result<Vec<ConnectorBinding>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, template, name, agent, network, config_json, \
+             credential_fields_json, created_at, updated_at \
+             FROM connector_bindings ORDER BY agent ASC, name ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], connector_binding_row)?;
+        let mut bindings = Vec::new();
+        for row in rows {
+            bindings.push(connector_binding_from_tuple(row?)?);
+        }
+        Ok(bindings)
+    }
+
+    /// Deletes one connector binding, reporting whether it existed.
+    pub fn delete_connector_binding(&mut self, id: &str) -> Result<bool, StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM connector_bindings WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Persists a bounded structured handoff artifact for a shared session.
+    /// The newest 64 handoffs per session are retained.
+    pub fn append_handoff(
+        &mut self,
+        session_id: &str,
+        payload: &Value,
+    ) -> Result<StoredHandoff, StoreError> {
+        let payload_json = serde_json::to_string(payload)?;
+        if payload_json.len() > MAX_HANDOFF_PAYLOAD_BYTES {
+            return Err(StoreError::InvalidStoredValue(
+                "handoff payload is too large".to_string(),
+            ));
+        }
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO handoffs (session_id, from_agent, to_agent, payload, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session_id,
+                payload
+                    .get("from_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user"),
+                payload
+                    .get("to_agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                payload_json,
+                now
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM handoffs WHERE session_id = ?1 AND id NOT IN ( \
+             SELECT id FROM handoffs WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2)",
+            params![session_id, MAX_HANDOFFS_PER_SESSION],
+        )?;
+        tx.commit()?;
+        Ok(StoredHandoff {
+            id,
+            session_id: session_id.to_string(),
+            payload: payload.clone(),
+            created_at: now,
+        })
+    }
+
+    /// Loads persisted handoff payloads for a session, newest first.
+    pub fn load_handoffs(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredHandoff>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, payload, created_at FROM handoffs \
+             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut handoffs = Vec::new();
+        for row in rows {
+            let (id, payload_json, created_at) = row?;
+            let payload: Value = serde_json::from_str(&payload_json).map_err(|_| {
+                StoreError::InvalidStoredValue("invalid stored handoff payload".to_string())
+            })?;
+            handoffs.push(StoredHandoff {
+                id,
+                session_id: session_id.to_string(),
+                payload,
+                created_at,
+            });
+        }
+        Ok(handoffs)
     }
 
     /// Inserts or updates the crash-resume checkpoint of an interrupted task.
@@ -2907,15 +3218,85 @@ impl Store {
             "DELETE FROM settings WHERE key = ?1",
             params![format!("session.title.{session_id}")],
         )?;
+        tx.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![format!("session.members.{session_id}")],
+        )?;
         tx.commit()?;
         Ok(affected > 0)
     }
 }
 
+/// Maximum persisted handoffs retained per session.
+const MAX_HANDOFFS_PER_SESSION: i64 = 64;
+/// Maximum serialized handoff payload size in bytes.
+const MAX_HANDOFF_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_MEMORY_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_MEMORY_SOURCE_BYTES: usize = 512;
+const MAX_MEMORY_SCOPE_BYTES: usize = 128;
+/// Default long-term memory scope shared by unattributed entries.
+pub const DEFAULT_MEMORY_SCOPE: &str = "general";
 
-type MemoryRow = (i64, String, String, String, i64);
+type MemoryRow = (i64, String, String, String, String, i64);
+
+type ConnectorBindingTuple = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn connector_binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectorBindingTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn connector_binding_from_tuple(
+    tuple: ConnectorBindingTuple,
+) -> Result<ConnectorBinding, StoreError> {
+    let (
+        id,
+        template,
+        name,
+        agent,
+        network,
+        config_json,
+        credential_fields_json,
+        created_at,
+        updated_at,
+    ) = tuple;
+    let credential_fields: Vec<String> =
+        serde_json::from_str(&credential_fields_json).map_err(|_| {
+            StoreError::InvalidStoredValue("invalid connector credential fields".to_string())
+        })?;
+    let _: Value = serde_json::from_str(&config_json)
+        .map_err(|_| StoreError::InvalidStoredValue("invalid connector config JSON".to_string()))?;
+    Ok(ConnectorBinding {
+        id,
+        template,
+        name,
+        agent,
+        network,
+        config_json,
+        credential_fields,
+        created_at,
+        updated_at,
+    })
+}
 
 fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
     Ok((
@@ -2924,19 +3305,41 @@ fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
         row.get(2)?,
         row.get(3)?,
         row.get(4)?,
+        row.get(5)?,
     ))
 }
 
 fn memory_entry_from_tuple(
-    (id, category, content, source, created_at): MemoryRow,
+    (id, category, content, source, scope, created_at): MemoryRow,
 ) -> Result<MemoryEntry, StoreError> {
     Ok(MemoryEntry {
         id,
         category: MemoryCategory::from_db(&category)?,
         content,
         source,
+        scope,
         created_at,
     })
+}
+
+/// Validates a dedicated memory scope identifier (`general` or a teammate
+/// scope). Rejects empty values, separators and control characters.
+pub fn validate_memory_scope(scope: &str) -> Result<(), StoreError> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty()
+        || trimmed != scope
+        || trimmed.len() > MAX_MEMORY_SCOPE_BYTES
+        || matches!(trimmed, "." | "..")
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "memory scope must be non-empty, bounded and free of separators or control characters"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_memory_fields(content: &str, source: &str) -> Result<(), StoreError> {
@@ -3275,9 +3678,11 @@ mod tests {
             vec![
                 "archived_turns",
                 "audit_events",
+                "connector_bindings",
                 "daily_agent_usage",
                 "daily_session_usage",
                 "daily_task_usage",
+                "handoffs",
                 "long_term_memory",
                 "messages",
                 "mission_checkpoints",
@@ -5637,5 +6042,175 @@ mod tests {
         assert!(store.delete_routine("r1").unwrap());
         assert!(store.list_routine_runs("r1", 10).unwrap().is_empty());
         assert!(!store.delete_routine("r1").unwrap());
+    }
+
+    #[test]
+    fn connector_bindings_upsert_list_rotate_and_delete_without_secret_values() {
+        let mut store = Store::open_in_memory().unwrap();
+        let binding = store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "conn-1",
+                template: "email",
+                name: "email",
+                agent: "inbox-agent",
+                network: "host",
+                config_json: r#"{"imap_host":"imap.example.com"}"#,
+                credential_fields: &["token".to_string()],
+            })
+            .unwrap();
+        assert_eq!(binding.id, "conn-1");
+        assert_eq!(binding.credential_fields, vec!["token"]);
+        assert_eq!(
+            store
+                .load_connector_binding("conn-1")
+                .unwrap()
+                .unwrap()
+                .agent,
+            "inbox-agent"
+        );
+
+        // Upserting the same (agent, name) rotates metadata and keeps the id.
+        let updated = store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "conn-ignored",
+                template: "calendar",
+                name: "email",
+                agent: "inbox-agent",
+                network: "host",
+                config_json: r#"{"timezone":"UTC"}"#,
+                credential_fields: &["token".to_string(), "refresh_token".to_string()],
+            })
+            .unwrap();
+        assert_eq!(updated.id, "conn-1");
+        assert_eq!(updated.template, "calendar");
+        assert_eq!(updated.credential_fields, vec!["token", "refresh_token"]);
+        assert_eq!(store.list_connector_bindings().unwrap().len(), 1);
+
+        // Invalid identifiers and credential field lists fail closed.
+        assert!(store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "",
+                template: "email",
+                name: "email",
+                agent: "a",
+                network: "host",
+                config_json: "{}",
+                credential_fields: &[],
+            })
+            .is_err());
+        assert!(store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "id2",
+                template: "email",
+                name: "email",
+                agent: "a",
+                network: "host",
+                config_json: "{}",
+                credential_fields: &["".to_string()],
+            })
+            .is_err());
+
+        assert!(store.delete_connector_binding("conn-1").unwrap());
+        assert!(!store.delete_connector_binding("conn-1").unwrap());
+        assert!(store.load_connector_binding("conn-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn scoped_memory_entries_are_isolated_and_purgeable_by_scope() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .insert_memory_scoped(
+                MemoryCategory::Fact,
+                "prefers concise briefs",
+                "user",
+                "research",
+            )
+            .unwrap();
+        store
+            .insert_memory(
+                MemoryCategory::Rule,
+                "always ask before sending email",
+                "user",
+            )
+            .unwrap();
+
+        let research = store
+            .search_memory_scoped("", None, Some("research"), 20)
+            .unwrap();
+        assert_eq!(research.len(), 1);
+        assert_eq!(research[0].scope, "research");
+        let general = store
+            .search_memory_scoped("", None, Some("general"), 20)
+            .unwrap();
+        assert_eq!(general.len(), 1);
+        assert_eq!(general[0].scope, "general");
+        assert_eq!(store.search_memory("", None, 20).unwrap().len(), 2);
+        assert!(store
+            .search_memory_scoped("", None, Some("../bad"), 20)
+            .is_err());
+
+        assert_eq!(
+            store.purge_memory_scoped(None, Some("research")).unwrap(),
+            1
+        );
+        assert_eq!(store.search_memory("", None, 20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn handoffs_persist_newest_first_and_cascade_with_session() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.create_session("s1").unwrap();
+        for index in 0..3 {
+            store
+                .append_handoff(
+                    "s1",
+                    &json!({
+                        "from_agent": "user",
+                        "to_agent": format!("agent-{index}"),
+                        "summary": format!("handoff {index}"),
+                        "artifacts": []
+                    }),
+                )
+                .unwrap();
+        }
+        let handoffs = store.load_handoffs("s1", 2).unwrap();
+        assert_eq!(handoffs.len(), 2);
+        assert_eq!(handoffs[0].payload["to_agent"], "agent-2");
+        assert_eq!(handoffs[1].payload["to_agent"], "agent-1");
+
+        store.delete_session("s1").unwrap();
+        assert!(store.load_handoffs("s1", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn attributed_assistant_messages_keep_agent_metadata() {
+        let mut store = Store::open_in_memory().unwrap();
+        let accounting = TurnAccounting {
+            day: "2026-01-01",
+            tokens: 3,
+            scheduler: None,
+        };
+        let summary = json!({"total_tokens": 3});
+        store
+            .create_session_with_completed_turn_attributed(
+                "s1",
+                "system",
+                "hello @research",
+                "answer",
+                CompletedTurn {
+                    archived_turn: None,
+                    accounting: &accounting,
+                    metrics: TurnMetricsRecord {
+                        turn_index: 0,
+                        summary: &summary,
+                    },
+                },
+                Some("research"),
+            )
+            .unwrap();
+        let messages = store.load_messages("s1").unwrap();
+        assert_eq!(messages[0].agent, None);
+        assert_eq!(messages[1].agent, None);
+        assert_eq!(messages[2].agent.as_deref(), Some("research"));
     }
 }

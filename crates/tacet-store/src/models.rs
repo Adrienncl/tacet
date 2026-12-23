@@ -61,6 +61,19 @@ pub struct Message {
     pub position: u32,
     pub role: MessageRole,
     pub content: String,
+    /// Optional teammate attribution for assistant answers produced by a
+    /// named agent profile (never a tool payload or secret).
+    pub agent: Option<String>,
+    pub created_at: i64,
+}
+
+/// One persisted structured handoff envelope exchanged between teammates in
+/// a shared session. Payloads are bounded JSON documents built by the daemon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredHandoff {
+    pub id: i64,
+    pub session_id: String,
+    pub payload: serde_json::Value,
     pub created_at: i64,
 }
 
@@ -457,7 +470,36 @@ pub struct MemoryEntry {
     pub category: MemoryCategory,
     pub content: String,
     pub source: String,
+    /// Dedicated scope (defaults to `general`, or a teammate's memory scope).
+    pub scope: String,
     pub created_at: i64,
+}
+
+/// Input used to insert or update a connector binding metadata row.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectorBindingDraft<'a> {
+    pub id: &'a str,
+    pub template: &'a str,
+    pub name: &'a str,
+    pub agent: &'a str,
+    pub network: &'a str,
+    pub config_json: &'a str,
+    pub credential_fields: &'a [String],
+}
+
+/// Metadata of one connector binding attached to a specific agent. Secret
+/// credential values live only in the owner-only per-agent connector file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorBinding {
+    pub id: String,
+    pub template: String,
+    pub name: String,
+    pub agent: String,
+    pub network: String,
+    pub config_json: String,
+    pub credential_fields: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// Persisted checkpoint of an interrupted mission so it can resume later.

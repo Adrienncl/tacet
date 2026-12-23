@@ -1,5 +1,9 @@
 import type {
   AuthStatus,
+  ActivateConnectorPayload,
+  ConnectorBinding,
+  ConnectorTemplate,
+  ConnectorsView,
   DashboardConfigView,
   HealthView,
   LiveEventView,
@@ -65,6 +69,7 @@ interface RawMessageDto {
   position: number;
   role: "system" | "user" | "assistant";
   content: string;
+  agent?: string | null;
   created_at?: number;
 }
 
@@ -73,6 +78,7 @@ interface RawSessionDetail {
     id?: string;
     created_at?: number;
     updated_at?: number;
+    members?: string[];
   };
   messages?: RawMessageDto[];
 }
@@ -108,6 +114,11 @@ interface RawStreamEvent {
   outcome?: string;
   tokens?: number;
   error_code?: string;
+  agent?: string;
+  control?: string;
+  reason?: string;
+  action?: string;
+  tab_id?: string;
   metrics?: RawMetricsSummary | null;
 }
 
@@ -210,6 +221,10 @@ export function eventLabelFr(eventType: string): string {
       return "Approbation d'outil demandée";
     case "tool_approval_resolved":
       return "Approbation d'outil traitée";
+    case "browser_state_changed":
+      return "Navigateur : état";
+    case "browser_frame":
+      return "Navigateur : aperçu";
     default:
       return `Événement ${eventType.slice(0, 48)}`;
   }
@@ -279,6 +294,19 @@ function summarizeEvent(raw: RawStreamEvent, eventType: string): {
         summary: `Job ${job} · ${outcome} · ${tokens} tokens${err}`,
         metrics: null,
       };
+    }
+    case "browser_state_changed": {
+      const agent = raw.agent || "(agent)";
+      const control = raw.control || "agent";
+      const reason = raw.reason ? ` · ${raw.reason}` : "";
+      return {
+        summary: `${agent} · contrôle ${control}${reason}`,
+        metrics: null,
+      };
+    }
+    case "browser_frame": {
+      const agent = raw.agent || "(agent)";
+      return { summary: `Aperçu en direct · ${agent}`, metrics: null };
     }
     default:
       return { summary: "", metrics: null };
@@ -354,6 +382,7 @@ export function mapSessionDetail(
     position: m.position,
     role: m.role,
     role_label: roleLabelFr(m.role),
+    agent: m.agent ?? null,
     content: m.content,
     created_at: formatTimestamp(m.created_at),
   }));
@@ -361,8 +390,78 @@ export function mapSessionDetail(
     id: raw.session?.id ?? fallbackId,
     created_at: formatTimestamp(raw.session?.created_at),
     updated_at: formatTimestamp(raw.session?.updated_at),
+    members: raw.session?.members,
     messages,
   };
+}
+
+function normalizeConnectorTemplate(raw: Record<string, unknown>): ConnectorTemplate {
+  const fieldsRaw = Array.isArray(raw.fields) ? raw.fields : [];
+  return {
+    id: String(raw.id ?? ""),
+    name: String(raw.name ?? raw.id ?? ""),
+    description: String(raw.description ?? ""),
+    network: String(raw.network ?? "none"),
+    requires_credentials: Boolean(raw.requires_credentials),
+    skill_filename:
+      typeof raw.skill_filename === "string" ? raw.skill_filename : null,
+    fields: fieldsRaw
+      .filter((field): field is Record<string, unknown> => Boolean(field && typeof field === "object"))
+      .map((field) => ({
+        key: String(field.key ?? ""),
+        label: String(field.label ?? field.key ?? ""),
+        kind: String(field.kind ?? "text"),
+        required: Boolean(field.required),
+        default_value:
+          typeof field.default_value === "string" ? field.default_value : null,
+        placeholder:
+          typeof field.placeholder === "string" ? field.placeholder : null,
+        options: Array.isArray(field.options)
+          ? field.options.filter((item): item is string => typeof item === "string")
+          : [],
+      })),
+  };
+}
+
+function normalizeConnectorBinding(raw: Record<string, unknown>): ConnectorBinding {
+  return {
+    id: String(raw.id ?? ""),
+    template: String(raw.template ?? ""),
+    name: String(raw.name ?? ""),
+    agent: String(raw.agent ?? ""),
+    network: String(raw.network ?? "none"),
+    status: String(raw.status ?? "missing"),
+    credential_fields: Array.isArray(raw.credential_fields)
+      ? raw.credential_fields.filter((item): item is string => typeof item === "string")
+      : [],
+    created_at: typeof raw.created_at === "number" ? raw.created_at : 0,
+    updated_at: typeof raw.updated_at === "number" ? raw.updated_at : 0,
+  };
+}
+
+export function mapConnectorsView(raw: unknown): ConnectorsView {
+  const payload =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const templatesRaw = Array.isArray(payload.templates) ? payload.templates : [];
+  const bindingsRaw = Array.isArray(payload.bindings) ? payload.bindings : [];
+  return {
+    templates: templatesRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map(normalizeConnectorTemplate),
+    bindings: bindingsRaw
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .map(normalizeConnectorBinding),
+  };
+}
+
+export function mapConnectorBinding(raw: unknown): ConnectorBinding {
+  const payload =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const binding =
+    payload.binding && typeof payload.binding === "object"
+      ? (payload.binding as Record<string, unknown>)
+      : payload;
+  return normalizeConnectorBinding(binding);
 }
 
 function defaultOrigin(): string {
@@ -803,6 +902,92 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       );
     },
 
+    fetchBrowserSessions: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/browser/sessions"),
+
+    fetchBrowserSession: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/browser/sessions/${segment}`,
+      );
+    },
+
+    startBrowserSession: (agent: string): Promise<Record<string, unknown>> => {
+      const trimmed = agent.trim();
+      if (!trimmed) {
+        throw new Error("Nom d'agent requis pour démarrer le navigateur.");
+      }
+      return requestJson<Record<string, unknown>>("POST", "/v1/browser/sessions", {
+        agent: trimmed,
+      });
+    },
+
+    browserAction: (
+      agent: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/actions`,
+        payload,
+      );
+    },
+
+    browserHumanAction: (
+      agent: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/human-actions`,
+        payload,
+      );
+    },
+
+    browserTakeover: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/takeover`,
+        {},
+      );
+    },
+
+    browserHandback: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/handback`,
+        {},
+      );
+    },
+
+    setBrowserTabPermission: (
+      agent: string,
+      tabId: string,
+      granted: boolean,
+    ): Promise<Record<string, unknown>> => {
+      const agentSegment = encodePathSegment(agent);
+      const tabSegment = encodePathSegment(tabId);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${agentSegment}/tabs/${tabSegment}/permission`,
+        { granted },
+      );
+    },
+
+    teardownBrowserSession: (agent: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(agent);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/browser/sessions/${segment}/teardown`,
+        {},
+      );
+    },
+
     fetchTasks: (limit = 30): Promise<Record<string, unknown>> => {
       const bounded = clamp(limit, 1, MAX_TASKS_LIMIT);
       return requestJson<Record<string, unknown>>(
@@ -906,18 +1091,69 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         {},
       ),
 
+    fetchConnectors: async (): Promise<ConnectorsView> => {
+      const raw = await requestJson<Record<string, unknown>>(
+        "GET",
+        "/v1/connectors",
+      );
+      return mapConnectorsView(raw);
+    },
+
+    fetchConnector: async (id: string): Promise<ConnectorBinding> => {
+      const segment = encodePathSegment(id);
+      const raw = await requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/connectors/${segment}`,
+      );
+      return mapConnectorBinding(raw);
+    },
+
+    activateConnector: async (
+      payload: ActivateConnectorPayload,
+    ): Promise<ConnectorBinding> => {
+      const body: Record<string, unknown> = {
+        template: payload.template,
+        agent: payload.agent,
+        config: payload.config,
+        credentials: payload.credentials,
+      };
+      const trimmedName = payload.name?.trim() ?? "";
+      if (trimmedName) {
+        body.name = trimmedName;
+      }
+      const raw = await requestJson<Record<string, unknown>>(
+        "POST",
+        "/v1/connectors",
+        body,
+      );
+      return mapConnectorBinding(raw);
+    },
+
+    revokeConnector: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/connectors/${segment}`,
+      );
+    },
+
     fetchMemory: (
       query?: string,
       category?: string,
+      scope?: string,
     ): Promise<Record<string, unknown>> => {
       const params: string[] = [];
       const q = query?.trim() ?? "";
       const cat = category?.trim() ?? "";
+      const sc = scope?.trim() ?? "";
       if (q) {
         params.push(`q=${encodeURIComponent(q)}`);
       }
       if (cat) {
         params.push(`category=${encodeURIComponent(cat)}`);
+      }
+      if (sc) {
+        params.push(`scope=${encodeURIComponent(sc)}`);
       }
       const suffix = params.length > 0 ? `?${params.join("&")}` : "";
       return requestJson<Record<string, unknown>>("GET", `/v1/memory${suffix}`);
@@ -927,12 +1163,15 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       category: string,
       content: string,
       source: string,
-    ): Promise<Record<string, unknown>> =>
-      requestJson<Record<string, unknown>>("POST", "/v1/memory", {
-        category,
-        content,
-        source,
-      }),
+      scope?: string,
+    ): Promise<Record<string, unknown>> => {
+      const payload: Record<string, unknown> = { category, content, source };
+      const trimmedScope = scope?.trim() ?? "";
+      if (trimmedScope) {
+        payload.scope = trimmedScope;
+      }
+      return requestJson<Record<string, unknown>>("POST", "/v1/memory", payload);
+    },
 
     updateMemory: (
       id: number,
@@ -990,6 +1229,54 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         "POST",
         `/v1/agents/${segment}/stop`,
         {},
+      );
+    },
+
+    fetchAgents: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/agents"),
+
+    fetchAgentPresets: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/agents/presets"),
+
+    fetchAgent: (name: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(name);
+      return requestJson<Record<string, unknown>>("GET", `/v1/agents/${segment}`);
+    },
+
+    createAgent: (
+      profile: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/agents", profile),
+
+    updateAgent: (
+      name: string,
+      profile: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(name);
+      return requestJson<Record<string, unknown>>(
+        "PUT",
+        `/v1/agents/${segment}`,
+        profile,
+      );
+    },
+
+    deleteAgent: (name: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(name);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/agents/${segment}`,
+      );
+    },
+
+    fetchSessionHandoffs: (
+      session: string,
+      limit = 20,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      const bounded = clamp(limit, 1, 100);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/sessions/${segment}/handoffs?limit=${bounded}`,
       );
     },
 

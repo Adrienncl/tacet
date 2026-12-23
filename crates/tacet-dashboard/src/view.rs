@@ -354,6 +354,7 @@ pub struct MessageView {
     pub position: u32,
     pub role: String,
     pub role_label: String,
+    pub agent: Option<String>,
     pub created_at: i64,
     pub created_at_label: String,
     pub content: TextContent,
@@ -378,6 +379,7 @@ pub fn message_view(message: &MessageDto) -> MessageView {
         position: message.position,
         role: message.role.as_str().to_string(),
         role_label: message.role.label_fr().to_string(),
+        agent: message.agent.clone(),
         created_at: message.created_at,
         created_at_label: format_timestamp(message.created_at),
         content: TextContent::from_text(&message.content, MESSAGE_PREVIEW_CHARS),
@@ -816,6 +818,8 @@ pub fn event_label_fr(event_type: &str) -> String {
         "tool_budget_exhausted" => "Budget d'outils épuisé".to_string(),
         "turn_completed" => "Tour terminé".to_string(),
         "scheduler_run_finished" => "Job planifié terminé".to_string(),
+        "browser_state_changed" => "Navigateur : état".to_string(),
+        "browser_frame" => "Navigateur : aperçu".to_string(),
         other => format!("Événement {}", truncate_label(other, 48)),
     }
 }

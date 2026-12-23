@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tacet_core::llm::LlmProvider;
 use tacet_core::permissions::PermissionRulesConfig;
+use tacet_drivers::agents::{AgentProfile, GeneralistPreset};
 use tacet_store::{
     ArchiveSearchQuery, AuditChainVerification, AuditEvent, AuditExportQuery, MemoryCategory,
     MemoryEntry, Routine, RoutineRun, RoutineStep, RoutineTriggerMode, Session, Store,
@@ -41,15 +42,21 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
+use crate::agents_admin::{
+    create_profile, delete_profile, get_profile, list_profiles, presets as agent_presets,
+    resolve_mention_routing, update_profile, ProfileError,
+};
 use crate::approval::{ApprovalResolveError, MAX_APPROVAL_ID_BYTES};
+use crate::browser::{BrowserActionInput, BrowserError};
 use crate::config::{
     ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES,
     MAX_API_PAIRING_CODE_TTL_SECS, MAX_API_PAIRING_MAX_OUTSTANDING, MAX_API_PROMPT_BYTES,
     MAX_API_SESSION_TITLE_BYTES,
 };
 use crate::daemon::{
-    current_shutdown_phase, log_event, session_title_setting_key, Clock, PrValidationError,
-    RoutineLaunchError, ShutdownPhase, State as DaemonState, TaskLaunchError, TurnFailure,
+    current_shutdown_phase, log_event, session_members_setting_key, session_title_setting_key,
+    Clock, PrValidationError, RoutineLaunchError, ShutdownPhase, State as DaemonState,
+    TaskLaunchError, TurnFailure,
 };
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
@@ -147,10 +154,20 @@ pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
 /// Maximum serialized response bytes for `GET /v1/team`.
 pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
+/// Default page size for `GET /v1/sessions/{id}/handoffs`.
+pub const DEFAULT_HANDOFFS_LIMIT: usize = 20;
+/// Maximum page size for `GET /v1/sessions/{id}/handoffs`.
+pub const MAX_HANDOFFS_LIMIT: usize = 100;
+/// Maximum serialized response bytes for a session handoffs page.
+pub const MAX_HANDOFFS_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/planning`.
 pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/settings`.
 pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
+/// Maximum serialized UTF-8 byte length of the read-only triggers status response.
+pub const MAX_TRIGGERS_RESPONSE_BYTES: usize = 64 * 1024;
+/// Maximum byte size read from trigger rules/state files for `/v1/triggers`.
+const MAX_TRIGGERS_JSON_BYTES: u64 = 1024 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
 pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
 /// Default page size for `GET /v1/routines`.
@@ -177,6 +194,11 @@ pub const MAX_ROUTINE_STEPS: usize = 50;
 pub const MAX_ROUTINE_STEP_TITLE_BYTES: usize = 128;
 /// Maximum UTF-8 bytes in one routine step instruction.
 pub const MAX_ROUTINE_STEP_INSTRUCTION_BYTES: usize = 4096;
+/// Maximum serialized response bytes for browser session endpoints.
+pub const MAX_BROWSER_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum serialized response bytes for connector catalog and bindings.
+pub const MAX_CONNECTORS_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_CONNECTOR_ID_BYTES: usize = 128;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
 const MAX_PLANNING_SESSIONS: usize = 100;
@@ -620,15 +642,41 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "team"]
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
+        | ["", "v1", "triggers"]
         | ["", "v1", "approvals"]
         | ["", "v1", "routines"]
         | ["", "v1", "routines", _]
         | ["", "v1", "routines", _, "runs"]
         | ["", "v1", "auth", "sessions"]
-        | ["", "v1", "memory"] => true,
-        ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics" | "summary"),
+        | ["", "v1", "agents"]
+        | ["", "v1", "agents", "presets"]
+        | ["", "v1", "agents", _]
+        | ["", "v1", "connectors"]
+        | ["", "v1", "connectors", _]
+        | ["", "v1", "memory"]
+        | ["", "v1", "browser", "sessions"] => true,
+        ["", "v1", "sessions", _, action] => {
+            matches!(*action, "archive" | "metrics" | "summary" | "handoffs")
+        }
+        ["", "v1", "browser", "sessions", _] | ["", "v1", "browser", "sessions", _, "events"] => {
+            true
+        }
         _ => false,
     }
+}
+
+fn is_browser_post_only_route(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        [
+            "",
+            "v1",
+            "browser",
+            "sessions",
+            _,
+            "actions" | "human-actions" | "takeover" | "handback" | "teardown"
+        ] | ["", "v1", "browser", "sessions", _, "tabs", _, "permission"]
+    )
 }
 
 async fn handle_request<P: LlmProvider + 'static>(
@@ -661,6 +709,12 @@ async fn handle_request<P: LlmProvider + 'static>(
         }
         if let ["", "v1", "routines", raw_id] = segments.as_slice() {
             return handle_put_routine(state, request, raw_id).await;
+        }
+        if is_browser_post_only_route(&segments) {
+            return post_only_response();
+        }
+        if let ["", "v1", "agents", raw_name] = segments.as_slice() {
+            return handle_put_agent(state, request, raw_name).await;
         }
         if matches!(
             segments.as_slice(),
@@ -695,6 +749,15 @@ async fn handle_request<P: LlmProvider + 'static>(
         if let ["", "v1", "routines", raw_id] = segments.as_slice() {
             return handle_delete_routine(state, request, raw_id).await;
         }
+        if is_browser_post_only_route(&segments) {
+            return post_only_response();
+        }
+        if let ["", "v1", "connectors", raw_id] = segments.as_slice() {
+            return handle_delete_connector(state, request, raw_id).await;
+        }
+        if let ["", "v1", "agents", raw_name] = segments.as_slice() {
+            return handle_delete_agent(state, request, raw_name).await;
+        }
         if matches!(
             segments.as_slice(),
             ["", "v1", "prs", _, "validate"]
@@ -724,6 +787,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         let segments: Vec<&str> = path.split('/').collect();
         match segments.as_slice() {
             ["", "v1", "sessions"] => return handle_post_session(state, request).await,
+            ["", "v1", "agents"] => return handle_post_agent(state, request).await,
             ["", "v1", "memory"] => return handle_post_memory(state, request).await,
             ["", "v1", "memory", "purge"] => {
                 return handle_post_memory_purge(state, request).await;
@@ -763,6 +827,31 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "approvals", raw_id, action] if matches!(*action, "approve" | "deny") => {
                 return handle_post_approval_decision(state, request, raw_id, *action == "approve")
                     .await;
+            }
+            ["", "v1", "browser", "sessions"] => {
+                return handle_post_browser_session(state, request).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "actions"] => {
+                return handle_post_browser_action(state, request, raw_agent, false).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "human-actions"] => {
+                return handle_post_browser_action(state, request, raw_agent, true).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "takeover"] => {
+                return handle_post_browser_takeover(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "handback"] => {
+                return handle_post_browser_handback(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "teardown"] => {
+                return handle_post_browser_teardown(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "tabs", raw_tab, "permission"] => {
+                return handle_post_browser_tab_permission(state, request, raw_agent, raw_tab)
+                    .await;
+            }
+            ["", "v1", "connectors"] => {
+                return handle_post_connector(state, request).await;
             }
             _ => {
                 if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
@@ -819,6 +908,14 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "sessions", raw_id, "summary"] => {
             decode_segment(raw_id).and_then(|id| handle_session_summary(&state, &id, &params))
         }
+        ["", "v1", "sessions", raw_id, "handoffs"] => {
+            decode_segment(raw_id).and_then(|id| handle_session_handoffs(&state, &id, &params))
+        }
+        ["", "v1", "agents"] => handle_agents_list(&state),
+        ["", "v1", "agents", "presets"] => handle_agent_presets(),
+        ["", "v1", "agents", raw_name] => {
+            decode_segment(raw_name).and_then(|name| handle_agent_detail(&state, &name))
+        }
         ["", "v1", "archive", "search"] => handle_archive_search(&state, &params),
         ["", "v1", "events"] => Ok(handle_events(&state)),
         ["", "v1", "tasks"] => handle_tasks(&state, &params),
@@ -831,7 +928,15 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
+        ["", "v1", "triggers"] => handle_triggers(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
+        ["", "v1", "browser", "sessions"] => handle_browser_sessions(&state),
+        ["", "v1", "browser", "sessions", raw_agent] => {
+            decode_agent_name(raw_agent).and_then(|agent| handle_browser_session(&state, &agent))
+        }
+        ["", "v1", "browser", "sessions", raw_agent, "events"] => {
+            decode_agent_name(raw_agent).and_then(|agent| handle_browser_stream(&state, &agent))
+        }
         ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
@@ -845,6 +950,10 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "routines", raw_id, "runs"] => {
             decode_routine_id(raw_id).and_then(|id| handle_routine_runs(&state, &id, &params))
         }
+        ["", "v1", "browser", "sessions", _, "actions" | "human-actions" | "takeover" | "handback" | "teardown"]
+        | ["", "v1", "browser", "sessions", _, "tabs", _, "permission"] => Ok(post_only_response()),
+        ["", "v1", "connectors"] => handle_connectors(&state).await,
+        ["", "v1", "connectors", raw_id] => handle_connector_detail(&state, raw_id).await,
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -1157,6 +1266,24 @@ fn validate_session_id(session_id: &str) -> Result<(), ApiFailure> {
     Ok(())
 }
 
+fn validate_agent_name(raw: &str) -> Result<String, ApiFailure> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_AGENT_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_agent",
+            "agent name is too long",
+        ));
+    }
+    normalize_agent_name(trimmed).map_err(|message| {
+        ApiFailure::bad_request("invalid_agent", format!("invalid agent name: {message}"))
+    })
+}
+
+fn decode_agent_name(raw_segment: &str) -> Result<String, ApiFailure> {
+    let decoded = decode_segment(raw_segment)?;
+    validate_agent_name(&decoded)
+}
+
 async fn handle_post_session<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
@@ -1173,7 +1300,7 @@ async fn handle_post_session<P: LlmProvider + 'static>(
         Err(_) => {
             return failure_response(ApiFailure::bad_request(
                 "invalid_request",
-                "expected optional string field 'title'",
+                "expected optional string field 'title' and optional 'members' list",
             ))
         }
     };
@@ -1199,10 +1326,49 @@ async fn handle_post_session<P: LlmProvider + 'static>(
             }
         }
     };
-    match state.daemon.create_api_session(title.clone()).await {
+    let members = match parsed.members {
+        None => Vec::new(),
+        Some(raw_members) => {
+            let profiles = list_profiles(&state.daemon.config.agents_dir);
+            let mut members: Vec<String> = Vec::new();
+            for raw in raw_members {
+                let name = match normalize_agent_name(&raw) {
+                    Ok(name) => name,
+                    Err(message) => {
+                        return failure_response(ApiFailure::bad_request(
+                            "invalid_agent",
+                            format!("invalid group member: {message}"),
+                        ))
+                    }
+                };
+                if !profiles.iter().any(|profile| profile.name == name) {
+                    return failure_response(ApiFailure::bad_request(
+                        "unknown_agent",
+                        format!("group member `{name}` is not configured in the team roster"),
+                    ));
+                }
+                if !members.iter().any(|existing| existing == &name) {
+                    members.push(name);
+                }
+            }
+            if members.len() > 32 {
+                return failure_response(ApiFailure::bad_request(
+                    "invalid_request",
+                    "too many group members",
+                ));
+            }
+            members
+        }
+    };
+    let members_meta = (!members.is_empty()).then(|| members.clone());
+    match state
+        .daemon
+        .create_api_session_with_members(title.clone(), members)
+        .await
+    {
         Ok(session) => {
             let response = SessionCreateResponse {
-                session: session_meta_json(&session, title),
+                session: session_meta_json(&session, title, members_meta),
             };
             respond_json(StatusCode::CREATED, &response, MAX_WRITE_RESPONSE_BYTES)
         }
@@ -1259,6 +1425,20 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
             Err(failure) => return failure_response(failure),
         },
     };
+    let routing =
+        match resolve_mention_routing(&state.daemon.config.agents_dir, prompt, agent.as_deref()) {
+            Ok(routing) => routing,
+            Err(message) => {
+                let (code, detail) = message
+                    .split_once(": ")
+                    .unwrap_or(("invalid_agent", message.as_str()));
+                let code = match code {
+                    "unknown_agent" => "unknown_agent",
+                    _ => "invalid_agent",
+                };
+                return failure_response(ApiFailure::bad_request(code, detail.to_string()));
+            }
+        };
     let (outcome, events) = state
         .daemon
         .submit_api_turn(&session_id, prompt, agent)
@@ -1269,6 +1449,8 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
                 ok: true,
                 session_id,
                 answer: success.answer,
+                agent: routing.effective_agent,
+                mentions: routing.mentions,
                 metrics: MetricsSummary::from(&success.metrics),
                 events,
             };
@@ -2172,17 +2354,50 @@ fn validate_memory_source(raw: &str) -> Result<String, ApiFailure> {
     Ok(value.to_string())
 }
 
-fn parse_memory_write(body: Value) -> Result<(MemoryCategory, String, String), ApiFailure> {
+fn validate_memory_scope_query(raw: &str) -> Result<Option<String>, ApiFailure> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if tacet_store::validate_memory_scope(trimmed).is_err() {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            "'scope' must be non-empty, bounded and free of separators or control characters",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_memory_write(
+    body: Value,
+) -> Result<(MemoryCategory, String, String, Option<String>), ApiFailure> {
     let parsed: MemoryWriteRequest = serde_json::from_value(body).map_err(|_| {
         ApiFailure::bad_request(
             "invalid_request",
-            "expected string fields 'category', 'content' and 'source'",
+            "expected string fields 'category', 'content' and 'source', optional 'scope'",
         )
     })?;
     let category = parse_memory_category(&parsed.category, "invalid_request")?;
     let content = validate_memory_content(&parsed.content)?;
     let source = validate_memory_source(&parsed.source)?;
-    Ok((category, content, source))
+    let scope = match parsed
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        None => None,
+        Some(scope) => {
+            if tacet_store::validate_memory_scope(scope).is_err() {
+                return Err(ApiFailure::bad_request(
+                    "invalid_request",
+                    "'scope' must be non-empty, bounded and free of separators or control characters",
+                ));
+            }
+            Some(scope.to_string())
+        }
+    };
+    Ok((category, content, source, scope))
 }
 
 fn memory_not_found() -> ApiFailure {
@@ -2191,6 +2406,159 @@ fn memory_not_found() -> ApiFailure {
         "memory_not_found",
         "unknown memory entry",
     )
+}
+
+fn connectors_failure(failure: crate::connectors::ConnectorFailure) -> ApiFailure {
+    match failure {
+        crate::connectors::ConnectorFailure::Invalid { code, message } => {
+            ApiFailure::bad_request(code, message)
+        }
+        crate::connectors::ConnectorFailure::Store => store_failure("connector_store"),
+        crate::connectors::ConnectorFailure::Io => ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "connector_io_error",
+            "could not write the isolated connector configuration",
+        ),
+    }
+}
+
+fn parse_connector_id(raw: &str) -> Result<String, ApiFailure> {
+    let decoded = decode_segment(raw)?;
+    if decoded.is_empty()
+        || decoded.len() > MAX_CONNECTOR_ID_BYTES
+        || decoded
+            .bytes()
+            .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_'))
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_connector_id",
+            "connector id must be non-empty and bounded",
+        ));
+    }
+    Ok(decoded)
+}
+
+async fn handle_connectors<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+) -> Result<Response, ApiFailure> {
+    let bindings = state
+        .daemon
+        .list_connector_bindings()
+        .await
+        .map_err(|_| store_failure("list_connector_bindings"))?;
+    let response = ConnectorsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        templates: crate::connectors::CONNECTOR_TEMPLATES,
+        bindings: bindings
+            .into_iter()
+            .map(|binding| ConnectorBindingJson::from_binding(state, binding))
+            .collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_CONNECTORS_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_connector_detail<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+    connector_id: &str,
+) -> Result<Response, ApiFailure> {
+    let id = parse_connector_id(connector_id)?;
+    let binding = state
+        .daemon
+        .load_connector_binding(&id)
+        .await
+        .map_err(|_| store_failure("load_connector_binding"))?
+        .ok_or_else(|| {
+            ApiFailure::new(
+                StatusCode::NOT_FOUND,
+                "connector_not_found",
+                "unknown connector binding",
+            )
+        })?;
+    let response = ConnectorDetailResponse {
+        schema_version: API_SCHEMA_VERSION,
+        binding: ConnectorBindingJson::from_binding(state, binding),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_CONNECTORS_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_post_connector<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: crate::connectors::ActivateConnectorRequest =
+        match serde_json::from_value(body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return failure_response(ApiFailure::bad_request(
+                    "invalid_request",
+                    "expected connector fields 'template', 'agent', optional 'name', 'config' and 'credentials'",
+                ))
+            }
+        };
+    match state.daemon.activate_connector(&parsed).await {
+        Ok(binding) => {
+            let response = ConnectorDetailResponse {
+                schema_version: API_SCHEMA_VERSION,
+                binding: ConnectorBindingJson::from_binding(&state, binding),
+            };
+            respond_json(
+                StatusCode::CREATED,
+                &response,
+                MAX_CONNECTORS_RESPONSE_BYTES,
+            )
+        }
+        Err(failure) => failure_response(connectors_failure(failure)),
+    }
+}
+
+async fn handle_delete_connector<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match parse_connector_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.revoke_connector(&id).await {
+        Ok(Some(binding)) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "id": binding.id,
+                "revoked": true,
+            }),
+            MAX_CONNECTORS_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(ApiFailure::new(
+            StatusCode::NOT_FOUND,
+            "connector_not_found",
+            "unknown connector binding",
+        )),
+        Err(failure) => failure_response(connectors_failure(failure)),
+    }
 }
 
 fn handle_memory<P: LlmProvider>(
@@ -2202,7 +2570,13 @@ fn handle_memory<P: LlmProvider>(
         None => None,
         Some(raw) => Some(parse_memory_category(raw, "invalid_query")?),
     };
-    let query = query_value(params, "query").unwrap_or("");
+    let scope = match query_value(params, "scope") {
+        None => None,
+        Some(raw) => validate_memory_scope_query(raw)?,
+    };
+    let query = query_value(params, "q")
+        .or_else(|| query_value(params, "query"))
+        .unwrap_or("");
     if query.len() > MAX_MEMORY_QUERY_BYTES {
         return Err(ApiFailure::bad_request(
             "invalid_query",
@@ -2218,11 +2592,12 @@ fn handle_memory<P: LlmProvider>(
     let entries = {
         let store = lock_store(&state.store);
         store
-            .search_memory(query, category, limit)
+            .search_memory_scoped(query, category, scope.as_deref(), limit)
             .map_err(|_| store_failure("search_memory"))?
     };
     let response = MemoryListResponse {
         limit,
+        scope,
         entries: entries.into_iter().map(MemoryEntryJson::from).collect(),
     };
     Ok(respond_json(
@@ -2243,13 +2618,20 @@ async fn handle_post_memory<P: LlmProvider + 'static>(
         Ok(body) => body,
         Err(failure) => return failure_response(failure),
     };
-    let (category, content, source) = match parse_memory_write(body) {
+    let (category, content, source, scope) = match parse_memory_write(body) {
         Ok(parsed) => parsed,
         Err(failure) => return failure_response(failure),
     };
     match state
         .daemon
-        .create_memory(category, &content, &source)
+        .create_memory_scoped(
+            category,
+            &content,
+            &source,
+            scope
+                .as_deref()
+                .unwrap_or(tacet_store::DEFAULT_MEMORY_SCOPE),
+        )
         .await
     {
         Ok(entry) => respond_json(
@@ -2279,13 +2661,13 @@ async fn handle_put_memory<P: LlmProvider + 'static>(
         Ok(body) => body,
         Err(failure) => return failure_response(failure),
     };
-    let (category, content, source) = match parse_memory_write(body) {
+    let (category, content, source, scope) = match parse_memory_write(body) {
         Ok(parsed) => parsed,
         Err(failure) => return failure_response(failure),
     };
     match state
         .daemon
-        .update_memory(id, category, &content, &source)
+        .update_memory_scoped(id, category, &content, &source, scope.as_deref())
         .await
     {
         Ok(Some(entry)) => respond_json(
@@ -2353,13 +2735,30 @@ async fn handle_post_memory_purge<P: LlmProvider + 'static>(
             Err(failure) => return failure_response(failure),
         },
     };
-    match state.daemon.purge_memory(category).await {
+    let scope = match parsed
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        None => None,
+        Some(raw) => match validate_memory_scope_query(raw) {
+            Ok(scope) => scope,
+            Err(failure) => return failure_response(failure),
+        },
+    };
+    match state
+        .daemon
+        .purge_memory_scoped(category, scope.as_deref())
+        .await
+    {
         Ok(deleted) => respond_json(
             StatusCode::OK,
             &json!({
                 "ok": true,
                 "deleted": deleted,
-                "category": category.map(MemoryCategory::as_str)
+                "category": category.map(MemoryCategory::as_str),
+                "scope": scope
             }),
             MAX_WRITE_RESPONSE_BYTES,
         ),
@@ -3143,6 +3542,12 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
                 model: profile.model.clone(),
                 allowed_tools: profile.allowed_tools.clone(),
                 quota_budget,
+                description: profile.description.clone(),
+                memory_scope: profile.memory_scope.clone(),
+                permissions: profile
+                    .permissions
+                    .as_ref()
+                    .and_then(|value| serde_json::to_value(value).ok()),
                 status,
                 usage: TeamAgentUsageJson {
                     day: task_budget.day.clone(),
@@ -3333,6 +3738,143 @@ fn safe_setting_label(raw: Option<&str>, max_bytes: usize) -> Option<String> {
     Some(bound_label(trimmed, max_bytes))
 }
 
+fn trigger_rule_source(kind: &str) -> Option<&'static str> {
+    match kind {
+        "issue_ready" | "pr_comment" | "ci_failed" => Some("github"),
+        "email_received" => Some("email"),
+        "calendar_upcoming" => Some("calendar"),
+        "local_file_changed" => Some("local_files"),
+        "web_page_changed" => Some("web_watch"),
+        _ => None,
+    }
+}
+
+fn read_trigger_status_json(path: &Path, label: &str) -> Result<Option<Value>, ApiFailure> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "trigger_status_unavailable",
+                format!("could not read {label}"),
+            ))
+        }
+    };
+    if metadata.len() > MAX_TRIGGERS_JSON_BYTES {
+        return Err(ApiFailure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_trigger_config",
+            format!("{label} exceeds {MAX_TRIGGERS_JSON_BYTES} bytes"),
+        ));
+    }
+    let raw = fs::read_to_string(path).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "trigger_status_unavailable",
+            format!("could not read {label}"),
+        )
+    })?;
+    serde_json::from_str(&raw).map(Some).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_trigger_config",
+            format!("{label} is not valid JSON"),
+        )
+    })
+}
+
+fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let config = &state.daemon.config;
+    let rules_value = read_trigger_status_json(&config.triggers_rules_path, "trigger rules")?;
+    let state_value = read_trigger_status_json(&config.triggers_state_path, "trigger state")?;
+    let mut configured_sources: HashSet<String> = HashSet::new();
+    if let Some(Value::Object(sources)) =
+        rules_value.as_ref().and_then(|value| value.get("sources"))
+    {
+        for (name, value) in sources {
+            if !value.is_null() {
+                configured_sources.insert(name.clone());
+            }
+        }
+    }
+    let rule_entries: Vec<&Value> = match rules_value.as_ref() {
+        Some(Value::Array(entries)) => entries.iter().collect(),
+        Some(Value::Object(map)) => map
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let default_github_rules = rules_value.is_none();
+    let state_object = state_value.as_ref().and_then(Value::as_object);
+    let array_len = |key: &str| {
+        state_object
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let observed = state_object
+        .and_then(|map| map.get("observed"))
+        .and_then(Value::as_object);
+    let observed_count = |prefix: &str| {
+        observed.map_or(0, |map| {
+            map.keys().filter(|key| key.starts_with(prefix)).count()
+        })
+    };
+    let mut sources = Vec::new();
+    for label in ["github", "email", "calendar", "local_files", "web_watch"] {
+        let configured = label == "github" || configured_sources.contains(label);
+        let rules = if label == "github" && default_github_rules {
+            3
+        } else {
+            rule_entries
+                .iter()
+                .filter(|rule| {
+                    rule.get("kind")
+                        .and_then(Value::as_str)
+                        .and_then(trigger_rule_source)
+                        == Some(label)
+                })
+                .count()
+        };
+        let observed = match label {
+            "local_files" => observed_count("local_files:"),
+            "web_watch" => observed_count("web_watch:"),
+            _ => 0,
+        };
+        sources.push(json!({
+            "source": label,
+            "label": label,
+            "configured": configured,
+            "rules": rules,
+            "observed": observed,
+            "detail": if configured { "configured" } else { "not configured" },
+        }));
+    }
+    let response = json!({
+        "schema_version": API_SCHEMA_VERSION,
+        "generated_at": (state.daemon.clock)(),
+        "rules_path": ".tacet/triggers.json",
+        "state_path": ".tacet/triggers-state.json",
+        "sources": sources,
+        "queue_len": array_len("queue"),
+        "seen_count": array_len("seen"),
+        "audit_len": array_len("audit"),
+        "dropped_overflow": state_object
+            .and_then(|map| map.get("dropped_overflow"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        "observed_count": observed.map_or(0, |map| map.len()),
+    });
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_TRIGGERS_RESPONSE_BYTES,
+    ))
+}
+
 fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
     let config = &state.daemon.config;
     let engine = &config.engine_config;
@@ -3426,22 +3968,41 @@ async fn handle_approvals<P: LlmProvider + 'static>(
     ))
 }
 
-fn require_paired_session_cookie<P: LlmProvider>(
+fn require_paired_session_cookie_for<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
+    message: &'static str,
 ) -> Result<String, Response> {
     let Some(token) = session_cookie_token(headers) else {
-        return Err(unauthorized_response(
-            "a paired panel session cookie is required for approval decisions",
-        ));
+        return Err(unauthorized_response(message));
     };
     let now = (state.daemon.clock)();
     match lock_auth(&state.auth).validate_session_cookie(token, now) {
         Some(session_id) => Ok(session_id),
-        None => Err(unauthorized_response(
-            "a paired panel session cookie is required for approval decisions",
-        )),
+        None => Err(unauthorized_response(message)),
     }
+}
+
+fn require_paired_session_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    require_paired_session_cookie_for(
+        state,
+        headers,
+        "a paired panel session cookie is required for approval decisions",
+    )
+}
+
+fn require_paired_browser_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    require_paired_session_cookie_for(
+        state,
+        headers,
+        "a paired panel session cookie is required for human browser controls",
+    )
 }
 
 async fn handle_post_approval_decision<P: LlmProvider + 'static>(
@@ -3512,6 +4073,355 @@ impl ApprovalResolveError {
             ),
         }
     }
+}
+
+fn browser_actor<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> &'static str {
+    let Some(token) = session_cookie_token(headers) else {
+        return "api";
+    };
+    let now = (state.daemon.clock)();
+    if lock_auth(&state.auth)
+        .validate_session_cookie(token, now)
+        .is_some()
+    {
+        "panel"
+    } else {
+        "api"
+    }
+}
+
+fn browser_failure(error: BrowserError) -> ApiFailure {
+    let status = match error.code() {
+        "browser_session_not_found" | "browser_tab_not_found" => StatusCode::NOT_FOUND,
+        "browser_session_exists"
+        | "browser_human_takeover_active"
+        | "browser_human_takeover_required"
+        | "browser_tab_limit_reached" => StatusCode::CONFLICT,
+        "browser_tab_permission_required" | "browser_network_denied" => StatusCode::FORBIDDEN,
+        "too_many_browser_sessions" => StatusCode::TOO_MANY_REQUESTS,
+        "browser_profile_error" | "internal_error" | "browser_internal_error" => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiFailure::new(status, error.code(), error.message())
+}
+
+fn handle_browser_sessions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    let sessions = state.daemon.browsers.list();
+    Ok(respond_json(
+        StatusCode::OK,
+        &json!({
+            "schema_version": API_SCHEMA_VERSION,
+            "generated_at": generated_at,
+            "sessions": sessions,
+        }),
+        MAX_BROWSER_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_browser_session<P: LlmProvider>(
+    state: &ApiState<P>,
+    agent: &str,
+) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    match state.daemon.browsers.get(agent) {
+        Ok(session) => Ok(respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "generated_at": generated_at,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        )),
+        Err(error) => Err(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(raw_agent) = body.get("agent").and_then(Value::as_str) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "expected string field 'agent'",
+        ));
+    };
+    let agent = match validate_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    match state.daemon.browsers.start(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::CREATED,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_action<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+    human: bool,
+) -> Response {
+    let actor = if human {
+        if let Err(response) = origin_prelude(&state, &request) {
+            return response;
+        }
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+            return response;
+        }
+        "panel"
+    } else {
+        if let Err(response) = write_prelude(&state, &request) {
+            return response;
+        }
+        browser_actor(&state, request.headers())
+    };
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let input: BrowserActionInput = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_browser_action",
+                "expected a browser action JSON object",
+            ))
+        }
+    };
+    let result = if human {
+        state
+            .daemon
+            .browsers
+            .human_action(actor, &agent, input)
+            .await
+    } else {
+        state
+            .daemon
+            .browsers
+            .agent_action(actor, &agent, input)
+            .await
+    };
+    match result {
+        Ok(result) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "action": result.action,
+                "tab_id": result.tab_id,
+                "session": result.view,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_takeover<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.take_over(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "control": session.control,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_handback<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.hand_back(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "control": session.control,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_teardown<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.teardown(actor, &agent).await {
+        Ok(outcome) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "agent": outcome.agent,
+                "profile_removed": outcome.profile_removed,
+            }),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_tab_permission<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+    raw_tab: &str,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    let tab_id = match decode_segment(raw_tab) {
+        Ok(tab_id) => tab_id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let granted = match body.get("granted") {
+        Some(Value::Bool(granted)) => *granted,
+        _ => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "'granted' must be a boolean",
+            ))
+        }
+    };
+    match state
+        .daemon
+        .browsers
+        .set_tab_permission(actor, &agent, &tab_id, granted)
+        .await
+    {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "tab_id": tab_id,
+                "granted": granted,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+fn handle_browser_stream<P: LlmProvider>(
+    state: &ApiState<P>,
+    agent: &str,
+) -> Result<Response, ApiFailure> {
+    if let Err(error) = state.daemon.browsers.get(agent) {
+        return Err(browser_failure(error));
+    }
+    let receiver = state.events.subscribe();
+    let stream = browser_sse_stream(
+        receiver,
+        state.shutdown.clone(),
+        state.keepalive,
+        agent.to_string(),
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
 }
 
 fn handle_permissions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
@@ -3629,6 +4539,317 @@ fn handle_drivers() -> Response {
     )
 }
 
+fn profile_failure(error: ProfileError) -> ApiFailure {
+    match error {
+        ProfileError::NotFound => ApiFailure::new(
+            StatusCode::NOT_FOUND,
+            "agent_not_found",
+            "unknown agent profile",
+        ),
+        ProfileError::Conflict => ApiFailure::new(
+            StatusCode::CONFLICT,
+            "agent_exists",
+            "agent profile already exists",
+        ),
+        ProfileError::Limit => ApiFailure::bad_request(
+            "agent_limit_reached",
+            "too many agent profiles are configured",
+        ),
+        ProfileError::TooLarge => ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "agent_profile_too_large",
+            "agent profile exceeds the 8 KiB file limit",
+        ),
+        ProfileError::Invalid(message) => ApiFailure::bad_request("invalid_agent_profile", message),
+        ProfileError::Io => ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent_profile_write_failed",
+            "could not persist agent profile",
+        ),
+    }
+}
+
+fn route_agent_name(raw: &str) -> Result<String, ApiFailure> {
+    decode_segment(raw).and_then(|decoded| {
+        if decoded.len() > MAX_AGENT_NAME_BYTES {
+            return Err(ApiFailure::bad_request(
+                "invalid_agent",
+                "agent name is too long",
+            ));
+        }
+        normalize_agent_name(&decoded).map_err(|message| {
+            ApiFailure::bad_request("invalid_agent", format!("invalid agent name: {message}"))
+        })
+    })
+}
+
+fn parse_agent_profile(body: Value, forced_name: Option<&str>) -> Result<AgentProfile, ApiFailure> {
+    let mut object = match body {
+        Value::Object(map) => map,
+        _ => {
+            return Err(ApiFailure::bad_request(
+                "invalid_agent_profile",
+                "agent profile must be a JSON object",
+            ))
+        }
+    };
+    if let Some(name) = forced_name {
+        match object.get("name").and_then(Value::as_str) {
+            Some(existing) if existing != name => {
+                return Err(ApiFailure::bad_request(
+                    "invalid_agent",
+                    "profile name must match the route name",
+                ))
+            }
+            Some(_) => {}
+            None => {
+                object.insert("name".to_string(), json!(name));
+            }
+        }
+    }
+    let profile: AgentProfile = serde_json::from_value(Value::Object(object)).map_err(|error| {
+        ApiFailure::bad_request(
+            "invalid_agent_profile",
+            format!("invalid agent profile: {error}"),
+        )
+    })?;
+    profile
+        .validate()
+        .map_err(|error| ApiFailure::bad_request("invalid_agent_profile", error.to_string()))?;
+    Ok(profile)
+}
+
+fn handle_agents_list<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let agents = list_profiles(&state.daemon.config.agents_dir);
+    respond_agent_json(
+        StatusCode::OK,
+        &AgentsResponse {
+            schema_version: API_SCHEMA_VERSION,
+            agents,
+        },
+    )
+}
+
+fn handle_agent_presets() -> Result<Response, ApiFailure> {
+    respond_agent_json(
+        StatusCode::OK,
+        &AgentPresetsResponse {
+            schema_version: API_SCHEMA_VERSION,
+            presets: agent_presets(),
+        },
+    )
+}
+
+fn handle_agent_detail<P: LlmProvider>(
+    state: &ApiState<P>,
+    raw_name: &str,
+) -> Result<Response, ApiFailure> {
+    let name = normalize_agent_name(raw_name)
+        .map_err(|message| ApiFailure::bad_request("invalid_agent", message))?;
+    let profile = get_profile(&state.daemon.config.agents_dir, &name)
+        .map_err(profile_failure)?
+        .ok_or_else(|| profile_failure(ProfileError::NotFound))?;
+    respond_agent_json(
+        StatusCode::OK,
+        &AgentResponse {
+            schema_version: API_SCHEMA_VERSION,
+            agent: profile,
+        },
+    )
+}
+
+fn respond_agent_json<T: Serialize>(status: StatusCode, value: &T) -> Result<Response, ApiFailure> {
+    let bytes = serde_json::to_vec(value).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "could not serialize response",
+        )
+    })?;
+    if bytes.len() > MAX_WRITE_RESPONSE_BYTES {
+        return Err(response_too_large(MAX_WRITE_RESPONSE_BYTES));
+    }
+    Ok(json_bytes_response(status, bytes))
+}
+
+async fn handle_post_agent<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let profile = match parse_agent_profile(body, None) {
+        Ok(profile) => profile,
+        Err(failure) => return failure_response(failure),
+    };
+    let name = profile.name.clone();
+    let role = profile.role.as_str();
+    let created = match create_profile(&state.daemon.config.agents_dir, profile) {
+        Ok(profile) => profile,
+        Err(error) => return failure_response(profile_failure(error)),
+    };
+    state
+        .daemon
+        .audit(
+            "api",
+            "agent_create",
+            "success",
+            None,
+            None,
+            &format!("name={name} role={role}"),
+        )
+        .await;
+    respond_json(
+        StatusCode::CREATED,
+        &AgentResponse {
+            schema_version: API_SCHEMA_VERSION,
+            agent: created,
+        },
+        MAX_WRITE_RESPONSE_BYTES,
+    )
+}
+
+async fn handle_put_agent<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_name: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let name = match route_agent_name(raw_name) {
+        Ok(name) => name,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let profile = match parse_agent_profile(body, Some(&name)) {
+        Ok(profile) => profile,
+        Err(failure) => return failure_response(failure),
+    };
+    let updated = match update_profile(&state.daemon.config.agents_dir, &name, profile) {
+        Ok(profile) => profile,
+        Err(error) => return failure_response(profile_failure(error)),
+    };
+    state
+        .daemon
+        .audit(
+            "api",
+            "agent_update",
+            "success",
+            None,
+            None,
+            &format!("name={name} role={}", updated.role.as_str()),
+        )
+        .await;
+    respond_json(
+        StatusCode::OK,
+        &AgentResponse {
+            schema_version: API_SCHEMA_VERSION,
+            agent: updated,
+        },
+        MAX_WRITE_RESPONSE_BYTES,
+    )
+}
+
+async fn handle_delete_agent<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_name: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let name = match route_agent_name(raw_name) {
+        Ok(name) => name,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    if let Err(error) = delete_profile(&state.daemon.config.agents_dir, &name) {
+        return failure_response(profile_failure(error));
+    }
+    state
+        .daemon
+        .audit(
+            "api",
+            "agent_delete",
+            "success",
+            None,
+            None,
+            &format!("name={name}"),
+        )
+        .await;
+    respond_json(
+        StatusCode::OK,
+        &json!({"ok": true, "name": name, "deleted": true}),
+        MAX_WRITE_RESPONSE_BYTES,
+    )
+}
+
+fn handle_session_handoffs<P: LlmProvider>(
+    state: &ApiState<P>,
+    session_id: &str,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    validate_session_id(session_id)?;
+    if params.iter().any(|(key, _)| key != "limit") {
+        return Err(ApiFailure::bad_request(
+            "invalid_query",
+            "unsupported query parameter for session handoffs",
+        ));
+    }
+    let limit = parse_limit(params, DEFAULT_HANDOFFS_LIMIT, MAX_HANDOFFS_LIMIT)?;
+    let handoffs = {
+        let store = lock_store(&state.store);
+        if store
+            .load_session(session_id)
+            .map_err(|_| store_failure("load_session"))?
+            .is_none()
+        {
+            return Err(session_not_found());
+        }
+        store
+            .load_handoffs(session_id, limit)
+            .map_err(|_| store_failure("load_handoffs"))?
+    };
+    let handoffs: Vec<Value> = handoffs
+        .into_iter()
+        .map(|record| {
+            let payload = record.payload;
+            json!({
+                "id": record.id,
+                "session_id": record.session_id,
+                "created_at": record.created_at,
+                "from_agent": payload.get("from_agent").cloned().unwrap_or_else(|| json!("user")),
+                "to_agent": payload.get("to_agent").cloned().unwrap_or_else(|| json!("unknown")),
+                "summary": payload.get("summary").cloned().unwrap_or(Value::Null),
+                "artifacts": payload.get("artifacts").cloned().unwrap_or_else(|| json!([])),
+                "report": payload.get("report").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let response = HandoffsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        session_id: session_id.to_string(),
+        limit,
+        handoffs,
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_HANDOFFS_RESPONSE_BYTES,
+    ))
+}
+
 fn handle_sessions<P: LlmProvider>(
     state: &ApiState<P>,
     params: &[(String, String)],
@@ -3714,6 +4935,19 @@ fn handle_session_detail<P: LlmProvider>(
         .get_setting(&session_title_setting_key(&session.id))
         .ok()
         .flatten();
+    let members = store
+        .get_setting(&session_members_setting_key(&session.id))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|values| {
+            values
+                .into_iter()
+                .filter_map(|value| normalize_agent_name(&value).ok())
+                .take(32)
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| !values.is_empty());
     let messages = store
         .load_messages(session_id)
         .map_err(|_| store_failure("load_messages"))?;
@@ -3723,12 +4957,15 @@ fn handle_session_detail<P: LlmProvider>(
         .map(|message| MessageJson {
             position: message.position,
             role: message.role.as_str().to_string(),
+            agent: message
+                .agent
+                .and_then(|raw| normalize_agent_name(&raw).ok()),
             content: message.content,
             created_at: message.created_at,
         })
         .collect();
     let response = SessionDetailResponse {
-        session: session_meta_json(&session, title),
+        session: session_meta_json(&session, title, members),
         messages,
     };
     Ok(respond_json(
@@ -4166,6 +5403,124 @@ fn sse_stream(
     })
 }
 
+fn browser_event_for_agent(event: &EventRecord, agent: &str) -> bool {
+    match event {
+        EventRecord::BrowserStateChanged {
+            agent: event_agent, ..
+        }
+        | EventRecord::BrowserFrame {
+            agent: event_agent, ..
+        } => event_agent == agent,
+        _ => false,
+    }
+}
+
+fn browser_sse_stream(
+    receiver: broadcast::Receiver<StreamEvent>,
+    shutdown: watch::Receiver<ShutdownPhase>,
+    keepalive: Duration,
+    agent: String,
+) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    struct BrowserSseState {
+        receiver: broadcast::Receiver<StreamEvent>,
+        shutdown: watch::Receiver<ShutdownPhase>,
+        interval: tokio::time::Interval,
+        connected: bool,
+        done: bool,
+        agent: String,
+    }
+
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive,
+        keepalive.max(Duration::from_millis(1)),
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let initial = BrowserSseState {
+        receiver,
+        shutdown,
+        interval,
+        connected: false,
+        done: false,
+        agent,
+    };
+
+    stream::unfold(initial, |mut state| async move {
+        if state.done {
+            return None;
+        }
+        if !state.connected {
+            state.connected = true;
+            return Some((Ok(Bytes::from_static(b": connected\n\n")), state));
+        }
+        let outcome = {
+            let BrowserSseState {
+                receiver,
+                shutdown,
+                interval,
+                agent,
+                ..
+            } = &mut state;
+            loop {
+                if current_shutdown_phase(shutdown).is_some() {
+                    break SseOutcome::Closed;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                if current_shutdown_phase(shutdown).is_some() {
+                                    break SseOutcome::Closed;
+                                }
+                            }
+                            Err(_) => break SseOutcome::Closed,
+                        }
+                    }
+                    received = receiver.recv() => {
+                        match received {
+                            Ok(event) => {
+                                if !browser_event_for_agent(&event.event, agent) {
+                                    continue;
+                                }
+                                match encode_sse_event(&event) {
+                                    Some(bytes) => break SseOutcome::Item(bytes),
+                                    None => continue,
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                break SseOutcome::Lagged(skipped);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break SseOutcome::Closed,
+                        }
+                    }
+                    _ = interval.tick() => {
+                        break SseOutcome::Item(Bytes::from_static(b": keepalive\n\n"));
+                    }
+                }
+            }
+        };
+        match outcome {
+            SseOutcome::Item(bytes) => Some((Ok(bytes), state)),
+            SseOutcome::Closed => None,
+            SseOutcome::Lagged(skipped) => {
+                log_event("warn", "api_subscriber_lagged", json!({"skipped": skipped}));
+                let payload = json!({
+                    "schema_version": API_SCHEMA_VERSION,
+                    "error": {
+                        "code": "subscriber_lagged",
+                        "message": "subscriber fell behind the bounded event queue; stream closed"
+                    }
+                });
+                state.done = true;
+                Some((
+                    Ok(Bytes::from(format!("event: error\ndata: {payload}\n\n"))),
+                    state,
+                ))
+            }
+        }
+    })
+}
+
 fn encode_sse_event(event: &StreamEvent) -> Option<Bytes> {
     let encoded = serde_json::to_vec(event).ok()?;
     if encoded.len() > MAX_SSE_EVENT_BYTES {
@@ -4361,14 +5716,21 @@ struct SessionMetaJson {
     updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    members: Option<Vec<String>>,
 }
 
-fn session_meta_json(session: &Session, title: Option<String>) -> SessionMetaJson {
+fn session_meta_json(
+    session: &Session,
+    title: Option<String>,
+    members: Option<Vec<String>>,
+) -> SessionMetaJson {
     SessionMetaJson {
         id: session.id.clone(),
         created_at: session.created_at,
         updated_at: session.updated_at,
         title,
+        members,
     }
 }
 
@@ -4377,6 +5739,8 @@ fn session_meta_json(session: &Session, title: Option<String>) -> SessionMetaJso
 struct CreateSessionRequest {
     #[serde(default)]
     title: Option<String>,
+    #[serde(default, alias = "agents", alias = "group_agents")]
+    members: Option<Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -4398,6 +5762,10 @@ struct TurnSubmitResponse {
     ok: bool,
     session_id: String,
     answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mentions: Vec<String>,
     metrics: MetricsSummary,
     events: Vec<EventRecord>,
 }
@@ -4538,6 +5906,12 @@ struct TeamAgentJson {
     model: Option<String>,
     allowed_tools: Vec<String>,
     quota_budget: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<serde_json::Value>,
     status: &'static str,
     usage: TeamAgentUsageJson,
     active_turns: Vec<TeamTurnJson>,
@@ -4564,6 +5938,32 @@ struct TeamResponse {
     usage: TeamUsageJson,
     task_budget: TaskBudgetHealth,
     emergency_stop: EmergencyStopHealth,
+}
+
+#[derive(Serialize)]
+struct AgentsResponse {
+    schema_version: u32,
+    agents: Vec<AgentProfile>,
+}
+
+#[derive(Serialize)]
+struct AgentResponse {
+    schema_version: u32,
+    agent: AgentProfile,
+}
+
+#[derive(Serialize)]
+struct AgentPresetsResponse {
+    schema_version: u32,
+    presets: Vec<GeneralistPreset>,
+}
+
+#[derive(Serialize)]
+struct HandoffsResponse {
+    schema_version: u32,
+    session_id: String,
+    limit: usize,
+    handoffs: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -4766,6 +6166,7 @@ struct MemoryEntryJson {
     category: String,
     content: String,
     source: String,
+    scope: String,
     created_at: i64,
 }
 
@@ -4776,6 +6177,7 @@ impl From<MemoryEntry> for MemoryEntryJson {
             category: entry.category.as_str().to_string(),
             content: entry.content,
             source: entry.source,
+            scope: entry.scope,
             created_at: entry.created_at,
         }
     }
@@ -4789,6 +6191,8 @@ struct MemoryEntryResponse {
 #[derive(Serialize)]
 struct MemoryListResponse {
     limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
     entries: Vec<MemoryEntryJson>,
 }
 
@@ -4798,6 +6202,8 @@ struct MemoryWriteRequest {
     category: String,
     content: String,
     source: String,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4805,12 +6211,64 @@ struct MemoryWriteRequest {
 struct MemoryPurgeRequest {
     #[serde(default)]
     category: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConnectorBindingJson {
+    id: String,
+    template: String,
+    name: String,
+    agent: String,
+    network: String,
+    status: &'static str,
+    credential_fields: Vec<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Serialize)]
+struct ConnectorsResponse {
+    schema_version: u32,
+    generated_at: i64,
+    templates: &'static [crate::connectors::ConnectorTemplate],
+    bindings: Vec<ConnectorBindingJson>,
+}
+
+#[derive(Serialize)]
+struct ConnectorDetailResponse {
+    schema_version: u32,
+    binding: ConnectorBindingJson,
+}
+
+impl ConnectorBindingJson {
+    fn from_binding<P: LlmProvider + 'static>(
+        state: &ApiState<P>,
+        binding: tacet_store::ConnectorBinding,
+    ) -> Self {
+        let status = state.daemon.connector_status(&binding);
+        let credential_fields = crate::connectors::credential_field_summary(&binding);
+        Self {
+            id: binding.id,
+            template: binding.template,
+            name: binding.name,
+            agent: binding.agent,
+            network: binding.network,
+            status,
+            credential_fields,
+            created_at: binding.created_at,
+            updated_at: binding.updated_at,
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct MessageJson {
     position: u32,
     role: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     content: String,
     created_at: i64,
 }

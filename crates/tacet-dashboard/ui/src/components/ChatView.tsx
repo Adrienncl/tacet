@@ -1,21 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowRight,
   ArrowUp,
+  AtSign,
   BookOpen,
   CalendarDays,
   CheckCircle2,
   ChevronDown,
   FilePenLine,
+  Globe,
   Loader2,
   Mail,
   MessageSquare,
   MessageSquarePlus,
   ShieldAlert,
   Square,
+  Users,
   XCircle,
 } from "lucide-react";
 import type {
   AuthStatus,
+  HandoffView,
   LiveEventView,
   PendingApproval,
   SessionDetailView,
@@ -23,6 +28,7 @@ import type {
   TeamAgent,
 } from "../types";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { BrowserPanel } from "./BrowserPanel";
 import { Badge, Button, LoadingState, Select } from "./ui";
 
 const QUICK_PROMPTS = [
@@ -61,6 +67,7 @@ interface ChatViewProps {
   liveEvents: LiveEventView[];
   approvals: PendingApproval[];
   agents: TeamAgent[];
+  handoffs: HandoffView[];
   authStatus: AuthStatus;
   onSelectSession: (id: string) => void;
   onCreateSession: () => Promise<void>;
@@ -68,6 +75,7 @@ interface ChatViewProps {
   onStopTurn: () => Promise<void>;
   onDecideApproval: (id: string, approve: boolean) => Promise<void>;
   onOpenSettings: () => void;
+  onOpenTeammates: () => void;
 }
 
 export function ChatView({
@@ -79,6 +87,7 @@ export function ChatView({
   liveEvents,
   approvals,
   agents,
+  handoffs,
   authStatus,
   onSelectSession,
   onCreateSession,
@@ -86,11 +95,13 @@ export function ChatView({
   onStopTurn,
   onDecideApproval,
   onOpenSettings,
+  onOpenTeammates,
 }: ChatViewProps) {
   const [draft, setDraft] = useState("");
   const [selectedAgent, setSelectedAgent] = useState("");
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
+  const [browserOpen, setBrowserOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const visibleMessages = (sessionDetail?.messages ?? []).filter(
@@ -155,6 +166,22 @@ export function ChatView({
           </Button>
         </div>
 
+        <div className="border-b border-border-subtle px-2 py-2">
+          <button
+            type="button"
+            onClick={onOpenTeammates}
+            className="flex w-full items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-2/70 px-3 py-2 text-left text-xs font-medium text-ink-secondary transition-colors hover:border-accent-border hover:bg-surface-2 hover:text-ink"
+          >
+            <span className="flex items-center gap-2">
+              <Users className="h-3.5 w-3.5 text-accent" />
+              <span>Coéquipiers</span>
+            </span>
+            <span className="tabular-nums rounded-md bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-muted">
+              {agents.length}
+            </span>
+          </button>
+        </div>
+
         <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
           {sessions.length === 0 ? (
             <div className="px-3 py-8 text-center">
@@ -216,6 +243,15 @@ export function ChatView({
             <Button
               variant="secondary"
               size="sm"
+              onClick={onOpenTeammates}
+              title="Gérer les coéquipiers"
+              className="min-h-[38px]"
+            >
+              <Users className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => {
                 setMobileSessionsOpen(false);
                 void onCreateSession();
@@ -262,6 +298,23 @@ export function ChatView({
               )}
             </div>
           )}
+        </div>
+
+        {/* Opt-in isolated browser side panel toggle */}
+        <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-1/50 px-4 py-2 sm:px-6">
+          <span className="truncate text-[11px] text-ink-muted">
+            Navigateur isolé par agent · aperçu en direct et prise de main
+          </span>
+          <Button
+            variant={browserOpen ? "primary" : "secondary"}
+            size="xs"
+            aria-pressed={browserOpen}
+            onClick={() => setBrowserOpen((previous) => !previous)}
+            title="Ouvrir ou fermer le panneau navigateur"
+          >
+            <Globe className="h-3.5 w-3.5" />
+            Navigateur
+          </Button>
         </div>
 
         {/* Pending tool approvals strip */}
@@ -400,6 +453,11 @@ export function ChatView({
               <div className="space-y-6 pb-4">
                 {visibleMessages.map((msg) => {
                   const isUser = msg.role === "user";
+                  const responder =
+                    msg.role === "assistant" && msg.agent ? msg.agent : null;
+                  const teammate = responder
+                    ? agents.find((agent) => agent.name === responder)
+                    : null;
                   return (
                     <div
                       key={`${msg.position}-${msg.created_at}`}
@@ -412,13 +470,19 @@ export function ChatView({
                       ) : (
                         <article className="w-full rounded-2xl border border-border-subtle bg-surface-1/70 px-5 py-4">
                           <div className="mb-2.5 flex items-center justify-between gap-2 text-xs">
-                            <div className="flex items-center gap-2">
-                              <span className="flex h-5 w-5 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-[10px] font-bold text-accent">
-                                T
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="flex h-5 w-5 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-[10px] font-bold uppercase text-accent">
+                                {responder ? responder.slice(0, 1) : "T"}
                               </span>
                               <span className="font-medium text-ink">
-                                Tacet
+                                {responder ?? "Tacet"}
                               </span>
+                              {responder && (
+                                <Badge tone="accent">@{responder}</Badge>
+                              )}
+                              {teammate?.role && (
+                                <Badge tone="neutral">{teammate.role}</Badge>
+                              )}
                             </div>
                             <span className="tabular-nums text-[11px] text-ink-muted">
                               {msg.created_at}
@@ -430,6 +494,36 @@ export function ChatView({
                     </div>
                   );
                 })}
+
+                {handoffs.length > 0 && (
+                  <div className="rounded-2xl border border-border-subtle bg-surface-1/50 px-4 py-3">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-semibold text-ink-secondary">
+                      <ArrowRight className="h-3.5 w-3.5 text-accent" />
+                      <span>Passages de relais structurés</span>
+                    </div>
+                    <ul className="space-y-1.5">
+                      {handoffs.slice(0, 5).map((handoff) => (
+                        <li
+                          key={handoff.id}
+                          className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border-subtle bg-canvas/70 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <span className="font-mono text-accent">
+                            {handoff.from_agent}
+                          </span>
+                          <ArrowRight className="h-3 w-3 text-ink-muted" />
+                          <span className="font-mono font-medium text-ink">
+                            @{handoff.to_agent}
+                          </span>
+                          {handoff.summary && (
+                            <span className="min-w-0 flex-1 truncate text-ink-muted">
+                              {handoff.summary}
+                            </span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {sending && (
                   <div className="rounded-2xl border border-border bg-surface-1/80 px-5 py-4">
@@ -468,12 +562,39 @@ export function ChatView({
             className="mx-auto max-w-3xl"
           >
             <div className="rounded-2xl border border-border-strong bg-surface-2 p-2.5 shadow-sm transition-colors focus-within:border-accent-border">
+              {agents.length > 0 && (
+                <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-border-subtle px-1 pb-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
+                    <AtSign className="h-3 w-3" />
+                    Mentionner :
+                  </span>
+                  {agents.slice(0, 8).map((agent) => (
+                    <button
+                      key={agent.name}
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => {
+                          const prefix =
+                            prev && !prev.endsWith(" ") && !prev.endsWith("\n")
+                              ? `${prev} `
+                              : prev;
+                          return `${prefix}@${agent.name} `;
+                        })
+                      }
+                      title={agent.description || agent.role || agent.name}
+                      className="rounded-full border border-border bg-surface-3 px-2 py-0.5 font-mono text-[11px] text-ink-secondary transition-colors hover:border-accent-border hover:text-accent"
+                    >
+                      @{agent.name}
+                    </button>
+                  ))}
+                </div>
+              )}
               <textarea
                 rows={2}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Écrivez un message à Tacet…"
+                placeholder="Écrivez un message à Tacet ou mentionnez @coéquipier…"
                 className="w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-ink placeholder:text-ink-muted outline-none"
               />
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle px-1 pt-2">
@@ -528,6 +649,17 @@ export function ChatView({
           </form>
         </div>
       </div>
+
+      {browserOpen && (
+        <div className="fixed inset-x-0 top-12 bottom-0 z-30 flex min-h-0 bg-canvas md:static md:z-auto md:w-80 md:shrink-0 md:border-l md:border-border">
+          <BrowserPanel
+            agents={agents}
+            liveEvents={liveEvents}
+            authStatus={authStatus}
+            onClose={() => setBrowserOpen(false)}
+          />
+        </div>
+      )}
     </div>
   );
 }

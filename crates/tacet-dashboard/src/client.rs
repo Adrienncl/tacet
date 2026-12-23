@@ -498,6 +498,103 @@ impl ApiClient {
         self.post_json_value(&path, Some(&payload)).await
     }
 
+    /// Lists isolated per-agent browser sessions via `GET /v1/browser/sessions`.
+    pub async fn list_browser_sessions(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/browser/sessions").await
+    }
+
+    /// Fetches one browser session via `GET /v1/browser/sessions/{agent}`.
+    pub async fn get_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.get_json_value(&format!("/v1/browser/sessions/{segment}"))
+            .await
+    }
+
+    /// Starts an isolated browser session via `POST /v1/browser/sessions`.
+    pub async fn start_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let payload = json!({ "agent": agent });
+        self.post_json_value("/v1/browser/sessions", Some(&payload))
+            .await
+    }
+
+    /// Sends a bounded agent browser action through `POST .../actions`.
+    pub async fn browser_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/actions"),
+            Some(payload),
+        )
+        .await
+    }
+
+    /// Sends a human browser action through `POST .../human-actions`.
+    pub async fn browser_human_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/human-actions"),
+            Some(payload),
+        )
+        .await
+    }
+
+    /// Pauses agent browser control for human takeover via `POST .../takeover`.
+    pub async fn browser_takeover(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/takeover"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Resumes agent browser control via `POST .../handback`.
+    pub async fn browser_handback(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/handback"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Grants or revokes explicit per-tab agent permission via `POST .../tabs/{id}/permission`.
+    pub async fn set_browser_tab_permission(
+        &self,
+        agent: &str,
+        tab_id: &str,
+        granted: bool,
+    ) -> Result<Value, DashboardError> {
+        let agent_segment = encode_session_id(agent)?;
+        let tab_segment = encode_session_id(tab_id)?;
+        let payload = json!({ "granted": granted });
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{agent_segment}/tabs/{tab_segment}/permission"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Tears down one browser session and its isolated profile via `POST .../teardown`.
+    pub async fn teardown_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/teardown"),
+            Some(&payload),
+        )
+        .await
+    }
+
     /// Fetches `GET /v1/tasks`.
     pub async fn list_tasks(&self, limit: usize) -> Result<Value, DashboardError> {
         let limit = limit.clamp(1, 100);
@@ -545,11 +642,36 @@ impl ApiClient {
         serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
     }
 
-    /// Lists memory entries via `GET /v1/memory`.
-    pub async fn list_memory(
+    /// Lists connector templates and agent bindings via `GET /v1/connectors`.
+    pub async fn list_connectors(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/connectors").await
+    }
+
+    /// Fetches one connector binding status via `GET /v1/connectors/{id}`.
+    pub async fn get_connector(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id.trim())?;
+        self.get_json_value(&format!("/v1/connectors/{segment}"))
+            .await
+    }
+
+    /// Activates a connector for one agent via `POST /v1/connectors`.
+    pub async fn activate_connector(&self, payload: &Value) -> Result<Value, DashboardError> {
+        self.post_json_value("/v1/connectors", Some(payload)).await
+    }
+
+    /// Revokes (disconnects) a connector binding via `DELETE /v1/connectors/{id}`.
+    pub async fn revoke_connector(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id.trim())?;
+        self.delete_json_value(&format!("/v1/connectors/{segment}"))
+            .await
+    }
+
+    /// Lists memory entries via `GET /v1/memory`, optionally filtered by scope.
+    pub async fn list_memory_scoped(
         &self,
         query: Option<&str>,
         category: Option<&str>,
+        scope: Option<&str>,
     ) -> Result<Value, DashboardError> {
         let mut params = Vec::new();
         if let Some(q) = query.map(str::trim).filter(|v| !v.is_empty()) {
@@ -557,6 +679,9 @@ impl ApiClient {
         }
         if let Some(cat) = category.map(str::trim).filter(|v| !v.is_empty()) {
             params.push(format!("category={}", encode_query_component(cat)));
+        }
+        if let Some(scope) = scope.map(str::trim).filter(|v| !v.is_empty()) {
+            params.push(format!("scope={}", encode_query_component(scope)));
         }
         let path = if params.is_empty() {
             "/v1/memory".to_string()
@@ -566,6 +691,34 @@ impl ApiClient {
         self.get_json_value(&path).await
     }
 
+    /// Lists memory entries via `GET /v1/memory`.
+    pub async fn list_memory(
+        &self,
+        query: Option<&str>,
+        category: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.list_memory_scoped(query, category, None).await
+    }
+
+    /// Creates a long-term memory entry in a dedicated scope.
+    pub async fn create_memory_scoped(
+        &self,
+        category: &str,
+        content: &str,
+        source: &str,
+        scope: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let mut payload = json!({
+            "category": category,
+            "content": content,
+            "source": source,
+        });
+        if let Some(scope) = scope.map(str::trim).filter(|v| !v.is_empty()) {
+            payload["scope"] = json!(scope);
+        }
+        self.post_json_value("/v1/memory", Some(&payload)).await
+    }
+
     /// Creates a long-term memory entry via `POST /v1/memory`.
     pub async fn create_memory(
         &self,
@@ -573,12 +726,8 @@ impl ApiClient {
         content: &str,
         source: &str,
     ) -> Result<Value, DashboardError> {
-        let payload = json!({
-            "category": category,
-            "content": content,
-            "source": source,
-        });
-        self.post_json_value("/v1/memory", Some(&payload)).await
+        self.create_memory_scoped(category, content, source, None)
+            .await
     }
 
     /// Updates a long-term memory entry via `PUT /v1/memory/{id}`.
@@ -654,6 +803,53 @@ impl ApiClient {
         let segment = encode_session_id(name)?;
         let payload = json!({ "source": "ui" });
         self.post_json_value(&format!("/v1/agents/{segment}/stop"), Some(&payload))
+            .await
+    }
+
+    /// Lists generalist teammate profiles via `GET /v1/agents`.
+    pub async fn list_agents(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/agents").await
+    }
+
+    /// Fetches built-in generalist presets via `GET /v1/agents/presets`.
+    pub async fn agent_presets(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/agents/presets").await
+    }
+
+    /// Fetches one teammate profile via `GET /v1/agents/{name}`.
+    pub async fn get_agent(&self, name: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(name)?;
+        self.get_json_value(&format!("/v1/agents/{segment}")).await
+    }
+
+    /// Creates a teammate profile via `POST /v1/agents`.
+    pub async fn create_agent(&self, profile: &Value) -> Result<Value, DashboardError> {
+        self.post_json_value("/v1/agents", Some(profile)).await
+    }
+
+    /// Updates a teammate profile via `PUT /v1/agents/{name}`.
+    pub async fn update_agent(&self, name: &str, profile: &Value) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(name)?;
+        self.put_json_value(&format!("/v1/agents/{segment}"), profile)
+            .await
+    }
+
+    /// Deletes a teammate profile via `DELETE /v1/agents/{name}`.
+    pub async fn delete_agent(&self, name: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(name)?;
+        self.delete_json_value(&format!("/v1/agents/{segment}"))
+            .await
+    }
+
+    /// Lists structured handoffs for a session via `GET /v1/sessions/{id}/handoffs`.
+    pub async fn session_handoffs(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(session_id)?;
+        let limit = limit.clamp(1, 100);
+        self.get_json_value(&format!("/v1/sessions/{segment}/handoffs?limit={limit}"))
             .await
     }
 
