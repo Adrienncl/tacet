@@ -139,6 +139,47 @@ export interface TeamAgent {
   };
 }
 
+export interface PairedSessionInfo {
+  id: string;
+  created_at?: number;
+  last_seen_at?: number;
+  expires_at?: number;
+}
+
+export interface ArchiveSearchMatch {
+  session_id: string;
+  turn_index: number;
+  created_at?: number;
+  snippet: string;
+}
+
+export interface SessionSummaryView {
+  session_id: string;
+  max_chars?: number;
+  message_count?: number;
+  system_messages?: number;
+  user_messages?: number;
+  assistant_messages?: number;
+  included_messages?: number;
+  omitted_messages?: number;
+  truncated?: boolean;
+  text: string;
+}
+
+export interface AuditIntegrityView {
+  valid?: boolean;
+  ok?: boolean;
+  checked?: number;
+  checked_events?: number;
+  events_checked?: number;
+  total_events?: number;
+  first_bad_id?: number | null;
+  first_broken_id?: number | null;
+  reason?: string | null;
+  error?: string | null;
+  detail?: string | null;
+}
+
 export interface ToastMessage {
   id: number;
   kind: "info" | "success" | "error";

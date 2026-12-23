@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use tacet_dashboard::backend::status_or_stopped;
 use tacet_dashboard::client::{
-    AuthStatus, DEFAULT_ARCHIVE_LIMIT, DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
+    AuthStatus, DEFAULT_ARCHIVE_LIMIT, DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_AUDIT_EXPORT_LIMIT,
+    DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
 };
 use tacet_dashboard::sse::{LiveControl, LiveOptions, LiveSink};
 use tacet_dashboard::view::{
@@ -107,6 +108,21 @@ async fn pair_with_code(state: State<'_, AppState>, code: String) -> Result<Auth
 async fn logout_auth(state: State<'_, AppState>) -> Result<AuthStatus, String> {
     let backend = state.backend()?;
     backend.logout().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_auth_sessions(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.auth_sessions().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn revoke_auth_session(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .revoke_auth_session(&id)
+        .await
+        .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -407,6 +423,46 @@ async fn fetch_audit_integrity(state: State<'_, AppState>) -> Result<Value, Stri
 }
 
 #[tauri::command]
+async fn export_audit(state: State<'_, AppState>, limit: Option<usize>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .export_audit(limit.unwrap_or(DEFAULT_AUDIT_EXPORT_LIMIT))
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn search_archive(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    session: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .search_archive(
+            query.as_deref(),
+            session.as_deref(),
+            limit.unwrap_or(DEFAULT_ARCHIVE_SEARCH_LIMIT),
+        )
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_session_summary(
+    state: State<'_, AppState>,
+    session: String,
+    max_chars: Option<usize>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .session_summary(&session, max_chars)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn emergency_stop(state: State<'_, AppState>) -> Result<Value, String> {
     let backend = state.backend()?;
     backend
@@ -500,6 +556,8 @@ fn main() {
             set_bearer_token,
             pair_with_code,
             logout_auth,
+            fetch_auth_sessions,
+            revoke_auth_session,
             fetch_health,
             fetch_sessions,
             create_session,
@@ -529,6 +587,9 @@ fn main() {
             stop_agent,
             fetch_audit,
             fetch_audit_integrity,
+            export_audit,
+            search_archive,
+            fetch_session_summary,
             emergency_stop,
             emergency_reset,
             start_live,

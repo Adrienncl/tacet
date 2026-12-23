@@ -90,6 +90,14 @@ export const api = {
     isTauriRuntime()
       ? invoke<AuthStatus>("logout_auth")
       : httpTransport.api.logoutAuth(),
+  fetchAuthSessions: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_auth_sessions")
+      : httpTransport.api.fetchAuthSessions(),
+  revokeAuthSession: (id: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("revoke_auth_session", { id })
+      : httpTransport.api.revokeAuthSession(id),
 
   fetchHealth: () =>
     isTauriRuntime()
@@ -239,6 +247,25 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_audit_integrity")
       : httpTransport.api.fetchAuditIntegrity(),
+  exportAudit: (limit = 100) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("export_audit", { limit })
+      : httpTransport.api.exportAudit(limit),
+  searchArchive: (query?: string, session?: string, limit = 20) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("search_archive", {
+          query: query || undefined,
+          session: session || undefined,
+          limit,
+        })
+      : httpTransport.api.searchArchive(query, session, limit),
+  fetchSessionSummary: (session: string, maxChars?: number) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_session_summary", {
+          session,
+          maxChars: maxChars ?? undefined,
+        })
+      : httpTransport.api.fetchSessionSummary(session, maxChars),
   emergencyStop: () =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("emergency_stop")

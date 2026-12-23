@@ -114,6 +114,9 @@ interface RawStreamEvent {
 const MAX_SESSIONS_LIMIT = 200;
 const MAX_TASKS_LIMIT = 100;
 const MAX_AUDIT_LIMIT = 200;
+const MAX_AUDIT_EXPORT_LIMIT = 500;
+const MAX_ARCHIVE_SEARCH_LIMIT = 100;
+const MAX_SESSION_SUMMARY_CHARS = 4_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const LONG_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -705,6 +708,21 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       return { authenticated: false, mode: "none" };
     },
 
+    fetchAuthSessions: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/auth/sessions"),
+
+    revokeAuthSession: (id: string): Promise<Record<string, unknown>> => {
+      const trimmed = id.trim();
+      if (!trimmed) {
+        throw new Error("Identifiant de session invalide.");
+      }
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        "/v1/auth/sessions/revoke",
+        { session_id: trimmed },
+      );
+    },
+
     fetchHealth: async (): Promise<HealthView> => {
       const raw = await requestJson<RawHealthSnapshot>("GET", "/v1/health");
       return mapHealthSnapshot(raw);
@@ -923,6 +941,50 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
 
     fetchAuditIntegrity: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/audit/integrity"),
+
+    exportAudit: (limit = 100): Promise<Record<string, unknown>> => {
+      const bounded = clamp(limit, 1, MAX_AUDIT_EXPORT_LIMIT);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/audit/export?limit=${bounded}`,
+      );
+    },
+
+    searchArchive: (
+      query?: string,
+      session?: string,
+      limit = 20,
+    ): Promise<Record<string, unknown>> => {
+      const bounded = clamp(limit, 1, MAX_ARCHIVE_SEARCH_LIMIT);
+      const params = [`limit=${bounded}`];
+      const q = query?.trim() ?? "";
+      const sid = session?.trim() ?? "";
+      if (q) {
+        params.push(`query=${encodeURIComponent(q)}`);
+      }
+      if (sid) {
+        params.push(`session_id=${encodeURIComponent(sid)}`);
+      }
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/archive/search?${params.join("&")}`,
+      );
+    },
+
+    fetchSessionSummary: (
+      session: string,
+      maxChars?: number,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      const suffix =
+        maxChars !== undefined
+          ? `?max_chars=${clamp(maxChars, 1, MAX_SESSION_SUMMARY_CHARS)}`
+          : "";
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/sessions/${segment}/summary${suffix}`,
+      );
+    },
 
     emergencyStop: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("POST", "/v1/emergency-stop", {

@@ -259,6 +259,11 @@ describe("httpTransport", () => {
     await transport.api.stopAgent("reviewer");
     await transport.api.stopTeam();
     await transport.api.fetchAudit(25);
+    await transport.api.exportAudit(999);
+    await transport.api.fetchAuthSessions();
+    await transport.api.revokeAuthSession("auth-sess-1");
+    await transport.api.searchArchive("rust test", "sess/1", 250);
+    await transport.api.fetchSessionSummary("sess/1", 9000);
     await transport.api.emergencyStop();
     await transport.api.emergencyReset();
 
@@ -279,9 +284,21 @@ describe("httpTransport", () => {
       "POST /v1/agents/reviewer/stop",
       "POST /v1/team/stop",
       "GET /v1/audit?limit=25",
+      "GET /v1/audit/export?limit=500",
+      "GET /v1/auth/sessions",
+      "POST /v1/auth/sessions/revoke",
+      "GET /v1/archive/search?limit=100&query=rust%20test&session_id=sess%2F1",
+      "GET /v1/sessions/sess%2F1/summary?max_chars=4000",
       "POST /v1/emergency-stop",
       "POST /v1/emergency-stop/reset",
     ]);
+
+    const revokeReq = requests.find(
+      (r) => r.method === "POST" && r.url === "/v1/auth/sessions/revoke",
+    );
+    assert.ok(revokeReq, "missing revoke request");
+    assert.equal(revokeReq.headers["content-type"], "application/json");
+    assert.equal(revokeReq.body, JSON.stringify({ session_id: "auth-sess-1" }));
 
     const byKey = new Map(requests.map((r) => [`${r.method} ${r.url}`, r]));
     for (const key of [
@@ -446,6 +463,30 @@ describe("httpTransport", () => {
       const auth = await api.authStatus();
       assert.deepEqual(auth, { authenticated: true, mode: "paired" });
       assert.equal(calls[0]?.cmd, "auth_status");
+
+      await api.fetchAuthSessions();
+      await api.revokeAuthSession("sess-9");
+      await api.exportAudit(150);
+      await api.searchArchive("cargo", "s1", 10);
+      await api.fetchSessionSummary("s1", 500);
+      assert.deepEqual(
+        calls.slice(1).map((c) => c.cmd),
+        [
+          "fetch_auth_sessions",
+          "revoke_auth_session",
+          "export_audit",
+          "search_archive",
+          "fetch_session_summary",
+        ],
+      );
+      assert.deepEqual(calls[2]?.args, { id: "sess-9" });
+      assert.deepEqual(calls[3]?.args, { limit: 150 });
+      assert.deepEqual(calls[4]?.args, {
+        query: "cargo",
+        session: "s1",
+        limit: 10,
+      });
+      assert.deepEqual(calls[5]?.args, { session: "s1", maxChars: 500 });
 
       const unlisten = await listenLiveUpdates(() => {});
       unlisten();
