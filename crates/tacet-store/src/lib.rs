@@ -31,10 +31,10 @@ pub use models::{
     ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,
     AuditEventInput, AuditExportQuery, CompletedTurn, DailyAgentUsage, DailySessionUsage,
     DailyTaskUsage, MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats,
-    MissionCheckpoint, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionDigest,
-    SessionSummary, StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting,
-    TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
-    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
+    MissionCheckpoint, Routine, RoutineRun, RoutineStep, RoutineTriggerMode, SchedulerJobState,
+    SchedulerRun, SchedulerRunUpdate, Session, SessionDigest, SessionSummary, StoredTurnMetrics,
+    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION,
+    DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
     DEFAULT_SESSION_SUMMARY_CHARS, MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
     MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS, MAX_SESSION_SUMMARY_CHARS,
@@ -2619,6 +2619,285 @@ impl Store {
         Ok(deleted > 0)
     }
 
+    /// Inserts a reusable routine with its ordered steps, trigger metadata and
+    /// optional agent attribution.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_routine(
+        &mut self,
+        id: &str,
+        name: &str,
+        description: &str,
+        steps: &[RoutineStep],
+        trigger_mode: RoutineTriggerMode,
+        trigger_config: &str,
+        agent: Option<&str>,
+    ) -> Result<Routine, StoreError> {
+        validate_routine_fields(id, name, description, steps, trigger_config, agent)?;
+        let steps_json = serialize_routine_steps(steps)?;
+        let now = now_unix();
+        self.conn.execute(
+            "INSERT INTO routines \
+             (id, name, description, steps, trigger_mode, trigger_config, agent, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![
+                id,
+                name,
+                description,
+                steps_json,
+                trigger_mode.as_str(),
+                trigger_config,
+                agent,
+                now
+            ],
+        )?;
+        Ok(Routine {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            steps: steps.to_vec(),
+            trigger_mode,
+            trigger_config: trigger_config.to_string(),
+            agent: agent.map(str::to_string),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Loads one routine by id, or `None` when absent.
+    pub fn load_routine(&self, id: &str) -> Result<Option<Routine>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, steps, trigger_mode, trigger_config, agent, \
+                        created_at, updated_at \
+                 FROM routines WHERE id = ?1",
+                params![id],
+                routine_row,
+            )
+            .optional()?;
+        row.map(routine_from_tuple).transpose()
+    }
+
+    /// Lists routines newest `updated_at` first (ties broken by ascending id).
+    pub fn list_routines(&self, limit: usize) -> Result<Vec<Routine>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, description, steps, trigger_mode, trigger_config, agent, \
+                    created_at, updated_at \
+             FROM routines ORDER BY updated_at DESC, id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], routine_row)?;
+        let mut routines = Vec::new();
+        for row in rows {
+            routines.push(routine_from_tuple(row?)?);
+        }
+        Ok(routines)
+    }
+
+    /// Updates one routine's definition and trigger metadata, returning `None`
+    /// when the id does not exist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_routine(
+        &mut self,
+        id: &str,
+        name: &str,
+        description: &str,
+        steps: &[RoutineStep],
+        trigger_mode: RoutineTriggerMode,
+        trigger_config: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<Routine>, StoreError> {
+        validate_routine_fields(id, name, description, steps, trigger_config, agent)?;
+        let steps_json = serialize_routine_steps(steps)?;
+        let now = now_unix();
+        let affected = self.conn.execute(
+            "UPDATE routines SET name = ?1, description = ?2, steps = ?3, \
+             trigger_mode = ?4, trigger_config = ?5, agent = ?6, updated_at = ?7 \
+             WHERE id = ?8",
+            params![
+                name,
+                description,
+                steps_json,
+                trigger_mode.as_str(),
+                trigger_config,
+                agent,
+                now,
+                id
+            ],
+        )?;
+        if affected == 0 {
+            Ok(None)
+        } else {
+            self.load_routine(id)
+        }
+    }
+
+    /// Deletes one routine and cascades its persisted run history.
+    pub fn delete_routine(&mut self, id: &str) -> Result<bool, StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM routines WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Inserts one routine run with a bounded per-routine history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_routine_run(
+        &mut self,
+        id: &str,
+        routine_id: &str,
+        status: &str,
+        trigger: &str,
+        current_step: u32,
+        payload: &Value,
+    ) -> Result<RoutineRun, StoreError> {
+        validate_routine_run_fields(id, routine_id, status, trigger)?;
+        let payload_json = serde_json::to_string(payload)?;
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO routine_runs \
+             (id, routine_id, status, trigger, current_step, payload, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                id,
+                routine_id,
+                status,
+                trigger,
+                i64::from(current_step),
+                payload_json,
+                now
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM routine_runs WHERE routine_id = ?1 AND id NOT IN (\
+                 SELECT id FROM routine_runs WHERE routine_id = ?1 \
+                 ORDER BY created_at DESC, id DESC LIMIT ?2)",
+            params![
+                routine_id,
+                limit_to_i64_saturating(MAX_ROUTINE_RUNS_PER_ROUTINE)
+            ],
+        )?;
+        tx.commit()?;
+        Ok(RoutineRun {
+            id: id.to_string(),
+            routine_id: routine_id.to_string(),
+            status: status.to_string(),
+            trigger: trigger.to_string(),
+            current_step,
+            payload: payload.clone(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    /// Updates a routine run's status, current step and safe payload.
+    pub fn update_routine_run(
+        &mut self,
+        id: &str,
+        status: &str,
+        current_step: u32,
+        payload: &Value,
+    ) -> Result<bool, StoreError> {
+        validate_routine_run_fields(id, id, status, "manual")?;
+        let payload_json = serde_json::to_string(payload)?;
+        let now = now_unix();
+        let affected = self.conn.execute(
+            "UPDATE routine_runs SET status = ?1, current_step = ?2, payload = ?3, \
+             updated_at = ?4 WHERE id = ?5",
+            params![status, i64::from(current_step), payload_json, now, id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Loads one routine run by id, or `None` when absent.
+    pub fn load_routine_run(&self, id: &str) -> Result<Option<RoutineRun>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, routine_id, status, trigger, current_step, payload, \
+                        created_at, updated_at \
+                 FROM routine_runs WHERE id = ?1",
+                params![id],
+                routine_run_row,
+            )
+            .optional()?;
+        row.map(routine_run_from_tuple).transpose()
+    }
+
+    /// Lists one routine's runs newest first.
+    pub fn list_routine_runs(
+        &self,
+        routine_id: &str,
+        limit: usize,
+    ) -> Result<Vec<RoutineRun>, StoreError> {
+        let limit = limit_to_i64_saturating(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, routine_id, status, trigger, current_step, payload, \
+                    created_at, updated_at \
+             FROM routine_runs WHERE routine_id = ?1 \
+             ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![routine_id, limit], routine_run_row)?;
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(routine_run_from_tuple(row?)?);
+        }
+        Ok(runs)
+    }
+
+    /// Marks every routine run still active after a daemon restart as failed,
+    /// preserving its safe payload with an explicit startup error.
+    pub fn mark_orphaned_routine_runs_failed(&mut self, now: i64) -> Result<usize, StoreError> {
+        let orphaned: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, payload FROM routine_runs \
+                 WHERE status IN ('running', 'awaiting_approval')",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+        if orphaned.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        for (run_id, payload_json) in &orphaned {
+            let mut payload: Value = serde_json::from_str(payload_json)
+                .unwrap_or_else(|_| json!({"steps": [], "error": null, "error_code": null}));
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("error_code".to_string(), json!("startup"));
+                object.insert(
+                    "error".to_string(),
+                    json!("daemon restarted before routine run completed"),
+                );
+                object.insert("finished_at".to_string(), json!(now));
+            }
+            if let Some(steps) = payload.get_mut("steps").and_then(Value::as_array_mut) {
+                for step in steps {
+                    let status = step.get("status").and_then(Value::as_str).unwrap_or("");
+                    if matches!(status, "running" | "awaiting_approval") {
+                        step["status"] = json!("failed");
+                        step["error"] = json!("daemon restarted before routine run completed");
+                    }
+                }
+            }
+            let updated_payload = serde_json::to_string(&payload)?;
+            tx.execute(
+                "UPDATE routine_runs SET status = 'failed', payload = ?1, updated_at = ?2 \
+                 WHERE id = ?3",
+                params![updated_payload, now, run_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(orphaned.len())
+    }
+
     /// Deletes a session, its optional title setting, and cascades its messages
     /// and archived turns.
     pub fn delete_session(&mut self, session_id: &str) -> Result<bool, StoreError> {
@@ -2672,6 +2951,266 @@ fn validate_memory_fields(content: &str, source: &str) -> Result<(), StoreError>
             "memory content and source must be non-empty and bounded".to_string(),
         ))
     }
+}
+
+const MAX_ROUTINE_ID_BYTES: usize = 128;
+const MAX_ROUTINE_NAME_BYTES: usize = 128;
+const MAX_ROUTINE_DESCRIPTION_BYTES: usize = 2048;
+const MAX_ROUTINE_TRIGGER_CONFIG_BYTES: usize = 256;
+const MAX_ROUTINE_STEPS: usize = 50;
+const MAX_ROUTINE_STEP_TITLE_BYTES: usize = 128;
+const MAX_ROUTINE_STEP_INSTRUCTION_BYTES: usize = 4096;
+const MAX_ROUTINE_AGENT_BYTES: usize = 128;
+/// Maximum persisted run history entries retained per routine (newest kept).
+pub const MAX_ROUTINE_RUNS_PER_ROUTINE: usize = 100;
+
+type RoutineRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    i64,
+);
+
+fn routine_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn routine_from_tuple(row: RoutineRow) -> Result<Routine, StoreError> {
+    let (
+        id,
+        name,
+        description,
+        steps_json,
+        trigger_mode,
+        trigger_config,
+        agent,
+        created_at,
+        updated_at,
+    ) = row;
+    Ok(Routine {
+        id,
+        name,
+        description,
+        steps: parse_routine_steps(&steps_json)?,
+        trigger_mode: RoutineTriggerMode::from_db(&trigger_mode)?,
+        trigger_config,
+        agent,
+        created_at,
+        updated_at,
+    })
+}
+
+type RoutineRunRow = (String, String, String, String, i64, String, i64, i64);
+
+fn routine_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRunRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn routine_run_from_tuple(row: RoutineRunRow) -> Result<RoutineRun, StoreError> {
+    let (id, routine_id, status, trigger, current_step, payload_json, created_at, updated_at) = row;
+    let current_step = u32::try_from(current_step).map_err(|_| {
+        StoreError::InvalidStoredValue(format!(
+            "routine run current_step out of range: {current_step}"
+        ))
+    })?;
+    let payload: Value = serde_json::from_str(&payload_json)?;
+    Ok(RoutineRun {
+        id,
+        routine_id,
+        status,
+        trigger,
+        current_step,
+        payload,
+        created_at,
+        updated_at,
+    })
+}
+
+fn serialize_routine_steps(steps: &[RoutineStep]) -> Result<String, StoreError> {
+    let value = Value::Array(
+        steps
+            .iter()
+            .map(|step| {
+                json!({
+                    "title": step.title,
+                    "instruction": step.instruction,
+                    "requires_approval": step.requires_approval,
+                })
+            })
+            .collect(),
+    );
+    Ok(serde_json::to_string(&value)?)
+}
+
+fn parse_routine_steps(raw: &str) -> Result<Vec<RoutineStep>, StoreError> {
+    let value: Value = serde_json::from_str(raw)?;
+    let Some(items) = value.as_array() else {
+        return Err(StoreError::InvalidStoredValue(
+            "routine steps must be a JSON array".to_string(),
+        ));
+    };
+    let mut steps = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(object) = item.as_object() else {
+            return Err(StoreError::InvalidStoredValue(
+                "routine step must be a JSON object".to_string(),
+            ));
+        };
+        let title = object.get("title").and_then(Value::as_str).ok_or_else(|| {
+            StoreError::InvalidStoredValue("routine step title must be a string".to_string())
+        })?;
+        let instruction = object
+            .get("instruction")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                StoreError::InvalidStoredValue(
+                    "routine step instruction must be a string".to_string(),
+                )
+            })?;
+        let requires_approval = object
+            .get("requires_approval")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        steps.push(RoutineStep {
+            title: title.to_string(),
+            instruction: instruction.to_string(),
+            requires_approval,
+        });
+    }
+    Ok(steps)
+}
+
+fn has_forbidden_routine_control(value: &str, allow_layout: bool) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() && !(allow_layout && matches!(ch, '\n' | '\r' | '\t')))
+}
+
+fn validate_routine_id(id: &str) -> Result<(), StoreError> {
+    if id.trim().is_empty()
+        || id.len() > MAX_ROUTINE_ID_BYTES
+        || id
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "routine id must be non-empty, bounded and free of path/control characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_routine_fields(
+    id: &str,
+    name: &str,
+    description: &str,
+    steps: &[RoutineStep],
+    trigger_config: &str,
+    agent: Option<&str>,
+) -> Result<(), StoreError> {
+    validate_routine_id(id)?;
+    if name.trim().is_empty()
+        || name.len() > MAX_ROUTINE_NAME_BYTES
+        || has_forbidden_routine_control(name, false)
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "routine name must be non-empty, bounded and free of control characters".to_string(),
+        ));
+    }
+    if description.len() > MAX_ROUTINE_DESCRIPTION_BYTES
+        || has_forbidden_routine_control(description, true)
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "routine description is too long or contains forbidden control characters".to_string(),
+        ));
+    }
+    if steps.is_empty() || steps.len() > MAX_ROUTINE_STEPS {
+        return Err(StoreError::InvalidStoredValue(format!(
+            "routine must define between 1 and {MAX_ROUTINE_STEPS} steps"
+        )));
+    }
+    for step in steps {
+        if step.title.len() > MAX_ROUTINE_STEP_TITLE_BYTES
+            || has_forbidden_routine_control(&step.title, false)
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "routine step title is too long or contains control characters".to_string(),
+            ));
+        }
+        if step.instruction.trim().is_empty()
+            || step.instruction.len() > MAX_ROUTINE_STEP_INSTRUCTION_BYTES
+            || has_forbidden_routine_control(&step.instruction, true)
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "routine step instruction must be non-empty and bounded".to_string(),
+            ));
+        }
+    }
+    if trigger_config.len() > MAX_ROUTINE_TRIGGER_CONFIG_BYTES
+        || has_forbidden_routine_control(trigger_config, false)
+    {
+        return Err(StoreError::InvalidStoredValue(
+            "routine trigger configuration is too long or contains control characters".to_string(),
+        ));
+    }
+    if let Some(agent) = agent {
+        if agent.trim().is_empty()
+            || agent.len() > MAX_ROUTINE_AGENT_BYTES
+            || has_forbidden_routine_control(agent, false)
+            || agent.contains('/')
+            || agent.contains('\\')
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "routine agent must be non-empty, bounded and free of control/path characters"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_routine_run_fields(
+    id: &str,
+    routine_id: &str,
+    status: &str,
+    trigger: &str,
+) -> Result<(), StoreError> {
+    validate_routine_id(id)?;
+    validate_routine_id(routine_id)?;
+    if !matches!(
+        status,
+        "running" | "awaiting_approval" | "success" | "failed" | "denied"
+    ) {
+        return Err(StoreError::InvalidStoredValue(format!(
+            "invalid routine run status: {status}"
+        )));
+    }
+    RoutineTriggerMode::from_db(trigger)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2742,6 +3281,8 @@ mod tests {
                 "long_term_memory",
                 "messages",
                 "mission_checkpoints",
+                "routine_runs",
+                "routines",
                 "scheduler_jobs",
                 "scheduler_runs",
                 "sessions",
@@ -4945,5 +5486,156 @@ mod tests {
             store.load_task_run("task-1").unwrap().unwrap().status,
             "success"
         );
+    }
+
+    #[test]
+    fn routines_crud_persist_and_cascade_run_history() {
+        let path = temp_db_path("routines_crud");
+        let steps = vec![
+            RoutineStep {
+                title: "Collect".to_string(),
+                instruction: "Collect the morning updates".to_string(),
+                requires_approval: false,
+            },
+            RoutineStep {
+                title: "Send".to_string(),
+                instruction: "Send the digest by email".to_string(),
+                requires_approval: true,
+            },
+        ];
+        {
+            let mut store = Store::open(&path).unwrap();
+            let routine = store
+                .insert_routine(
+                    "routine-1",
+                    "Morning digest",
+                    "Summarize and send",
+                    &steps,
+                    RoutineTriggerMode::Schedule,
+                    "0 9 * * 1-5",
+                    Some("writer"),
+                )
+                .unwrap();
+            assert_eq!(routine.steps, steps);
+            assert_eq!(routine.trigger_mode, RoutineTriggerMode::Schedule);
+            assert_eq!(routine.trigger_config, "0 9 * * 1-5");
+            assert_eq!(routine.agent.as_deref(), Some("writer"));
+
+            let payload = json!({"session_id": "routine-run-1", "steps": []});
+            store
+                .insert_routine_run(
+                    "run-1",
+                    "routine-1",
+                    "awaiting_approval",
+                    "manual",
+                    1,
+                    &payload,
+                )
+                .unwrap();
+            let updated = store
+                .update_routine(
+                    "routine-1",
+                    "Evening digest",
+                    "",
+                    &steps[..1],
+                    RoutineTriggerMode::Event,
+                    "issue.ready",
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(updated.name, "Evening digest");
+            assert_eq!(updated.steps.len(), 1);
+            assert_eq!(updated.trigger_mode, RoutineTriggerMode::Event);
+            assert_eq!(updated.agent, None);
+            assert!(store
+                .update_routine(
+                    "missing",
+                    "x",
+                    "",
+                    &steps,
+                    RoutineTriggerMode::Manual,
+                    "",
+                    None
+                )
+                .unwrap()
+                .is_none());
+            assert!(store
+                .insert_routine("bad", " ", "", &steps, RoutineTriggerMode::Manual, "", None)
+                .is_err());
+            assert!(store
+                .insert_routine("bad", "Name", "", &[], RoutineTriggerMode::Manual, "", None)
+                .is_err());
+            drop(store);
+        }
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.list_routines(10).unwrap().len(), 1);
+        assert_eq!(
+            reopened.list_routines(10).unwrap()[0].name,
+            "Evening digest"
+        );
+        assert_eq!(
+            reopened.list_routine_runs("routine-1", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            reopened.load_routine_run("run-1").unwrap().unwrap().status,
+            "awaiting_approval"
+        );
+        assert_eq!(
+            reopened.load_routine_run("run-1").unwrap().unwrap().payload["session_id"],
+            "routine-run-1"
+        );
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn routine_run_history_is_bounded_and_orphaned_runs_fail_cleanly() {
+        let mut store = Store::open_in_memory().unwrap();
+        let steps = vec![RoutineStep {
+            title: "Step".to_string(),
+            instruction: "Do it".to_string(),
+            requires_approval: true,
+        }];
+        store
+            .insert_routine(
+                "r1",
+                "Routine",
+                "",
+                &steps,
+                RoutineTriggerMode::Manual,
+                "",
+                None,
+            )
+            .unwrap();
+        for index in 0..(MAX_ROUTINE_RUNS_PER_ROUTINE + 5) {
+            let payload = json!({"steps": [{"index": 1, "status": "running"}]});
+            store
+                .insert_routine_run(
+                    &format!("run-{index:03}"),
+                    "r1",
+                    "running",
+                    "manual",
+                    1,
+                    &payload,
+                )
+                .unwrap();
+        }
+        let runs = store.list_routine_runs("r1", 500).unwrap();
+        assert_eq!(runs.len(), MAX_ROUTINE_RUNS_PER_ROUTINE);
+        assert_eq!(
+            runs[0].id,
+            format!("run-{:03}", MAX_ROUTINE_RUNS_PER_ROUTINE + 4)
+        );
+        let orphaned = store.mark_orphaned_routine_runs_failed(9_999).unwrap();
+        assert_eq!(orphaned, MAX_ROUTINE_RUNS_PER_ROUTINE);
+        let loaded = store.load_routine_run(&runs[0].id).unwrap().unwrap();
+        assert_eq!(loaded.status, "failed");
+        assert_eq!(loaded.payload["error_code"], "startup");
+        assert_eq!(loaded.payload["steps"][0]["status"], "failed");
+        assert!(store.delete_routine("r1").unwrap());
+        assert!(store.list_routine_runs("r1", 10).unwrap().is_empty());
+        assert!(!store.delete_routine("r1").unwrap());
     }
 }

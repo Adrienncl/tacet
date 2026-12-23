@@ -816,6 +816,68 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       return requestJson<Record<string, unknown>>("GET", `/v1/tasks/${segment}`);
     },
 
+    fetchRoutines: (limit = 50): Promise<Record<string, unknown>> => {
+      const bounded = clamp(limit, 1, 200);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/routines?limit=${bounded}`,
+      );
+    },
+
+    fetchRoutine: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/routines/${segment}`,
+      );
+    },
+
+    createRoutine: (
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/routines", payload),
+
+    updateRoutine: (
+      id: string,
+      payload: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "PUT",
+        `/v1/routines/${segment}`,
+        payload,
+      );
+    },
+
+    deleteRoutine: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/routines/${segment}`,
+      );
+    },
+
+    runRoutine: (id: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      return requestJson<Record<string, unknown>>(
+        "POST",
+        `/v1/routines/${segment}/run`,
+        {},
+      );
+    },
+
+    fetchRoutineRuns: (
+      id: string,
+      limit = 20,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(id);
+      const bounded = clamp(limit, 1, 100);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/routines/${segment}/runs?limit=${bounded}`,
+      );
+    },
+
     launchTask: (
       input: string,
       options?: { push?: boolean; pr?: boolean; agent?: string },

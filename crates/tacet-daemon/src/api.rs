@@ -34,7 +34,8 @@ use tacet_core::llm::LlmProvider;
 use tacet_core::permissions::PermissionRulesConfig;
 use tacet_store::{
     ArchiveSearchQuery, AuditChainVerification, AuditEvent, AuditExportQuery, MemoryCategory,
-    MemoryEntry, Session, Store, TaskBudgetKind, TaskRunState,
+    MemoryEntry, Routine, RoutineRun, RoutineStep, RoutineTriggerMode, Session, Store,
+    TaskBudgetKind, TaskRunState,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -48,7 +49,7 @@ use crate::config::{
 };
 use crate::daemon::{
     current_shutdown_phase, log_event, session_title_setting_key, Clock, PrValidationError,
-    ShutdownPhase, State as DaemonState, TaskLaunchError, TurnFailure,
+    RoutineLaunchError, ShutdownPhase, State as DaemonState, TaskLaunchError, TurnFailure,
 };
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
@@ -152,6 +153,30 @@ pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
 pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
+/// Default page size for `GET /v1/routines`.
+pub const DEFAULT_ROUTINES_LIMIT: usize = 50;
+/// Maximum page size for `GET /v1/routines`; larger values are capped.
+pub const MAX_ROUTINES_LIMIT: usize = 200;
+/// Default page size for `GET /v1/routines/{id}/runs`.
+pub const DEFAULT_ROUTINE_RUNS_LIMIT: usize = 20;
+/// Maximum page size for `GET /v1/routines/{id}/runs`; larger values are capped.
+pub const MAX_ROUTINE_RUNS_LIMIT: usize = 100;
+/// Maximum serialized response bytes for a routines page.
+pub const MAX_ROUTINES_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum serialized response bytes for a routine runs page.
+pub const MAX_ROUTINE_RUNS_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 bytes in a routine name.
+pub const MAX_ROUTINE_NAME_BYTES: usize = 128;
+/// Maximum UTF-8 bytes in a routine description.
+pub const MAX_ROUTINE_DESCRIPTION_BYTES: usize = 2048;
+/// Maximum UTF-8 bytes in a routine trigger configuration.
+pub const MAX_ROUTINE_TRIGGER_CONFIG_BYTES: usize = 256;
+/// Maximum number of ordered steps in one routine.
+pub const MAX_ROUTINE_STEPS: usize = 50;
+/// Maximum UTF-8 bytes in one routine step title.
+pub const MAX_ROUTINE_STEP_TITLE_BYTES: usize = 128;
+/// Maximum UTF-8 bytes in one routine step instruction.
+pub const MAX_ROUTINE_STEP_INSTRUCTION_BYTES: usize = 4096;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
 const MAX_PLANNING_SESSIONS: usize = 100;
@@ -596,6 +621,9 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
         | ["", "v1", "approvals"]
+        | ["", "v1", "routines"]
+        | ["", "v1", "routines", _]
+        | ["", "v1", "routines", _, "runs"]
         | ["", "v1", "auth", "sessions"]
         | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics" | "summary"),
@@ -631,6 +659,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
         }
+        if let ["", "v1", "routines", raw_id] = segments.as_slice() {
+            return handle_put_routine(state, request, raw_id).await;
+        }
         if matches!(
             segments.as_slice(),
             ["", "v1", "prs", _, "validate"]
@@ -660,6 +691,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         let segments: Vec<&str> = path.split('/').collect();
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
+        }
+        if let ["", "v1", "routines", raw_id] = segments.as_slice() {
+            return handle_delete_routine(state, request, raw_id).await;
         }
         if matches!(
             segments.as_slice(),
@@ -693,6 +727,10 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "memory"] => return handle_post_memory(state, request).await,
             ["", "v1", "memory", "purge"] => {
                 return handle_post_memory_purge(state, request).await;
+            }
+            ["", "v1", "routines"] => return handle_post_routine(state, request).await,
+            ["", "v1", "routines", raw_id, "run"] => {
+                return handle_post_routine_run(state, request, raw_id).await;
             }
             ["", "v1", "sessions", raw_id, "turns"] => {
                 return handle_post_turn(state, request, raw_id).await;
@@ -799,6 +837,14 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
+        ["", "v1", "routines", _, "run"] => Ok(post_only_response()),
+        ["", "v1", "routines"] => handle_routines(&state, &params),
+        ["", "v1", "routines", raw_id] => {
+            decode_routine_id(raw_id).and_then(|id| handle_routine_detail(&state, &id))
+        }
+        ["", "v1", "routines", raw_id, "runs"] => {
+            decode_routine_id(raw_id).and_then(|id| handle_routine_runs(&state, &id, &params))
+        }
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -2318,6 +2364,542 @@ async fn handle_post_memory_purge<P: LlmProvider + 'static>(
             MAX_WRITE_RESPONSE_BYTES,
         ),
         Err(_) => failure_response(store_failure("purge_memory")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutineStepRequest {
+    #[serde(default)]
+    title: String,
+    instruction: String,
+    #[serde(default)]
+    requires_approval: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutineWriteRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    steps: Vec<RoutineStepRequest>,
+    trigger_mode: String,
+    #[serde(default)]
+    trigger_config: String,
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RoutineStepJson {
+    title: String,
+    instruction: String,
+    requires_approval: bool,
+}
+
+impl From<&RoutineStep> for RoutineStepJson {
+    fn from(step: &RoutineStep) -> Self {
+        Self {
+            title: step.title.clone(),
+            instruction: step.instruction.clone(),
+            requires_approval: step.requires_approval,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoutineJson {
+    id: String,
+    name: String,
+    description: String,
+    steps: Vec<RoutineStepJson>,
+    trigger_mode: String,
+    trigger_config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<Routine> for RoutineJson {
+    fn from(routine: Routine) -> Self {
+        Self {
+            id: routine.id,
+            name: routine.name,
+            description: routine.description,
+            steps: routine.steps.iter().map(RoutineStepJson::from).collect(),
+            trigger_mode: routine.trigger_mode.as_str().to_string(),
+            trigger_config: routine.trigger_config,
+            agent: routine.agent,
+            created_at: routine.created_at,
+            updated_at: routine.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoutineRunJson {
+    id: String,
+    routine_id: String,
+    status: String,
+    trigger: String,
+    current_step: u32,
+    session_id: Option<String>,
+    started_at: i64,
+    finished_at: Option<i64>,
+    steps: Value,
+    error_code: Option<String>,
+    error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<RoutineRun> for RoutineRunJson {
+    fn from(run: RoutineRun) -> Self {
+        let payload = &run.payload;
+        Self {
+            id: run.id,
+            routine_id: run.routine_id,
+            status: run.status,
+            trigger: run.trigger,
+            current_step: run.current_step,
+            session_id: payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            started_at: payload
+                .get("started_at")
+                .and_then(Value::as_i64)
+                .unwrap_or(run.created_at),
+            finished_at: payload.get("finished_at").and_then(Value::as_i64),
+            steps: payload.get("steps").cloned().unwrap_or_else(|| json!([])),
+            error_code: payload
+                .get("error_code")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            error: payload
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoutineEnvelope {
+    routine: RoutineJson,
+}
+
+#[derive(Serialize)]
+struct RoutinesResponse {
+    schema_version: u32,
+    generated_at: i64,
+    limit: usize,
+    routines: Vec<RoutineJson>,
+}
+
+#[derive(Serialize)]
+struct RoutineRunsResponse {
+    schema_version: u32,
+    generated_at: i64,
+    routine_id: String,
+    limit: usize,
+    runs: Vec<RoutineRunJson>,
+}
+
+#[derive(Serialize)]
+struct RoutineRunEnvelope {
+    ok: bool,
+    run: RoutineRunJson,
+}
+
+struct ParsedRoutineWrite {
+    name: String,
+    description: String,
+    steps: Vec<RoutineStep>,
+    trigger_mode: RoutineTriggerMode,
+    trigger_config: String,
+    agent: Option<String>,
+}
+
+fn has_forbidden_routine_layout_control(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn parse_routine_write(body: Value, agents_dir: &Path) -> Result<ParsedRoutineWrite, ApiFailure> {
+    let parsed: RoutineWriteRequest = serde_json::from_value(body).map_err(|_| {
+        ApiFailure::bad_request(
+            "invalid_request",
+            "expected fields 'name', 'description', 'steps', 'trigger_mode', 'trigger_config' and optional 'agent'",
+        )
+    })?;
+    let name = parsed.name.trim();
+    if name.is_empty() || name.len() > MAX_ROUTINE_NAME_BYTES || name.chars().any(char::is_control)
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_name",
+            format!("routine name must be non-empty, at most {MAX_ROUTINE_NAME_BYTES} bytes and free of control characters"),
+        ));
+    }
+    let description = parsed.description;
+    if description.len() > MAX_ROUTINE_DESCRIPTION_BYTES
+        || has_forbidden_routine_layout_control(&description)
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_description",
+            format!("routine description must be at most {MAX_ROUTINE_DESCRIPTION_BYTES} bytes and free of control characters"),
+        ));
+    }
+    if parsed.steps.is_empty() || parsed.steps.len() > MAX_ROUTINE_STEPS {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_steps",
+            format!("routine must define between 1 and {MAX_ROUTINE_STEPS} steps"),
+        ));
+    }
+    let mut steps = Vec::with_capacity(parsed.steps.len());
+    for raw in parsed.steps {
+        let title = raw.title.trim().to_string();
+        if title.len() > MAX_ROUTINE_STEP_TITLE_BYTES || title.chars().any(char::is_control) {
+            return Err(ApiFailure::bad_request(
+                "invalid_routine_steps",
+                format!("step title must be at most {MAX_ROUTINE_STEP_TITLE_BYTES} bytes and free of control characters"),
+            ));
+        }
+        let instruction = raw.instruction.trim().to_string();
+        if instruction.is_empty()
+            || instruction.len() > MAX_ROUTINE_STEP_INSTRUCTION_BYTES
+            || has_forbidden_routine_layout_control(&instruction)
+        {
+            return Err(ApiFailure::bad_request(
+                "invalid_routine_steps",
+                format!("step instruction must be non-empty, at most {MAX_ROUTINE_STEP_INSTRUCTION_BYTES} bytes and free of control characters"),
+            ));
+        }
+        steps.push(RoutineStep {
+            title,
+            instruction,
+            requires_approval: raw.requires_approval,
+        });
+    }
+    let trigger_mode = match parsed.trigger_mode.trim() {
+        "manual" => RoutineTriggerMode::Manual,
+        "schedule" => RoutineTriggerMode::Schedule,
+        "event" => RoutineTriggerMode::Event,
+        _ => {
+            return Err(ApiFailure::bad_request(
+                "invalid_trigger_mode",
+                "'trigger_mode' must be one of manual, schedule, event",
+            ));
+        }
+    };
+    let trigger_config = parsed.trigger_config.trim().to_string();
+    if trigger_config.len() > MAX_ROUTINE_TRIGGER_CONFIG_BYTES
+        || trigger_config.chars().any(char::is_control)
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_trigger_config",
+            format!("trigger configuration must be at most {MAX_ROUTINE_TRIGGER_CONFIG_BYTES} bytes and free of control characters"),
+        ));
+    }
+    let trigger_config = match trigger_mode {
+        RoutineTriggerMode::Manual => String::new(),
+        RoutineTriggerMode::Schedule => {
+            if trigger_config.is_empty() {
+                return Err(ApiFailure::bad_request(
+                    "invalid_trigger_config",
+                    "schedule trigger requires a 5-field UTC cron expression",
+                ));
+            }
+            crate::scheduler::CronSchedule::parse(&trigger_config).map_err(|reason| {
+                ApiFailure::bad_request(
+                    "invalid_trigger_config",
+                    format!("invalid cron expression: {reason}"),
+                )
+            })?;
+            trigger_config
+        }
+        RoutineTriggerMode::Event => {
+            if trigger_config.is_empty() {
+                return Err(ApiFailure::bad_request(
+                    "invalid_trigger_config",
+                    "event trigger requires a non-empty event name",
+                ));
+            }
+            trigger_config
+        }
+    };
+    let agent = match parsed
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_agent_attribution(raw, agents_dir)?),
+        None => None,
+    };
+    Ok(ParsedRoutineWrite {
+        name: name.to_string(),
+        description,
+        steps,
+        trigger_mode,
+        trigger_config,
+        agent,
+    })
+}
+
+fn decode_routine_id(raw: &str) -> Result<String, ApiFailure> {
+    let id = decode_segment(raw)?;
+    if id.is_empty() || id.len() > MAX_SESSION_ID_BYTES || id.chars().any(char::is_control) {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_id",
+            "routine id must be non-empty, bounded and free of control characters",
+        ));
+    }
+    Ok(id)
+}
+
+fn routine_not_found() -> ApiFailure {
+    ApiFailure::new(
+        StatusCode::NOT_FOUND,
+        "routine_not_found",
+        "unknown routine",
+    )
+}
+
+fn handle_routines<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_ROUTINES_LIMIT, MAX_ROUTINES_LIMIT)?;
+    let routines = {
+        let store = lock_store(&state.store);
+        store
+            .list_routines(limit)
+            .map_err(|_| store_failure("list_routines"))?
+    };
+    let response = RoutinesResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        limit,
+        routines: routines.into_iter().map(RoutineJson::from).collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_ROUTINES_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_routine_detail<P: LlmProvider>(
+    state: &ApiState<P>,
+    routine_id: &str,
+) -> Result<Response, ApiFailure> {
+    let routine = {
+        let store = lock_store(&state.store);
+        store
+            .load_routine(routine_id)
+            .map_err(|_| store_failure("load_routine"))?
+    };
+    match routine {
+        Some(routine) => Ok(respond_json(
+            StatusCode::OK,
+            &RoutineEnvelope {
+                routine: RoutineJson::from(routine),
+            },
+            MAX_ROUTINES_RESPONSE_BYTES,
+        )),
+        None => Err(routine_not_found()),
+    }
+}
+
+fn handle_routine_runs<P: LlmProvider>(
+    state: &ApiState<P>,
+    routine_id: &str,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_ROUTINE_RUNS_LIMIT, MAX_ROUTINE_RUNS_LIMIT)?;
+    let (routine_exists, runs) = {
+        let store = lock_store(&state.store);
+        let routine = store
+            .load_routine(routine_id)
+            .map_err(|_| store_failure("load_routine"))?;
+        if routine.is_none() {
+            (false, Vec::new())
+        } else {
+            let runs = store
+                .list_routine_runs(routine_id, limit)
+                .map_err(|_| store_failure("list_routine_runs"))?;
+            (true, runs)
+        }
+    };
+    if !routine_exists {
+        return Err(routine_not_found());
+    }
+    let response = RoutineRunsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        routine_id: routine_id.to_string(),
+        limit,
+        runs: runs.into_iter().map(RoutineRunJson::from).collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_ROUTINE_RUNS_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_post_routine<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed = match parse_routine_write(body, &state.daemon.config.agents_dir) {
+        Ok(parsed) => parsed,
+        Err(failure) => return failure_response(failure),
+    };
+    match state
+        .daemon
+        .create_routine(
+            &parsed.name,
+            &parsed.description,
+            &parsed.steps,
+            parsed.trigger_mode,
+            &parsed.trigger_config,
+            parsed.agent.as_deref(),
+        )
+        .await
+    {
+        Ok(routine) => respond_json(
+            StatusCode::CREATED,
+            &RoutineEnvelope {
+                routine: RoutineJson::from(routine),
+            },
+            MAX_ROUTINES_RESPONSE_BYTES,
+        ),
+        Err(_) => failure_response(store_failure("insert_routine")),
+    }
+}
+
+async fn handle_put_routine<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match decode_routine_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed = match parse_routine_write(body, &state.daemon.config.agents_dir) {
+        Ok(parsed) => parsed,
+        Err(failure) => return failure_response(failure),
+    };
+    match state
+        .daemon
+        .update_routine(
+            &id,
+            &parsed.name,
+            &parsed.description,
+            &parsed.steps,
+            parsed.trigger_mode,
+            &parsed.trigger_config,
+            parsed.agent.as_deref(),
+        )
+        .await
+    {
+        Ok(Some(routine)) => respond_json(
+            StatusCode::OK,
+            &RoutineEnvelope {
+                routine: RoutineJson::from(routine),
+            },
+            MAX_ROUTINES_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(routine_not_found()),
+        Err(_) => failure_response(store_failure("update_routine")),
+    }
+}
+
+async fn handle_delete_routine<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match decode_routine_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.delete_routine(&id).await {
+        Ok(true) => respond_json(
+            StatusCode::OK,
+            &json!({"ok": true, "id": id, "deleted": true}),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Ok(false) => failure_response(routine_not_found()),
+        Err(_) => failure_response(store_failure("delete_routine")),
+    }
+}
+
+async fn handle_post_routine_run<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match decode_routine_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    let daemon = Arc::clone(&state.daemon);
+    match daemon.start_routine_run(&id, "manual").await {
+        Ok(Some(run)) => respond_json(
+            StatusCode::ACCEPTED,
+            &RoutineRunEnvelope {
+                ok: true,
+                run: RoutineRunJson::from(run),
+            },
+            MAX_ROUTINE_RUNS_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(routine_not_found()),
+        Err(RoutineLaunchError::ShuttingDown) => failure_response(ApiFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "daemon is shutting down",
+        )),
+        Err(RoutineLaunchError::EmergencyStopped) => failure_response(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "emergency_stop_active",
+            "emergency stop is active; reset it before running routines",
+        )),
+        Err(RoutineLaunchError::Store) => failure_response(store_failure("start_routine_run")),
     }
 }
 

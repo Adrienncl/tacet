@@ -435,6 +435,53 @@ describe("httpTransport", () => {
     assert.match(view.summary, /2 outils/);
   });
 
+  it("routes guided routine CRUD, run and history endpoints", async () => {
+    const { fetchImpl, requests } = createMockFetch(() => ({
+      body: { ok: true },
+    }));
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+    const payload = {
+      name: "Briefing",
+      description: "Résumé quotidien",
+      steps: [
+        {
+          title: "Lire",
+          instruction: "Lire les mails",
+          requires_approval: false,
+        },
+      ],
+      trigger_mode: "schedule",
+      trigger_config: "0 9 * * 1-5",
+    };
+
+    await transport.api.fetchRoutines(500);
+    await transport.api.fetchRoutine("routine-1");
+    await transport.api.createRoutine(payload);
+    await transport.api.updateRoutine("routine-1", payload);
+    await transport.api.runRoutine("routine-1");
+    await transport.api.fetchRoutineRuns("routine-1", 999);
+    await transport.api.deleteRoutine("routine-1");
+
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      [
+        "GET /v1/routines?limit=200",
+        "GET /v1/routines/routine-1",
+        "POST /v1/routines",
+        "PUT /v1/routines/routine-1",
+        "POST /v1/routines/routine-1/run",
+        "GET /v1/routines/routine-1/runs?limit=100",
+        "DELETE /v1/routines/routine-1",
+      ],
+    );
+    assert.equal(requests[2]?.body, JSON.stringify(payload));
+    assert.equal(requests[4]?.body, JSON.stringify({}));
+  });
+
   it("dispatches to Tauri IPC when window.__TAURI__.core is present", async () => {
     const originalWindow = (globalThis as { window?: unknown }).window;
     const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
@@ -487,6 +534,39 @@ describe("httpTransport", () => {
         limit: 10,
       });
       assert.deepEqual(calls[5]?.args, { session: "s1", maxChars: 500 });
+
+      const beforeRoutines = calls.length;
+      await api.fetchRoutines(10);
+      await api.fetchRoutine("r1");
+      await api.createRoutine({ name: "Routine" });
+      await api.updateRoutine("r1", { name: "Routine 2" });
+      await api.deleteRoutine("r1");
+      await api.runRoutine("r1");
+      await api.fetchRoutineRuns("r1", 5);
+      assert.deepEqual(
+        calls.slice(beforeRoutines).map((c) => c.cmd),
+        [
+          "fetch_routines",
+          "fetch_routine",
+          "create_routine",
+          "update_routine",
+          "delete_routine",
+          "run_routine",
+          "fetch_routine_runs",
+        ],
+      );
+      assert.deepEqual(calls[beforeRoutines]?.args, { limit: 10 });
+      assert.deepEqual(calls[beforeRoutines + 2]?.args, {
+        payload: { name: "Routine" },
+      });
+      assert.deepEqual(calls[beforeRoutines + 3]?.args, {
+        id: "r1",
+        payload: { name: "Routine 2" },
+      });
+      assert.deepEqual(calls[beforeRoutines + 6]?.args, {
+        id: "r1",
+        limit: 5,
+      });
 
       const unlisten = await listenLiveUpdates(() => {});
       unlisten();

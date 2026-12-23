@@ -34,13 +34,16 @@ use tacet_core::permissions::{
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::{
-    AuditEventInput, CompletedTurn, MemoryCategory, MemoryEntry, MessageRole, SchedulerRunUpdate,
-    Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    AuditEventInput, CompletedTurn, MemoryCategory, MemoryEntry, MessageRole, Routine, RoutineRun,
+    RoutineStep, RoutineTriggerMode, SchedulerRunUpdate, Session, Store, StoreError,
+    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
-use crate::approval::{ApprovalManager, DaemonApprovalGate, MAX_PENDING_APPROVALS};
+use crate::approval::{
+    ApprovalManager, ApprovalWaitOutcome, DaemonApprovalGate, MAX_PENDING_APPROVALS,
+};
 use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
@@ -108,8 +111,10 @@ pub(crate) fn build_daemon_permission_gate_with_inner(
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+static ROUTINE_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 const PENDING_TASK_SESSION_ID: &str = "pending";
 const MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
+const MAX_ROUTINE_STEP_TEXT_CHARS: usize = 2_000;
 
 #[derive(Debug)]
 pub(crate) enum TaskLaunchError {
@@ -119,6 +124,13 @@ pub(crate) enum TaskLaunchError {
     Budget(TaskBudgetKind),
     Store,
     Spawn(String),
+}
+
+/// Failure modes when starting a guided routine run.
+pub(crate) enum RoutineLaunchError {
+    ShuttingDown,
+    EmergencyStopped,
+    Store,
 }
 
 /// Failure modes of an explicit human PR validation request.
@@ -543,6 +555,20 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         match store.mark_orphaned_task_runs_failed(clock_now) {
             Ok(count) if count > 0 => {
                 log_event("warn", "orphaned_task_runs_failed", json!({"count": count}));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(err.into());
+            }
+        }
+        match store.mark_orphaned_routine_runs_failed(clock_now) {
+            Ok(count) if count > 0 => {
+                log_event(
+                    "warn",
+                    "orphaned_routine_runs_failed",
+                    json!({"count": count}),
+                );
             }
             Ok(_) => {}
             Err(err) => {
@@ -1437,6 +1463,157 @@ impl<P: LlmProvider + 'static> State<P> {
         )
         .await;
         Ok(deleted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_routine(
+        &self,
+        name: &str,
+        description: &str,
+        steps: &[RoutineStep],
+        trigger_mode: RoutineTriggerMode,
+        trigger_config: &str,
+        agent: Option<&str>,
+    ) -> Result<Routine, StoreError> {
+        let id = crate::api::generate_hex_bytes(16).map_err(|_| {
+            StoreError::InvalidStoredValue("could not allocate a routine id".into())
+        })?;
+        let routine = {
+            let mut store = self.store.lock().await;
+            store.insert_routine(
+                &id,
+                name,
+                description,
+                steps,
+                trigger_mode,
+                trigger_config,
+                agent,
+            )?
+        };
+        self.audit(
+            "api",
+            "routine_create",
+            "success",
+            None,
+            None,
+            &format!(
+                "id={} steps={} trigger={}",
+                routine.id,
+                routine.steps.len(),
+                routine.trigger_mode.as_str()
+            ),
+        )
+        .await;
+        Ok(routine)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_routine(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        steps: &[RoutineStep],
+        trigger_mode: RoutineTriggerMode,
+        trigger_config: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<Routine>, StoreError> {
+        let updated = {
+            let mut store = self.store.lock().await;
+            store.update_routine(
+                id,
+                name,
+                description,
+                steps,
+                trigger_mode,
+                trigger_config,
+                agent,
+            )?
+        };
+        if let Some(routine) = updated.as_ref() {
+            self.audit(
+                "api",
+                "routine_update",
+                "success",
+                None,
+                None,
+                &format!(
+                    "id={} steps={} trigger={}",
+                    routine.id,
+                    routine.steps.len(),
+                    routine.trigger_mode.as_str()
+                ),
+            )
+            .await;
+        }
+        Ok(updated)
+    }
+
+    pub(crate) async fn delete_routine(&self, id: &str) -> Result<bool, StoreError> {
+        let deleted = {
+            let mut store = self.store.lock().await;
+            store.delete_routine(id)?
+        };
+        if deleted {
+            self.audit(
+                "api",
+                "routine_delete",
+                "success",
+                None,
+                None,
+                &format!("id={id}"),
+            )
+            .await;
+        }
+        Ok(deleted)
+    }
+
+    pub(crate) async fn start_routine_run(
+        self: &Arc<Self>,
+        routine_id: &str,
+        trigger: &str,
+    ) -> Result<Option<RoutineRun>, RoutineLaunchError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(RoutineLaunchError::ShuttingDown);
+        }
+        if self.emergency_stop_active() {
+            return Err(RoutineLaunchError::EmergencyStopped);
+        }
+        let (routine, run, session_id, payload) = {
+            let mut store = self.store.lock().await;
+            let routine = store
+                .load_routine(routine_id)
+                .map_err(|_| RoutineLaunchError::Store)?;
+            let Some(routine) = routine else {
+                return Ok(None);
+            };
+            let run_id = generate_routine_run_id();
+            let session_id = format!("routine-{run_id}");
+            let payload = initial_routine_run_payload(&session_id, &routine, (self.clock)());
+            let run = store
+                .insert_routine_run(&run_id, &routine.id, "running", trigger, 0, &payload)
+                .map_err(|_| RoutineLaunchError::Store)?;
+            (routine, run, session_id, payload)
+        };
+        self.audit(
+            "api",
+            "routine_run_started",
+            "success",
+            None,
+            None,
+            &format!(
+                "routine_id={} run_id={} trigger={trigger}",
+                routine.id, run.id
+            ),
+        )
+        .await;
+        let state = Arc::clone(self);
+        let run_id = run.id.clone();
+        let trigger = trigger.to_string();
+        tokio::spawn(async move {
+            execute_routine_run(state, routine, run_id, session_id, trigger, payload).await;
+        });
+        Ok(Some(run))
     }
 
     pub(crate) fn abort_tasks(&self) {
@@ -2435,6 +2612,376 @@ fn generate_session_id() -> String {
 fn generate_task_id() -> String {
     let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("task-{}-{}-{seq}", current_millis(), std::process::id())
+}
+
+fn generate_routine_run_id() -> String {
+    let seq = ROUTINE_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("run-{}-{}-{seq}", current_millis(), std::process::id())
+}
+
+fn initial_routine_run_payload(session_id: &str, routine: &Routine, started_at: i64) -> Value {
+    let steps: Vec<Value> = routine
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            json!({
+                "index": index + 1,
+                "title": step.title,
+                "requires_approval": step.requires_approval,
+                "status": "pending",
+                "answer": null,
+                "error": null,
+            })
+        })
+        .collect();
+    json!({
+        "session_id": session_id,
+        "started_at": started_at,
+        "finished_at": null,
+        "steps": steps,
+        "error_code": null,
+        "error": null,
+    })
+}
+
+fn bound_routine_step_text(raw: &str) -> String {
+    let redacted = tacet_core::redact::redact_secrets(raw);
+    let total = redacted.chars().count();
+    if total <= MAX_ROUTINE_STEP_TEXT_CHARS {
+        return redacted;
+    }
+    let mut truncated: String = redacted
+        .chars()
+        .take(MAX_ROUTINE_STEP_TEXT_CHARS.saturating_sub(1))
+        .collect();
+    truncated.push('…');
+    truncated
+}
+
+fn set_routine_step_status(
+    payload: &mut Value,
+    index: usize,
+    status: &str,
+    answer: Option<&str>,
+    error: Option<&str>,
+) {
+    let Some(step) = payload
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .and_then(|steps| steps.get_mut(index))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    step.insert("status".to_string(), json!(status));
+    if let Some(answer) = answer {
+        step.insert("answer".to_string(), json!(answer));
+    }
+    if let Some(error) = error {
+        step.insert("error".to_string(), json!(error));
+    }
+}
+
+async fn persist_routine_run<P: LlmProvider>(
+    state: &State<P>,
+    run_id: &str,
+    status: &str,
+    current_step: u32,
+    payload: &Value,
+) {
+    let mut store = state.store.lock().await;
+    if store
+        .update_routine_run(run_id, status, current_step, payload)
+        .is_err()
+    {
+        log_event(
+            "warn",
+            "routine_run_persist_failed",
+            json!({"run_id": run_id, "kind": "store_error"}),
+        );
+    }
+}
+
+async fn finalize_routine_run<P: LlmProvider + 'static>(
+    state: &State<P>,
+    routine_id: &str,
+    run_id: &str,
+    payload: &mut Value,
+    status: &str,
+    error_code: Option<&str>,
+    error: Option<&str>,
+) {
+    let finished_at = (state.clock)();
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("finished_at".to_string(), json!(finished_at));
+        object.insert("error_code".to_string(), json!(error_code));
+        object.insert("error".to_string(), json!(error));
+    }
+    let current_step = payload
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|steps| {
+            steps
+                .iter()
+                .filter(|step| {
+                    step.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value != "pending")
+                })
+                .count()
+        })
+        .and_then(|count| u32::try_from(count).ok())
+        .unwrap_or(0);
+    {
+        let mut store = state.store.lock().await;
+        if store
+            .update_routine_run(run_id, status, current_step, payload)
+            .is_err()
+        {
+            log_event(
+                "warn",
+                "routine_run_persist_failed",
+                json!({"run_id": run_id, "kind": "store_error"}),
+            );
+        }
+    }
+    let outcome = match status {
+        "success" => "success",
+        "denied" => "denied",
+        _ => "failed",
+    };
+    state
+        .audit(
+            "api",
+            "routine_run_finished",
+            outcome,
+            None,
+            None,
+            &format!(
+                "routine_id={} run_id={} status={} error_code={}",
+                routine_id,
+                run_id,
+                status,
+                error_code.unwrap_or("none")
+            ),
+        )
+        .await;
+    log_event(
+        if outcome == "success" { "info" } else { "warn" },
+        "routine_run_finished",
+        json!({
+            "routine_id": routine_id,
+            "run_id": run_id,
+            "status": status,
+            "error_code": error_code,
+        }),
+    );
+}
+
+async fn execute_routine_run<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    routine: Routine,
+    run_id: String,
+    session_id: String,
+    trigger: String,
+    mut payload: Value,
+) {
+    let steps_len = u32::try_from(routine.steps.len()).unwrap_or(u32::MAX);
+    for (index, step) in routine.steps.iter().enumerate() {
+        let step_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        if state.shutting_down.load(Ordering::SeqCst) {
+            set_routine_step_status(
+                &mut payload,
+                index,
+                "failed",
+                None,
+                Some("daemon is shutting down"),
+            );
+            finalize_routine_run(
+                &state,
+                &routine.id,
+                &run_id,
+                &mut payload,
+                "failed",
+                Some("shutting_down"),
+                Some("daemon is shutting down"),
+            )
+            .await;
+            return;
+        }
+        if state.emergency_stop_active() {
+            set_routine_step_status(
+                &mut payload,
+                index,
+                "failed",
+                None,
+                Some("emergency stop is active"),
+            );
+            finalize_routine_run(
+                &state,
+                &routine.id,
+                &run_id,
+                &mut payload,
+                "failed",
+                Some("emergency_stop_active"),
+                Some("emergency stop is active; reset it before running routines"),
+            )
+            .await;
+            return;
+        }
+        if step.requires_approval {
+            set_routine_step_status(&mut payload, index, "awaiting_approval", None, None);
+            persist_routine_run(&state, &run_id, "awaiting_approval", step_number, &payload).await;
+            let arguments = json!({
+                "routine_id": routine.id,
+                "routine": routine.name,
+                "step": step_number,
+                "title": step.title,
+                "instruction": step.instruction,
+            })
+            .to_string();
+            let outcome = match state
+                .approvals
+                .request("routine", &session_id, "routine_step", &arguments)
+                .await
+            {
+                Ok(ticket) => {
+                    state
+                        .approvals
+                        .wait_for_decision(ticket, &state.shutdown_token)
+                        .await
+                }
+                Err(reject) => ApprovalWaitOutcome::Denied {
+                    reason: reject.reason,
+                    expired: false,
+                },
+            };
+            match outcome {
+                ApprovalWaitOutcome::Approved => {
+                    set_routine_step_status(&mut payload, index, "running", None, None);
+                    persist_routine_run(&state, &run_id, "running", step_number, &payload).await;
+                }
+                ApprovalWaitOutcome::Denied { reason, expired } => {
+                    let safe_reason = bound_routine_step_text(&reason);
+                    let code = if expired {
+                        "approval_expired"
+                    } else {
+                        "approval_denied"
+                    };
+                    set_routine_step_status(
+                        &mut payload,
+                        index,
+                        "denied",
+                        None,
+                        Some(&safe_reason),
+                    );
+                    finalize_routine_run(
+                        &state,
+                        &routine.id,
+                        &run_id,
+                        &mut payload,
+                        "denied",
+                        Some(code),
+                        Some(&safe_reason),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        } else {
+            set_routine_step_status(&mut payload, index, "running", None, None);
+            persist_routine_run(&state, &run_id, "running", step_number, &payload).await;
+        }
+        if state.shutting_down.load(Ordering::SeqCst) {
+            set_routine_step_status(
+                &mut payload,
+                index,
+                "failed",
+                None,
+                Some("daemon is shutting down"),
+            );
+            finalize_routine_run(
+                &state,
+                &routine.id,
+                &run_id,
+                &mut payload,
+                "failed",
+                Some("shutting_down"),
+                Some("daemon is shutting down"),
+            )
+            .await;
+            return;
+        }
+        if state.emergency_stop_active() {
+            set_routine_step_status(
+                &mut payload,
+                index,
+                "failed",
+                None,
+                Some("emergency stop is active"),
+            );
+            finalize_routine_run(
+                &state,
+                &routine.id,
+                &run_id,
+                &mut payload,
+                "failed",
+                Some("emergency_stop_active"),
+                Some("emergency stop is active; reset it before running routines"),
+            )
+            .await;
+            return;
+        }
+        let request = TurnRequest {
+            session_id: session_id.clone(),
+            prompt: step.instruction.clone(),
+            agent: routine.agent.clone(),
+        };
+        let (outcome, _events) = state.run_turn_pipeline(&request, None).await;
+        match outcome {
+            Ok(success) => {
+                let safe_answer = bound_routine_step_text(&success.answer);
+                set_routine_step_status(&mut payload, index, "success", Some(&safe_answer), None);
+                persist_routine_run(&state, &run_id, "running", step_number, &payload).await;
+            }
+            Err(failure) => {
+                let safe_message = bound_routine_step_text(&failure.message);
+                set_routine_step_status(&mut payload, index, "failed", None, Some(&safe_message));
+                finalize_routine_run(
+                    &state,
+                    &routine.id,
+                    &run_id,
+                    &mut payload,
+                    "failed",
+                    Some(failure.code),
+                    Some(&safe_message),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+    finalize_routine_run(
+        &state,
+        &routine.id,
+        &run_id,
+        &mut payload,
+        "success",
+        None,
+        None,
+    )
+    .await;
+    log_event(
+        "info",
+        "routine_run_completed",
+        json!({
+            "routine_id": routine.id,
+            "run_id": run_id,
+            "steps": steps_len,
+            "trigger": trigger,
+        }),
+    );
 }
 
 fn task_agent_from_payload(payload: &Value) -> Option<String> {

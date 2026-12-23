@@ -2341,6 +2341,29 @@ async fn wait_for_pending_approval(addr: SocketAddr, session_id: &str) -> Value 
     }
 }
 
+async fn wait_for_routine_run_status(
+    addr: SocketAddr,
+    routine_id: &str,
+    statuses: &[&str],
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let response = http_get(addr, &format!("/v1/routines/{routine_id}/runs?limit=5")).await;
+        assert_eq!(response.status, 200, "{}", response.text());
+        let body = response.json();
+        if let Some(run) = body["runs"].as_array().and_then(|rows| rows.first()) {
+            if statuses.contains(&run["status"].as_str().unwrap_or("")) {
+                return run.clone();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for routine run status {statuses:?}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn http_put_json(
     addr: SocketAddr,
     path: &str,
@@ -6944,6 +6967,600 @@ async fn http_tool_approval_wait_is_cancelled_by_turn_interrupt() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_routines_crud_run_history_validation_and_auth() {
+    let tmp = TempDir::new("routines_crud");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let empty = http_get(addr, "/v1/routines").await;
+    assert_eq!(empty.status, 200);
+    let empty_body = empty.json();
+    assert_eq!(empty_body["schema_version"], API_SCHEMA_VERSION);
+    assert_eq!(empty_body["limit"], 50);
+    assert!(empty_body["routines"].as_array().unwrap().is_empty());
+
+    let routine_body = json!({
+        "name": "Morning briefing",
+        "description": "Collect updates and summarize them",
+        "steps": [
+            {
+                "title": "Collect",
+                "instruction": "Collect the morning updates",
+                "requires_approval": false
+            },
+            {
+                "title": "Send",
+                "instruction": "Send the digest",
+                "requires_approval": true
+            }
+        ],
+        "trigger_mode": "schedule",
+        "trigger_config": "0 9 * * 1-5"
+    });
+
+    let unauth = http_post_json(addr, "/v1/routines", None, &routine_body).await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.json()["error"]["code"], "unauthorized");
+    let wrong = http_post_json(addr, "/v1/routines", Some("wrong-token"), &routine_body).await;
+    assert_eq!(wrong.status, 401);
+
+    for (label, body, code) in [
+        (
+            "empty name",
+            json!({"name": " ", "description": "", "steps": [{"instruction": "x"}], "trigger_mode": "manual"}),
+            "invalid_routine_name",
+        ),
+        (
+            "no steps",
+            json!({"name": "R", "steps": [], "trigger_mode": "manual"}),
+            "invalid_routine_steps",
+        ),
+        (
+            "bad mode",
+            json!({"name": "R", "steps": [{"instruction": "x"}], "trigger_mode": "webhook"}),
+            "invalid_trigger_mode",
+        ),
+        (
+            "bad cron",
+            json!({"name": "R", "steps": [{"instruction": "x"}], "trigger_mode": "schedule", "trigger_config": "not-a-cron"}),
+            "invalid_trigger_config",
+        ),
+        (
+            "missing schedule",
+            json!({"name": "R", "steps": [{"instruction": "x"}], "trigger_mode": "schedule"}),
+            "invalid_trigger_config",
+        ),
+        (
+            "missing event",
+            json!({"name": "R", "steps": [{"instruction": "x"}], "trigger_mode": "event"}),
+            "invalid_trigger_config",
+        ),
+        (
+            "unknown field",
+            json!({"name": "R", "steps": [{"instruction": "x"}], "trigger_mode": "manual", "extra": true}),
+            "invalid_request",
+        ),
+    ] {
+        let response = http_post_json(addr, "/v1/routines", Some(TEST_API_TOKEN), &body).await;
+        assert_eq!(response.status, 400, "{label}: {}", response.text());
+        assert_eq!(response.json()["error"]["code"], code, "{label}");
+    }
+
+    let created = http_post_json(addr, "/v1/routines", Some(TEST_API_TOKEN), &routine_body).await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let created_body = created.json();
+    let routine = &created_body["routine"];
+    let routine_id = routine["id"].as_str().unwrap().to_string();
+    assert_eq!(routine_id.len(), 32);
+    assert!(routine_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(routine["name"], "Morning briefing");
+    assert_eq!(routine["description"], "Collect updates and summarize them");
+    assert_eq!(routine["trigger_mode"], "schedule");
+    assert_eq!(routine["trigger_config"], "0 9 * * 1-5");
+    assert_eq!(routine["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(routine["steps"][0]["title"], "Collect");
+    assert_eq!(routine["steps"][1]["requires_approval"], true);
+    assert!(routine.get("agent").is_none());
+
+    let detail = http_get(addr, &format!("/v1/routines/{routine_id}")).await;
+    assert_eq!(detail.status, 200);
+    assert_eq!(detail.json()["routine"]["id"], routine_id);
+    let missing = http_get(addr, "/v1/routines/00000000000000000000000000000000").await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.json()["error"]["code"], "routine_not_found");
+
+    let updated_body = json!({
+        "name": "Evening digest",
+        "description": "Single event triggered step",
+        "steps": [{"title": "Digest", "instruction": "Prepare the digest", "requires_approval": false}],
+        "trigger_mode": "event",
+        "trigger_config": "issue.ready",
+        "agent": "writer"
+    });
+    let unauth_put = http_put_json(
+        addr,
+        &format!("/v1/routines/{routine_id}"),
+        None,
+        &updated_body,
+    )
+    .await;
+    assert_eq!(unauth_put.status, 401);
+    let updated = http_put_json(
+        addr,
+        &format!("/v1/routines/{routine_id}"),
+        Some(TEST_API_TOKEN),
+        &updated_body,
+    )
+    .await;
+    assert_eq!(updated.status, 200, "{}", updated.text());
+    let updated_json = updated.json();
+    assert_eq!(updated_json["routine"]["name"], "Evening digest");
+    assert_eq!(updated_json["routine"]["trigger_mode"], "event");
+    assert_eq!(updated_json["routine"]["trigger_config"], "issue.ready");
+    assert_eq!(updated_json["routine"]["agent"], "writer");
+    assert_eq!(
+        updated_json["routine"]["steps"].as_array().unwrap().len(),
+        1
+    );
+    let missing_update = http_put_json(
+        addr,
+        "/v1/routines/00000000000000000000000000000000",
+        Some(TEST_API_TOKEN),
+        &updated_body,
+    )
+    .await;
+    assert_eq!(missing_update.status, 404);
+
+    let list = http_get(addr, "/v1/routines?limit=10").await.json();
+    assert_eq!(list["routines"].as_array().unwrap().len(), 1);
+    assert_eq!(list["routines"][0]["id"], routine_id);
+
+    let unauth_run = http_post_json(
+        addr,
+        &format!("/v1/routines/{routine_id}/run"),
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unauth_run.status, 401);
+    let started = http_post_json(
+        addr,
+        &format!("/v1/routines/{routine_id}/run"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(started.status, 202, "{}", started.text());
+    let run = started.json()["run"].clone();
+    assert_eq!(run["routine_id"], routine_id);
+    assert_eq!(run["trigger"], "manual");
+    assert!(run["session_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("routine-run-"));
+    let finished = wait_for_routine_run_status(addr, &routine_id, &["success"]).await;
+    assert_eq!(finished["id"], run["id"]);
+    assert_eq!(finished["current_step"], 1);
+    assert_eq!(finished["steps"][0]["status"], "success");
+    assert!(finished["steps"][0]["answer"]
+        .as_str()
+        .unwrap()
+        .contains("answer for"));
+    assert!(finished["finished_at"].is_i64());
+
+    let runs = http_get(addr, &format!("/v1/routines/{routine_id}/runs?limit=5"))
+        .await
+        .json();
+    assert_eq!(runs["routine_id"], routine_id);
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+    let bad_runs = http_get(addr, &format!("/v1/routines/{routine_id}/runs?limit=0")).await;
+    assert_eq!(bad_runs.status, 400);
+    assert_eq!(bad_runs.json()["error"]["code"], "invalid_query");
+
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let actions: Vec<&str> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["action"].as_str())
+        .collect();
+    for expected in [
+        "routine_create",
+        "routine_update",
+        "routine_run_started",
+        "routine_run_finished",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing audit action {expected}: {actions:?}"
+        );
+    }
+
+    let unauth_delete = http_delete_json(
+        addr,
+        &format!("/v1/routines/{routine_id}"),
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unauth_delete.status, 401);
+    let deleted = http_delete_json(
+        addr,
+        &format!("/v1/routines/{routine_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["deleted"], true);
+    assert_eq!(
+        http_get(addr, &format!("/v1/routines/{routine_id}"))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        http_get(addr, &format!("/v1/routines/{routine_id}/runs"))
+            .await
+            .status,
+        404
+    );
+    let delete_again = http_delete_json(
+        addr,
+        &format!("/v1/routines/{routine_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(delete_again.status, 404);
+
+    let bad_id = http_get(addr, "/v1/routines/%00").await;
+    assert_eq!(bad_id.status, 400);
+    assert_eq!(bad_id.json()["error"]["code"], "invalid_routine_id");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_routine_approval_checkpoint_requires_paired_cookie_and_executes_after_approval() {
+    let tmp = TempDir::new("routine_approval_approve");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(5));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let cookie = paired_panel_cookie(addr).await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/routines",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "name": "Approval routine",
+            "description": "Requires a human checkpoint",
+            "steps": [{
+                "title": "Sensitive step",
+                "instruction": "Summarize private notes",
+                "requires_approval": true
+            }],
+            "trigger_mode": "manual",
+            "trigger_config": ""
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let routine_id = created.json()["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let started = http_post_json(
+        addr,
+        &format!("/v1/routines/{routine_id}/run"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(started.status, 202, "{}", started.text());
+    let run = started.json()["run"].clone();
+    let session_id = run["session_id"].as_str().unwrap().to_string();
+
+    let pending = wait_for_pending_approval(addr, &session_id).await;
+    assert_eq!(pending["tool_name"], "routine_step");
+    let out_of_queue = http_get(addr, "/v1/approvals").await.json();
+    assert_eq!(out_of_queue["approvals"].as_array().unwrap().len(), 1);
+    assert!(pending["arguments_json"]
+        .as_str()
+        .unwrap()
+        .contains("Sensitive step"));
+    assert!(pending["arguments_json"]
+        .as_str()
+        .unwrap()
+        .contains("Approval routine"));
+
+    let awaiting = http_get(addr, &format!("/v1/routines/{routine_id}/runs?limit=5"))
+        .await
+        .json();
+    assert_eq!(awaiting["runs"][0]["status"], "awaiting_approval");
+    assert_eq!(awaiting["runs"][0]["current_step"], 1);
+    assert_eq!(
+        awaiting["runs"][0]["steps"][0]["status"],
+        "awaiting_approval"
+    );
+    let sessions_before = http_get(addr, "/v1/sessions?limit=50").await.json();
+    assert!(
+        !sessions_before["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == session_id),
+        "the routine step must not execute before approval"
+    );
+
+    let id = pending["id"].as_str().unwrap();
+    let bearer_only = http_post_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(bearer_only.status, 401);
+    let anonymous = http_post_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(anonymous.status, 401);
+
+    let approved = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/approve"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(approved.status, 200, "{}", approved.text());
+    assert_eq!(approved.json()["decision"], "approved");
+    assert_eq!(approved.json()["tool_name"], "routine_step");
+
+    let finished = wait_for_routine_run_status(addr, &routine_id, &["success"]).await;
+    assert_eq!(finished["steps"][0]["status"], "success");
+    assert!(finished["steps"][0]["answer"]
+        .as_str()
+        .unwrap()
+        .contains("answer for"));
+    assert_eq!(
+        http_get(addr, "/v1/approvals").await.json()["approvals"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let events = audit["events"].as_array().unwrap();
+    assert!(events.iter().any(|event| {
+        event["action"] == "tool_approval_requested" && event["session_id"] == session_id
+    }));
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "tool_approval_approved"
+            && event["session_id"] == session_id
+            && event["outcome"] == "approved"));
+    assert!(events.iter().any(|event| {
+        event["action"] == "routine_run_finished" && event["outcome"] == "success"
+    }));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_routine_approval_deny_stops_run_and_skips_remaining_steps() {
+    let tmp = TempDir::new("routine_approval_deny");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(5));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+    let cookie = paired_panel_cookie(addr).await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/routines",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "name": "Denied routine",
+            "description": "",
+            "steps": [
+                {"title": "First", "instruction": "First sensitive step", "requires_approval": true},
+                {"title": "Second", "instruction": "Second step", "requires_approval": false}
+            ],
+            "trigger_mode": "manual",
+            "trigger_config": ""
+        }),
+    )
+    .await;
+    let routine_id = created.json()["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let started = http_post_json(
+        addr,
+        &format!("/v1/routines/{routine_id}/run"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(started.status, 202);
+    let session_id = started.json()["run"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pending = wait_for_pending_approval(addr, &session_id).await;
+    let id = pending["id"].as_str().unwrap();
+    let denied = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{id}/deny"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(denied.status, 200, "{}", denied.text());
+    assert_eq!(denied.json()["decision"], "denied");
+    let finished = wait_for_routine_run_status(addr, &routine_id, &["denied"]).await;
+    assert_eq!(finished["error_code"], "approval_denied");
+    assert_eq!(finished["current_step"], 1);
+    assert_eq!(finished["steps"][0]["status"], "denied");
+    assert_eq!(finished["steps"][1]["status"], "pending");
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let events = audit["events"].as_array().unwrap();
+    assert!(events.iter().any(
+        |event| event["action"] == "tool_approval_denied" && event["session_id"] == session_id
+    ));
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "routine_run_finished" && event["outcome"] == "denied"));
+    let sessions = http_get(addr, "/v1/sessions?limit=50").await.json();
+    assert!(!sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["id"] == session_id));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_routine_approval_timeout_denies_by_default() {
+    let tmp = TempDir::new("routine_approval_timeout");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_millis(300));
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/routines",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "name": "Timeout routine",
+            "description": "",
+            "steps": [{"title": "Wait", "instruction": "Sensitive", "requires_approval": true}],
+            "trigger_mode": "manual"
+        }),
+    )
+    .await;
+    let routine_id = created.json()["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let started = http_post_json(
+        addr,
+        &format!("/v1/routines/{routine_id}/run"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(started.status, 202);
+    let finished = wait_for_routine_run_status(addr, &routine_id, &["denied"]).await;
+    assert_eq!(finished["error_code"], "approval_expired");
+    assert_eq!(finished["steps"][0]["status"], "denied");
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let events = audit["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "tool_approval_expired"));
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "routine_run_finished" && event["outcome"] == "denied"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_routine_checkpoint_denies_when_interactive_approvals_disabled() {
+    let tmp = TempDir::new("routine_approval_disabled");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = None;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/routines",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "name": "Disabled approval routine",
+            "description": "",
+            "steps": [{"title": "Blocked", "instruction": "Sensitive action", "requires_approval": true}],
+            "trigger_mode": "manual"
+        }),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let routine_id = created.json()["routine"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let started = http_post_json(
+        addr,
+        &format!("/v1/routines/{routine_id}/run"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(started.status, 202, "{}", started.text());
+    let session_id = started.json()["run"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let finished = wait_for_routine_run_status(addr, &routine_id, &["denied"]).await;
+    assert_eq!(finished["error_code"], "approval_denied");
+    assert_eq!(finished["steps"][0]["status"], "denied");
+    assert!(http_get(addr, "/v1/approvals").await.json()["approvals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let sessions = http_get(addr, "/v1/sessions?limit=50").await.json();
+    assert!(!sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["id"] == session_id));
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let events = audit["events"].as_array().unwrap();
+    assert!(events.iter().any(
+        |event| event["action"] == "tool_approval_denied" && event["session_id"] == session_id
+    ));
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "routine_run_finished" && event["outcome"] == "denied"));
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

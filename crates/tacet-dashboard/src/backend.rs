@@ -149,6 +149,34 @@ impl DashboardBackend {
         self.client.list_tasks(limit).await
     }
 
+    pub async fn list_routines(&self, limit: usize) -> Result<Value, DashboardError> {
+        self.client.list_routines(limit).await
+    }
+
+    pub async fn get_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        self.client.get_routine(id).await
+    }
+
+    pub async fn create_routine(&self, payload: &Value) -> Result<Value, DashboardError> {
+        self.client.create_routine(payload).await
+    }
+
+    pub async fn update_routine(&self, id: &str, payload: &Value) -> Result<Value, DashboardError> {
+        self.client.update_routine(id, payload).await
+    }
+
+    pub async fn delete_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        self.client.delete_routine(id).await
+    }
+
+    pub async fn run_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        self.client.run_routine(id).await
+    }
+
+    pub async fn list_routine_runs(&self, id: &str, limit: usize) -> Result<Value, DashboardError> {
+        self.client.list_routine_runs(id, limit).await
+    }
+
     pub async fn get_task(&self, task_id: &str) -> Result<Value, DashboardError> {
         self.client.get_task(task_id).await
     }
