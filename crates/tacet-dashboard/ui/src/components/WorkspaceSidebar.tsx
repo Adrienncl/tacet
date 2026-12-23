@@ -178,7 +178,7 @@ export function WorkspaceSidebar({
       <section className="flex flex-col gap-0.5">
         <div className="flex items-center justify-between px-1.5 pb-0.5">
           <span className="text-[10px] font-semibold tracking-[0.04em] text-ink-secondary uppercase">
-            Bots IA
+            Agents
           </span>
           <button
             type="button"

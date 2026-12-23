@@ -1,12 +1,12 @@
-export type ThemePreference = "auto" | "light" | "dark";
-export type ResolvedTheme = "light" | "dark";
+export type ThemePreference = "auto" | "light" | "dark" | "slate";
+export type ResolvedTheme = "light" | "dark" | "slate";
 
 const STORAGE_KEY = "tacet-theme";
 
 export function parseThemePreference(
   raw: string | null | undefined,
 ): ThemePreference {
-  if (raw === "light" || raw === "dark" || raw === "auto") {
+  if (raw === "light" || raw === "dark" || raw === "slate" || raw === "auto") {
     return raw;
   }
   return "auto";
@@ -16,7 +16,7 @@ export function resolveTheme(
   preference: ThemePreference,
   systemPrefersDark: boolean,
 ): ResolvedTheme {
-  if (preference === "light" || preference === "dark") {
+  if (preference === "light" || preference === "dark" || preference === "slate") {
     return preference;
   }
   return systemPrefersDark ? "dark" : "light";
@@ -52,12 +52,17 @@ export function applyTheme(preference: ThemePreference): ResolvedTheme {
   if (typeof document !== "undefined") {
     const root = document.documentElement;
     root.dataset.theme = resolved;
-    root.style.colorScheme = resolved;
+    root.style.colorScheme = resolved === "light" ? "light" : "dark";
     const meta = document.querySelector<HTMLMetaElement>(
       'meta[name="theme-color"]',
     );
     if (meta) {
-      meta.content = resolved === "dark" ? "#141416" : "#ffffff";
+      meta.content =
+        resolved === "slate"
+          ? "#18232c"
+          : resolved === "dark"
+            ? "#141416"
+            : "#ffffff";
     }
   }
   return resolved;

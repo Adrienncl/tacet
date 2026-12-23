@@ -20,7 +20,7 @@ function CodeBlock({
 
   if (!isBlock) {
     return (
-      <code className="rounded-md border border-border-subtle bg-surface-3 px-1.5 py-0.5 font-mono text-[0.84em] text-accent">
+      <code className="rounded bg-surface-3/80 px-1.5 py-0.5 font-mono text-[0.84em] text-ink">
         {children}
       </code>
     );
