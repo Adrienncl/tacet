@@ -4,7 +4,7 @@
 
 **Le point fort, en une ligne** : *ton abonnement, ton assistant personnel, sous ton contrôle — du quotidien jusqu'au code.* Le différenciateur n'est pas le moteur LLM (un utilisateur qui paie Claude Max ne veut pas racheter des tokens) mais **une vraie application locale-first, privée et contrôlée** sur des abonnements multiples.
 
-> **Cap Produit** : le socle backend/daemon (Lots 0 à J), l'**UI React/Vite unifiée** (servie à la fois dans l'application desktop Tauri `tacet-dashboard` et comme PWA embarquée par `tacet-daemon`, en 4 vues : **Chat**, **Tâches & Routines**, **Mémoire & Outils**, **Réglages** + interrupteur **Mode Développeur**), le packaging desktop multi-OS (**Linux, macOS, Windows** en local ou connecté à un VPS) et les packs de démarrage de connecteurs du quotidien (Email, Calendrier, Fichiers) sont en place dans le code. La priorité immédiate est de clore la **v1.0** (validation en conditions réelles du socle Linux VPS/PC + PWA via Phase 2 et Jalon Réel), puis de poursuivre les améliorations optionnelles **v1.1+** (installeur CLI de connecteurs, finitions UI avancées, connecteurs supplémentaires selon l'usage, Tauri 2 Mobile optionnel).
+> **Cap Produit** : le socle backend/daemon (Lots 0 à J), l'**UI React/Vite unifiée** (servie à la fois dans l'application desktop Tauri `tacet-dashboard` et comme PWA embarquée par `tacet-daemon`, en 4 vues : **Chat**, **Tâches & Routines**, **Mémoire & Outils**, **Réglages** + interrupteur **Mode Développeur**), le packaging desktop multi-OS (**Linux, macOS, Windows** en local ou connecté à un VPS) et les packs de démarrage de connecteurs du quotidien (Email, Calendrier, Fichiers) sont en place dans le code. Avant de publier la **v1.0**, il reste à livrer le **Lot L** (coéquipiers IA persistants, navigateur interactif isolé, fils multi-agents `@mention`, routines guidées, connecteurs guidés et déclencheurs multi-sources) puis à valider l'ensemble en conditions réelles (Phase 2 et Jalon Réel).
 
 **Légende** : `[x]` en place dans le code (état au 23/12/2026) · `[~]` partiel · `[ ]` à faire.
 Effort indicatif en jours de travail effectif (4–6 h/j). Un lot n'est fini que quand son **critère de sortie** passe.
@@ -16,9 +16,9 @@ Effort indicatif en jours de travail effectif (4–6 h/j). Un lot n'est fini que
 - Outils : `read_file`, `write_file`, `edit_file`, `list_files`, `search_text`, `http_fetch` (politique réseau `.tacet/tool-network.json` / `TACET_TOOL_NETWORK_POLICY`, timeout 10 s, 5 redirections max, réponses plafonnées à 256 Kio, compté dans le quota réseau), `run_shell` (sandbox bwrap + allowlist d'env), `git` borné, `github` via `gh`, MCP stdio (réseau `none` par défaut sous `bwrap --unshare-net`, `network: "host"` compté dans le quota réseau, `timeout_ms` et `max_response_bytes` bornés), skills `.tacet/skills`, `read_skill`, `run_subagent`.
 - Permissions `.tacet/permissions.json` (règles daemon + permissions strictes par agent/rôle, refus par défaut), approbation interactive des outils (CLI et panneau web via API/SSE, cookie appairé obligatoire, expiration 120 s par défaut, refus par défaut), `AGENTS.md` auto-chargé ; rôles `dev`/`reviewer`/`ops` par profil `.tacet/agents/*.json`, relecture inter-modèles distincte garantie.
 - Daemon : socket Unix + **API HTTP loopback `127.0.0.1:7878`** + SSE, jeton Bearer statique API/CLI, appairage panneau à usage unique → cookie de session `HttpOnly`/`SameSite=Strict`/`Secure` (HTTPS public) avec liste, révocation et verrouillage après échecs, sessions, tâches (`POST /v1/tasks`), recherche d'archives (`GET /v1/archive/search`) et résumés (`GET /v1/sessions/{id}/summary`), mémoire long terme (`/v1/memory`), audit SQLite avec export JSON et vérification d'intégrité (`/v1/audit/export`, `/v1/audit/integrity`), **arrêt d'urgence**, équipe (`GET /v1/team` avec consommation quotidienne par agent, arrêt par agent/global), planning et réglages en lecture seule (`/v1/planning`, `/v1/settings`), scheduler cron UTC + plafonds journaliers, notifications Telegram/Discord, health snapshot.
-- **UI React/Vite unifiée (`tacet-dashboard` + PWA embarquée `tacet-daemon`)** : même interface lecture + écriture en 4 vues (**Chat**, **Tâches & Routines**, **Mémoire & Outils**, **Réglages**) avec interrupteur **Mode Développeur** optionnel, double transport (IPC Tauri dans l'application desktop avec contrats d'écriture/arrêt d'urgence alignés sur l'API daemon + HTTP/SSE avec cookie de session appairée dans le navigateur), layout responsive mobile, chat SSE, sessions, tâches, équipe, planning, réglages, santé, audit, permissions, quota, mémoire, appairage/révocation, approbations d'outils en attente (approuver/refuser), arrêt d'urgence ; PWA installable servie par `tacet-daemon` (manifest, icônes, `display: standalone`, service worker `tacet-shell-v4` sans cache API/SSE, raccourci « Nouvelle tâche » et `/?action=new-task`).
+- **UI React/Vite unifiée (`tacet-dashboard` + PWA embarquée `tacet-daemon`)** : design system unifié (`crates/tacet-dashboard/ui/src/components/ui/` : boutons, cartes, champs, badges, en-têtes, états vides) et vues refondues en lecture + écriture en 4 vues (**Chat**, **Tâches & Routines**, **Mémoire & Outils**, **Réglages**) avec interrupteur **Mode Développeur** optionnel, double transport (IPC Tauri dans l'application desktop avec contrats d'écriture/arrêt d'urgence alignés sur l'API daemon + HTTP/SSE avec cookie de session appairée dans le navigateur), layout responsive mobile, chat SSE, sessions, tâches, équipe, planning, réglages, santé, audit, permissions, quota, mémoire, appairage/révocation, approbations d'outils en attente (approuver/refuser), arrêt d'urgence ; PWA installable servie par `tacet-daemon` (manifest, icônes, `display: standalone`, service worker `tacet-shell-v4` sans cache API/SSE, raccourci « Nouvelle tâche » et `/?action=new-task`).
 - **Packaging desktop multi-OS & CI de release** : bundling Tauri activé (`crates/tacet-dashboard/tauri.conf.json`, icônes multi-OS), workflow de release CI produisant les installateurs natifs Linux (`.AppImage`/`.deb`), macOS (`.dmg`) et Windows (`.msi`/`.exe`), et guides d'installation desktop en local ou connecté à un VPS ([docs/INSTALL.md](docs/INSTALL.md) / [docs/INSTALL.fr.md](docs/INSTALL.fr.md)).
-- **Connecteurs du quotidien (packs de démarrage)** : modèles MCP + skills prêts à l'emploi pour Email, Calendrier et Fichiers dans `templates/connectors/{email,calendar,files}`, guides [docs/CONNECTORS.md](docs/CONNECTORS.md) / [docs/CONNECTORS.fr.md](docs/CONNECTORS.fr.md) et tests d'intégration du parseur (`crates/tacet-tools/tests/connectors_templates.rs`).
+- **Connecteurs du quotidien (packs de démarrage & CLI)** : modèles MCP + skills prêts à l'emploi pour Email, Calendrier et Fichiers dans `templates/connectors/{email,calendar,files}`, commande CLI `tacet connectors list|install`, guides [docs/CONNECTORS.md](docs/CONNECTORS.md) / [docs/CONNECTORS.fr.md](docs/CONNECTORS.fr.md) et tests d'intégration du parseur (`crates/tacet-tools/tests/connectors_templates.rs`).
 - `tacet task` : worktree/branche isolés, checks, boucle de retry bornée par `TACET_MAX_RETRIES`/`--max-retries`, commit, push/PR **opt-in**, ne fusionne jamais, rapport JSON ; plafonds par tâche (`TACET_TASK_MAX_TOKENS_PER_TASK`, défaut 250 000) et par jour (runs/tokens), verrou par branche (`.tacet/locks/`), cache Cargo partagé et jobs de compilation plafonnés.
 - Déclencheurs GitHub (`tacet triggers status|poll|run`) : polling `gh` ou snapshot, dédoublonnage, file bornée, règles `.tacet/triggers.json`, routage par profil `.tacet/agents/*.json` (driver/modèle) et session persistée (`--session-id`, repli historique consigné), exécution FIFO bornée avec timeouts et audit persistant ; `tacet queue` pour les issues `ready`.
 - Banc : `tacet eval` (21 tâches + 4 scénarios coding + 4 tâches contexte/tokens), `--mode compare`, seuils verts par driver/modèle dans `config/eval-thresholds.json` ([docs/EVAL.md](docs/EVAL.md)).
@@ -33,11 +33,11 @@ Effort indicatif en jours de travail effectif (4–6 h/j). Un lot n'est fini que
 
 **Principe de fermeture** : la **v1.0** est la version finale où **tous les lots de la liste fermée ci-dessous sont clos** (critère de sortie vérifié et plus aucune case `[~]` ou `[ ]` dans le périmètre v1). Aucun lot ne peut être ajouté à cette liste sans la rouvrir explicitement. Un besoin nouveau est soit un correctif nécessaire à un critère de sortie d'un lot existant, soit reporté après la v1.0.
 
-La v1.0 couvre **11 lots** : le Lot 0 et les Lots A à J. Le Lot K est explicitement hors v1 (voir [Hors v1 et non-objectifs permanents](#hors-v1-et-non-objectifs-permanents)).
+La v1.0 couvre **12 lots** : le Lot 0, les Lots A à J et le Lot L. Le Lot K est explicitement hors v1 (voir [Hors v1 et non-objectifs permanents](#hors-v1-et-non-objectifs-permanents)).
 
-### Liste fermée des 11 lots v1.0
+### Liste fermée des 12 lots v1.0
 
-Total des 11 lots : **62 cases** — **60 `[x]`**, **0 `[~]`**, **2 `[ ]`** (cases reprises de `ROADMAP.md` au 22/12/2026 ; les 2 cases restantes sont les validations en conditions réelles des Lots D et E). Pour chaque lot, la ligne *En place dans le code / Reste à valider en réel* distingue l'implémentation constatée de ce qui reste à confirmer en conditions réelles.
+Total des 12 lots : **68 cases** — **61 `[x]`**, **0 `[~]`**, **7 `[ ]`** (les 7 cases restantes sont les validations en conditions réelles des Lots D et E, plus les 5 chantiers restants du Lot L ajoutés en pré-v1). Pour chaque lot, la ligne *En place dans le code / Reste à valider en réel* distingue l'implémentation constatée de ce qui reste à développer ou confirmer en conditions réelles.
 
 #### Lot 0 — Drivers abonnement (socle)
 
@@ -162,11 +162,24 @@ Le cœur du produit : un agent **Gemini** qui relit le travail d'un agent **Deep
 - **En place dans le code / Reste à valider en réel** : installation/`init`/systemd/guides, releases précompilées `tacet` + `tacet-daemon` pour `x86_64` et `aarch64` avec un `SHA256SUMS` unique, `tacet update` (sélection d'architecture, vérification, remplacement atomique des deux binaires, rollback des deux), migrations/sauvegardes/restauration, health-check script + timer systemd utilisateur, exemple logrotate, arrêt d'urgence persistant, guide de dépannage et section WSL2 (EN/FR) sont en place ; reste à exécuter le critère de sortie sur un VPS réel.
 - **Sortie** : `tacet update` passe sur un VPS sans perte de session ; rollback fonctionne ; nouveau VPS installé en < 10 min.
 
+#### Lot L — Coéquipiers IA persistants & postes de travail autonomes
+
+Faire évoluer Tacet, dès la v1.0, d'un orchestrateur d'agents orienté code vers un espace complet de **coéquipiers IA persistants 24/7** utilisables au quotidien, tout en conservant les garanties Tacet (local-first / VPS privé, abonnements existants, sandbox, quotas et validation humaine).
+
+- [x] **Design system unifié & refonte UI/UX (desktop + PWA)** : socle visuel et composants réutilisables (`crates/tacet-dashboard/ui/src/components/ui/`), refonte des 4 vues principales et du Mode Développeur, prêt à accueillir les nouveaux écrans du Lot L.
+- [ ] **Navigateur interactif & espace de travail isolé par agent** : doter chaque agent d'un navigateur pilotable dans un environnement isolé (navigation web, onglets, formulaires, téléchargements, sessions d'applications web par profil), avec **aperçu en direct** et **prise de contrôle humaine** à tout moment (plus un panneau latéral navigateur opt-in avec permission explicite par onglet).
+- [ ] **Coéquipiers généralistes & fils multi-agents (`@mention`)** : généraliser les profils d'agents au-delà des rôles dev (`dev`/`reviewer`/`ops`) pour créer depuis l'UI des coéquipiers spécialisés du quotidien (recherche, tri d'inbox, veille, synthèse, opérations) avec mémoire et permissions dédiées, capables de collaborer dans des fils de groupe via `@mention` et passages de relais structurés.
+- [ ] **Routines guidées (« montrer une tâche »)** : permettre de montrer ou décrire un workflow une première fois afin d'enregistrer une routine réutilisable (exécutée en arrière-plan, sur planification ou sur événement), avec points d'arrêt pour approbation humaine sur les actions sensibles.
+- [ ] **Connexion guidée aux applications du quotidien** : faire évoluer les packs de démarrage MCP/skills (email, calendrier, fichiers et outils tiers) vers une activation guidée depuis l'interface, avec isolation des identifiants par agent et révocation en un clic.
+- [ ] **Déclencheurs multi-sources (au-delà de GitHub)** : étendre le moteur de réveils (toujours par polling ou événements locaux, sans exposition publique) aux emails entrants, événements calendrier, changements de fichiers locaux et surveillance de sources web, avec dédoublonnage, budget par déclencheur et journal d'audit.
+- **En place dans le code / Reste à faire** : le socle existe (daemon 24/7, design system & UI refondue Tauri/PWA, profils `.tacet/agents/*.json`, mémoire SQLite, scheduler cron, approbations interactives, packs MCP/skills Email/Calendrier/Fichiers et CLI `tacet connectors`) ; les 5 chantiers ci-dessus restent à implémenter et valider avant la sortie v1.0.
+- **Sortie** : plusieurs coéquipiers généralistes (ex. veille + tri d'inbox) créés depuis l'UI collaborent dans un fil commun avec `@mention`, exécutent une routine réutilisable via navigateur isolé et connecteurs guidés, avec aperçu/prise de main humaine et approbations actives.
+
 ### Critère de sortie global de la v1.0
 
 La v1.0 est atteinte lorsque, simultanément :
 
-1. les 11 lots de la liste fermée ont leur critère de sortie vérifié et **plus aucune case `[~]` ou `[ ]`** dans le périmètre v1 ;
+1. les 12 lots de la liste fermée ont leur critère de sortie vérifié et **plus aucune case `[~]` ou `[ ]`** dans le périmètre v1 ;
 2. le **Jalon Réel** (10 critères cumulatifs ci-dessous) est validé en conditions réelles VPS + PC + iPhone + Android, y compris les **7 jours consécutifs d'usage réel** ;
 3. le tag de release `v1.0` est publié avec binaires et checksums (clôture du Lot J, décision mainteneur).
 
@@ -195,11 +208,12 @@ Base : **jours effectifs à 4–6 h/j**. Les estimations portent sur le **travai
 
 ### Ordre, phases et effort restant
 
-Les écarts de code de la Phase 1 (plafond par tâche, banc d'attaque réel, release/update arm64 + daemon, health-check, WSL, approbation mobile) sont **fermés au 22/12/2026** avec tests verts. Il ne reste que la validation en conditions réelles (Phase 2) puis la clôture (Phase 3).
+Les écarts de code de la Phase 1 (plafond par tâche, banc d'attaque réel, release/update arm64 + daemon, health-check, WSL, approbation mobile) sont **fermés au 22/12/2026** avec tests verts. Avant la validation finale en conditions réelles (Phase 2) puis la clôture (Phase 3), reste à développer le **Lot L** (Phase 1 bis).
 
 | Ordre / phase | Lot | Dépend de | Travail restant | Jours effectifs |
 |---|---|---|---|---:|
 | Phase 1 — fermer les écarts | **Lots C (filet), I, J (code), E (dev)** | — | **Fait le 22/12/2026** (code + tests + docs). | 0,0 |
+| Phase 1 bis — produit fini pré-v1 | **Lot L** | Lots 0, A, F, G, H, I | Navigateur isolé + vue/prise de main, coéquipiers généralistes + fils `@mention`, routines guidées, connexion guidée aux apps, déclencheurs multi-sources. | à chiffrer |
 | Phase 2 — valider en réel | **Lot D** | Lot 0, Lot J, Lot C (code figé) | Parcours machine vierge de bout en bout : install → init sans clé API → service → reboot → mission seule → audit → annulation. | 2,0 |
 | Phase 2 | **Lot C** (critère de sortie) | Lot D, Lot F (file `ready`) | Exécuter 5 issues `ready` d'affilée : PRs, CI + relecteur autre modèle verts, fusion après **Valider**, aucun dépassement de plafond. | 1,0 |
 | Phase 2 | **Lot E** (tests réels) | Lot D, Lot E (dev) | Tests réels iPhone (Brave) + Android + PC en 4G via Tailscale et en Wi-Fi ; notifications ; approbation d'outils depuis le téléphone ; aucune exposition publique. | 1,5 |
@@ -207,7 +221,7 @@ Les écarts de code de la Phase 1 (plafond par tâche, banc d'attaque réel, rel
 | Phase 2 | **Lot G** (validation) | Lot D, Lot E, Lot 0 | 2 agents de modèles différents (ex. DeepSeek + Gemini) sur une issue, sans collision, quota borné, visibles depuis le téléphone. | 1,5 |
 | Phase 2 | **Lot H** (validation) | Lot D | Règle apprise il y a 5 sessions, reprise exacte après crash/reboot, purge complète. | 1,0 |
 | Phase 2 | **Lot I/J** (rejeu sur VPS) | Lot D | Rejouer le banc d'attaque avec `bwrap` réel (`TACET_REQUIRE_BWRAP_PROBE=1`, sans skip), la supervision et `tacet update` + rollback sur le VPS cible. | inclus dans D/J |
-| Phase 3 — clôture | **Jalon Réel** | Tous les lots 0 et A–J | 10 critères cumulatifs en conditions réelles, dont **7 jours calendaires consécutifs** d'usage réel sans incident bloquant. | 1,5 |
+| Phase 3 — clôture | **Jalon Réel** | Tous les lots 0, A–J et L | 10 critères cumulatifs en conditions réelles, dont **7 jours calendaires consécutifs** d'usage réel sans incident bloquant. | 1,5 |
 | Phase 3 — clôture | **Tag release `v1.0`** | Jalon Réel validé | Bump de version/tag/release `v1.0` avec binaires et checksums (décision mainteneur). | 0,5 |
 
 Lots **0, A, B, C (code), E (code), I, J (code)** : **0 jour restant** (acquis, validés par les tests et réutilisés dans les critères ci-dessus).
@@ -225,9 +239,10 @@ Lots **0, A, B, C (code), E (code), I, J (code)** : **0 jour restant** (acquis, 
 | Lot H | 1,0 |
 | Lot I | 0,0 |
 | Lot J | 0,0 |
-| **Sous-total lots v1 (liste fermée)** | **8,0** |
+| Lot L (coéquipiers IA & postes de travail) | à chiffrer |
+| **Sous-total lots v1 (hors Lot L)** | **8,0** |
 | Jalon Réel + clôture release/tag | 2,0 |
-| **Total v1.0 finale** | **10,0 jours effectifs** |
+| **Total v1.0 finale (hors Lot L)** | **10,0 jours effectifs** |
 
 **Estimation totale : 10 jours effectifs** (fourchette indicative **8–13 jours** selon les risques ci-dessous), soit environ **40–78 h** à 4–6 h/j, plus **7 jours calendaires consécutifs non compressibles** pour le Jalon Réel. À 5 jours effectifs par semaine, prévoir environ 2 à 3 semaines de travail effectif avant le tag final.
 
@@ -265,14 +280,13 @@ Lots **0, A, B, C (code), E (code), I, J (code)** : **0 jour restant** (acquis, 
 
 ## Hors v1 et non-objectifs permanents
 
-Est **hors v1.0** tout ce qui n'est pas dans la liste fermée des 11 lots ci-dessus. On distingue les **chantiers reportés après la v1.0** des **non-objectifs permanents**.
+Est **hors v1.0** tout ce qui n'est pas dans la liste fermée des 12 lots ci-dessus. On distingue les **chantiers reportés après la v1.0** des **non-objectifs permanents**.
 
-### Après v1.0 (v1.1+ — UI unifiée, desktop multi-OS & connecteurs du quotidien)
+### Après v1.0 (v1.1+ — finitions & mobile optionnel)
 
 - [x] **UI unifiée (Tauri desktop + PWA mobile)** *(en place)* : même frontend React/Vite (`crates/tacet-dashboard/ui`) servi dans l'app Tauri (via IPC) et embarqué comme PWA dans `tacet-daemon` (via HTTP/SSE + cookie de session appairée, responsive mobile, service worker `tacet-shell-v4`, raccourci `/?action=new-task`), afin d'avoir la même apparence (4 vues + Mode Développeur) sur PC et téléphone avec une seule interface à maintenir.
 - [x] **Installateurs et packaging natifs Windows, macOS et Linux (PC local ou VPS)** *(en place)* : bundling Tauri activé (`crates/tacet-dashboard/tauri.conf.json`, icônes multi-OS), CI de release produisant les installateurs natifs (`.msi`/`.exe`, `.dmg`, `.AppImage`/`.deb`), et documentation d'installation/utilisation en local sur PC ou connecté à un daemon distant sur VPS ([docs/INSTALL.md](docs/INSTALL.md) / [docs/INSTALL.fr.md](docs/INSTALL.fr.md)).
 - [x] **Connecteurs du quotidien — packs de démarrage** *(en place)* : packs MCP & skills pour Email, Calendrier et Fichiers (`templates/connectors/{email,calendar,files}`), documentation [docs/CONNECTORS.md](docs/CONNECTORS.md) / [docs/CONNECTORS.fr.md](docs/CONNECTORS.fr.md) et tests d'intégration du parseur.
-- [ ] **Installeur CLI de connecteurs & finitions UI avancées** *(optionnel / à venir)* : commande CLI d'installation/activation guidée des connecteurs et finitions UI avancées (parité des vues expertes / ergonomie) selon les retours d'usage.
 - [ ] **Connecteurs supplémentaires selon l'usage réel** *(optionnel / à venir)* : nouveaux connecteurs MCP & skills ajoutés au fil des besoins quotidiens.
 - [ ] **Tauri 2 Mobile (optionnel, même codebase)** : si une app mobile installable au-delà de la PWA est souhaitée, activer `tauri android` / `tauri ios` sur le même frontend React et le même client Rust (en client léger connecté au daemon PC/VPS), sans jamais développer une seconde app dédiée.
 
