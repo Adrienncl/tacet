@@ -5,7 +5,8 @@ import type {
   SessionListItemView,
   TeamAgent,
 } from "../types";
-import { agentGradient, agentInitials, agentRoleLabel } from "../lib/agents";
+import { agentRoleLabel } from "../lib/agents";
+import { AgentAvatar } from "./AgentAvatar";
 
 type SidebarTarget = Exclude<PrimaryNavTarget, "agents">;
 
@@ -178,7 +179,7 @@ export function WorkspaceSidebar({
       <section className="flex flex-col gap-0.5">
         <div className="flex items-center justify-between px-1.5 pb-0.5">
           <span className="text-[10px] font-semibold tracking-[0.04em] text-ink-secondary uppercase">
-            Bots IA
+            Agents
           </span>
           <button
             type="button"
@@ -211,12 +212,11 @@ export function WorkspaceSidebar({
                       : "flex w-full items-center gap-2 rounded-[9px] px-1.5 py-1.5 text-left transition-colors hover:bg-canvas/60"
                   }
                 >
-                  <span
-                    className="grid h-6 w-6 shrink-0 place-items-center rounded-[7px] text-[10px] font-semibold text-white"
-                    style={{ background: agentGradient(agent.name) }}
-                  >
-                    {agentInitials(agent.name)}
-                  </span>
+                  <AgentAvatar
+                    name={agent.name}
+                    memoryScope={agent.memory_scope}
+                    size="sm"
+                  />
                   <span className="min-w-0">
                     <span className="block truncate text-xs font-medium text-ink">
                       {agent.name}

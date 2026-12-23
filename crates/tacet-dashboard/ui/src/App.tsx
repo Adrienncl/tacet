@@ -83,7 +83,7 @@ function initialSection(): NavSection {
 
 const SECTION_TITLES: Record<NavSection, string> = {
   chat: "Accueil",
-  agents: "Mes Bots IA",
+  agents: "Mes Agents",
   tasks: "Tâches & Routines",
   memory: "Mémoire & Outils",
   files: "Fichiers",
