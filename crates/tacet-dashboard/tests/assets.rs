@@ -64,6 +64,9 @@ fn frontend_uses_only_local_static_assets_and_strict_html() {
     assert!(APP_JS.contains("Mémoire & Outils"));
     assert!(APP_JS.contains("Navigateur isolé"));
     assert!(APP_JS.contains("Prendre la main"));
+    assert!(APP_JS.contains("Vérifier les mises à jour"));
+    assert!(APP_JS.contains("check_desktop_update"));
+    assert!(APP_JS.contains("install_desktop_update"));
     assert!(STYLES_CSS.contains("system-ui"));
 
     let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src");
@@ -124,7 +127,29 @@ fn tauri_config_has_strict_csp_and_minimal_capabilities() {
             "listed bundle icon must exist: {rel}"
         );
     }
-    assert!(config.get("plugins").is_none());
+    let plugins = config["plugins"]
+        .as_object()
+        .expect("plugins config must only declare the updater");
+    assert_eq!(plugins.len(), 1, "unexpected Tauri plugin declared");
+    let updater = plugins
+        .get("updater")
+        .expect("updater plugin config is required");
+    let pubkey = updater["pubkey"]
+        .as_str()
+        .expect("updater pubkey must be a string");
+    assert!(!pubkey.is_empty(), "updater pubkey must not be empty");
+    let endpoints: Vec<&str> = updater["endpoints"]
+        .as_array()
+        .expect("updater endpoints must be an array")
+        .iter()
+        .map(|value| value.as_str().expect("updater endpoint must be a string"))
+        .collect();
+    assert!(
+        endpoints
+            .iter()
+            .all(|url| url.starts_with("https://github.com/")),
+        "updater endpoints must use pinned HTTPS GitHub release URLs: {endpoints:?}"
+    );
 
     let csp = config["app"]["security"]["csp"].as_str().unwrap();
     let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
@@ -170,7 +195,9 @@ fn tauri_config_has_strict_csp_and_minimal_capabilities() {
         vec!["core:event:default", "core:window:default"]
     );
     for permission in &permissions {
-        for forbidden in ["shell", "fs", "http", "process", "dialog", "opener"] {
+        for forbidden in [
+            "shell", "fs", "http", "process", "dialog", "opener", "updater",
+        ] {
             assert!(
                 !permission.contains(forbidden),
                 "broad permission not allowed: {permission}"
@@ -202,6 +229,7 @@ fn dashboard_dependencies_stay_isolated_from_engine_store_and_daemon() {
     for required in [
         "tauri =",
         "tauri-build =",
+        "tauri-plugin-updater =",
         "tokio.workspace",
         "serde.workspace",
         "reqwest.workspace",

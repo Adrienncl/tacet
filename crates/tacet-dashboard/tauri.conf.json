@@ -36,5 +36,16 @@
       "icons/icon.ico",
       "icons/icon.png"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDAzQkE2M0M3NTNCQ0QyNzMKUldSejByeFR4Mk82QTlUdGxRT0dGZFJxWHJwcWJVUGtPZm1RZnd6SFRZdEJ0elFDRG1FQVZQa2sK",
+      "endpoints": [
+        "https://github.com/Adrienncl/tacet/releases/download/dev-latest/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }
