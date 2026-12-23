@@ -7,13 +7,15 @@
 //! exhausted subscription only pauses its own tasks.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::env;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgyDriver, ApiDriver, ClaudeDriver, CodexDriver, Driver, DriverConfig, DriverError, DriverKind,
-    OpencodeDriver,
+    AcpDriver, AgyDriver, ApiDriver, ClaudeDriver, CodexDriver, Driver, DriverConfig, DriverError,
+    DriverKind, DriverTransport, OpencodeDriver,
 };
 
 fn default_executable(kind: DriverKind) -> &'static str {
@@ -38,6 +40,8 @@ pub struct DriverProfile {
     pub extra_args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transport: DriverTransport,
 }
 
 impl DriverProfile {
@@ -62,7 +66,7 @@ impl DriverProfile {
 
     /// Builds the driver backend described by this profile.
     pub fn build_driver(&self) -> Result<Box<dyn Driver>, DriverError> {
-        build_driver(&self.driver_config())
+        build_driver_with_transport(&self.driver_config(), self.transport)
     }
 }
 
@@ -224,6 +228,96 @@ impl DriverRegistry {
             return Err(DriverError::QuotaExhausted { reset_at, message });
         }
         self.config.build_driver(name)
+    }
+}
+
+fn find_executable(binary: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path?;
+    env::split_paths(path)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Resolves an ACP-capable executable and leading subcommand args for `kind`
+/// against `path` (typically `std::env::var_os("PATH")`).
+pub fn resolve_acp_command(
+    kind: DriverKind,
+    path: Option<&OsStr>,
+) -> Option<(String, Vec<String>)> {
+    let (binary, args): (&str, &[&str]) = match kind {
+        DriverKind::Claude => ("claude-code-acp", &[]),
+        DriverKind::Codex => ("codex-acp", &[]),
+        DriverKind::Opencode => ("opencode", &["acp"]),
+        DriverKind::Agy => ("agy-acp", &[]),
+        DriverKind::Api => return None,
+    };
+    let resolved = find_executable(binary, path)?;
+    Some((
+        resolved.to_string_lossy().into_owned(),
+        args.iter().map(|arg| (*arg).to_string()).collect(),
+    ))
+}
+
+/// Factory building the concrete driver backend for one static config using
+/// the requested transport policy (`Auto` prefers ACP and falls back to CLI).
+pub fn build_driver_with_transport(
+    config: &DriverConfig,
+    transport: DriverTransport,
+) -> Result<Box<dyn Driver>, DriverError> {
+    let path = env::var_os("PATH");
+    build_driver_with_transport_in(config, transport, path.as_deref())
+}
+
+fn build_driver_with_transport_in(
+    config: &DriverConfig,
+    transport: DriverTransport,
+    path: Option<&OsStr>,
+) -> Result<Box<dyn Driver>, DriverError> {
+    if config.kind == DriverKind::Api {
+        return build_driver(config);
+    }
+    match transport {
+        DriverTransport::Cli => build_driver(config),
+        DriverTransport::Auto => {
+            if let Some((executable, mut args)) = resolve_acp_command(config.kind, path) {
+                args.extend(config.extra_args.iter().cloned());
+                let mut acp_config = config.clone();
+                acp_config.executable = executable;
+                acp_config.extra_args = args;
+                Ok(Box::new(AcpDriver::new(acp_config)))
+            } else {
+                build_driver(config)
+            }
+        }
+        DriverTransport::Acp => {
+            let Some((executable, mut args)) = resolve_acp_command(config.kind, path) else {
+                return Err(DriverError::Spawn {
+                    command: config.executable.clone(),
+                    message: format!(
+                        "ACP transport required for {:?} but no ACP binary found on PATH",
+                        config.kind
+                    ),
+                });
+            };
+            args.extend(config.extra_args.iter().cloned());
+            let mut acp_config = config.clone();
+            acp_config.executable = executable;
+            acp_config.extra_args = args;
+            Ok(Box::new(AcpDriver::new(acp_config)))
+        }
     }
 }
 
@@ -404,5 +498,61 @@ mod tests {
             }
         );
         assert_eq!(DriverQuotaStatus::from_driver_error(&non_quota), None);
+    }
+
+    #[test]
+    fn transport_auto_prefers_acp_and_falls_back_to_cli() {
+        let dir = std::env::temp_dir().join(format!("tacet-acp-resolve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let acp_bin = dir.join("claude-code-acp");
+        std::fs::write(&acp_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&acp_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_with_acp = env::join_paths([&dir]).unwrap();
+        let empty_path = OsStr::new("");
+
+        let config = DriverConfig {
+            kind: DriverKind::Claude,
+            executable: "claude".into(),
+            model: None,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            sandbox: None,
+        };
+
+        // Auto with ACP binary on PATH -> Acp
+        let d_acp = build_driver_with_transport_in(
+            &config,
+            DriverTransport::Auto,
+            Some(path_with_acp.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(d_acp.kind(), DriverKind::Claude);
+        assert_eq!(d_acp.transport(), DriverTransport::Acp);
+
+        // Auto without ACP binary on PATH -> Cli fallback
+        let d_cli =
+            build_driver_with_transport_in(&config, DriverTransport::Auto, Some(empty_path))
+                .unwrap();
+        assert_eq!(d_cli.kind(), DriverKind::Claude);
+        assert_eq!(d_cli.transport(), DriverTransport::Cli);
+
+        // Explicit Cli ignores ACP binary on PATH
+        let d_forced_cli = build_driver_with_transport_in(
+            &config,
+            DriverTransport::Cli,
+            Some(path_with_acp.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(d_forced_cli.transport(), DriverTransport::Cli);
+
+        // Explicit Acp fails when ACP binary is missing
+        let err = build_driver_with_transport_in(&config, DriverTransport::Acp, Some(empty_path));
+        assert!(matches!(err, Err(DriverError::Spawn { .. })));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
