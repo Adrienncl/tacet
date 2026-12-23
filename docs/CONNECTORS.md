@@ -24,9 +24,31 @@ Each pack contains two files:
 
 ## Quick Start
 
-### 1. Enable a single connector
+### 1. List and install connectors with the CLI (recommended)
 
-From your Tacet workspace root:
+All starter packs are embedded inside the `tacet` binary, so these commands work from any workspace directory:
+
+```bash
+# Inspect available starter packs, network policies, and local install status
+tacet connectors list
+
+# Install a single connector into ./.tacet/
+tacet connectors install files
+
+# Combine multiple connectors safely (merges into .tacet/mcp.json without clobbering existing servers)
+tacet connectors install email
+tacet connectors install calendar
+```
+
+Useful flags:
+- `--dir <path>` — target a specific workspace directory instead of `.`.
+- `--force` — overwrite an existing skill file or MCP server entry of the same name (refused by default to protect local edits).
+
+After installing **Email** or **Calendar**, edit `.tacet/mcp.json` locally to replace the synthetic placeholders (`imap.example.com`, `smtp.example.com`, `caldav.example.com`, `assistant@example.com`, `your_token_here`) and point `command` to your installed stdio MCP server binary. On Unix, `tacet connectors install` automatically sets `.tacet/mcp.json` to `0600` (owner-only).
+
+### 2. Manual installation (reference)
+
+If you prefer copying templates manually from a repository checkout:
 
 ```bash
 mkdir -p .tacet/skills
@@ -35,11 +57,7 @@ cp templates/connectors/files/files-assistant.md .tacet/skills/
 chmod 600 .tacet/mcp.json
 ```
 
-For **Email** or **Calendar**, copy the corresponding files and edit `.tacet/mcp.json` locally to replace the synthetic placeholders (`imap.example.com`, `smtp.example.com`, `caldav.example.com`, `assistant@example.com`, `your_token_here`) and point `command` to your installed stdio MCP server binary.
-
-### 2. Combine multiple connectors
-
-Tacet reads a single `.tacet/mcp.json` file with a top-level `mcpServers` map. To enable Email, Calendar, and Local Files together, merge their server entries under `mcpServers` (the starter server names `email`, `calendar`, and `files` are unique by design):
+Tacet reads a single `.tacet/mcp.json` file with a top-level `mcpServers` map. When combining Email, Calendar, and Local Files (either via `tacet connectors install` or manually), the merged configuration looks like this:
 
 ```json
 {
