@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tacet_core::permissions::ToolPermissionGate;
 
 use crate::{
     AcpDriver, AgyDriver, ApiDriver, ClaudeDriver, CodexDriver, Driver, DriverConfig, DriverError,
@@ -277,33 +279,51 @@ pub fn build_driver_with_transport(
     config: &DriverConfig,
     transport: DriverTransport,
 ) -> Result<Box<dyn Driver>, DriverError> {
+    build_driver_with_transport_and_gate(config, transport, None)
+}
+
+/// Like [`build_driver_with_transport`], attaching an interactive
+/// [`ToolPermissionGate`] when the resolved backend uses ACP.
+pub fn build_driver_with_transport_and_gate(
+    config: &DriverConfig,
+    transport: DriverTransport,
+    gate: Option<Arc<dyn ToolPermissionGate>>,
+) -> Result<Box<dyn Driver>, DriverError> {
     let path = env::var_os("PATH");
-    build_driver_with_transport_in(config, transport, path.as_deref())
+    build_driver_with_transport_in(config, transport, gate, path.as_deref())
 }
 
 fn build_driver_with_transport_in(
     config: &DriverConfig,
     transport: DriverTransport,
+    gate: Option<Arc<dyn ToolPermissionGate>>,
     path: Option<&OsStr>,
 ) -> Result<Box<dyn Driver>, DriverError> {
     if config.kind == DriverKind::Api {
         return build_driver(config);
     }
+    let make_acp = |executable: String, mut args: Vec<String>| -> Box<dyn Driver> {
+        args.extend(config.extra_args.iter().cloned());
+        let mut acp_config = config.clone();
+        acp_config.executable = executable;
+        acp_config.extra_args = args;
+        let driver = AcpDriver::new(acp_config);
+        match gate {
+            Some(gate) => Box::new(driver.with_permission_gate(gate)),
+            None => Box::new(driver),
+        }
+    };
     match transport {
         DriverTransport::Cli => build_driver(config),
         DriverTransport::Auto => {
-            if let Some((executable, mut args)) = resolve_acp_command(config.kind, path) {
-                args.extend(config.extra_args.iter().cloned());
-                let mut acp_config = config.clone();
-                acp_config.executable = executable;
-                acp_config.extra_args = args;
-                Ok(Box::new(AcpDriver::new(acp_config)))
+            if let Some((executable, args)) = resolve_acp_command(config.kind, path) {
+                Ok(make_acp(executable, args))
             } else {
                 build_driver(config)
             }
         }
         DriverTransport::Acp => {
-            let Some((executable, mut args)) = resolve_acp_command(config.kind, path) else {
+            let Some((executable, args)) = resolve_acp_command(config.kind, path) else {
                 return Err(DriverError::Spawn {
                     command: config.executable.clone(),
                     message: format!(
@@ -312,11 +332,7 @@ fn build_driver_with_transport_in(
                     ),
                 });
             };
-            args.extend(config.extra_args.iter().cloned());
-            let mut acp_config = config.clone();
-            acp_config.executable = executable;
-            acp_config.extra_args = args;
-            Ok(Box::new(AcpDriver::new(acp_config)))
+            Ok(make_acp(executable, args))
         }
     }
 }
@@ -527,6 +543,7 @@ mod tests {
         let d_acp = build_driver_with_transport_in(
             &config,
             DriverTransport::Auto,
+            None,
             Some(path_with_acp.as_os_str()),
         )
         .unwrap();
@@ -535,7 +552,7 @@ mod tests {
 
         // Auto without ACP binary on PATH -> Cli fallback
         let d_cli =
-            build_driver_with_transport_in(&config, DriverTransport::Auto, Some(empty_path))
+            build_driver_with_transport_in(&config, DriverTransport::Auto, None, Some(empty_path))
                 .unwrap();
         assert_eq!(d_cli.kind(), DriverKind::Claude);
         assert_eq!(d_cli.transport(), DriverTransport::Cli);
@@ -544,13 +561,15 @@ mod tests {
         let d_forced_cli = build_driver_with_transport_in(
             &config,
             DriverTransport::Cli,
+            None,
             Some(path_with_acp.as_os_str()),
         )
         .unwrap();
         assert_eq!(d_forced_cli.transport(), DriverTransport::Cli);
 
         // Explicit Acp fails when ACP binary is missing
-        let err = build_driver_with_transport_in(&config, DriverTransport::Acp, Some(empty_path));
+        let err =
+            build_driver_with_transport_in(&config, DriverTransport::Acp, None, Some(empty_path));
         assert!(matches!(err, Err(DriverError::Spawn { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
