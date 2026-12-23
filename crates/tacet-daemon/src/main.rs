@@ -12,11 +12,11 @@ use tacet_daemon::{
     parse_api_bind, parse_approval_timeout, resolve_driver_config, resolve_notification_config,
     Daemon, DaemonConfig, DriverLlmProvider, NotificationConfigStatus, SessionLimits,
     DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT,
-    DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH,
-    DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
-    DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
-    DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
-    DEFAULT_TASK_MAX_TOKENS_PER_TASK,
+    DEFAULT_BROWSER_NETWORK_POLICY_PATH, DEFAULT_BROWSER_PROFILES_DIR, DEFAULT_DAEMON_API_BIND,
+    DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
+    DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
+    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
+    DEFAULT_TASK_MAX_TOKENS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
 use tacet_drivers::{build_driver, ApiDriver, DriverKind};
 
@@ -145,6 +145,11 @@ async fn main() {
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
         database_path: env_path("TACET_DB_PATH", tacet_store::default_path()),
         schedules_path: env_path("TACET_SCHEDULES_PATH", DEFAULT_SCHEDULES_PATH),
+        browser_profiles_dir: env_path("TACET_BROWSER_PROFILES_DIR", DEFAULT_BROWSER_PROFILES_DIR),
+        browser_network_policy_path: env_path(
+            "TACET_BROWSER_NETWORK_POLICY",
+            DEFAULT_BROWSER_NETWORK_POLICY_PATH,
+        ),
         triggers_rules_path: env_path("TACET_TRIGGERS_RULES_PATH", ".tacet/triggers.json"),
         triggers_state_path: env_path("TACET_TRIGGERS_STATE_PATH", ".tacet/triggers-state.json"),
         engine_config,

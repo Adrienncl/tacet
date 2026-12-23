@@ -27,8 +27,9 @@ use tacet_daemon::{
     MAX_ARCHIVE_SEARCH_SNIPPET_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_INTEGRITY_RESPONSE_BYTES, MAX_AUDIT_LIMIT, MAX_EVENT_TEXT_BYTES,
     MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SOURCE_BYTES, MAX_METRICS_RESPONSE_BYTES,
-    MAX_PLANNING_RESPONSE_BYTES, MAX_SESSIONS_LIMIT, MAX_SESSION_DETAIL_CONTENT_BYTES,
-    MAX_SESSION_DETAIL_MESSAGES, MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SESSION_SUMMARY_CHARS,
+    MAX_PLANNING_RESPONSE_BYTES, MAX_PREVIEW_FRAME_BYTES, MAX_SESSIONS_LIMIT,
+    MAX_SESSION_DETAIL_CONTENT_BYTES, MAX_SESSION_DETAIL_MESSAGES,
+    MAX_SESSION_DETAIL_RESPONSE_BYTES, MAX_SESSION_SUMMARY_CHARS,
     MAX_SESSION_SUMMARY_RESPONSE_BYTES, MAX_SETTINGS_RESPONSE_BYTES, MAX_SSE_EVENT_BYTES,
     MAX_TEAM_RESPONSE_BYTES,
 };
@@ -7637,6 +7638,356 @@ async fn http_triggers_endpoint_exposes_bounded_source_and_state_status() {
     assert!(
         !body.to_string().contains("inbox-assistant"),
         "status must not leak rule internals: {body}"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_and_sse() {
+    let tmp = TempDir::new("browser");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.browser_profiles_dir = tmp.path().join("browser-profiles");
+    config.browser_network_policy_path = tmp.path().join("browser-network.json");
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let empty = http_get(addr, "/v1/browser/sessions").await;
+    assert_eq!(empty.status, 200);
+    let empty_body = empty.json();
+    assert_eq!(empty_body["schema_version"], API_SCHEMA_VERSION);
+    assert_eq!(empty_body["sessions"], json!([]));
+
+    let unauthorized = http_post_json(
+        addr,
+        "/v1/browser/sessions",
+        None,
+        &json!({"agent": "research"}),
+    )
+    .await;
+    assert_eq!(unauthorized.status, 401);
+
+    let created = http_post_json(
+        addr,
+        "/v1/browser/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"agent": "research"}),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let created_body = created.json();
+    let session = &created_body["session"];
+    assert_eq!(session["agent"], "research");
+    assert_eq!(session["control"], "agent");
+    let tab_id = session["tabs"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(session["tabs"][0]["url"], "about:blank");
+    assert_eq!(session["tabs"][0]["permitted"], false);
+    assert!(session["preview"]["data_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/svg+xml"));
+    assert!(!created.text().contains("browser-profiles"));
+    let profile_entries: Vec<_> = fs::read_dir(&config.browser_profiles_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .collect();
+    assert_eq!(profile_entries.len(), 1);
+    assert_eq!(
+        profile_entries[0].metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let panel_cookie = paired_panel_cookie(addr).await;
+
+    // Human-only browser controls must reject the static bearer token alone.
+    let human_only_requests = vec![
+        (
+            format!("/v1/browser/sessions/research/tabs/{tab_id}/permission"),
+            json!({"granted": true}),
+        ),
+        (
+            "/v1/browser/sessions/research/takeover".to_string(),
+            json!({}),
+        ),
+        (
+            "/v1/browser/sessions/research/handback".to_string(),
+            json!({}),
+        ),
+        (
+            "/v1/browser/sessions/research/human-actions".to_string(),
+            json!({"action": "navigate", "url": "https://example.org"}),
+        ),
+    ];
+    for (path, body) in human_only_requests {
+        let rejected = http_post_json(addr, &path, Some(TEST_API_TOKEN), &body).await;
+        assert_eq!(
+            rejected.status,
+            401,
+            "bearer-only must be rejected for {path}: {}",
+            rejected.text()
+        );
+        let rejected_body = rejected.json();
+        assert_eq!(rejected_body["error"]["code"], "unauthorized");
+        assert!(rejected_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("paired panel session cookie"));
+    }
+    let detail = http_get(addr, "/v1/browser/sessions/research").await.json();
+    assert_eq!(detail["session"]["tabs"][0]["permitted"], false);
+    assert_eq!(detail["session"]["control"], "agent");
+
+    let mut stream = SseConnection::open(addr, "/v1/browser/sessions/research/events").await;
+    let denied = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/actions",
+        Some(TEST_API_TOKEN),
+        &json!({"action": "navigate", "url": "https://example.com"}),
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+    assert_eq!(
+        denied.json()["error"]["code"],
+        "browser_tab_permission_required"
+    );
+    let detail = http_get(addr, "/v1/browser/sessions/research").await.json();
+    assert_eq!(detail["session"]["tabs"][0]["url"], "about:blank");
+
+    let granted = http_post_cookie_json(
+        addr,
+        &format!("/v1/browser/sessions/research/tabs/{tab_id}/permission"),
+        &panel_cookie,
+        &json!({"granted": true}),
+    )
+    .await;
+    assert_eq!(granted.status, 200, "{}", granted.text());
+    assert_eq!(granted.json()["session"]["tabs"][0]["permitted"], true);
+
+    let navigated = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/actions",
+        Some(TEST_API_TOKEN),
+        &json!({"action": "navigate", "url": "https://example.com"}),
+    )
+    .await;
+    assert_eq!(navigated.status, 200, "{}", navigated.text());
+    let navigated_body = navigated.json();
+    assert_eq!(navigated_body["ok"], true);
+    assert_eq!(navigated_body["action"], "navigate");
+    assert_eq!(
+        navigated_body["session"]["tabs"][0]["url"],
+        "https://example.com/"
+    );
+    assert!(
+        navigated_body["session"]["preview"]["data_uri"]
+            .as_str()
+            .unwrap()
+            .len()
+            <= MAX_PREVIEW_FRAME_BYTES
+    );
+
+    let events = collect_sse_until(&mut stream, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "browser_state_changed")
+            && events.iter().any(|event| event["type"] == "browser_frame")
+    })
+    .await;
+    for event in &events {
+        assert_eq!(event["session_id"], "browser:research");
+        assert_eq!(event["agent"], "research");
+    }
+    let frame_event = events
+        .iter()
+        .find(|event| event["type"] == "browser_frame")
+        .unwrap();
+    assert!(frame_event["frame_data"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/svg+xml"));
+    assert!(!events
+        .iter()
+        .any(|event| event.to_string().contains("browser-profiles")));
+
+    let blocked_url = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/actions",
+        Some(TEST_API_TOKEN),
+        &json!({"action": "navigate", "url": "file:///etc/passwd"}),
+    )
+    .await;
+    assert_eq!(blocked_url.status, 403);
+    assert_eq!(
+        blocked_url.json()["error"]["code"],
+        "browser_network_denied"
+    );
+
+    let taken = http_post_cookie_json(
+        addr,
+        "/v1/browser/sessions/research/takeover",
+        &panel_cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(taken.status, 200, "{}", taken.text());
+    assert_eq!(taken.json()["control"], "human");
+    let locked = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/actions",
+        Some(TEST_API_TOKEN),
+        &json!({"action": "screenshot"}),
+    )
+    .await;
+    assert_eq!(locked.status, 409);
+    assert_eq!(
+        locked.json()["error"]["code"],
+        "browser_human_takeover_active"
+    );
+    let human_nav = http_post_cookie_json(
+        addr,
+        "/v1/browser/sessions/research/human-actions",
+        &panel_cookie,
+        &json!({"action": "navigate", "url": "https://example.org"}),
+    )
+    .await;
+    assert_eq!(human_nav.status, 200, "{}", human_nav.text());
+    assert_eq!(
+        human_nav.json()["session"]["tabs"][0]["url"],
+        "https://example.org/"
+    );
+
+    let handed = http_post_cookie_json(
+        addr,
+        "/v1/browser/sessions/research/handback",
+        &panel_cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(handed.status, 200, "{}", handed.text());
+    assert_eq!(handed.json()["control"], "agent");
+    let screenshot = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/actions",
+        Some(TEST_API_TOKEN),
+        &json!({"action": "screenshot"}),
+    )
+    .await;
+    assert_eq!(screenshot.status, 200, "{}", screenshot.text());
+    assert!(screenshot.json()["session"]["preview"]["data_uri"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/svg+xml"));
+
+    let revoked = http_post_cookie_json(
+        addr,
+        &format!("/v1/browser/sessions/research/tabs/{tab_id}/permission"),
+        &panel_cookie,
+        &json!({"granted": false}),
+    )
+    .await;
+    assert_eq!(revoked.status, 200);
+    let denied_again = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/actions",
+        Some(TEST_API_TOKEN),
+        &json!({"action": "click", "selector": "#submit"}),
+    )
+    .await;
+    assert_eq!(denied_again.status, 403);
+    assert_eq!(
+        denied_again.json()["error"]["code"],
+        "browser_tab_permission_required"
+    );
+
+    let torn = http_post_json(
+        addr,
+        "/v1/browser/sessions/research/teardown",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(torn.status, 200, "{}", torn.text());
+    assert_eq!(torn.json()["profile_removed"], true);
+    assert!(
+        http_get(addr, "/v1/browser/sessions/research").await.json()["error"]["code"]
+            == "browser_session_not_found"
+    );
+    assert_eq!(
+        fs::read_dir(&config.browser_profiles_dir).unwrap().count(),
+        0
+    );
+    drop(stream);
+
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let audit_text = audit.to_string();
+    for action in [
+        "browser_session_started",
+        "browser_tab_permission_granted",
+        "browser_action_allowed",
+        "browser_action_denied",
+        "browser_human_takeover",
+        "browser_human_action",
+        "browser_agent_control_resumed",
+        "browser_tab_permission_revoked",
+        "browser_session_torn_down",
+    ] {
+        assert!(
+            audit["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["action"] == action),
+            "missing audit action {action}: {audit}"
+        );
+    }
+    assert!(!audit_text.contains("example.com"));
+    assert!(!audit_text.contains("example.org"));
+
+    let ops = http_post_json(
+        addr,
+        "/v1/browser/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"agent": "ops"}),
+    )
+    .await;
+    assert_eq!(ops.status, 201);
+    assert_eq!(
+        fs::read_dir(&config.browser_profiles_dir).unwrap().count(),
+        1
+    );
+    let stop = http_post_json(
+        addr,
+        "/v1/emergency-stop",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "api"}),
+    )
+    .await;
+    assert_eq!(stop.status, 200, "{}", stop.text());
+    assert_eq!(
+        http_get(addr, "/v1/browser/sessions").await.json()["sessions"],
+        json!([])
+    );
+    assert_eq!(
+        fs::read_dir(&config.browser_profiles_dir).unwrap().count(),
+        0
+    );
+    let reset = http_post_json(
+        addr,
+        "/v1/emergency-stop/reset",
+        Some(TEST_API_TOKEN),
+        &json!({"source": "api"}),
+    )
+    .await;
+    assert_eq!(reset.status, 200);
+
+    let missing_stream = http_get(addr, "/v1/browser/sessions/missing/events").await;
+    assert_eq!(missing_stream.status, 404);
+    assert_eq!(
+        missing_stream.json()["error"]["code"],
+        "browser_session_not_found"
     );
 
     shutdown_tx.send(()).unwrap();

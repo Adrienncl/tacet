@@ -44,6 +44,7 @@ use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 use crate::agents_admin::{resolve_mention_routing, MentionRouting};
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
 use crate::approval::{ApprovalManager, DaemonApprovalGate, MAX_PENDING_APPROVALS};
+use crate::browser::BrowserManager;
 use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
@@ -645,6 +646,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.approval_timeout,
             MAX_PENDING_APPROVALS,
         ));
+        let browsers = Arc::new(BrowserManager::new(
+            Arc::clone(&events),
+            Arc::clone(&store),
+            Arc::clone(&clock),
+            config.browser_profiles_dir.clone(),
+            config.browser_network_policy_path.clone(),
+        ));
         let state = Arc::new(State {
             config: config.clone(),
             provider,
@@ -657,6 +665,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             clock: Arc::clone(&clock),
             events: Arc::clone(&events),
             approvals,
+            browsers,
             active_turns: Arc::new(ActiveTurns::new()),
             task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
             task_handles: StdMutex::new(Vec::new()),
@@ -773,6 +782,10 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         drop(listener);
 
         if forced_phase {
+            state
+                .browsers
+                .teardown_all("system", "daemon_shutdown")
+                .await;
             state.abort_tasks();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
@@ -824,6 +837,10 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         }
 
         if let Some(reason) = forced_reason {
+            state
+                .browsers
+                .teardown_all("system", "daemon_shutdown")
+                .await;
             state.abort_tasks();
             tasks.abort_all();
             while tasks.join_next().await.is_some() {}
@@ -837,6 +854,10 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             });
         }
 
+        state
+            .browsers
+            .teardown_all("system", "daemon_shutdown")
+            .await;
         state.abort_tasks();
         if let Err(err) = lock_health(&health).set_state(HealthState::Stopped) {
             remove_socket(&socket_path);
@@ -861,6 +882,7 @@ pub(crate) struct State<P: LlmProvider> {
     pub(crate) clock: Clock,
     pub(crate) events: Arc<EventHub>,
     pub(crate) approvals: Arc<ApprovalManager>,
+    pub(crate) browsers: Arc<BrowserManager>,
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
@@ -1028,6 +1050,7 @@ impl<P: LlmProvider + 'static> State<P> {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let _ = self.browsers.teardown_all(actor, "emergency_stop").await;
         if !already_stopped {
             self.audit(
                 actor,

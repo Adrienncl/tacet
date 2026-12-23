@@ -244,6 +244,103 @@ async fn decide_approval(
 }
 
 #[tauri::command]
+async fn fetch_browser_sessions(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_browser_sessions()
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_browser_session(state: State<'_, AppState>, agent: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .get_browser_session(&agent)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn start_browser_session(state: State<'_, AppState>, agent: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .start_browser_session(&agent)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn browser_action(
+    state: State<'_, AppState>,
+    agent: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .browser_action(&agent, &payload)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn browser_human_action(
+    state: State<'_, AppState>,
+    agent: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .browser_human_action(&agent, &payload)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn browser_takeover(state: State<'_, AppState>, agent: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .browser_takeover(&agent)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn browser_handback(state: State<'_, AppState>, agent: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .browser_handback(&agent)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn set_browser_tab_permission(
+    state: State<'_, AppState>,
+    agent: String,
+    tab_id: String,
+    granted: bool,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .set_browser_tab_permission(&agent, &tab_id, granted)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn teardown_browser_session(
+    state: State<'_, AppState>,
+    agent: String,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .teardown_browser_session(&agent)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_tasks(state: State<'_, AppState>, limit: Option<usize>) -> Result<Value, String> {
     let backend = state.backend()?;
     backend
@@ -671,6 +768,15 @@ fn main() {
             fetch_metrics,
             fetch_approvals,
             decide_approval,
+            fetch_browser_sessions,
+            fetch_browser_session,
+            start_browser_session,
+            browser_action,
+            browser_human_action,
+            browser_takeover,
+            browser_handback,
+            set_browser_tab_permission,
+            teardown_browser_session,
             fetch_tasks,
             fetch_task,
             launch_task,

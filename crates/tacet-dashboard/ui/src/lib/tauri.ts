@@ -149,6 +149,47 @@ export const api = {
       ? invoke<Record<string, unknown>>("decide_approval", { id, approve })
       : httpTransport.api.decideApproval(id, approve),
 
+  fetchBrowserSessions: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_browser_sessions")
+      : httpTransport.api.fetchBrowserSessions(),
+  fetchBrowserSession: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_browser_session", { agent })
+      : httpTransport.api.fetchBrowserSession(agent),
+  startBrowserSession: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("start_browser_session", { agent })
+      : httpTransport.api.startBrowserSession(agent),
+  browserAction: (agent: string, payload: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_action", { agent, payload })
+      : httpTransport.api.browserAction(agent, payload),
+  browserHumanAction: (agent: string, payload: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_human_action", { agent, payload })
+      : httpTransport.api.browserHumanAction(agent, payload),
+  browserTakeover: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_takeover", { agent })
+      : httpTransport.api.browserTakeover(agent),
+  browserHandback: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("browser_handback", { agent })
+      : httpTransport.api.browserHandback(agent),
+  setBrowserTabPermission: (agent: string, tabId: string, granted: boolean) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("set_browser_tab_permission", {
+          agent,
+          tabId,
+          granted,
+        })
+      : httpTransport.api.setBrowserTabPermission(agent, tabId, granted),
+  teardownBrowserSession: (agent: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("teardown_browser_session", { agent })
+      : httpTransport.api.teardownBrowserSession(agent),
+
   fetchTasks: (limit = 30) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_tasks", { limit })

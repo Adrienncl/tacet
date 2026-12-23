@@ -90,6 +90,43 @@ export interface PendingApproval {
   expires_at?: number;
 }
 
+export interface BrowserTab {
+  id: string;
+  url: string;
+  title: string;
+  permitted: boolean;
+  active: boolean;
+  created_at?: number;
+}
+
+export interface BrowserDownload {
+  id: string;
+  filename: string;
+  url?: string | null;
+  created_at?: number;
+}
+
+export interface BrowserPreviewFrame {
+  tab_id: string;
+  mime: string;
+  data_uri: string;
+  width: number;
+  height: number;
+  captured_at?: number;
+  sequence?: number;
+}
+
+export interface BrowserSession {
+  agent: string;
+  control: "agent" | "human" | string;
+  active_tab_id?: string | null;
+  tabs: BrowserTab[];
+  downloads: BrowserDownload[];
+  preview?: BrowserPreviewFrame | null;
+  created_at?: number;
+  updated_at?: number;
+}
+
 export interface TaskItem {
   id: string;
   status?: string;
