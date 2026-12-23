@@ -24,6 +24,10 @@ pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default directory holding optional per-agent JSON profiles.
 pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
+/// Default trigger rules/sources document read by read-only daemon status.
+pub const DEFAULT_TRIGGERS_RULES_PATH: &str = ".tacet/triggers.json";
+/// Default trigger state file read by read-only daemon status.
+pub const DEFAULT_TRIGGERS_STATE_PATH: &str = ".tacet/triggers-state.json";
 /// Maximum UTF-8 byte length of a trimmed agent name or attribution value.
 pub const MAX_AGENT_NAME_BYTES: usize = 128;
 /// Default local write API bearer token file (owner-only, generated on first start).
@@ -370,6 +374,10 @@ pub struct DaemonConfig {
     pub permissions_path: PathBuf,
     /// Optional directory of `*.json` agent profiles shown by the team view.
     pub agents_dir: PathBuf,
+    /// Trigger rules/sources document exposed read-only by `/v1/triggers`.
+    pub triggers_rules_path: PathBuf,
+    /// Persisted trigger queue/audit state exposed read-only by `/v1/triggers`.
+    pub triggers_state_path: PathBuf,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -430,6 +438,8 @@ impl DaemonConfig {
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
+            triggers_rules_path: PathBuf::from(DEFAULT_TRIGGERS_RULES_PATH),
+            triggers_state_path: PathBuf::from(DEFAULT_TRIGGERS_STATE_PATH),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),
