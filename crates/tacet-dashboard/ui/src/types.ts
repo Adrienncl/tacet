@@ -398,3 +398,10 @@ export interface ToastMessage {
   kind: "info" | "success" | "error";
   text: string;
 }
+
+export interface DesktopUpdateView {
+  current_version: string;
+  available: boolean;
+  version?: string | null;
+  notes?: string | null;
+}

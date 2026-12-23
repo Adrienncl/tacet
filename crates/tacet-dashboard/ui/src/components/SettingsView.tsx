@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import {
   Activity,
@@ -7,6 +7,7 @@ import {
   Code2,
   Copy,
   Cpu,
+  Download,
   KeyRound,
   LogOut,
   Monitor,
@@ -23,6 +24,7 @@ import {
 import type {
   AuthStatus,
   DashboardConfigView,
+  DesktopUpdateView,
   DriverInfo,
   HealthView,
   MintedPairingCode,
@@ -30,6 +32,7 @@ import type {
 } from "../types";
 import type { ThemePreference } from "../lib/theme";
 import { formatTimestamp } from "../lib/httpTransport";
+import { api, isTauriRuntime } from "../lib/tauri";
 import {
   Badge,
   Button,
@@ -140,6 +143,55 @@ export function SettingsView({
     }
   };
 
+  const desktop = isTauriRuntime();
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [update, setUpdate] = useState<DesktopUpdateView | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+
+  useEffect(() => {
+    if (!desktop) return;
+    let active = true;
+    void api
+      .desktopVersion()
+      .then((version) => {
+        if (active) setAppVersion(version);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [desktop]);
+
+  const handleCheckUpdate = async () => {
+    if (updateChecking || updateInstalling) return;
+    setUpdateChecking(true);
+    setUpdateError(null);
+    try {
+      const result = await api.checkDesktopUpdate();
+      setUpdate(result);
+      setAppVersion(result.current_version);
+    } catch (err) {
+      setUpdate(null);
+      setUpdateError(String(err));
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (updateInstalling) return;
+    setUpdateError(null);
+    setUpdateInstalling(true);
+    try {
+      await api.installDesktopUpdate();
+    } catch (err) {
+      setUpdateInstalling(false);
+      setUpdateError(String(err));
+    }
+  };
+
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!serverUrl.trim() || busy) return;
@@ -182,6 +234,71 @@ export function SettingsView({
           title="Réglages"
           description="Connectez votre serveur Tacet (local ou VPS), suivez vos quotas d'abonnement, sécurisez votre session et ajustez le mode d'affichage."
         />
+
+        {/* Desktop app updates (dev channel) */}
+        {desktop && (
+          <Card>
+            <SectionHeading
+              icon={<RefreshCw className="h-4 w-4" />}
+              title="Mises à jour"
+              description="Canal dev : récupère les builds signées publiées après chaque fusion sur main."
+              action={
+                appVersion ? (
+                  <Badge tone="neutral">v{appVersion}</Badge>
+                ) : undefined
+              }
+            />
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={updateChecking}
+                disabled={updateInstalling}
+                onClick={() => void handleCheckUpdate()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Vérifier les mises à jour
+              </Button>
+              {update?.available && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={updateInstalling}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Installer v{update.version}
+                </Button>
+              )}
+            </div>
+            {update && !update.available && !updateError && (
+              <p className="mt-3 text-xs text-ink-secondary">
+                Tacet est à jour.
+              </p>
+            )}
+            {update?.available && (
+              <div className="mt-3 space-y-1 rounded-xl border border-accent-border bg-accent-soft/60 p-3 text-xs text-ink">
+                <p className="font-semibold">
+                  Nouvelle version {update.version} disponible
+                </p>
+                {update.notes && (
+                  <p className="whitespace-pre-line text-ink-secondary">
+                    {update.notes}
+                  </p>
+                )}
+                {updateInstalling && (
+                  <p className="text-ink-secondary">
+                    Téléchargement et installation en cours, l'application va se
+                    relancer…
+                  </p>
+                )}
+              </div>
+            )}
+            {updateError && (
+              <p className="mt-3 text-xs text-danger">{updateError}</p>
+            )}
+          </Card>
+        )}
 
         {/* Appearance / theme */}
         <Card>

@@ -4,6 +4,7 @@ import type {
   ConnectorBinding,
   ConnectorsView,
   DashboardConfigView,
+  DesktopUpdateView,
   HealthView,
   LiveStatusView,
   LiveUpdate,
@@ -434,4 +435,17 @@ export const api = {
     isTauriRuntime()
       ? invoke<LiveStatusView>("stop_live")
       : httpTransport.api.stopLive(),
+
+  desktopVersion: () =>
+    isTauriRuntime()
+      ? invoke<string>("desktop_version")
+      : Promise.resolve<string | null>(null),
+  checkDesktopUpdate: () =>
+    isTauriRuntime()
+      ? invoke<DesktopUpdateView>("check_desktop_update")
+      : Promise.reject(new Error("Mises à jour disponibles uniquement dans l'application desktop.")),
+  installDesktopUpdate: () =>
+    isTauriRuntime()
+      ? invoke<void>("install_desktop_update")
+      : Promise.reject(new Error("Mises à jour disponibles uniquement dans l'application desktop.")),
 };

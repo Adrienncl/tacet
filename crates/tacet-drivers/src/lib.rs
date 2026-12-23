@@ -5,6 +5,7 @@
 //! [`DriverEvent`] progress, stop on quota exhaustion, and kill their child
 //! process group on cancellation.
 
+pub mod acp;
 pub mod agents;
 pub mod agy;
 pub mod api;
@@ -19,10 +20,14 @@ pub mod registry;
 pub mod review;
 pub mod sandbox;
 
+pub use acp::AcpDriver;
 pub use agy::AgyDriver;
 pub use api::ApiDriver;
 pub use codex::CodexDriver;
-pub use registry::{build_driver, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig};
+pub use registry::{
+    build_driver, build_driver_with_transport, build_driver_with_transport_and_gate,
+    resolve_acp_command, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig,
+};
 pub use review::{
     parse_review_verdict, run_cross_model_review, validate_reviewer_distinct, ReviewRequest,
     ReviewVerdict,
@@ -43,6 +48,20 @@ pub use process::{
     configure_process_group, kill_process_group, kill_process_tree, terminate_child,
     ProcessGroupGuard,
 };
+
+/// Transport protocol used by a driver instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverTransport {
+    /// Prefer ACP when an ACP-capable binary or bridge is available on `PATH`,
+    /// otherwise fall back to the headless CLI runner.
+    #[default]
+    Auto,
+    /// Require ACP (fails if no ACP binary/bridge is available).
+    Acp,
+    /// Force the headless CLI runner.
+    Cli,
+}
 
 /// Supported driver backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -108,6 +127,11 @@ pub type DriverEventSender = mpsc::Sender<DriverEvent>;
 pub trait Driver: Send + Sync {
     /// Backend kind implemented by this driver.
     fn kind(&self) -> DriverKind;
+
+    /// Active transport protocol (`Acp` or `Cli`).
+    fn transport(&self) -> DriverTransport {
+        DriverTransport::Cli
+    }
 
     /// Starts one headless run, streaming events to `events`, and resolves when
     /// the run finishes or fails. Quota limits must map to
