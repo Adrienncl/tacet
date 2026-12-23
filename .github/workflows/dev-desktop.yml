@@ -86,9 +86,8 @@ jobs:
           test "${#files[@]}" -gt 0
           cp "${files[@]}" dist-dev/
           ls -la dist-dev
-          test "$(find dist-dev -maxdepth 1 -name '*.nsis.zip' | wc -l)" -eq 1
-          test "$(find dist-dev -maxdepth 1 -name '*.nsis.zip.sig' | wc -l)" -eq 1
           test "$(find dist-dev -maxdepth 1 -name '*-setup.exe' | wc -l)" -eq 1
+          test "$(find dist-dev -maxdepth 1 -name '*-setup.exe.sig' | wc -l)" -eq 1
 
       - name: Upload dev desktop artifacts
         uses: actions/upload-artifact@v4
@@ -115,15 +114,12 @@ jobs:
           set -eu
           mkdir -p published
           shopt -s nullglob
-          zips=(dist-dev/*.nsis.zip)
-          sigs=(dist-dev/*.nsis.zip.sig)
+          sigs=(dist-dev/*-setup.exe.sig)
           installers=(dist-dev/*-setup.exe)
-          test "${#zips[@]}" -eq 1
           test "${#sigs[@]}" -eq 1
           test "${#installers[@]}" -eq 1
-          cp "${zips[0]}" published/Tacet_windows_x86_64.nsis.zip
-          cp "${sigs[0]}" published/Tacet_windows_x86_64.nsis.zip.sig
           cp "${installers[0]}" published/Tacet_windows_x86_64_setup.exe
+          cp "${sigs[0]}" published/Tacet_windows_x86_64_setup.exe.sig
           python3 - "${sigs[0]}" <<'PY' > published/latest.json
           import datetime
           import json
@@ -134,7 +130,7 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           url = (
               f"https://github.com/{repo}/releases/download/dev-latest/"
-              "Tacet_windows_x86_64.nsis.zip"
+              "Tacet_windows_x86_64_setup.exe"
           )
           manifest = {
               "version": os.environ["DEV_VERSION"],
@@ -155,7 +151,7 @@ jobs:
           json.dump(manifest, sys.stdout, ensure_ascii=False, indent=2)
           sys.stdout.write("\n")
           PY
-          (cd published && sha256sum Tacet_windows_x86_64_setup.exe Tacet_windows_x86_64.nsis.zip > SHA256SUMS)
+          (cd published && sha256sum Tacet_windows_x86_64_setup.exe > SHA256SUMS)
 
       - name: Publish rolling prerelease
         env:
@@ -170,8 +166,7 @@ jobs:
           fi
           gh release upload dev-latest \
             published/Tacet_windows_x86_64_setup.exe \
-            published/Tacet_windows_x86_64.nsis.zip \
-            published/Tacet_windows_x86_64.nsis.zip.sig \
+            published/Tacet_windows_x86_64_setup.exe.sig \
             published/SHA256SUMS \
             --clobber
           gh release upload dev-latest published/latest.json --clobber
