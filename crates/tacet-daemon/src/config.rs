@@ -28,6 +28,14 @@ pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
 pub const DEFAULT_BROWSER_PROFILES_DIR: &str = ".tacet/browser-profiles";
 /// Default browser sandbox network policy file.
 pub const DEFAULT_BROWSER_NETWORK_POLICY_PATH: &str = ".tacet/browser-network.json";
+/// Default workspace MCP config shared by unattributed and named turns.
+pub const DEFAULT_MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
+/// Default directory holding isolated per-agent connector configurations.
+pub const DEFAULT_CONNECTORS_DIR: &str = ".tacet/connectors";
+/// Default trigger rules/sources document read by read-only daemon status.
+pub const DEFAULT_TRIGGERS_RULES_PATH: &str = ".tacet/triggers.json";
+/// Default trigger state file read by read-only daemon status.
+pub const DEFAULT_TRIGGERS_STATE_PATH: &str = ".tacet/triggers-state.json";
 /// Maximum UTF-8 byte length of a trimmed agent name or attribution value.
 pub const MAX_AGENT_NAME_BYTES: usize = 128;
 /// Default local write API bearer token file (owner-only, generated on first start).
@@ -378,6 +386,14 @@ pub struct DaemonConfig {
     pub browser_profiles_dir: PathBuf,
     /// Allow/deny network policy applied to browser navigation and downloads.
     pub browser_network_policy_path: PathBuf,
+    /// Shared workspace MCP config loaded for every turn.
+    pub mcp_config_path: PathBuf,
+    /// Isolated per-agent connector config directory managed by the daemon API.
+    pub connectors_dir: PathBuf,
+    /// Trigger rules/sources document exposed read-only by `/v1/triggers`.
+    pub triggers_rules_path: PathBuf,
+    /// Persisted trigger queue/audit state exposed read-only by `/v1/triggers`.
+    pub triggers_state_path: PathBuf,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -440,6 +456,10 @@ impl DaemonConfig {
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
             browser_profiles_dir: PathBuf::from(DEFAULT_BROWSER_PROFILES_DIR),
             browser_network_policy_path: PathBuf::from(DEFAULT_BROWSER_NETWORK_POLICY_PATH),
+            mcp_config_path: PathBuf::from(DEFAULT_MCP_CONFIG_PATH),
+            connectors_dir: PathBuf::from(DEFAULT_CONNECTORS_DIR),
+            triggers_rules_path: PathBuf::from(DEFAULT_TRIGGERS_RULES_PATH),
+            triggers_state_path: PathBuf::from(DEFAULT_TRIGGERS_STATE_PATH),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),

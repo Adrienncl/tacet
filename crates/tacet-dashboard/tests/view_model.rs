@@ -86,18 +86,21 @@ fn messages_are_sorted_by_position_and_use_french_role_labels() {
                 position: 2,
                 role: MessageRole::Assistant,
                 content: "réponse".to_string(),
+                agent: None,
                 created_at: 1_700_000_002,
             },
             MessageDto {
                 position: 0,
                 role: MessageRole::System,
                 content: "système".to_string(),
+                agent: None,
                 created_at: 1_700_000_000,
             },
             MessageDto {
                 position: 1,
                 role: MessageRole::User,
                 content: "question".to_string(),
+                agent: None,
                 created_at: 1_700_000_001,
             },
         ],
@@ -132,6 +135,7 @@ fn message_preview_bound_and_cap_keep_large_payloads_safe() {
         position: 0,
         role: MessageRole::User,
         content: long.clone(),
+        agent: None,
         created_at: 0,
     });
     assert!(view.content.truncated);
@@ -143,6 +147,7 @@ fn message_preview_bound_and_cap_keep_large_payloads_safe() {
             position,
             role: MessageRole::User,
             content: format!("message {position}"),
+            agent: None,
             created_at: i64::from(position),
         })
         .collect();

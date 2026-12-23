@@ -9,6 +9,7 @@ mod restore;
 mod session;
 mod task;
 mod task_lock;
+mod trigger_sources;
 mod triggers;
 mod update;
 
@@ -592,6 +593,7 @@ async fn run_interactive(
         eprintln!("Erreur : {err}");
         std::process::exit(1)
     });
+    let rules = session::merge_agent_permissions(Path::new("."), agent.as_deref(), rules);
     let agent = agent.map(|name| session::resolve_agent_identity(Path::new("."), &name));
     let context = ChatLoopContext {
         provider,
@@ -876,6 +878,7 @@ async fn run_ask(
             eprintln!("Erreur : {err}");
             std::process::exit(1)
         });
+    let rules = session::merge_agent_permissions(&workspace_root, options.agent.as_deref(), rules);
     let agent_identity = options
         .agent
         .as_deref()

@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::Path;
 
+use tacet_core::permissions::AgentPermissionRules;
 use tacet_drivers::agents::{AgentProfile, AgentRole};
 use tacet_drivers::DriverKind;
 
@@ -16,6 +17,7 @@ pub(crate) const MAX_AGENT_MODEL_BYTES: usize = 128;
 pub(crate) const MAX_AGENT_TOOL_BYTES: usize = 128;
 pub(crate) const MAX_AGENT_TOOLS: usize = 32;
 pub(crate) const MAX_TEAM_AGENTS: usize = 32;
+const MAX_AGENT_DESCRIPTION_BYTES: usize = tacet_drivers::agents::MAX_AGENT_DESCRIPTION_BYTES;
 const MAX_AGENT_FILE_BYTES: u64 = 8 * 1024;
 
 /// Safe projection of one configured agent profile.
@@ -27,6 +29,9 @@ pub(crate) struct TeamProfile {
     pub model: Option<String>,
     pub allowed_tools: Vec<String>,
     pub quota_budget: Option<u64>,
+    pub description: Option<String>,
+    pub memory_scope: Option<String>,
+    pub permissions: Option<AgentPermissionRules>,
 }
 
 /// Result of scanning an agents directory, including how many files were skipped.
@@ -48,6 +53,8 @@ pub(crate) fn normalize_agent_name(raw: &str) -> Result<String, &'static str> {
     if trimmed
         .chars()
         .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+        || matches!(trimmed, "." | "..")
+        || trimmed.starts_with('.')
     {
         return Err("agent name must be printable and must not contain path separators");
     }
@@ -63,11 +70,7 @@ fn clean_text(raw: &str, max_bytes: usize) -> Option<String> {
 }
 
 fn role_label(role: AgentRole) -> &'static str {
-    match role {
-        AgentRole::Dev => "dev",
-        AgentRole::Reviewer => "reviewer",
-        AgentRole::Ops => "ops",
-    }
+    role.as_str()
 }
 
 fn driver_label(driver: DriverKind) -> &'static str {
@@ -141,9 +144,9 @@ pub(crate) fn load_team_profiles(dir: &Path) -> LoadedTeamProfiles {
 
 fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
     let name = normalize_agent_name(&profile.name).ok()?;
-    let model = match profile.model {
+    let model = match profile.model.as_deref() {
         None => None,
-        Some(model) => Some(clean_text(&model, MAX_AGENT_MODEL_BYTES)?),
+        Some(model) => Some(clean_text(model, MAX_AGENT_MODEL_BYTES)?),
     };
     if profile.allowed_tools.len() > MAX_AGENT_TOOLS {
         return None;
@@ -152,6 +155,11 @@ fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
     for tool in &profile.allowed_tools {
         allowed_tools.push(clean_text(tool, MAX_AGENT_TOOL_BYTES)?);
     }
+    let description = match profile.description.as_deref() {
+        None => None,
+        Some(description) => Some(clean_text(description, MAX_AGENT_DESCRIPTION_BYTES)?),
+    };
+    let memory_scope = Some(profile.effective_memory_scope());
     Some(TeamProfile {
         name,
         role: role_label(profile.role),
@@ -159,16 +167,45 @@ fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
         model,
         allowed_tools,
         quota_budget: profile.quota_budget,
+        description,
+        memory_scope,
+        permissions: profile.permissions,
     })
 }
 
 /// Returns the configured role label for an agent profile name, if present.
 pub(crate) fn load_agent_role(dir: &Path, name: &str) -> Option<String> {
-    load_team_profiles(dir)
-        .profiles
-        .into_iter()
-        .find(|profile| profile.name == name)
-        .map(|profile| profile.role.to_string())
+    load_agent_profile(dir, name).map(|profile| profile.role.as_str().to_string())
+}
+
+/// Loads one raw validated profile from `dir`, if present.
+pub(crate) fn load_agent_profile(dir: &Path, name: &str) -> Option<AgentProfile> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("json") && path.is_file()
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        if fs::metadata(&path).map_or(true, |meta| meta.len() > MAX_AGENT_FILE_BYTES) {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(profile) = AgentProfile::from_json(&content) else {
+            continue;
+        };
+        if normalize_agent_name(&profile.name).ok().as_deref() == Some(name) {
+            return Some(profile);
+        }
+    }
+    None
 }
 
 /// Keeps identifiers returned by the team view printable and bounded.
@@ -223,6 +260,7 @@ mod tests {
         )
         .unwrap();
         let loaded = load_team_profiles(&dir);
+        let raw = load_agent_profile(&dir, "reviewer");
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(loaded.profiles.len(), 1);
         assert_eq!(loaded.skipped_files, 2);
@@ -233,6 +271,8 @@ mod tests {
         assert_eq!(profile.model.as_deref(), Some("m"));
         assert_eq!(profile.allowed_tools, vec!["read_file".to_string()]);
         assert_eq!(profile.quota_budget, Some(3));
+        assert_eq!(profile.memory_scope.as_deref(), Some("reviewer"));
+        assert_eq!(raw.map(|profile| profile.role), Some(AgentRole::Reviewer));
     }
 
     #[test]

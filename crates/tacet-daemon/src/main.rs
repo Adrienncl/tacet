@@ -150,6 +150,8 @@ async fn main() {
             "TACET_BROWSER_NETWORK_POLICY",
             DEFAULT_BROWSER_NETWORK_POLICY_PATH,
         ),
+        triggers_rules_path: env_path("TACET_TRIGGERS_RULES_PATH", ".tacet/triggers.json"),
+        triggers_state_path: env_path("TACET_TRIGGERS_STATE_PATH", ".tacet/triggers-state.json"),
         engine_config,
         retention_policy: tacet_store::RetentionPolicy::default(),
         session_limits: SessionLimits {

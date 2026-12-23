@@ -33,12 +33,15 @@ use tacet_core::permissions::{
 };
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
+use tacet_drivers::agents::{AgentHandoff, HandoffArtifact};
 use tacet_store::{
-    AuditEventInput, CompletedTurn, MemoryCategory, MemoryEntry, MessageRole, SchedulerRunUpdate,
-    Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    AuditEventInput, CompletedTurn, ConnectorBinding, MemoryCategory, MemoryEntry, MessageRole,
+    SchedulerRunUpdate, Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting,
+    TurnMetricsRecord,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
+use crate::agents_admin::{resolve_mention_routing, MentionRouting};
 use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
 use crate::approval::{ApprovalManager, DaemonApprovalGate, MAX_PENDING_APPROVALS};
 use crate::browser::BrowserManager;
@@ -46,6 +49,7 @@ use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
 };
+use crate::connectors::{ActivateConnectorRequest, ConnectorFailure};
 use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
@@ -53,7 +57,7 @@ use crate::health::{
 use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
-use crate::team::{load_agent_role, normalize_agent_name};
+use crate::team::{load_agent_profile, load_agent_role, normalize_agent_name};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -110,7 +114,6 @@ pub(crate) fn build_daemon_permission_gate_with_inner(
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 const PENDING_TASK_SESSION_ID: &str = "pending";
-const MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
 
 #[derive(Debug)]
 pub(crate) enum TaskLaunchError {
@@ -133,6 +136,11 @@ pub(crate) enum PrValidationError {
 /// existing read-only session row schema.
 pub(crate) fn session_title_setting_key(session_id: &str) -> String {
     format!("session.title.{session_id}")
+}
+
+/// Setting key storing the optional group-thread teammate roster.
+pub(crate) fn session_members_setting_key(session_id: &str) -> String {
+    format!("session.members.{session_id}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -931,7 +939,7 @@ impl<P: LlmProvider + 'static> State<P> {
         rows
     }
 
-    async fn audit(
+    pub(crate) async fn audit(
         &self,
         actor: &str,
         action: &str,
@@ -1303,9 +1311,10 @@ impl<P: LlmProvider + 'static> State<P> {
         )
     }
 
-    pub(crate) async fn create_api_session(
+    pub(crate) async fn create_api_session_with_members(
         &self,
         title: Option<String>,
+        members: Vec<String>,
     ) -> Result<Session, StoreError> {
         let session_id = generate_session_id();
         let system_prompt = self.effective_system_prompt();
@@ -1317,6 +1326,23 @@ impl<P: LlmProvider + 'static> State<P> {
         }
         if let Some(title) = title.as_ref() {
             if let Err(err) = store.set_setting(&session_title_setting_key(&session_id), title) {
+                let _ = store.delete_session(&session_id);
+                return Err(err);
+            }
+        }
+        if !members.is_empty() {
+            let members_json = match serde_json::to_string(&members) {
+                Ok(value) => value,
+                Err(_) => {
+                    let _ = store.delete_session(&session_id);
+                    return Err(StoreError::InvalidStoredValue(
+                        "invalid session group members".to_string(),
+                    ));
+                }
+            };
+            if let Err(err) =
+                store.set_setting(&session_members_setting_key(&session_id), &members_json)
+            {
                 let _ = store.delete_session(&session_id);
                 return Err(err);
             }
@@ -1371,15 +1397,97 @@ impl<P: LlmProvider + 'static> State<P> {
         .await;
     }
 
-    pub(crate) async fn create_memory(
+    pub(crate) async fn list_connector_bindings(
+        &self,
+    ) -> Result<Vec<ConnectorBinding>, StoreError> {
+        let store = self.store.lock().await;
+        store.list_connector_bindings()
+    }
+
+    pub(crate) async fn load_connector_binding(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConnectorBinding>, StoreError> {
+        let store = self.store.lock().await;
+        store.load_connector_binding(id)
+    }
+
+    pub(crate) fn connector_status(&self, binding: &ConnectorBinding) -> &'static str {
+        crate::connectors::binding_status(&self.config.connectors_dir, binding)
+    }
+
+    pub(crate) async fn activate_connector(
+        &self,
+        request: &ActivateConnectorRequest,
+    ) -> Result<ConnectorBinding, ConnectorFailure> {
+        let binding = {
+            let mut store = self.store.lock().await;
+            crate::connectors::activate_connector(
+                &mut store,
+                &self.config.connectors_dir,
+                request,
+                (self.clock)(),
+            )?
+        };
+        let credential_fields = binding.credential_fields.join(",");
+        self.audit(
+            "api",
+            "connector_activate",
+            "success",
+            None,
+            None,
+            &format!(
+                "id={} template={} name={} agent={} credentials={}",
+                binding.id,
+                binding.template,
+                binding.name,
+                binding.agent,
+                if credential_fields.is_empty() {
+                    "none"
+                } else {
+                    &credential_fields
+                }
+            ),
+        )
+        .await;
+        Ok(binding)
+    }
+
+    pub(crate) async fn revoke_connector(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConnectorBinding>, ConnectorFailure> {
+        let revoked = {
+            let mut store = self.store.lock().await;
+            crate::connectors::revoke_connector(&mut store, &self.config.connectors_dir, id)?
+        };
+        if let Some(binding) = revoked.as_ref() {
+            self.audit(
+                "api",
+                "connector_revoke",
+                "success",
+                None,
+                None,
+                &format!(
+                    "id={} template={} name={} agent={}",
+                    binding.id, binding.template, binding.name, binding.agent
+                ),
+            )
+            .await;
+        }
+        Ok(revoked)
+    }
+
+    pub(crate) async fn create_memory_scoped(
         &self,
         category: MemoryCategory,
         content: &str,
         source: &str,
+        scope: &str,
     ) -> Result<MemoryEntry, StoreError> {
         let entry = {
             let mut store = self.store.lock().await;
-            store.insert_memory(category, content, source)?
+            store.insert_memory_scoped(category, content, source, scope)?
         };
         self.audit(
             "api",
@@ -1387,7 +1495,12 @@ impl<P: LlmProvider + 'static> State<P> {
             "success",
             None,
             None,
-            &format!("id={} category={}", entry.id, category.as_str()),
+            &format!(
+                "id={} category={} scope={}",
+                entry.id,
+                category.as_str(),
+                scope
+            ),
         )
         .await;
         Ok(entry)
@@ -1422,6 +1535,44 @@ impl<P: LlmProvider + 'static> State<P> {
         Ok(updated)
     }
 
+    pub(crate) async fn update_memory_scoped(
+        &self,
+        id: i64,
+        category: MemoryCategory,
+        content: &str,
+        source: &str,
+        scope: Option<&str>,
+    ) -> Result<Option<MemoryEntry>, StoreError> {
+        let Some(scope) = scope else {
+            return self.update_memory(id, category, content, source).await;
+        };
+        let updated = {
+            let mut store = self.store.lock().await;
+            if store.update_memory_scoped(id, category, content, source, scope)? {
+                store.load_memory(id)?
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = updated.as_ref() {
+            self.audit(
+                "api",
+                "memory_update",
+                "success",
+                None,
+                None,
+                &format!(
+                    "id={} category={} scope={}",
+                    entry.id,
+                    category.as_str(),
+                    scope
+                ),
+            )
+            .await;
+        }
+        Ok(updated)
+    }
+
     pub(crate) async fn delete_memory(&self, id: i64) -> Result<bool, StoreError> {
         let deleted = {
             let mut store = self.store.lock().await;
@@ -1441,22 +1592,24 @@ impl<P: LlmProvider + 'static> State<P> {
         Ok(deleted)
     }
 
-    pub(crate) async fn purge_memory(
+    pub(crate) async fn purge_memory_scoped(
         &self,
         category: Option<MemoryCategory>,
+        scope: Option<&str>,
     ) -> Result<usize, StoreError> {
         let deleted = {
             let mut store = self.store.lock().await;
-            store.purge_memory(category)?
+            store.purge_memory_scoped(category, scope)?
         };
         let category_label = category.map_or("all", MemoryCategory::as_str);
+        let scope_label = scope.unwrap_or("all");
         self.audit(
             "api",
             "memory_purge",
             "success",
             None,
             None,
-            &format!("category={category_label} deleted={deleted}"),
+            &format!("category={category_label} scope={scope_label} deleted={deleted}"),
         )
         .await;
         Ok(deleted)
@@ -1980,6 +2133,43 @@ impl<P: LlmProvider + 'static> State<P> {
             );
         }
 
+        let routing = match resolve_mention_routing(
+            &self.config.agents_dir,
+            &request.prompt,
+            request.agent.as_deref(),
+        ) {
+            Ok(routing) => routing,
+            Err(message) => {
+                let (code, detail) = match message.split_once(": ") {
+                    Some(("unknown_agent", detail)) => ("unknown_agent", detail.to_string()),
+                    Some((_, detail)) => ("invalid_agent", detail.to_string()),
+                    None => ("invalid_agent", message),
+                };
+                return (Err(TurnFailure::new(code, detail)), Vec::new());
+            }
+        };
+        let mut routed_request = request.clone();
+        routed_request.agent = routing.effective_agent.clone();
+        let request = &routed_request;
+
+        if !routing.mentions.is_empty() {
+            let summary = format!(
+                "routed_agent={} from={} mentions={}",
+                routing.effective_agent.as_deref().unwrap_or("default"),
+                routing.from_agent,
+                routing.mentions.join(",")
+            );
+            self.audit(
+                "api",
+                "mention_route",
+                "success",
+                Some(&request.session_id),
+                None,
+                &summary,
+            )
+            .await;
+        }
+
         let mut active = match self.active_turns.register(
             &request.session_id,
             request
@@ -2114,7 +2304,7 @@ impl<P: LlmProvider + 'static> State<P> {
         );
         let mut events = Vec::new();
         let outcome = self
-            .execute_turn(request, &day, scheduled, &mut events, &mut active)
+            .execute_turn(request, &routing, &day, scheduled, &mut events, &mut active)
             .await;
         match outcome {
             Ok(success) => {
@@ -2180,6 +2370,7 @@ impl<P: LlmProvider + 'static> State<P> {
     async fn execute_turn(
         &self,
         request: &TurnRequest,
+        routing: &MentionRouting,
         day: &str,
         scheduled: Option<&ScheduledRunContext>,
         events: &mut Vec<EventRecord>,
@@ -2254,13 +2445,21 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
-        let permission_rules = load_permission_rules(&self.config.permissions_path)
+        let mut permission_rules = load_permission_rules(&self.config.permissions_path)
             .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
+        let normalized_agent = request
+            .agent
+            .as_deref()
+            .and_then(|raw| normalize_agent_name(raw).ok());
         let permission_gate = {
-            let agent = request
-                .agent
-                .as_deref()
-                .and_then(|raw| normalize_agent_name(raw).ok());
+            let agent = normalized_agent.clone();
+            if let Some(name) = agent.as_deref() {
+                if let Some(profile) = load_agent_profile(&self.config.agents_dir, name) {
+                    if profile.permissions.is_some() {
+                        permission_rules = Some(profile.scoped_permission_rules(permission_rules));
+                    }
+                }
+            }
             let role = agent
                 .as_deref()
                 .and_then(|name| load_agent_role(&self.config.agents_dir, name));
@@ -2286,7 +2485,12 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         };
 
-        let tools = build_daemon_tools(Path::new(MCP_CONFIG_PATH)).await;
+        let tools = build_daemon_tools_for_agent(
+            &self.config.mcp_config_path,
+            &self.config.connectors_dir,
+            normalized_agent.as_deref(),
+        )
+        .await;
         let mut engine = TacetEngine::with_history(
             SharedProvider(Arc::clone(&self.provider)),
             history,
@@ -2435,6 +2639,69 @@ impl<P: LlmProvider + 'static> State<P> {
             self.events.publish(&request.session_id, record);
         }
 
+        if !routing.mentions.is_empty() {
+            let from_model = if routing.from_agent == "user" {
+                None
+            } else {
+                load_agent_profile(&self.config.agents_dir, &routing.from_agent)
+                    .and_then(|profile| profile.model)
+            };
+            let summary = truncate_chars(&safe_prompt, 500);
+            let report = truncate_chars(&answer, 4_000);
+            for mention in &routing.mentions {
+                let to_model = load_agent_profile(&self.config.agents_dir, mention)
+                    .and_then(|profile| profile.model);
+                let handoff = AgentHandoff {
+                    from_agent: routing.from_agent.clone(),
+                    to_agent: mention.clone(),
+                    from_model: from_model.clone(),
+                    to_model,
+                    summary: summary.clone(),
+                    artifacts: vec![HandoffArtifact {
+                        kind: "turn".to_string(),
+                        location: format!("session/{}/turn/{next_turn_index}", request.session_id),
+                        summary: Some("Prompt routed via @mention".to_string()),
+                    }],
+                    report: Some(report.clone()),
+                };
+                let payload = match serde_json::to_value(&handoff) {
+                    Ok(payload) => payload,
+                    Err(_) => continue,
+                };
+                let stored = {
+                    let mut store = self.store.lock().await;
+                    store.append_handoff(&request.session_id, &payload)
+                };
+                match stored {
+                    Ok(record) => {
+                        self.audit(
+                            "api",
+                            "handoff_recorded",
+                            "success",
+                            Some(&request.session_id),
+                            None,
+                            &format!(
+                                "id={} from={} to={} session={}",
+                                record.id, routing.from_agent, mention, request.session_id
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(_) => {
+                        self.audit(
+                            "api",
+                            "handoff_recorded",
+                            "failed",
+                            Some(&request.session_id),
+                            None,
+                            &format!("from={} to={}", routing.from_agent, mention),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+
         Ok(TurnSuccess {
             answer,
             metrics,
@@ -2448,6 +2715,13 @@ fn current_millis() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    value.chars().take(max_chars).collect()
 }
 
 fn generate_session_id() -> String {
@@ -3435,9 +3709,46 @@ mod skills_tests {
     }
 }
 
+#[cfg(test)]
 async fn build_daemon_tools(mcp_config_path: &Path) -> Vec<Box<dyn Tool>> {
-    let mut tools = tacet_tools::default_tools();
-    let (mcp_tools, mcp_warnings) = tacet_tools::load_mcp_tools(mcp_config_path).await;
+    build_daemon_tools_for_agent(
+        mcp_config_path,
+        Path::new(crate::config::DEFAULT_CONNECTORS_DIR),
+        None,
+    )
+    .await
+}
+
+async fn build_daemon_tools_for_agent(
+    mcp_config_path: &Path,
+    connectors_dir: &Path,
+    agent: Option<&str>,
+) -> Vec<Box<dyn Tool>> {
+    let mut tools =
+        tacet_tools::default_tools_with_sandbox_masks(vec![connectors_dir.to_path_buf()]);
+    let mut config = match tacet_tools::load_mcp_config(mcp_config_path) {
+        Ok(Some(config)) => config,
+        Ok(None) => tacet_tools::McpConfig::default(),
+        Err(err) => {
+            log_event("warn", "mcp_config_invalid", json!({"warning": err}));
+            tacet_tools::McpConfig::default()
+        }
+    };
+    if let Some(agent) = agent {
+        let isolated = crate::connectors::load_agent_connector_config(connectors_dir, agent);
+        for (name, server) in isolated.mcp_servers {
+            config.mcp_servers.insert(name, server);
+        }
+    }
+    for server in config.mcp_servers.values_mut() {
+        server
+            .sandbox_masked_paths
+            .push(connectors_dir.to_path_buf());
+    }
+    if config.mcp_servers.is_empty() {
+        return tools;
+    }
+    let (mcp_tools, mcp_warnings) = tacet_tools::load_mcp_tools_from_config(config).await;
     for warning in mcp_warnings {
         log_event("warn", "mcp_tool_load_warning", json!({"warning": warning}));
     }

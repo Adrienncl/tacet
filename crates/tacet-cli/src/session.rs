@@ -25,7 +25,7 @@ use tacet_core::permissions::{
     AgentPermissionGate, AllowAllGate, PermissionRulesConfig, RuleBasedPermissionGate,
     ToolPermissionDecision, ToolPermissionGate,
 };
-use tacet_drivers::agents::{AgentRole, AgentsConfig};
+use tacet_drivers::agents::AgentsConfig;
 use tacet_store::{MessageRole, RetentionPolicy, Store, StoreError};
 
 /// Mutating or shell tools gated when `--confirm-writes` is enabled.
@@ -64,16 +64,32 @@ pub(crate) fn resolve_agent_identity(cwd: &Path, agent: &str) -> (String, Option
     let role = AgentsConfig::load_dir(&cwd.join(".tacet/agents"))
         .ok()
         .and_then(|config| {
-            config.get(agent).map(|profile| {
-                match profile.role {
-                    AgentRole::Dev => "dev",
-                    AgentRole::Reviewer => "reviewer",
-                    AgentRole::Ops => "ops",
-                }
-                .to_string()
-            })
+            config
+                .get(agent)
+                .map(|profile| profile.role.as_str().to_string())
         });
     (agent.to_string(), role)
+}
+
+/// Merges scoped permissions embedded in an agent profile when no explicit
+/// per-agent entry exists in `.tacet/permissions.json`.
+pub(crate) fn merge_agent_permissions(
+    cwd: &Path,
+    agent: Option<&str>,
+    rules: Option<PermissionRulesConfig>,
+) -> Option<PermissionRulesConfig> {
+    let Some(agent) = agent else {
+        return rules;
+    };
+    let profile = AgentsConfig::load_dir(&cwd.join(".tacet/agents"))
+        .ok()
+        .and_then(|config| config.get(agent).cloned());
+    match profile {
+        Some(profile) if profile.permissions.is_some() => {
+            Some(profile.scoped_permission_rules(rules))
+        }
+        _ => rules,
+    }
 }
 
 /// Builds the CLI permission gate for an optional agent identity. A named
