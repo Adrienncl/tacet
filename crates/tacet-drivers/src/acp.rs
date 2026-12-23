@@ -9,10 +9,11 @@
 
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tacet_core::permissions::{ToolPermissionDecision, ToolPermissionGate};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -99,6 +100,7 @@ impl Drop for StateClear<'_> {
 pub struct AcpDriver {
     config: DriverConfig,
     state: AcpRunState,
+    permission_gate: Option<Arc<dyn ToolPermissionGate>>,
 }
 
 impl AcpDriver {
@@ -107,7 +109,16 @@ impl AcpDriver {
         Self {
             config,
             state: AcpRunState::default(),
+            permission_gate: None,
         }
+    }
+
+    /// Attaches an interactive [`ToolPermissionGate`] used to resolve ACP
+    /// `session/request_permission` requests. When unset, permissions are
+    /// denied by default.
+    pub fn with_permission_gate(mut self, gate: Arc<dyn ToolPermissionGate>) -> Self {
+        self.permission_gate = Some(gate);
+        self
     }
 }
 
@@ -121,7 +132,8 @@ impl Driver for AcpDriver {
     }
 
     fn run<'a>(&'a self, request: DriverRunRequest, events: DriverEventSender) -> DriverFuture<'a> {
-        Box::pin(async move { run_acp(&self.config, request, &self.state, events).await })
+        let gate = self.permission_gate.clone();
+        Box::pin(async move { run_acp(&self.config, request, &self.state, gate, events).await })
     }
 
     fn cancel<'a>(&'a self) -> DriverFuture<'a> {
@@ -201,21 +213,24 @@ fn extract_usage(result: &Value) -> Option<DriverEvent> {
     })
 }
 
+fn pick_option_id(params: Option<&Value>, kinds: &[&str]) -> Option<String> {
+    let options = params?.get("options")?.as_array()?;
+    for wanted in kinds {
+        if let Some(id) = options.iter().find_map(|opt| {
+            if str_at(opt, "/kind") == Some(*wanted) {
+                str_at(opt, "/optionId").map(str::to_string)
+            } else {
+                None
+            }
+        }) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 fn build_deny_permission_response(id: &Value, params: Option<&Value>) -> Value {
-    let reject_id = params
-        .and_then(|p| p.get("options"))
-        .and_then(Value::as_array)
-        .and_then(|options| {
-            options.iter().find_map(|opt| {
-                let kind = str_at(opt, "/kind").unwrap_or_default();
-                if kind == "reject_once" || kind == "reject_always" {
-                    str_at(opt, "/optionId").map(str::to_string)
-                } else {
-                    None
-                }
-            })
-        });
-    let outcome = match reject_id {
+    let outcome = match pick_option_id(params, &["reject_once", "reject_always"]) {
         Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
         None => json!({ "outcome": "cancelled" }),
     };
@@ -226,9 +241,45 @@ fn build_deny_permission_response(id: &Value, params: Option<&Value>) -> Value {
     })
 }
 
+async fn resolve_permission_request(
+    id: &Value,
+    params: Option<&Value>,
+    gate: Option<&Arc<dyn ToolPermissionGate>>,
+) -> Value {
+    let Some(gate) = gate else {
+        return build_deny_permission_response(id, params);
+    };
+    let tool_name = params
+        .and_then(|p| {
+            str_at(p, "/toolCall/title")
+                .or_else(|| str_at(p, "/toolCall/toolName"))
+                .or_else(|| str_at(p, "/toolCall/kind"))
+        })
+        .unwrap_or("acp_tool");
+    let arguments_json = params
+        .and_then(|p| p.pointer("/toolCall/rawInput"))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "{}".to_string());
+    match gate.check(tool_name, &arguments_json).await {
+        ToolPermissionDecision::Allow => {
+            if let Some(option_id) = pick_option_id(params, &["allow_once", "allow_always"]) {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "outcome": { "outcome": "selected", "optionId": option_id } }
+                })
+            } else {
+                build_deny_permission_response(id, params)
+            }
+        }
+        ToolPermissionDecision::Deny(_) => build_deny_permission_response(id, params),
+    }
+}
+
 async fn handle_incoming_non_target(
     value: &Value,
     stdin_tx: &mpsc::Sender<String>,
+    gate: Option<&Arc<dyn ToolPermissionGate>>,
     events: &DriverEventSender,
 ) {
     let Some(method) = str_at(value, "/method") else {
@@ -236,7 +287,7 @@ async fn handle_incoming_non_target(
     };
     if let Some(req_id) = value.get("id") {
         let reply = if method == "session/request_permission" {
-            build_deny_permission_response(req_id, value.get("params"))
+            resolve_permission_request(req_id, value.get("params"), gate).await
         } else {
             json!({
                 "jsonrpc": "2.0",
@@ -261,6 +312,7 @@ async fn read_until_response<R: tokio::io::AsyncBufRead + Unpin>(
     expected_id: u64,
     state: &AcpRunState,
     stdin_tx: &mpsc::Sender<String>,
+    gate: Option<&Arc<dyn ToolPermissionGate>>,
     events: &DriverEventSender,
 ) -> Result<Value, DriverError> {
     loop {
@@ -300,7 +352,7 @@ async fn read_until_response<R: tokio::io::AsyncBufRead + Unpin>(
             continue;
         };
         if value.get("method").is_some() {
-            handle_incoming_non_target(&value, stdin_tx, events).await;
+            handle_incoming_non_target(&value, stdin_tx, gate, events).await;
             continue;
         }
         if value.get("id").and_then(Value::as_u64) == Some(expected_id) {
@@ -316,6 +368,7 @@ async fn run_acp(
     config: &DriverConfig,
     request: DriverRunRequest,
     state: &AcpRunState,
+    gate: Option<Arc<dyn ToolPermissionGate>>,
     events: DriverEventSender,
 ) -> Result<(), DriverError> {
     state.cancelled.store(false, Ordering::SeqCst);
@@ -392,7 +445,8 @@ async fn run_acp(
             }
         });
         send_json(&stdin_tx, &init_req).await?;
-        let _ = read_until_response(&mut lines, 1, state, &stdin_tx, &events).await?;
+        let _ =
+            read_until_response(&mut lines, 1, state, &stdin_tx, gate.as_ref(), &events).await?;
 
         // 2. session/new or session/load
         let cwd = request.workdir.to_string_lossy().into_owned();
@@ -419,7 +473,8 @@ async fn run_acp(
             })
         };
         send_json(&stdin_tx, &session_req).await?;
-        let session_res = read_until_response(&mut lines, 2, state, &stdin_tx, &events).await?;
+        let session_res =
+            read_until_response(&mut lines, 2, state, &stdin_tx, gate.as_ref(), &events).await?;
         let session_id = str_at(&session_res, "/sessionId")
             .map(str::to_string)
             .or_else(|| request.session_id.clone())
@@ -437,7 +492,8 @@ async fn run_acp(
             }
         });
         send_json(&stdin_tx, &prompt_req).await?;
-        let prompt_res = read_until_response(&mut lines, 3, state, &stdin_tx, &events).await?;
+        let prompt_res =
+            read_until_response(&mut lines, 3, state, &stdin_tx, gate.as_ref(), &events).await?;
         if let Some(usage) = extract_usage(&prompt_res) {
             let _ = events.send(usage).await;
         }
@@ -609,5 +665,44 @@ done
         assert!(events
             .iter()
             .any(|e| matches!(e, DriverEvent::Output { text } if text == "denied as expected")));
+    }
+
+    #[tokio::test]
+    async fn acp_permission_gate_allows_when_approved() {
+        const MOCK_ACP_ALLOW: &str = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-a"}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{"sessionId":"sess-a","toolCall":{"title":"write_file","rawInput":{"path":"a.txt"}},"options":[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]}}'
+      ;;
+    *'"id":42'*)
+      case "$line" in
+        *'"optionId":"allow"'*)
+          printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-a","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"allowed by gate"}}}}'
+          printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+          ;;
+        *)
+          printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"expected allow"}}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+        let gate: Arc<dyn ToolPermissionGate> = Arc::new(tacet_core::permissions::AllowAllGate);
+        let (result, events) = run_script("acp-allow", MOCK_ACP_ALLOW, false, |cfg| {
+            AcpDriver::new(cfg).with_permission_gate(gate)
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Output { text } if text == "allowed by gate")));
     }
 }
