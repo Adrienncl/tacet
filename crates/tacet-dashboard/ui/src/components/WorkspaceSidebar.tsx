@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { CheckCircle2, Files, Plus, Search } from "lucide-react";
+import { Brain, CheckCircle2, Files, Plus, Search } from "lucide-react";
 import type {
   PrimaryNavTarget,
   SessionListItemView,
@@ -17,6 +17,7 @@ interface WorkspaceSidebarProps {
   agents: TeamAgent[];
   openTasksCount: number;
   memoryCount: number;
+  filesCount: number;
   connected: boolean;
   emergencyStopped: boolean;
   onNavigate: (target: SidebarTarget) => void;
@@ -34,6 +35,7 @@ export function WorkspaceSidebar({
   agents,
   openTasksCount,
   memoryCount,
+  filesCount,
   connected,
   emergencyStopped,
   onNavigate,
@@ -137,6 +139,24 @@ export function WorkspaceSidebar({
         </button>
         <button
           type="button"
+          onClick={() => onNavigate("files")}
+          aria-current={section === "files" ? "page" : undefined}
+          className={
+            section === "files"
+              ? "flex w-full items-center justify-between gap-2 rounded-[9px] bg-canvas px-1.5 py-1.5 text-left text-xs font-medium text-ink shadow-xs"
+              : "flex w-full items-center justify-between gap-2 rounded-[9px] px-1.5 py-1.5 text-left text-xs font-medium text-ink transition-colors hover:bg-canvas/60"
+          }
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Files className="h-[13px] w-[13px] shrink-0 text-accent" />
+            <span className="truncate">Fichiers</span>
+          </span>
+          <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
+            {filesCount}
+          </span>
+        </button>
+        <button
+          type="button"
           onClick={() => onNavigate("memory")}
           aria-current={section === "memory" ? "page" : undefined}
           className={
@@ -146,8 +166,8 @@ export function WorkspaceSidebar({
           }
         >
           <span className="flex min-w-0 items-center gap-2">
-            <Files className="h-[13px] w-[13px] shrink-0 text-ink-secondary" />
-            <span className="truncate">Fichiers &amp; Mémoire</span>
+            <Brain className="h-[13px] w-[13px] shrink-0 text-ink-secondary" />
+            <span className="truncate">Mémoire &amp; outils</span>
           </span>
           <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
             {memoryCount}

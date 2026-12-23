@@ -42,6 +42,7 @@ import {
 } from "./lib/theme";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
+import { FilesView } from "./components/FilesView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
 import { SettingsView } from "./components/SettingsView";
 import { DevModeView } from "./components/DevModeView";
@@ -85,6 +86,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
   agents: "Mes Bots IA",
   tasks: "Tâches & Routines",
   memory: "Mémoire & Outils",
+  files: "Fichiers",
   settings: "Réglages",
   dev: "Mode Développeur",
 };
@@ -94,6 +96,7 @@ const SECTION_SUBTITLES: Record<NavSection, string> = {
   agents: "Chaque assistant a son rôle, sa mémoire et ses limites.",
   tasks: "Missions, routines et approbations en attente.",
   memory: "Vos souvenirs, fichiers et outils connectés.",
+  files: "Résumés, artéfacts et notes générés par vos assistants.",
   settings: "Connexion, apparence et options avancées.",
   dev: "Équipe, permissions et journal d'activité.",
 };
@@ -170,6 +173,7 @@ export function App() {
     null,
   );
   const [memoryEntries, setMemoryEntries] = useState<MemoryEntry[]>([]);
+  const [filesCount, setFilesCount] = useState(0);
   const [drivers, setDrivers] = useState<DriverInfo[]>([]);
   const [connectors, setConnectors] = useState<ConnectorsView>({
     templates: [],
@@ -384,6 +388,82 @@ export function App() {
     [pushToast],
   );
 
+  const searchArchive = useCallback(
+    async (
+      query?: string,
+      session?: string,
+      limit?: number,
+    ): Promise<ArchiveSearchMatch[]> => {
+      try {
+        const res = await api.searchArchive(query, session, limit);
+        return Array.isArray(res.matches)
+          ? (res.matches as ArchiveSearchMatch[])
+          : [];
+      } catch (err) {
+        pushToast("error", String(err));
+        return [];
+      }
+    },
+    [pushToast],
+  );
+
+  const fetchSessionSummary = useCallback(
+    async (session: string): Promise<SessionSummaryView | null> => {
+      try {
+        const res = await api.fetchSessionSummary(session);
+        return {
+          session_id: String(res.session_id ?? session),
+          max_chars:
+            typeof res.max_chars === "number" ? res.max_chars : undefined,
+          message_count:
+            typeof res.message_count === "number"
+              ? res.message_count
+              : undefined,
+          system_messages:
+            typeof res.system_messages === "number"
+              ? res.system_messages
+              : undefined,
+          user_messages:
+            typeof res.user_messages === "number"
+              ? res.user_messages
+              : undefined,
+          assistant_messages:
+            typeof res.assistant_messages === "number"
+              ? res.assistant_messages
+              : undefined,
+          included_messages:
+            typeof res.included_messages === "number"
+              ? res.included_messages
+              : undefined,
+          omitted_messages:
+            typeof res.omitted_messages === "number"
+              ? res.omitted_messages
+              : undefined,
+          truncated: Boolean(res.truncated),
+          text: typeof res.text === "string" ? res.text : "",
+        } satisfies SessionSummaryView;
+      } catch (err) {
+        pushToast("error", String(err));
+        return null;
+      }
+    },
+    [pushToast],
+  );
+
+  const fetchSessionHandoffs = useCallback(
+    async (session: string, limit = 20): Promise<HandoffView[]> => {
+      try {
+        const res = await api.fetchSessionHandoffs(session, limit);
+        return Array.isArray(res.handoffs)
+          ? (res.handoffs as HandoffView[])
+          : [];
+      } catch {
+        return [];
+      }
+    },
+    [],
+  );
+
   const refreshDev = useCallback(async () => {
     try {
       const [teamRes, auditRes, permRes] = await Promise.allSettled([
@@ -485,7 +565,7 @@ export function App() {
   useEffect(() => {
     if (section === "agents") void refreshAgents();
     if (section === "tasks") void refreshTasks();
-    if (section === "memory") void refreshMemory();
+    if (section === "memory" || section === "files") void refreshMemory();
     if (section === "settings") {
       void refreshPairedSessions();
     }
@@ -737,6 +817,7 @@ export function App() {
         agents={agents}
         openTasksCount={pendingWorkCount}
         memoryCount={memoryEntries.length}
+        filesCount={filesCount}
         connected={connected}
         emergencyStopped={emergencyStopped}
         onNavigate={handleNavigate}
@@ -872,6 +953,7 @@ export function App() {
               liveEvents={liveEvents}
               approvals={approvals}
               agents={agents}
+              tasks={tasks}
               handoffs={handoffs}
               authStatus={authStatus}
               preselectedAgent={preferredAgent}
@@ -1075,58 +1157,21 @@ export function App() {
                   pushToast("error", String(err));
                 }
               }}
-              onSearchArchive={async (q, session, limit) => {
-                try {
-                  const res = await api.searchArchive(q, session, limit);
-                  return Array.isArray(res.matches)
-                    ? (res.matches as ArchiveSearchMatch[])
-                    : [];
-                } catch (err) {
-                  pushToast("error", String(err));
-                  return [];
-                }
-              }}
-              onFetchSessionSummary={async (session) => {
-                try {
-                  const res = await api.fetchSessionSummary(session);
-                  return {
-                    session_id: String(res.session_id ?? session),
-                    max_chars:
-                      typeof res.max_chars === "number"
-                        ? res.max_chars
-                        : undefined,
-                    message_count:
-                      typeof res.message_count === "number"
-                        ? res.message_count
-                        : undefined,
-                    system_messages:
-                      typeof res.system_messages === "number"
-                        ? res.system_messages
-                        : undefined,
-                    user_messages:
-                      typeof res.user_messages === "number"
-                        ? res.user_messages
-                        : undefined,
-                    assistant_messages:
-                      typeof res.assistant_messages === "number"
-                        ? res.assistant_messages
-                        : undefined,
-                    included_messages:
-                      typeof res.included_messages === "number"
-                        ? res.included_messages
-                        : undefined,
-                    omitted_messages:
-                      typeof res.omitted_messages === "number"
-                        ? res.omitted_messages
-                        : undefined,
-                    truncated: Boolean(res.truncated),
-                    text: typeof res.text === "string" ? res.text : "",
-                  } satisfies SessionSummaryView;
-                } catch (err) {
-                  pushToast("error", String(err));
-                  return null;
-                }
-              }}
+              onSearchArchive={searchArchive}
+              onFetchSessionSummary={fetchSessionSummary}
+            />
+          )}
+
+          {section === "files" && (
+            <FilesView
+              sessions={sessions}
+              memoryEntries={memoryEntries}
+              agents={agents}
+              onSearchArchive={searchArchive}
+              onFetchSessionSummary={fetchSessionSummary}
+              onFetchSessionHandoffs={fetchSessionHandoffs}
+              onOpenMemory={() => setSection("memory")}
+              onLibraryCountChange={setFilesCount}
             />
           )}
 

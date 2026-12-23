@@ -5,17 +5,14 @@ import {
   AtSign,
   BookOpen,
   CalendarDays,
-  CheckCircle2,
   ChevronDown,
   FilePenLine,
   Globe,
-  Loader2,
   Mail,
   MessageSquarePlus,
   ShieldAlert,
   Square,
   Users,
-  XCircle,
 } from "lucide-react";
 import type {
   AuthStatus,
@@ -24,10 +21,21 @@ import type {
   PendingApproval,
   SessionDetailView,
   SessionListItemView,
+  TaskItem,
   TeamAgent,
 } from "../types";
+import { baseName, extractFileReferences } from "../lib/files";
+import {
+  computeTurnProgress,
+  deriveWorkflowSteps,
+  isTerminalTaskStatus,
+} from "../lib/workflow";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { BrowserPanel } from "./BrowserPanel";
+import { InlineApprovalCard } from "./chat/InlineApprovalCard";
+import { InlineFileCard } from "./chat/InlineFileCard";
+import { InlineProgressCard } from "./chat/InlineProgressCard";
+import { WorkflowStepper } from "./chat/WorkflowStepper";
 import { Badge, Button, LoadingState, Select } from "./ui";
 
 const QUICK_PROMPTS = [
@@ -66,6 +74,7 @@ interface ChatViewProps {
   liveEvents: LiveEventView[];
   approvals: PendingApproval[];
   agents: TeamAgent[];
+  tasks: TaskItem[];
   handoffs: HandoffView[];
   authStatus: AuthStatus;
   preselectedAgent?: string;
@@ -87,6 +96,7 @@ export function ChatView({
   liveEvents,
   approvals,
   agents,
+  tasks,
   handoffs,
   authStatus,
   preselectedAgent,
@@ -103,6 +113,7 @@ export function ChatView({
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
+  const [eventsExpanded, setEventsExpanded] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -118,6 +129,17 @@ export function ChatView({
   const activeSessionEvents = liveEvents
     .filter((ev) => !selectedSessionId || ev.session_id === selectedSessionId)
     .slice(0, 4);
+
+  const activeTasks = tasks.filter(
+    (task) => !isTerminalTaskStatus(task.status),
+  );
+
+  const workflowSteps = deriveWorkflowSteps({
+    sending,
+    eventTypes: activeSessionEvents.map((event) => event.event_type),
+    pendingApprovals: approvals.length,
+    activeTaskCount: activeTasks.length,
+  });
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -250,11 +272,11 @@ export function ChatView({
 
         {/* Pending tool approvals strip */}
         {approvals.length > 0 && (
-          <div className="border-b border-accent-border bg-accent-soft/80 px-4 py-3 sm:px-6">
-            <div className="mx-auto max-w-3xl space-y-2.5">
+          <div className="border-b border-border-subtle bg-surface-1/40 px-4 py-3 sm:px-6">
+            <div className="mx-auto max-w-3xl space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-accent">
-                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                <div className="flex items-center gap-2 text-xs font-medium text-ink-secondary">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-accent" />
                   <span>
                     {approvals.length} action{approvals.length > 1 ? "s" : ""}{" "}
                     en attente de votre validation
@@ -264,52 +286,27 @@ export function ChatView({
                   Contrôle humain
                 </Badge>
               </div>
-              {approvals.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-surface-2/95 px-4 py-3 shadow-xs"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-ink">
-                      <span className="font-mono text-[13px]">
-                        {item.tool_name || item.tool || "Action demandée"}
-                      </span>
-                      {item.agent && (
-                        <Badge tone="neutral">par {item.agent}</Badge>
-                      )}
-                    </div>
-                    {(item.summary || item.arguments_preview) && (
-                      <p className="truncate font-mono text-xs text-ink-secondary">
-                        {item.summary || item.arguments_preview}
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={decidingId === item.id}
-                      onClick={() => void handleApproval(item.id, false)}
-                      className="min-h-[36px] md:min-h-0"
-                    >
-                      <XCircle className="h-3.5 w-3.5 text-danger" />
-                      Refuser
-                    </Button>
-                    <Button
-                      variant="success"
-                      size="sm"
-                      loading={decidingId === item.id}
-                      onClick={() => void handleApproval(item.id, true)}
-                      className="min-h-[36px] md:min-h-0"
-                    >
-                      {decidingId !== item.id && (
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                      )}
-                      Approuver
-                    </Button>
-                  </div>
-                </div>
-              ))}
+              <div className="space-y-2">
+                {approvals.map((item) => (
+                  <InlineApprovalCard
+                    key={item.id}
+                    id={item.id}
+                    title={item.tool_name || item.tool || "Action demandée"}
+                    description={item.summary || item.arguments_preview}
+                    details={
+                      item.arguments_preview &&
+                      item.arguments_preview !== item.summary
+                        ? item.arguments_preview
+                        : undefined
+                    }
+                    agent={item.agent}
+                    expiresAt={item.expires_at}
+                    deciding={decidingId === item.id}
+                    onApprove={() => void handleApproval(item.id, true)}
+                    onReject={() => void handleApproval(item.id, false)}
+                  />
+                ))}
+              </div>
             </div>
           </div>
         )}
@@ -389,6 +386,9 @@ export function ChatView({
                   const teammate = responder
                     ? agents.find((agent) => agent.name === responder)
                     : null;
+                  const fileReferences = isUser
+                    ? []
+                    : extractFileReferences(msg.content).slice(0, 3);
                   return (
                     <div
                       key={`${msg.position}-${msg.created_at}`}
@@ -420,6 +420,19 @@ export function ChatView({
                             </span>
                           </div>
                           <MarkdownMessage content={msg.content} />
+                          {fileReferences.length > 0 && (
+                            <div className="mt-3 flex flex-col gap-2">
+                              {fileReferences.map((reference) => (
+                                <InlineFileCard
+                                  key={reference.name}
+                                  name={reference.name}
+                                  meta={`${reference.extension.toUpperCase()} · Référencé dans la réponse`}
+                                  content={msg.content}
+                                  fileName={reference.name}
+                                />
+                              ))}
+                            </div>
+                          )}
                         </article>
                       )}
                     </div>
@@ -453,41 +466,115 @@ export function ChatView({
                         </li>
                       ))}
                     </ul>
+                    {handoffs.some((handoff) => (handoff.artifacts ?? []).length > 0) && (
+                      <div className="mt-3 flex flex-col gap-2 border-t border-border-subtle pt-3">
+                        {handoffs.flatMap((handoff) =>
+                          (handoff.artifacts ?? []).slice(0, 2).map((artifact, index) => {
+                            const artifactName =
+                              baseName(artifact.location) ||
+                              `${artifact.kind || "artefact"}-${handoff.id}-${index + 1}.txt`;
+                            return (
+                              <InlineFileCard
+                                key={`${handoff.id}-${index}`}
+                                name={artifactName}
+                                meta={`${artifact.kind || "Artefact"} · @${handoff.from_agent} → @${handoff.to_agent}`}
+                                content={
+                                  artifact.summary ||
+                                  handoff.report ||
+                                  handoff.summary ||
+                                  undefined
+                                }
+                              />
+                            );
+                          }),
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
 
                 {sending && (
-                  <div className="rounded-2xl border border-border bg-surface-1/80 px-5 py-4">
-                    <div className="flex items-center gap-2.5 text-sm text-ink">
-                      <Loader2 className="h-4 w-4 animate-spin text-accent" />
-                      <span className="font-medium">Tacet réfléchit…</span>
-                    </div>
+                  <div className="flex flex-col gap-2">
+                    <InlineProgressCard
+                      title={
+                        activeSessionEvents[0]?.event_label ??
+                        "Tacet prépare sa réponse…"
+                      }
+                      percent={computeTurnProgress(activeSessionEvents.length)}
+                      status="En cours"
+                      detail={activeSessionEvents[0]?.summary || undefined}
+                    />
                     {activeSessionEvents.length > 0 && (
-                      <ul className="mt-3 space-y-1.5 border-t border-border-subtle pt-3 font-mono text-[11px] text-ink-secondary">
-                        {activeSessionEvents.map((ev) => (
-                          <li
-                            key={ev.cursor}
-                            className="flex items-center gap-2 truncate"
-                          >
-                            <span className="h-1 w-1 shrink-0 rounded-full bg-accent" />
-                            <span className="truncate">
-                              {ev.event_label}
-                              {ev.summary ? ` — ${ev.summary}` : ""}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
+                      <div className="max-w-[360px]">
+                        <button
+                          type="button"
+                          onClick={() => setEventsExpanded((open) => !open)}
+                          aria-expanded={eventsExpanded}
+                          className="inline-flex items-center gap-1 text-[10.5px] text-ink-muted transition-colors hover:text-ink-secondary"
+                        >
+                          <ChevronDown
+                            className={
+                              eventsExpanded
+                                ? "h-3 w-3 rotate-180 transition-transform"
+                                : "h-3 w-3 transition-transform"
+                            }
+                          />
+                          Détails techniques ({activeSessionEvents.length})
+                        </button>
+                        {eventsExpanded && (
+                          <ul className="mt-1.5 space-y-1 rounded-xl border border-border-subtle bg-surface-1/60 px-2.5 py-2 font-mono text-[10.5px] text-ink-secondary">
+                            {activeSessionEvents.map((ev) => (
+                              <li
+                                key={ev.cursor}
+                                className="flex items-center gap-2 truncate"
+                              >
+                                <span className="h-1 w-1 shrink-0 rounded-full bg-accent" />
+                                <span className="truncate">
+                                  {ev.event_label}
+                                  {ev.summary ? ` — ${ev.summary}` : ""}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
+
+                {!sending &&
+                  activeTasks.slice(0, 3).map((task) => {
+                    const status = (task.status ?? "").toLowerCase();
+                    const running =
+                      status.includes("run") ||
+                      status.includes("progress") ||
+                      status.includes("pending");
+                    return (
+                      <InlineProgressCard
+                        key={task.id}
+                        title={task.title || task.input || `Tâche ${task.id}`}
+                        percent={running ? 65 : 25}
+                        status={running ? "En cours" : "En attente"}
+                        detail={task.agent ? `Par ${task.agent}` : undefined}
+                      />
+                    );
+                  })}
               </div>
             )}
             <div ref={bottomRef} />
           </div>
         </div>
 
+        {workflowSteps && <WorkflowStepper steps={workflowSteps} />}
+
         {/* Modern composer */}
-        <div className="border-t border-border-subtle bg-canvas/95 px-4 py-3.5 sm:px-8 sm:py-4">
+        <div
+          className={
+            workflowSteps
+              ? "bg-canvas/95 px-4 py-3.5 sm:px-8 sm:py-4"
+              : "border-t border-border-subtle bg-canvas/95 px-4 py-3.5 sm:px-8 sm:py-4"
+          }
+        >
           <form
             onSubmit={(e) => void handleSubmit(e)}
             className="mx-auto max-w-3xl"

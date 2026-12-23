@@ -15,7 +15,7 @@ const TABS: {
   { id: "chat", label: "Accueil", icon: Home },
   { id: "agents", label: "Bots", icon: Bot },
   { id: "tasks", label: "Tâches", icon: CheckCircle2 },
-  { id: "memory", label: "Fichiers", icon: Files },
+  { id: "files", label: "Fichiers", icon: Files },
   { id: "settings", label: "Réglages", icon: Settings },
 ];
 

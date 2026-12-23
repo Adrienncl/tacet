@@ -1,9 +1,10 @@
-export type NavSection = "chat" | "agents" | "tasks" | "memory" | "settings" | "dev";
+export type NavSection = "chat" | "agents" | "tasks" | "memory" | "files" | "settings" | "dev";
 export type PrimaryNavTarget =
   | "chat"
   | "agents"
   | "tasks"
   | "memory"
+  | "files"
   | "settings";
 
 export interface DashboardConfigView {
