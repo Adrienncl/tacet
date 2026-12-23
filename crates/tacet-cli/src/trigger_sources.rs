@@ -33,6 +33,7 @@ pub(crate) const MAX_WEB_MAX_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_WEB_WATCH_URLS: usize = 32;
 const MAX_SOURCE_PATH_CHARS: usize = 200;
 const MAX_LOCAL_FILE_BYTES_HASH: u64 = 1024 * 1024;
+const MAX_WEB_WATCH_REDIRECTS: usize = 3;
 const LOCAL_OBSERVED_PREFIX: &str = "local_files:";
 const WEB_OBSERVED_PREFIX: &str = "web_watch:";
 
@@ -167,6 +168,10 @@ pub(crate) struct TriggerSourcesConfig {
     pub web_watch: Option<WebWatchSourceConfig>,
 }
 
+fn is_protected_env_name(name: &str) -> bool {
+    name.starts_with(".env")
+}
+
 fn validate_source_path(
     field: &str,
     value: &str,
@@ -193,6 +198,16 @@ fn validate_source_path(
     let normalized = normalize_relative_path(path)
         .ok_or_else(|| format!("{field} must contain at least one path component"))?;
     if normalized.starts_with(".tacet/triggers/") && allow_triggers_dir {
+        let rest = normalized
+            .strip_prefix(".tacet/triggers/")
+            .unwrap_or_default();
+        for name in rest.split('/') {
+            if name == ".git" || is_protected_env_name(name) {
+                return Err(format!(
+                    "{field} must not point inside protected path `{name}`"
+                ));
+            }
+        }
         return Ok(normalized);
     }
     for component in path.components() {
@@ -200,7 +215,7 @@ fn validate_source_path(
             Component::CurDir => {}
             Component::Normal(part) => {
                 let name = part.to_string_lossy();
-                if matches!(name.as_ref(), ".git" | ".tacet") || name.starts_with(".env") {
+                if matches!(name.as_ref(), ".git" | ".tacet") || is_protected_env_name(&name) {
                     return Err(format!(
                         "{field} must not point inside protected path `{name}`"
                     ));
@@ -557,8 +572,7 @@ fn local_file_skipped(name: &str) -> bool {
     matches!(
         name,
         ".git" | ".tacet" | "target" | "node_modules" | ".DS_Store"
-    ) || name == ".env"
-        || name.starts_with(".env.")
+    ) || is_protected_env_name(name)
 }
 
 fn file_fingerprint(path: &Path) -> Result<Option<String>, String> {
@@ -750,6 +764,7 @@ pub(crate) fn poll_local_file_events(
     Ok((events, updates))
 }
 
+#[derive(Debug)]
 struct WebPage {
     url: String,
     content: String,
@@ -797,6 +812,125 @@ fn parse_web_snapshot(
         .collect())
 }
 
+async fn fetch_web_page(
+    client: &reqwest::Client,
+    policy: &NetworkPolicy,
+    raw_url: &str,
+    max_bytes: usize,
+) -> Result<WebPage, String> {
+    let initial_text = validate_watch_url(raw_url)
+        .map_err(|err| format!("web_watch `{}`: {err}", redact_secrets(raw_url)))?;
+    let initial = reqwest::Url::parse(&initial_text)
+        .map_err(|err| format!("invalid web_watch url `{}`: {err}", redact_secrets(raw_url)))?;
+    let page_url = initial.to_string();
+    let mut current = initial;
+    let mut redirects = 0usize;
+    loop {
+        policy.authorize_url(&current).await.map_err(|err| {
+            if redirects == 0 {
+                format!("web_watch `{}`: {err}", redact_secrets(raw_url))
+            } else {
+                format!(
+                    "web_watch redirect from `{}` rejected: {err}",
+                    redact_secrets(raw_url)
+                )
+            }
+        })?;
+        let mut response = client.get(current.clone()).send().await.map_err(|err| {
+            if redirects == 0 {
+                format!(
+                    "web_watch fetch `{}` failed: {}",
+                    redact_secrets(raw_url),
+                    err.without_url()
+                )
+            } else {
+                format!(
+                    "web_watch redirect from `{}` failed: {}",
+                    redact_secrets(raw_url),
+                    err.without_url()
+                )
+            }
+        })?;
+        let status = response.status();
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| {
+                    format!(
+                        "web_watch fetch `{}` returned HTTP {} without Location",
+                        redact_secrets(raw_url),
+                        status.as_u16()
+                    )
+                })?;
+            if redirects >= MAX_WEB_WATCH_REDIRECTS {
+                return Err(format!(
+                    "web_watch `{}` exceeded {} redirects",
+                    redact_secrets(raw_url),
+                    MAX_WEB_WATCH_REDIRECTS
+                ));
+            }
+            let next = current.join(location).map_err(|_| {
+                format!(
+                    "web_watch `{}` returned an invalid redirect target",
+                    redact_secrets(raw_url)
+                )
+            })?;
+            let next_text = validate_watch_url(next.as_str()).map_err(|err| {
+                format!(
+                    "web_watch `{}` redirect target rejected: {err}",
+                    redact_secrets(raw_url)
+                )
+            })?;
+            current = reqwest::Url::parse(&next_text).map_err(|err| {
+                format!(
+                    "web_watch `{}` redirect target invalid: {err}",
+                    redact_secrets(raw_url)
+                )
+            })?;
+            redirects += 1;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "web_watch fetch `{}` returned HTTP {}",
+                redact_secrets(raw_url),
+                status.as_u16()
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > max_bytes as u64)
+        {
+            return Err(format!(
+                "web_watch page `{}` exceeds max_bytes ({max_bytes})",
+                redact_secrets(raw_url)
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            format!(
+                "web_watch read `{}` failed: {}",
+                redact_secrets(raw_url),
+                err.without_url()
+            )
+        })? {
+            if body.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(format!(
+                    "web_watch page `{}` exceeds max_bytes ({max_bytes})",
+                    redact_secrets(raw_url)
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(WebPage {
+            url: page_url,
+            content: String::from_utf8_lossy(&body).into_owned(),
+        });
+    }
+}
+
 async fn fetch_web_pages(config: &WebWatchSourceConfig) -> Result<Vec<WebPage>, String> {
     if config.urls.is_empty() {
         return Err("web_watch live polling requires at least one configured url".into());
@@ -804,58 +938,12 @@ async fn fetch_web_pages(config: &WebWatchSourceConfig) -> Result<Vec<WebPage>, 
     let policy = NetworkPolicy::load_default()?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.timeout_secs))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("build web_watch HTTP client: {err}"))?;
     let mut pages = Vec::with_capacity(config.urls.len());
     for raw in &config.urls {
-        let parsed = reqwest::Url::parse(raw)
-            .map_err(|err| format!("invalid web_watch url `{}`: {err}", redact_secrets(raw)))?;
-        policy
-            .authorize_url(&parsed)
-            .await
-            .map_err(|err| format!("web_watch `{}`: {err}", redact_secrets(raw)))?;
-        let mut response =
-            client.get(parsed.clone()).send().await.map_err(|err| {
-                format!("web_watch fetch `{}` failed: {err}", redact_secrets(raw))
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!(
-                "web_watch fetch `{}` returned HTTP {}",
-                redact_secrets(raw),
-                status.as_u16()
-            ));
-        }
-        if response
-            .content_length()
-            .is_some_and(|len| len > config.max_bytes as u64)
-        {
-            return Err(format!(
-                "web_watch page `{}` exceeds max_bytes ({})",
-                redact_secrets(raw),
-                config.max_bytes
-            ));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| format!("web_watch read `{}` failed: {err}", redact_secrets(raw)))?
-        {
-            if body.len().saturating_add(chunk.len()) > config.max_bytes {
-                return Err(format!(
-                    "web_watch page `{}` exceeds max_bytes ({})",
-                    redact_secrets(raw),
-                    config.max_bytes
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        pages.push(WebPage {
-            url: parsed.to_string(),
-            content: String::from_utf8_lossy(&body).into_owned(),
-        });
+        pages.push(fetch_web_page(&client, &policy, raw, config.max_bytes).await?);
     }
     Ok(pages)
 }
@@ -1031,5 +1119,126 @@ mod tests {
             valid.local_files.unwrap().extensions,
             vec!["md".to_string()]
         );
+
+        assert!(local_file_skipped(".env"));
+        assert!(local_file_skipped(".env.local"));
+        assert!(local_file_skipped(".envrc"));
+        assert!(!local_file_skipped("notes.md"));
+        let mut env_sensitive = TriggerSourcesConfig {
+            email: Some(EmailSourceConfig {
+                path: ".tacet/triggers/.env".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(validate_sources(&mut env_sensitive).is_err());
+    }
+
+    fn loopback_policy() -> NetworkPolicy {
+        NetworkPolicy {
+            allow_cidrs: vec!["127.0.0.0/8".to_string()],
+            ..Default::default()
+        }
+    }
+
+    fn redirect_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn web_watch_follows_bounded_allowed_redirects_manually() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 1024];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                if index == 0 {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/start", addr.port());
+        let page = fetch_web_page(&redirect_client(), &loopback_policy(), &url, 4096)
+            .await
+            .unwrap();
+        assert_eq!(page.url, url);
+        assert_eq!(page.content, "hello");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_watch_rejects_redirect_to_disallowed_address_before_following() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{}/start", addr.port());
+        let error = fetch_web_page(&redirect_client(), &loopback_policy(), &url, 4096)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("redirect") && error.contains("Accès réseau bloqué"),
+            "unexpected redirect error: {error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_watch_rejects_credentialed_redirect_target() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            let location = format!(
+                "Location: http://user:pass@127.0.0.1:{}/secret\r\n",
+                addr.port()
+            );
+            let response = format!(
+                "HTTP/1.1 302 Found\r\n{location}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let url = format!("http://127.0.0.1:{}/start", addr.port());
+        let error = fetch_web_page(&redirect_client(), &loopback_policy(), &url, 4096)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("redirect target rejected") && error.contains("credentials"),
+            "unexpected redirect error: {error}"
+        );
+        server.await.unwrap();
     }
 }
