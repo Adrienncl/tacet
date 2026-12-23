@@ -145,6 +145,8 @@ async fn main() {
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
         database_path: env_path("TACET_DB_PATH", tacet_store::default_path()),
         schedules_path: env_path("TACET_SCHEDULES_PATH", DEFAULT_SCHEDULES_PATH),
+        triggers_rules_path: env_path("TACET_TRIGGERS_RULES_PATH", ".tacet/triggers.json"),
+        triggers_state_path: env_path("TACET_TRIGGERS_STATE_PATH", ".tacet/triggers-state.json"),
         engine_config,
         retention_policy: tacet_store::RetentionPolicy::default(),
         session_limits: SessionLimits {

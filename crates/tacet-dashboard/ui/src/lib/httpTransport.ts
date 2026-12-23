@@ -69,6 +69,7 @@ interface RawMessageDto {
   position: number;
   role: "system" | "user" | "assistant";
   content: string;
+  agent?: string | null;
   created_at?: number;
 }
 
@@ -77,6 +78,7 @@ interface RawSessionDetail {
     id?: string;
     created_at?: number;
     updated_at?: number;
+    members?: string[];
   };
   messages?: RawMessageDto[];
 }
@@ -358,6 +360,7 @@ export function mapSessionDetail(
     position: m.position,
     role: m.role,
     role_label: roleLabelFr(m.role),
+    agent: m.agent ?? null,
     content: m.content,
     created_at: formatTimestamp(m.created_at),
   }));
@@ -365,6 +368,7 @@ export function mapSessionDetail(
     id: raw.session?.id ?? fallbackId,
     created_at: formatTimestamp(raw.session?.created_at),
     updated_at: formatTimestamp(raw.session?.updated_at),
+    members: raw.session?.members,
     messages,
   };
 }
@@ -966,15 +970,20 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
     fetchMemory: (
       query?: string,
       category?: string,
+      scope?: string,
     ): Promise<Record<string, unknown>> => {
       const params: string[] = [];
       const q = query?.trim() ?? "";
       const cat = category?.trim() ?? "";
+      const sc = scope?.trim() ?? "";
       if (q) {
         params.push(`q=${encodeURIComponent(q)}`);
       }
       if (cat) {
         params.push(`category=${encodeURIComponent(cat)}`);
+      }
+      if (sc) {
+        params.push(`scope=${encodeURIComponent(sc)}`);
       }
       const suffix = params.length > 0 ? `?${params.join("&")}` : "";
       return requestJson<Record<string, unknown>>("GET", `/v1/memory${suffix}`);
@@ -984,12 +993,15 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       category: string,
       content: string,
       source: string,
-    ): Promise<Record<string, unknown>> =>
-      requestJson<Record<string, unknown>>("POST", "/v1/memory", {
-        category,
-        content,
-        source,
-      }),
+      scope?: string,
+    ): Promise<Record<string, unknown>> => {
+      const payload: Record<string, unknown> = { category, content, source };
+      const trimmedScope = scope?.trim() ?? "";
+      if (trimmedScope) {
+        payload.scope = trimmedScope;
+      }
+      return requestJson<Record<string, unknown>>("POST", "/v1/memory", payload);
+    },
 
     updateMemory: (
       id: number,
@@ -1047,6 +1059,54 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         "POST",
         `/v1/agents/${segment}/stop`,
         {},
+      );
+    },
+
+    fetchAgents: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/agents"),
+
+    fetchAgentPresets: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/agents/presets"),
+
+    fetchAgent: (name: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(name);
+      return requestJson<Record<string, unknown>>("GET", `/v1/agents/${segment}`);
+    },
+
+    createAgent: (
+      profile: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/agents", profile),
+
+    updateAgent: (
+      name: string,
+      profile: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(name);
+      return requestJson<Record<string, unknown>>(
+        "PUT",
+        `/v1/agents/${segment}`,
+        profile,
+      );
+    },
+
+    deleteAgent: (name: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(name);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/agents/${segment}`,
+      );
+    },
+
+    fetchSessionHandoffs: (
+      session: string,
+      limit = 20,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      const bounded = clamp(limit, 1, 100);
+      return requestJson<Record<string, unknown>>(
+        "GET",
+        `/v1/sessions/${segment}/handoffs?limit=${bounded}`,
       );
     },
 

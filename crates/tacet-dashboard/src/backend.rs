@@ -191,6 +191,15 @@ impl DashboardBackend {
         self.client.list_memory(query, category).await
     }
 
+    pub async fn list_memory_scoped(
+        &self,
+        query: Option<&str>,
+        category: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client.list_memory_scoped(query, category, scope).await
+    }
+
     pub async fn create_memory(
         &self,
         category: &str,
@@ -198,6 +207,18 @@ impl DashboardBackend {
         source: &str,
     ) -> Result<Value, DashboardError> {
         self.client.create_memory(category, content, source).await
+    }
+
+    pub async fn create_memory_scoped(
+        &self,
+        category: &str,
+        content: &str,
+        source: &str,
+        scope: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client
+            .create_memory_scoped(category, content, source, scope)
+            .await
     }
 
     pub async fn update_memory(
@@ -250,6 +271,38 @@ impl DashboardBackend {
 
     pub async fn stop_agent(&self, name: &str) -> Result<Value, DashboardError> {
         self.client.stop_agent(name).await
+    }
+
+    pub async fn list_agents(&self) -> Result<Value, DashboardError> {
+        self.client.list_agents().await
+    }
+
+    pub async fn agent_presets(&self) -> Result<Value, DashboardError> {
+        self.client.agent_presets().await
+    }
+
+    pub async fn get_agent(&self, name: &str) -> Result<Value, DashboardError> {
+        self.client.get_agent(name).await
+    }
+
+    pub async fn create_agent(&self, profile: &Value) -> Result<Value, DashboardError> {
+        self.client.create_agent(profile).await
+    }
+
+    pub async fn update_agent(&self, name: &str, profile: &Value) -> Result<Value, DashboardError> {
+        self.client.update_agent(name, profile).await
+    }
+
+    pub async fn delete_agent(&self, name: &str) -> Result<Value, DashboardError> {
+        self.client.delete_agent(name).await
+    }
+
+    pub async fn session_handoffs(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Value, DashboardError> {
+        self.client.session_handoffs(session_id, limit).await
     }
 
     pub async fn audit(&self, limit: usize) -> Result<Value, DashboardError> {

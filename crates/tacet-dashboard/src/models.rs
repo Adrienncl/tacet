@@ -78,6 +78,8 @@ pub struct MessageDto {
     pub position: u32,
     pub role: MessageRole,
     pub content: String,
+    #[serde(default)]
+    pub agent: Option<String>,
     pub created_at: i64,
 }
 

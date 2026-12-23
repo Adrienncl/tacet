@@ -1527,6 +1527,8 @@ async fn run_task_inner<P: LlmProvider + 'static>(
         Ok(rules) => rules,
         Err(err) => return preflight_failure(options.json, started, err),
     };
+    let permission_rules =
+        crate::session::merge_agent_permissions(&cwd, options.agent.as_deref(), permission_rules);
     let agent_identity = options
         .agent
         .as_deref()

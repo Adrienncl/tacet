@@ -42,6 +42,7 @@ export interface MessageView {
   position: number;
   role: "system" | "user" | "assistant";
   role_label: string;
+  agent?: string | null;
   content: string;
   created_at: string;
 }
@@ -50,6 +51,7 @@ export interface SessionDetailView {
   id: string;
   created_at: string;
   updated_at: string;
+  members?: string[];
   messages: MessageView[];
 }
 
@@ -175,6 +177,9 @@ export interface TeamAgent {
   role?: string;
   driver?: string;
   model?: string;
+  allowed_tools?: string[];
+  description?: string;
+  memory_scope?: string;
   active?: boolean;
   status?: string;
   usage?: {
@@ -182,6 +187,53 @@ export interface TeamAgent {
     tasks?: number;
     tokens?: number;
   };
+}
+
+export interface PermissionRuleView {
+  tool: string;
+  prefix?: string;
+}
+
+export interface TeammatePermissionsView {
+  allow?: PermissionRuleView[];
+  deny?: PermissionRuleView[];
+}
+
+export interface TeammateProfile {
+  name: string;
+  role: string;
+  driver: string;
+  model?: string;
+  allowed_tools?: string[];
+  quota_budget?: number;
+  description?: string;
+  memory_scope?: string;
+  permissions?: TeammatePermissionsView;
+}
+
+export interface GeneralistPreset {
+  role: string;
+  label: string;
+  description: string;
+  memory_scope: string;
+  allowed_tools: string[];
+}
+
+export interface HandoffArtifactView {
+  kind: string;
+  location: string;
+  summary?: string;
+}
+
+export interface HandoffView {
+  id: number;
+  session_id: string;
+  created_at: number;
+  from_agent: string;
+  to_agent: string;
+  summary: string;
+  artifacts: HandoffArtifactView[];
+  report?: string | null;
 }
 
 export interface PairedSessionInfo {
