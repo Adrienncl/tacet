@@ -6948,3 +6948,94 @@ async fn http_tool_approval_wait_is_cancelled_by_turn_interrupt() {
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_triggers_endpoint_exposes_bounded_source_and_state_status() {
+    let tmp = TempDir::new("triggers_status");
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    let rules_path = tmp.path().join("triggers.json");
+    let state_path = tmp.path().join("triggers-state.json");
+    fs::write(
+        &rules_path,
+        r#"{
+  "rules": [
+    {"kind":"issue_ready","agent":"dev-agent","role":"dev","allowed_action":"open_pr","max_retries":0,"max_dispatches":2},
+    {"kind":"email_received","agent":"inbox-assistant","role":"ops","allowed_action":"run_task","max_retries":0,"max_dispatches":2}
+  ],
+  "sources": {"email": {"path": "fixtures/email.json"}}
+}"#,
+    )
+    .unwrap();
+    fs::write(
+        &state_path,
+        r#"{
+  "seen": ["issue_ready:example/repo:1", "email_received:msg-1"],
+  "queue": [{"dedup_key":"email_received:msg-1","kind":"email_received","source":"email","repo":"email","target":7,"resource":"msg-1","agent":"inbox-assistant","role":"ops","allowed_action":"run_task"}],
+  "retries": {},
+  "dispatches": {"EmailReceived:email:7": 1},
+  "audit": [],
+  "dropped_overflow": 2,
+  "observed": {"web_watch:https://example.com/feed": "hash"}
+}"#,
+    )
+    .unwrap();
+    config.triggers_rules_path = rules_path;
+    config.triggers_state_path = state_path;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let response = http_get(addr, "/v1/triggers").await;
+    assert_eq!(response.status, 200, "{}", response.text());
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    let body = response.json();
+    assert_eq!(
+        keys(&body),
+        expected_keys(&[
+            "schema_version",
+            "generated_at",
+            "rules_path",
+            "state_path",
+            "sources",
+            "queue_len",
+            "seen_count",
+            "audit_len",
+            "dropped_overflow",
+            "observed_count"
+        ])
+    );
+    assert_eq!(body["schema_version"], 1);
+    let sources = body["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 5);
+    let email = sources
+        .iter()
+        .find(|entry| entry["source"] == "email")
+        .unwrap();
+    assert_eq!(email["configured"], true);
+    assert_eq!(email["rules"], 1);
+    let github = sources
+        .iter()
+        .find(|entry| entry["source"] == "github")
+        .unwrap();
+    assert_eq!(github["configured"], true);
+    assert_eq!(github["rules"], 1);
+    let local = sources
+        .iter()
+        .find(|entry| entry["source"] == "local_files")
+        .unwrap();
+    assert_eq!(local["configured"], false);
+    assert_eq!(body["queue_len"], 1);
+    assert_eq!(body["seen_count"], 2);
+    assert_eq!(body["audit_len"], 0);
+    assert_eq!(body["dropped_overflow"], 2);
+    assert_eq!(body["observed_count"], 1);
+    assert!(
+        !body.to_string().contains("inbox-assistant"),
+        "status must not leak rule internals: {body}"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

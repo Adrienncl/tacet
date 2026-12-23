@@ -150,6 +150,10 @@ pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/settings`.
 pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
+/// Maximum serialized UTF-8 byte length of the read-only triggers status response.
+pub const MAX_TRIGGERS_RESPONSE_BYTES: usize = 64 * 1024;
+/// Maximum byte size read from trigger rules/state files for `/v1/triggers`.
+const MAX_TRIGGERS_JSON_BYTES: u64 = 1024 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
 pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
@@ -595,6 +599,7 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "team"]
         | ["", "v1", "planning"]
         | ["", "v1", "settings"]
+        | ["", "v1", "triggers"]
         | ["", "v1", "approvals"]
         | ["", "v1", "auth", "sessions"]
         | ["", "v1", "memory"] => true,
@@ -793,6 +798,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
+        ["", "v1", "triggers"] => handle_triggers(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
         ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
@@ -2749,6 +2755,143 @@ fn safe_setting_label(raw: Option<&str>, max_bytes: usize) -> Option<String> {
         return None;
     }
     Some(bound_label(trimmed, max_bytes))
+}
+
+fn trigger_rule_source(kind: &str) -> Option<&'static str> {
+    match kind {
+        "issue_ready" | "pr_comment" | "ci_failed" => Some("github"),
+        "email_received" => Some("email"),
+        "calendar_upcoming" => Some("calendar"),
+        "local_file_changed" => Some("local_files"),
+        "web_page_changed" => Some("web_watch"),
+        _ => None,
+    }
+}
+
+fn read_trigger_status_json(path: &Path, label: &str) -> Result<Option<Value>, ApiFailure> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => {
+            return Err(ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "trigger_status_unavailable",
+                format!("could not read {label}"),
+            ))
+        }
+    };
+    if metadata.len() > MAX_TRIGGERS_JSON_BYTES {
+        return Err(ApiFailure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_trigger_config",
+            format!("{label} exceeds {MAX_TRIGGERS_JSON_BYTES} bytes"),
+        ));
+    }
+    let raw = fs::read_to_string(path).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "trigger_status_unavailable",
+            format!("could not read {label}"),
+        )
+    })?;
+    serde_json::from_str(&raw).map(Some).map_err(|_| {
+        ApiFailure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_trigger_config",
+            format!("{label} is not valid JSON"),
+        )
+    })
+}
+
+fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let config = &state.daemon.config;
+    let rules_value = read_trigger_status_json(&config.triggers_rules_path, "trigger rules")?;
+    let state_value = read_trigger_status_json(&config.triggers_state_path, "trigger state")?;
+    let mut configured_sources: HashSet<String> = HashSet::new();
+    if let Some(Value::Object(sources)) =
+        rules_value.as_ref().and_then(|value| value.get("sources"))
+    {
+        for (name, value) in sources {
+            if !value.is_null() {
+                configured_sources.insert(name.clone());
+            }
+        }
+    }
+    let rule_entries: Vec<&Value> = match rules_value.as_ref() {
+        Some(Value::Array(entries)) => entries.iter().collect(),
+        Some(Value::Object(map)) => map
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let default_github_rules = rules_value.is_none();
+    let state_object = state_value.as_ref().and_then(Value::as_object);
+    let array_len = |key: &str| {
+        state_object
+            .and_then(|map| map.get(key))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let observed = state_object
+        .and_then(|map| map.get("observed"))
+        .and_then(Value::as_object);
+    let observed_count = |prefix: &str| {
+        observed.map_or(0, |map| {
+            map.keys().filter(|key| key.starts_with(prefix)).count()
+        })
+    };
+    let mut sources = Vec::new();
+    for label in ["github", "email", "calendar", "local_files", "web_watch"] {
+        let configured = label == "github" || configured_sources.contains(label);
+        let rules = if label == "github" && default_github_rules {
+            3
+        } else {
+            rule_entries
+                .iter()
+                .filter(|rule| {
+                    rule.get("kind")
+                        .and_then(Value::as_str)
+                        .and_then(trigger_rule_source)
+                        == Some(label)
+                })
+                .count()
+        };
+        let observed = match label {
+            "local_files" => observed_count("local_files:"),
+            "web_watch" => observed_count("web_watch:"),
+            _ => 0,
+        };
+        sources.push(json!({
+            "source": label,
+            "label": label,
+            "configured": configured,
+            "rules": rules,
+            "observed": observed,
+            "detail": if configured { "configured" } else { "not configured" },
+        }));
+    }
+    let response = json!({
+        "schema_version": API_SCHEMA_VERSION,
+        "generated_at": (state.daemon.clock)(),
+        "rules_path": ".tacet/triggers.json",
+        "state_path": ".tacet/triggers-state.json",
+        "sources": sources,
+        "queue_len": array_len("queue"),
+        "seen_count": array_len("seen"),
+        "audit_len": array_len("audit"),
+        "dropped_overflow": state_object
+            .and_then(|map| map.get("dropped_overflow"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        "observed_count": observed.map_or(0, |map| map.len()),
+    });
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_TRIGGERS_RESPONSE_BYTES,
+    ))
 }
 
 fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
