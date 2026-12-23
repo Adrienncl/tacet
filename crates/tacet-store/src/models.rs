@@ -512,6 +512,15 @@ pub struct MissionCheckpoint {
     pub updated_at: i64,
 }
 
+/// Safe metadata for a persisted paired HTTP session (never contains raw tokens or hashes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSessionRecord {
+    pub id: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+}
+
 /// Which daily task cap was reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskBudgetKind {

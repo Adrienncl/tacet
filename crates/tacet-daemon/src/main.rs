@@ -9,14 +9,15 @@ use tacet_core::llm::LlmProvider;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
-    parse_api_bind, parse_approval_timeout, resolve_driver_config, resolve_notification_config,
-    Daemon, DaemonConfig, DriverLlmProvider, NotificationConfigStatus, SessionLimits,
-    DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT,
-    DEFAULT_BROWSER_NETWORK_POLICY_PATH, DEFAULT_BROWSER_PROFILES_DIR, DEFAULT_DAEMON_API_BIND,
-    DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
-    DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
-    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
-    DEFAULT_TASK_MAX_TOKENS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_TASK,
+    parse_api_bind, parse_approval_timeout, parse_session_ttl_secs, resolve_driver_config,
+    resolve_notification_config, Daemon, DaemonConfig, DriverLlmProvider, NotificationConfigStatus,
+    SessionLimits, DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES,
+    DEFAULT_API_TASK_TIMEOUT, DEFAULT_BROWSER_NETWORK_POLICY_PATH, DEFAULT_BROWSER_PROFILES_DIR,
+    DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH,
+    DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
+    DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+    DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
 use tacet_drivers::{build_driver, ApiDriver, DriverKind};
 
@@ -192,6 +193,9 @@ async fn main() {
         api_task_timeout: Duration::from_secs(task_timeout_secs),
         api_pairing_code_ttl: Duration::from_secs(pairing_ttl_secs),
         api_pairing_code_max_outstanding: pairing_max_outstanding,
+        api_session_ttl: parse_session_ttl_secs(
+            env::var("TACET_DAEMON_SESSION_TTL_SECS").ok().as_deref(),
+        ),
         approval_timeout: parse_approval_timeout(
             env::var("TACET_DAEMON_APPROVAL_TIMEOUT_SECS")
                 .ok()

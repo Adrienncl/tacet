@@ -29,10 +29,10 @@ pub use backup::{
 pub use error::StoreError;
 pub use models::{
     ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,
-    AuditEventInput, AuditExportQuery, CompletedTurn, ConnectorBinding, ConnectorBindingDraft,
-    DailyAgentUsage, DailySessionUsage, DailyTaskUsage, MemoryCategory, MemoryEntry, Message,
-    MessageRole, MessageStats, MissionCheckpoint, Routine, RoutineRun, RoutineStep,
-    RoutineTriggerMode, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session,
+    AuditEventInput, AuditExportQuery, AuthSessionRecord, CompletedTurn, ConnectorBinding,
+    ConnectorBindingDraft, DailyAgentUsage, DailySessionUsage, DailyTaskUsage, MemoryCategory,
+    MemoryEntry, Message, MessageRole, MessageStats, MissionCheckpoint, Routine, RoutineRun,
+    RoutineStep, RoutineTriggerMode, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session,
     SessionDigest, SessionSummary, StoredHandoff, StoredTurnMetrics, TaskBudgetKind, TaskRunState,
     TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
     DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
@@ -3616,6 +3616,176 @@ fn validate_routine_run_fields(
     Ok(())
 }
 
+/// Returns the lowercase hex SHA-256 digest of a raw HTTP session cookie token.
+/// Only this digest is persisted in SQLite so database dumps never expose live cookies.
+pub fn hash_auth_session_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+impl Store {
+    /// Deletes expired persisted HTTP sessions (`expires_at <= now`).
+    pub fn prune_expired_auth_sessions(&self, now: i64) -> Result<usize, StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", [now])?;
+        Ok(changed)
+    }
+
+    /// Persists a hashed HTTP session token while enforcing `max_sessions` FIFO eviction.
+    pub fn create_auth_session(
+        &mut self,
+        id: &str,
+        token_hash: &str,
+        now: i64,
+        expires_at: i64,
+        max_sessions: usize,
+    ) -> Result<(), StoreError> {
+        let cap = max_sessions.max(1) as i64;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM auth_sessions WHERE expires_at <= ?1", [now])?;
+        loop {
+            let count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM auth_sessions", [], |row| row.get(0))?;
+            if count < cap {
+                break;
+            }
+            let oldest: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM auth_sessions \
+                     ORDER BY created_at ASC, last_seen_at ASC, id ASC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(oldest_id) = oldest else {
+                break;
+            };
+            tx.execute("DELETE FROM auth_sessions WHERE id = ?1", [oldest_id])?;
+        }
+        tx.execute(
+            "INSERT INTO auth_sessions (id, token_hash, created_at, last_seen_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?3, ?4)",
+            params![id, token_hash, now, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Validates a hashed session token, pruning expired sessions and sliding `expires_at`
+    /// forward when `now > last_seen_at`.
+    pub fn validate_auth_session_hash(
+        &self,
+        token_hash: &str,
+        now: i64,
+        sliding_ttl_secs: i64,
+    ) -> Result<Option<String>, StoreError> {
+        self.prune_expired_auth_sessions(now)?;
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, last_seen_at FROM auth_sessions \
+                 WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((id, last_seen_at)) = row else {
+            return Ok(None);
+        };
+        if now > last_seen_at {
+            let next_expires = now.saturating_add(sliding_ttl_secs.max(1));
+            self.conn.execute(
+                "UPDATE auth_sessions SET last_seen_at = ?1, expires_at = ?2 WHERE id = ?3",
+                params![now, next_expires, id],
+            )?;
+        }
+        Ok(Some(id))
+    }
+
+    /// Lists active persisted HTTP sessions newest-first without exposing token hashes.
+    pub fn list_auth_sessions(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<Vec<AuthSessionRecord>, StoreError> {
+        self.prune_expired_auth_sessions(now)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, created_at, last_seen_at, expires_at FROM auth_sessions \
+             ORDER BY created_at DESC, id ASC LIMIT ?1",
+        )?;
+        let mapped = stmt.query_map([limit as i64], |row| {
+            Ok(AuthSessionRecord {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                last_seen_at: row.get(2)?,
+                expires_at: row.get(3)?,
+            })
+        })?;
+        let mut sessions = Vec::new();
+        for item in mapped {
+            sessions.push(item?);
+        }
+        Ok(sessions)
+    }
+
+    /// Returns the safe session ID for an unexpired hashed token.
+    pub fn auth_session_id_by_hash(
+        &self,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<String>, StoreError> {
+        self.prune_expired_auth_sessions(now)?;
+        let id = self
+            .conn
+            .query_row(
+                "SELECT id FROM auth_sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    /// Deletes one persisted session by its hashed token.
+    pub fn delete_auth_session_by_hash(&self, token_hash: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "DELETE FROM auth_sessions WHERE token_hash = ?1",
+            [token_hash],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Revokes one persisted session by its safe public ID.
+    pub fn revoke_auth_session_by_id(&self, id: &str) -> Result<usize, StoreError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM auth_sessions WHERE id = ?1", [id])?;
+        Ok(changed)
+    }
+
+    /// Revokes all persisted HTTP sessions.
+    pub fn revoke_all_auth_sessions(&self) -> Result<usize, StoreError> {
+        let changed = self.conn.execute("DELETE FROM auth_sessions", [])?;
+        Ok(changed)
+    }
+
+    /// Counts non-expired persisted HTTP sessions after pruning expired entries.
+    pub fn count_auth_sessions(&self, now: i64) -> Result<usize, StoreError> {
+        self.prune_expired_auth_sessions(now)?;
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM auth_sessions", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -3678,6 +3848,7 @@ mod tests {
             vec![
                 "archived_turns",
                 "audit_events",
+                "auth_sessions",
                 "connector_bindings",
                 "daily_agent_usage",
                 "daily_session_usage",
@@ -6212,5 +6383,76 @@ mod tests {
         assert_eq!(messages[0].agent, None);
         assert_eq!(messages[1].agent, None);
         assert_eq!(messages[2].agent.as_deref(), Some("research"));
+    }
+
+    #[test]
+    fn auth_sessions_persist_hashed_with_sliding_ttl_and_revocation() {
+        let path = temp_db_path("auth-sessions");
+        let raw_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let token_hash = hash_auth_session_token(raw_token);
+        assert_ne!(token_hash, raw_token);
+        assert_eq!(token_hash.len(), 64);
+
+        let mut store = Store::open(&path).unwrap();
+        let ttl = 30 * 24 * 60 * 60;
+        store
+            .create_auth_session("sess-1", &token_hash, 1_000, 1_000 + ttl, 2)
+            .unwrap();
+
+        // Plaintext token must never appear in SQLite.
+        let stored_hash: String = store
+            .conn
+            .query_row(
+                "SELECT token_hash FROM auth_sessions WHERE id = 'sess-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_hash, token_hash);
+        assert_ne!(stored_hash, raw_token);
+        drop(store);
+
+        // Reopening the database keeps the session valid and slides expiry forward.
+        let mut reopened = Store::open(&path).unwrap();
+        let validated = reopened
+            .validate_auth_session_hash(&token_hash, 1_500, ttl)
+            .unwrap();
+        assert_eq!(validated.as_deref(), Some("sess-1"));
+        let listed = reopened.list_auth_sessions(1_500, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].last_seen_at, 1_500);
+        assert_eq!(listed[0].expires_at, 1_500 + ttl);
+
+        // Cap enforcement evicts the oldest session.
+        let h2 = hash_auth_session_token("token-2");
+        let h3 = hash_auth_session_token("token-3");
+        reopened
+            .create_auth_session("sess-2", &h2, 1_600, 1_600 + ttl, 2)
+            .unwrap();
+        reopened
+            .create_auth_session("sess-3", &h3, 1_700, 1_700 + ttl, 2)
+            .unwrap();
+        assert_eq!(reopened.count_auth_sessions(1_700).unwrap(), 2);
+        assert!(reopened
+            .auth_session_id_by_hash(&token_hash, 1_700)
+            .unwrap()
+            .is_none());
+
+        // Single and all revocation work.
+        assert_eq!(reopened.revoke_auth_session_by_id("sess-2").unwrap(), 1);
+        assert_eq!(reopened.count_auth_sessions(1_700).unwrap(), 1);
+        assert_eq!(reopened.revoke_all_auth_sessions().unwrap(), 1);
+        assert_eq!(reopened.count_auth_sessions(1_700).unwrap(), 0);
+
+        // Expired sessions are pruned automatically.
+        reopened
+            .create_auth_session("sess-exp", &token_hash, 100, 200, 2)
+            .unwrap();
+        assert!(reopened
+            .validate_auth_session_hash(&token_hash, 200, ttl)
+            .unwrap()
+            .is_none());
+
+        let _ = fs::remove_file(&path);
     }
 }
