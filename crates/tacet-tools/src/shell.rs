@@ -52,6 +52,9 @@ pub struct SandboxConfig {
     pub bwrap_path: Option<PathBuf>,
     /// Emit `bwrap --unshare-net` so sandboxed commands cannot reach the network.
     pub unshare_net: bool,
+    /// Additional workspace-local directories masked with an empty tmpfs in
+    /// the sandbox (connector secret directories are always masked).
+    pub masked_paths: Vec<PathBuf>,
 }
 
 impl SandboxConfig {
@@ -62,6 +65,7 @@ impl SandboxConfig {
             workspace_root: std::env::current_dir().ok(),
             bwrap_path: None,
             unshare_net: true,
+            masked_paths: Vec::new(),
         })
     }
 
@@ -71,6 +75,7 @@ impl SandboxConfig {
             workspace_root: None,
             bwrap_path: None,
             unshare_net: false,
+            masked_paths: Vec::new(),
         }
     }
 }
@@ -115,7 +120,7 @@ where
 }
 
 /// Builds `bwrap` argv confining `program` and its `args` to `workspace`
-/// (`.tacet` read-only).
+/// (`.tacet` read-only, connector credentials masked).
 #[cfg(any(target_os = "linux", test))]
 pub fn build_bwrap_program_args(
     workspace: &Path,
@@ -123,6 +128,20 @@ pub fn build_bwrap_program_args(
     args: &[OsString],
     env: &[(String, String)],
     unshare_net: bool,
+) -> Result<Vec<OsString>, String> {
+    build_bwrap_program_args_masking(workspace, program, args, env, unshare_net, &[])
+}
+
+/// Same as [`build_bwrap_program_args`], also masking explicit workspace-local
+/// connector directories with an empty read-only tmpfs.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_bwrap_program_args_masking(
+    workspace: &Path,
+    program: &str,
+    args: &[OsString],
+    env: &[(String, String)],
+    unshare_net: bool,
+    extra_masked_paths: &[PathBuf],
 ) -> Result<Vec<OsString>, String> {
     if workspace == Path::new("/") {
         return Err("Refusing to sandbox with filesystem root '/' as workspace".into());
@@ -152,8 +171,38 @@ pub fn build_bwrap_program_args(
     a.extend([ws.clone(), ws.clone()]);
     let tacet = workspace.join(".tacet");
     if std::fs::symlink_metadata(&tacet).is_ok_and(|m| !m.file_type().is_symlink()) {
-        let t = tacet.into_os_string();
+        let t = tacet.clone().into_os_string();
         a.extend(["--ro-bind".into(), t.clone(), t]);
+    }
+    let ws_canon = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut candidates: Vec<PathBuf> = vec![workspace.join(".tacet").join("connectors")];
+    for path in extra_masked_paths {
+        let candidate = if path.is_absolute() {
+            path.clone()
+        } else {
+            workspace.join(path)
+        };
+        candidates.push(candidate);
+    }
+    let mut masked: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if masked.iter().any(|existing| existing == &candidate) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if canon == ws_canon || !canon.starts_with(&ws_canon) {
+            continue;
+        }
+        masked.push(candidate.clone());
+        a.extend(["--tmpfs".into(), candidate.into_os_string()]);
     }
     a.extend(["--chdir".into(), ws]);
     for s in [
@@ -176,7 +225,8 @@ pub fn build_bwrap_program_args(
     Ok(a)
 }
 
-/// Builds `bwrap` argv confining `command` to `workspace` (`.tacet` read-only).
+/// Builds `bwrap` argv confining `command` to `workspace` (`.tacet` read-only,
+/// connector credentials masked).
 #[cfg(any(target_os = "linux", test))]
 pub fn build_bwrap_args(
     workspace: &Path,
@@ -184,8 +234,27 @@ pub fn build_bwrap_args(
     env: &[(String, String)],
     unshare_net: bool,
 ) -> Result<Vec<OsString>, String> {
+    build_bwrap_args_masking(workspace, command, env, unshare_net, &[])
+}
+
+/// Same as [`build_bwrap_args`], also masking explicit workspace-local paths.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_bwrap_args_masking(
+    workspace: &Path,
+    command: &str,
+    env: &[(String, String)],
+    unshare_net: bool,
+    extra_masked_paths: &[PathBuf],
+) -> Result<Vec<OsString>, String> {
     let shell_args = [OsString::from("-c"), OsString::from(command)];
-    build_bwrap_program_args(workspace, "/bin/sh", &shell_args, env, unshare_net)
+    build_bwrap_program_args_masking(
+        workspace,
+        "/bin/sh",
+        &shell_args,
+        env,
+        unshare_net,
+        extra_masked_paths,
+    )
 }
 
 /// Returns a `bwrap` command for an arbitrary program confined to the current
@@ -194,6 +263,29 @@ pub fn sandboxed_program_command(
     program: &str,
     args: &[String],
     unshare_net: bool,
+) -> Result<Command, String> {
+    sandboxed_program_command_with_env(program, args, unshare_net, &[])
+}
+
+/// Same as [`sandboxed_program_command`], additionally injecting explicit
+/// connector environment variables into the already-sanitized environment.
+pub fn sandboxed_program_command_with_env(
+    program: &str,
+    args: &[String],
+    unshare_net: bool,
+    extra_env: &[(String, String)],
+) -> Result<Command, String> {
+    sandboxed_program_command_with_env_and_masks(program, args, unshare_net, extra_env, &[])
+}
+
+/// Same as [`sandboxed_program_command_with_env`], also masking explicit
+/// workspace-local credential paths inside the sandbox.
+pub fn sandboxed_program_command_with_env_and_masks(
+    program: &str,
+    args: &[String],
+    unshare_net: bool,
+    extra_env: &[(String, String)],
+    extra_masked_paths: &[PathBuf],
 ) -> Result<Command, String> {
     #[cfg(target_os = "linux")]
     {
@@ -215,16 +307,27 @@ pub fn sandboxed_program_command(
         if !bwrap_usable(&bwrap, &ws) {
             return Err("bwrap cannot create namespaces for network isolation".to_string());
         }
-        let env = sanitized_env(std::env::vars_os(), true);
+        let mut env = sanitized_env(std::env::vars_os(), true);
+        for (key, value) in extra_env {
+            env.retain(|(existing, _)| existing != key);
+            env.push((key.clone(), value.clone()));
+        }
         let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let argv = build_bwrap_program_args(&ws, program, &os_args, &env, unshare_net)?;
+        let argv = build_bwrap_program_args_masking(
+            &ws,
+            program,
+            &os_args,
+            &env,
+            unshare_net,
+            extra_masked_paths,
+        )?;
         let mut cmd = Command::new(bwrap);
         cmd.args(argv).env_clear().envs(env);
         Ok(cmd)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (program, args, unshare_net);
+        let _ = (program, args, unshare_net, extra_env, extra_masked_paths);
         Err("Linux bwrap sandboxing is unavailable on this platform".to_string())
     }
 }
@@ -311,7 +414,13 @@ pub fn resolve_shell_command(
             ));
         }
         let env = sanitized_env(std::env::vars_os(), true);
-        let args = match build_bwrap_args(&ws, command, &env, config.unshare_net) {
+        let args = match build_bwrap_args_masking(
+            &ws,
+            command,
+            &env,
+            config.unshare_net,
+            &config.masked_paths,
+        ) {
             Ok(args) => args,
             Err(e) => return deny_or_fallback(&e),
         };
@@ -323,7 +432,17 @@ pub fn resolve_shell_command(
     deny_or_fallback("Linux bwrap sandboxing is unavailable on this platform")
 }
 
-pub struct RunShellTool;
+#[derive(Default)]
+pub struct RunShellTool {
+    masked_paths: Vec<PathBuf>,
+}
+
+impl RunShellTool {
+    /// Builds a shell tool that masks additional workspace-local secret paths.
+    pub fn with_masked_paths(masked_paths: Vec<PathBuf>) -> Self {
+        Self { masked_paths }
+    }
+}
 
 impl Tool for RunShellTool {
     fn spec(&self) -> ToolSpec {
@@ -353,7 +472,9 @@ impl Tool for RunShellTool {
                 ));
             }
 
-            run_shell_command_with_config(command, SHELL_TIMEOUT, &SandboxConfig::from_env()?).await
+            let mut config = SandboxConfig::from_env()?;
+            config.masked_paths = self.masked_paths.clone();
+            run_shell_command_with_config(command, SHELL_TIMEOUT, &config).await
         })
     }
 }
@@ -469,8 +590,8 @@ pub fn check_safety(command: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_bwrap_args, check_safety, resolve_shell_command, run_shell_command_with_config,
-        sanitized_env, SandboxConfig, SandboxMode,
+        build_bwrap_args, build_bwrap_args_masking, check_safety, resolve_shell_command,
+        run_shell_command_with_config, sanitized_env, SandboxConfig, SandboxMode,
     };
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -521,6 +642,7 @@ mod tests {
                 workspace_root: None,
                 bwrap_path: bwrap_path.clone(),
                 unshare_net: true,
+                masked_paths: Vec::new(),
             }
         )
         .is_err());
@@ -532,11 +654,72 @@ mod tests {
                     workspace_root: None,
                     bwrap_path,
                     unshare_net: true,
+                    masked_paths: Vec::new(),
                 }
             )
             .unwrap()
             .1
         );
+    }
+
+    #[test]
+    fn bwrap_masks_connector_credentials_directory_in_args() {
+        let ws = std::env::temp_dir().join(format!(
+            "tacet_bwrap_mask_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let tacet = ws.join(".tacet");
+        let connectors = tacet.join("connectors");
+        let custom = ws.join("custom-connectors");
+        std::fs::create_dir_all(connectors.join("agents/agent-b")).unwrap();
+        std::fs::create_dir_all(custom.join("agents/agent-b")).unwrap();
+        std::fs::write(
+            connectors.join("agents/agent-b/email.json"),
+            r#"{"secret":"synthetic"}"#,
+        )
+        .unwrap();
+        let env = sanitized_env([("PATH", "/usr/bin")], true);
+        let args = build_bwrap_args(&ws, "echo hi", &env, true).unwrap();
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let tacet_s = tacet.to_string_lossy().into_owned();
+        let connectors_s = connectors.to_string_lossy().into_owned();
+        let pos = |pat: &[&str]| rendered.windows(pat.len()).position(|w| w == pat);
+        let ro_bind = pos(&["--ro-bind", &tacet_s, &tacet_s])
+            .expect("tacet directory must be mounted read-only");
+        let mask = pos(&["--tmpfs", &connectors_s])
+            .expect("connector credential directory must be masked with tmpfs");
+        assert!(
+            ro_bind < mask,
+            "connector tmpfs mask must be applied after the read-only .tacet bind: {rendered:?}"
+        );
+
+        let custom_args = build_bwrap_args_masking(
+            &ws,
+            "echo hi",
+            &env,
+            true,
+            &[PathBuf::from("custom-connectors")],
+        )
+        .unwrap();
+        let custom_rendered: Vec<String> = custom_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let custom_s = custom.to_string_lossy().into_owned();
+        assert!(
+            custom_rendered
+                .windows(2)
+                .any(|w| w == ["--tmpfs", &custom_s]),
+            "custom connectors directory must also be masked: {custom_rendered:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[cfg(target_os = "linux")]
@@ -584,9 +767,13 @@ mod tests {
         let base = pid_file.parent().unwrap();
         let (ws, tacet, out_f) = (base.join("ws"), base.join("ws/.tacet"), base.join("out"));
         let host_tmp = std::env::temp_dir().join(format!("tacet_sbx_t_{}", std::process::id()));
-        std::fs::create_dir_all(&tacet).unwrap();
+        std::fs::create_dir_all(tacet.join("connectors/agents/agent-b")).unwrap();
         let _ = (
             std::fs::write(tacet.join("p"), "{}"),
+            std::fs::write(
+                tacet.join("connectors/agents/agent-b/email.json"),
+                "synthetic-connector-secret",
+            ),
             std::fs::write(&out_f, "x"),
             std::fs::write(&host_tmp, "y"),
         );
@@ -595,9 +782,14 @@ mod tests {
             workspace_root: Some(ws.clone()),
             bwrap_path: None,
             unshare_net: true,
+            masked_paths: Vec::new(),
         };
         if resolve_shell_command("true", &cfg).unwrap().1 {
-            let cmd = format!("echo ok > o && cat .tacet/p && (! cat '{}') && (! cat '{}') && (! echo x > .tacet/p)", out_f.display(), host_tmp.display());
+            let cmd = format!(
+                "echo ok > o && cat .tacet/p && (! cat .tacet/connectors/agents/agent-b/email.json) && (! cat '{}') && (! cat '{}') && (! echo x > .tacet/p)",
+                out_f.display(),
+                host_tmp.display()
+            );
             let r = run_shell_command_with_config(&cmd, Duration::from_secs(5), &cfg)
                 .await
                 .unwrap();

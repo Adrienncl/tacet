@@ -29,12 +29,12 @@ pub use backup::{
 pub use error::StoreError;
 pub use models::{
     ArchiveSearchMatch, ArchiveSearchQuery, ArchivedTurn, AuditChainVerification, AuditEvent,
-    AuditEventInput, AuditExportQuery, CompletedTurn, DailyAgentUsage, DailySessionUsage,
-    DailyTaskUsage, MemoryCategory, MemoryEntry, Message, MessageRole, MessageStats,
-    MissionCheckpoint, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session, SessionDigest,
-    SessionSummary, StoredHandoff, StoredTurnMetrics, TaskBudgetKind, TaskRunState, TurnAccounting,
-    TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
-    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
+    AuditEventInput, AuditExportQuery, CompletedTurn, ConnectorBinding, ConnectorBindingDraft,
+    DailyAgentUsage, DailySessionUsage, DailyTaskUsage, MemoryCategory, MemoryEntry, Message,
+    MessageRole, MessageStats, MissionCheckpoint, SchedulerJobState, SchedulerRun,
+    SchedulerRunUpdate, Session, SessionDigest, SessionSummary, StoredHandoff, StoredTurnMetrics,
+    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION,
+    DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
     DEFAULT_SESSION_SUMMARY_CHARS, MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
     MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS, MAX_SESSION_SUMMARY_CHARS,
@@ -2620,6 +2620,140 @@ impl Store {
         Ok(deleted)
     }
 
+    /// Inserts or updates a connector binding bound to one agent. Secret
+    /// credential values are never stored in this table; only the bound
+    /// non-secret configuration and the names of credential fields are kept.
+    pub fn upsert_connector_binding(
+        &mut self,
+        draft: &ConnectorBindingDraft<'_>,
+    ) -> Result<ConnectorBinding, StoreError> {
+        let ConnectorBindingDraft {
+            id,
+            template,
+            name,
+            agent,
+            network,
+            config_json,
+            credential_fields,
+        } = *draft;
+        for (label, value) in [
+            ("connector id", id),
+            ("connector template", template),
+            ("connector name", name),
+            ("connector agent", agent),
+            ("connector network", network),
+        ] {
+            if value.trim().is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+                return Err(StoreError::InvalidStoredValue(format!(
+                    "{label} must be non-empty, bounded and control-free"
+                )));
+            }
+        }
+        if credential_fields.len() > 32
+            || credential_fields
+                .iter()
+                .any(|field| field.trim().is_empty() || field.len() > 128)
+        {
+            return Err(StoreError::InvalidStoredValue(
+                "connector credential field names must be bounded".to_string(),
+            ));
+        }
+        let credential_fields_json = serde_json::to_string(credential_fields)?;
+        let now = now_unix();
+        let tx = self.conn.transaction()?;
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM connector_bindings WHERE agent = ?1 AND name = ?2",
+                params![agent, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let effective_id = match existing_id {
+            Some(existing) => {
+                tx.execute(
+                    "UPDATE connector_bindings SET template = ?1, network = ?2, \
+                     config_json = ?3, credential_fields_json = ?4, updated_at = ?5 \
+                     WHERE id = ?6",
+                    params![
+                        template,
+                        network,
+                        config_json,
+                        credential_fields_json,
+                        now,
+                        existing
+                    ],
+                )?;
+                existing
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO connector_bindings \
+                     (id, template, name, agent, network, config_json, credential_fields_json, \
+                      created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    params![
+                        id,
+                        template,
+                        name,
+                        agent,
+                        network,
+                        config_json,
+                        credential_fields_json,
+                        now
+                    ],
+                )?;
+                id.to_string()
+            }
+        };
+        let binding = tx.query_row(
+            "SELECT id, template, name, agent, network, config_json, \
+             credential_fields_json, created_at, updated_at \
+             FROM connector_bindings WHERE id = ?1",
+            params![effective_id],
+            connector_binding_row,
+        )?;
+        tx.commit()?;
+        connector_binding_from_tuple(binding)
+    }
+
+    /// Returns one connector binding by id, if present.
+    pub fn load_connector_binding(&self, id: &str) -> Result<Option<ConnectorBinding>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT id, template, name, agent, network, config_json, \
+                 credential_fields_json, created_at, updated_at \
+                 FROM connector_bindings WHERE id = ?1",
+                params![id],
+                connector_binding_row,
+            )
+            .optional()?;
+        row.map(connector_binding_from_tuple).transpose()
+    }
+
+    /// Lists every connector binding ordered by agent and name.
+    pub fn list_connector_bindings(&self) -> Result<Vec<ConnectorBinding>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, template, name, agent, network, config_json, \
+             credential_fields_json, created_at, updated_at \
+             FROM connector_bindings ORDER BY agent ASC, name ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], connector_binding_row)?;
+        let mut bindings = Vec::new();
+        for row in rows {
+            bindings.push(connector_binding_from_tuple(row?)?);
+        }
+        Ok(bindings)
+    }
+
+    /// Deletes one connector binding, reporting whether it existed.
+    pub fn delete_connector_binding(&mut self, id: &str) -> Result<bool, StoreError> {
+        let deleted = self
+            .conn
+            .execute("DELETE FROM connector_bindings WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
+    }
+
     /// Persists a bounded structured handoff artifact for a shared session.
     /// The newest 64 handoffs per session are retained.
     pub fn append_handoff(
@@ -2825,6 +2959,65 @@ pub const DEFAULT_MEMORY_SCOPE: &str = "general";
 
 type MemoryRow = (i64, String, String, String, String, i64);
 
+type ConnectorBindingTuple = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn connector_binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectorBindingTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn connector_binding_from_tuple(
+    tuple: ConnectorBindingTuple,
+) -> Result<ConnectorBinding, StoreError> {
+    let (
+        id,
+        template,
+        name,
+        agent,
+        network,
+        config_json,
+        credential_fields_json,
+        created_at,
+        updated_at,
+    ) = tuple;
+    let credential_fields: Vec<String> =
+        serde_json::from_str(&credential_fields_json).map_err(|_| {
+            StoreError::InvalidStoredValue("invalid connector credential fields".to_string())
+        })?;
+    let _: Value = serde_json::from_str(&config_json)
+        .map_err(|_| StoreError::InvalidStoredValue("invalid connector config JSON".to_string()))?;
+    Ok(ConnectorBinding {
+        id,
+        template,
+        name,
+        agent,
+        network,
+        config_json,
+        credential_fields,
+        created_at,
+        updated_at,
+    })
+}
+
 fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRow> {
     Ok((
         row.get(0)?,
@@ -2945,6 +3138,7 @@ mod tests {
             vec![
                 "archived_turns",
                 "audit_events",
+                "connector_bindings",
                 "daily_agent_usage",
                 "daily_session_usage",
                 "daily_task_usage",
@@ -5155,6 +5349,77 @@ mod tests {
             store.load_task_run("task-1").unwrap().unwrap().status,
             "success"
         );
+    }
+
+    #[test]
+    fn connector_bindings_upsert_list_rotate_and_delete_without_secret_values() {
+        let mut store = Store::open_in_memory().unwrap();
+        let binding = store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "conn-1",
+                template: "email",
+                name: "email",
+                agent: "inbox-agent",
+                network: "host",
+                config_json: r#"{"imap_host":"imap.example.com"}"#,
+                credential_fields: &["token".to_string()],
+            })
+            .unwrap();
+        assert_eq!(binding.id, "conn-1");
+        assert_eq!(binding.credential_fields, vec!["token"]);
+        assert_eq!(
+            store
+                .load_connector_binding("conn-1")
+                .unwrap()
+                .unwrap()
+                .agent,
+            "inbox-agent"
+        );
+
+        // Upserting the same (agent, name) rotates metadata and keeps the id.
+        let updated = store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "conn-ignored",
+                template: "calendar",
+                name: "email",
+                agent: "inbox-agent",
+                network: "host",
+                config_json: r#"{"timezone":"UTC"}"#,
+                credential_fields: &["token".to_string(), "refresh_token".to_string()],
+            })
+            .unwrap();
+        assert_eq!(updated.id, "conn-1");
+        assert_eq!(updated.template, "calendar");
+        assert_eq!(updated.credential_fields, vec!["token", "refresh_token"]);
+        assert_eq!(store.list_connector_bindings().unwrap().len(), 1);
+
+        // Invalid identifiers and credential field lists fail closed.
+        assert!(store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "",
+                template: "email",
+                name: "email",
+                agent: "a",
+                network: "host",
+                config_json: "{}",
+                credential_fields: &[],
+            })
+            .is_err());
+        assert!(store
+            .upsert_connector_binding(&ConnectorBindingDraft {
+                id: "id2",
+                template: "email",
+                name: "email",
+                agent: "a",
+                network: "host",
+                config_json: "{}",
+                credential_fields: &["".to_string()],
+            })
+            .is_err());
+
+        assert!(store.delete_connector_binding("conn-1").unwrap());
+        assert!(!store.delete_connector_binding("conn-1").unwrap());
+        assert!(store.load_connector_binding("conn-1").unwrap().is_none());
     }
 
     #[test]

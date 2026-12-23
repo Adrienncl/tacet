@@ -16,8 +16,8 @@ use std::pin::Pin;
 pub use git::GitTool;
 pub use github::GithubTool;
 pub use mcp::{
-    build_mcp_command, load_mcp_config, load_mcp_tools, McpClient, McpConfig, McpNetworkPolicy,
-    McpServerConfig, McpToolAdapter, McpToolInfo,
+    build_mcp_command, load_mcp_config, load_mcp_tools, load_mcp_tools_from_config, McpClient,
+    McpConfig, McpNetworkPolicy, McpServerConfig, McpToolAdapter, McpToolInfo,
 };
 use serde_json::Value;
 pub use shell::RunShellTool;
@@ -27,6 +27,13 @@ pub use web::{HttpFetchTool, NetworkPolicy};
 
 /// Returns Tacet's native tool pack (files, search, filtered web, guarded shell).
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
+    default_tools_with_sandbox_masks(Vec::new())
+}
+
+/// Same as [`default_tools`], masking additional workspace-local secret paths
+/// inside `run_shell` sandboxes (connector credential directories are always
+/// masked).
+pub fn default_tools_with_sandbox_masks(masked_paths: Vec<PathBuf>) -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(ListFilesTool),
         Box::new(ReadFileTool),
@@ -34,7 +41,7 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
         Box::new(EditFileTool),
         Box::new(SearchTextTool),
         Box::new(HttpFetchTool::default()),
-        Box::new(RunShellTool),
+        Box::new(RunShellTool::with_masked_paths(masked_paths)),
         Box::new(GitTool),
         Box::new(GithubTool::default()),
         Box::new(ReadSkillTool::default()),

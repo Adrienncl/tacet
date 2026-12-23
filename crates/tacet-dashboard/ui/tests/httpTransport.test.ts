@@ -326,6 +326,137 @@ describe("httpTransport", () => {
     }
   });
 
+  it("routes guided connector list, activation, status check, and one-click revoke", async () => {
+    const { fetchImpl, requests } = createMockFetch((req) => {
+      if (req.method === "GET" && req.url === "/v1/connectors") {
+        return {
+          body: {
+            schema_version: 1,
+            templates: [
+              {
+                id: "email",
+                name: "Email",
+                description: "Email connector",
+                network: "host",
+                requires_credentials: true,
+                skill_filename: "email-assistant.md",
+                fields: [
+                  {
+                    key: "token",
+                    label: "Token",
+                    kind: "secret",
+                    required: true,
+                  },
+                ],
+              },
+            ],
+            bindings: [
+              {
+                id: "conn-1",
+                template: "email",
+                name: "email",
+                agent: "inbox-agent",
+                network: "host",
+                status: "active",
+                credential_fields: ["token"],
+                created_at: 1700000000,
+                updated_at: 1700000000,
+              },
+            ],
+          },
+        };
+      }
+      if (req.method === "POST" && req.url === "/v1/connectors") {
+        return {
+          status: 201,
+          body: {
+            schema_version: 1,
+            binding: {
+              id: "conn-2",
+              template: "custom",
+              name: "notes-mcp",
+              agent: "notes-agent",
+              network: "none",
+              status: "active",
+              credential_fields: ["NOTES_MCP_TOKEN"],
+              created_at: 1700000010,
+              updated_at: 1700000010,
+            },
+          },
+        };
+      }
+      if (req.method === "GET" && req.url === "/v1/connectors/conn-2") {
+        return {
+          body: {
+            schema_version: 1,
+            binding: {
+              id: "conn-2",
+              template: "custom",
+              name: "notes-mcp",
+              agent: "notes-agent",
+              network: "none",
+              status: "missing",
+              credential_fields: ["NOTES_MCP_TOKEN"],
+              created_at: 1700000010,
+              updated_at: 1700000010,
+            },
+          },
+        };
+      }
+      if (req.method === "DELETE" && req.url === "/v1/connectors/conn-2") {
+        return { body: { ok: true, id: "conn-2", revoked: true } };
+      }
+      return { body: { ok: true } };
+    });
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+
+    const catalog = await transport.api.fetchConnectors();
+    assert.equal(catalog.templates[0]?.id, "email");
+    assert.equal(catalog.templates[0]?.fields[0]?.kind, "secret");
+    assert.equal(catalog.bindings[0]?.agent, "inbox-agent");
+    assert.deepEqual(catalog.bindings[0]?.credential_fields, ["token"]);
+
+    const activated = await transport.api.activateConnector({
+      template: "custom",
+      name: "notes-mcp",
+      agent: "notes-agent",
+      config: { command: "notes-mcp" },
+      credentials: { NOTES_MCP_TOKEN: "synthetic-secret" },
+    });
+    assert.equal(activated.id, "conn-2");
+    assert.equal(activated.status, "active");
+
+    const checked = await transport.api.fetchConnector("conn-2");
+    assert.equal(checked.status, "missing");
+    const revoked = await transport.api.revokeConnector("conn-2");
+    assert.equal(revoked.revoked, true);
+
+    const postReq = requests.find(
+      (r) => r.method === "POST" && r.url === "/v1/connectors",
+    );
+    assert.ok(postReq);
+    assert.deepEqual(JSON.parse(postReq.body ?? "{}"), {
+      template: "custom",
+      name: "notes-mcp",
+      agent: "notes-agent",
+      config: { command: "notes-mcp" },
+      credentials: { NOTES_MCP_TOKEN: "synthetic-secret" },
+    });
+    assert.deepEqual(
+      requests.map((r) => `${r.method} ${r.url}`),
+      [
+        "GET /v1/connectors",
+        "POST /v1/connectors",
+        "GET /v1/connectors/conn-2",
+        "DELETE /v1/connectors/conn-2",
+      ],
+    );
+  });
+
   it("surfaces clean daemon error messages and validates connectDaemon URLs", async () => {
     const { fetchImpl } = createMockFetch(() => ({
       status: 401,

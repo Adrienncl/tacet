@@ -35,8 +35,9 @@ use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
 use tacet_drivers::agents::{AgentHandoff, HandoffArtifact};
 use tacet_store::{
-    AuditEventInput, CompletedTurn, MemoryCategory, MemoryEntry, MessageRole, SchedulerRunUpdate,
-    Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    AuditEventInput, CompletedTurn, ConnectorBinding, MemoryCategory, MemoryEntry, MessageRole,
+    SchedulerRunUpdate, Session, Store, StoreError, TaskBudgetKind, TaskRunState, TurnAccounting,
+    TurnMetricsRecord,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
@@ -47,6 +48,7 @@ use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
 };
+use crate::connectors::{ActivateConnectorRequest, ConnectorFailure};
 use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
@@ -111,7 +113,6 @@ pub(crate) fn build_daemon_permission_gate_with_inner(
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
 const PENDING_TASK_SESSION_ID: &str = "pending";
-const MCP_CONFIG_PATH: &str = ".tacet/mcp.json";
 
 #[derive(Debug)]
 pub(crate) enum TaskLaunchError {
@@ -1373,6 +1374,87 @@ impl<P: LlmProvider + 'static> State<P> {
         .await;
     }
 
+    pub(crate) async fn list_connector_bindings(
+        &self,
+    ) -> Result<Vec<ConnectorBinding>, StoreError> {
+        let store = self.store.lock().await;
+        store.list_connector_bindings()
+    }
+
+    pub(crate) async fn load_connector_binding(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConnectorBinding>, StoreError> {
+        let store = self.store.lock().await;
+        store.load_connector_binding(id)
+    }
+
+    pub(crate) fn connector_status(&self, binding: &ConnectorBinding) -> &'static str {
+        crate::connectors::binding_status(&self.config.connectors_dir, binding)
+    }
+
+    pub(crate) async fn activate_connector(
+        &self,
+        request: &ActivateConnectorRequest,
+    ) -> Result<ConnectorBinding, ConnectorFailure> {
+        let binding = {
+            let mut store = self.store.lock().await;
+            crate::connectors::activate_connector(
+                &mut store,
+                &self.config.connectors_dir,
+                request,
+                (self.clock)(),
+            )?
+        };
+        let credential_fields = binding.credential_fields.join(",");
+        self.audit(
+            "api",
+            "connector_activate",
+            "success",
+            None,
+            None,
+            &format!(
+                "id={} template={} name={} agent={} credentials={}",
+                binding.id,
+                binding.template,
+                binding.name,
+                binding.agent,
+                if credential_fields.is_empty() {
+                    "none"
+                } else {
+                    &credential_fields
+                }
+            ),
+        )
+        .await;
+        Ok(binding)
+    }
+
+    pub(crate) async fn revoke_connector(
+        &self,
+        id: &str,
+    ) -> Result<Option<ConnectorBinding>, ConnectorFailure> {
+        let revoked = {
+            let mut store = self.store.lock().await;
+            crate::connectors::revoke_connector(&mut store, &self.config.connectors_dir, id)?
+        };
+        if let Some(binding) = revoked.as_ref() {
+            self.audit(
+                "api",
+                "connector_revoke",
+                "success",
+                None,
+                None,
+                &format!(
+                    "id={} template={} name={} agent={}",
+                    binding.id, binding.template, binding.name, binding.agent
+                ),
+            )
+            .await;
+        }
+        Ok(revoked)
+    }
+
     pub(crate) async fn create_memory_scoped(
         &self,
         category: MemoryCategory,
@@ -2342,11 +2424,12 @@ impl<P: LlmProvider + 'static> State<P> {
 
         let mut permission_rules = load_permission_rules(&self.config.permissions_path)
             .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
+        let normalized_agent = request
+            .agent
+            .as_deref()
+            .and_then(|raw| normalize_agent_name(raw).ok());
         let permission_gate = {
-            let agent = request
-                .agent
-                .as_deref()
-                .and_then(|raw| normalize_agent_name(raw).ok());
+            let agent = normalized_agent.clone();
             if let Some(name) = agent.as_deref() {
                 if let Some(profile) = load_agent_profile(&self.config.agents_dir, name) {
                     if profile.permissions.is_some() {
@@ -2379,7 +2462,12 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         };
 
-        let tools = build_daemon_tools(Path::new(MCP_CONFIG_PATH)).await;
+        let tools = build_daemon_tools_for_agent(
+            &self.config.mcp_config_path,
+            &self.config.connectors_dir,
+            normalized_agent.as_deref(),
+        )
+        .await;
         let mut engine = TacetEngine::with_history(
             SharedProvider(Arc::clone(&self.provider)),
             history,
@@ -3598,9 +3686,46 @@ mod skills_tests {
     }
 }
 
+#[cfg(test)]
 async fn build_daemon_tools(mcp_config_path: &Path) -> Vec<Box<dyn Tool>> {
-    let mut tools = tacet_tools::default_tools();
-    let (mcp_tools, mcp_warnings) = tacet_tools::load_mcp_tools(mcp_config_path).await;
+    build_daemon_tools_for_agent(
+        mcp_config_path,
+        Path::new(crate::config::DEFAULT_CONNECTORS_DIR),
+        None,
+    )
+    .await
+}
+
+async fn build_daemon_tools_for_agent(
+    mcp_config_path: &Path,
+    connectors_dir: &Path,
+    agent: Option<&str>,
+) -> Vec<Box<dyn Tool>> {
+    let mut tools =
+        tacet_tools::default_tools_with_sandbox_masks(vec![connectors_dir.to_path_buf()]);
+    let mut config = match tacet_tools::load_mcp_config(mcp_config_path) {
+        Ok(Some(config)) => config,
+        Ok(None) => tacet_tools::McpConfig::default(),
+        Err(err) => {
+            log_event("warn", "mcp_config_invalid", json!({"warning": err}));
+            tacet_tools::McpConfig::default()
+        }
+    };
+    if let Some(agent) = agent {
+        let isolated = crate::connectors::load_agent_connector_config(connectors_dir, agent);
+        for (name, server) in isolated.mcp_servers {
+            config.mcp_servers.insert(name, server);
+        }
+    }
+    for server in config.mcp_servers.values_mut() {
+        server
+            .sandbox_masked_paths
+            .push(connectors_dir.to_path_buf());
+    }
+    if config.mcp_servers.is_empty() {
+        return tools;
+    }
+    let (mcp_tools, mcp_warnings) = tacet_tools::load_mcp_tools_from_config(config).await;
     for warning in mcp_warnings {
         log_event("warn", "mcp_tool_load_warning", json!({"warning": warning}));
     }

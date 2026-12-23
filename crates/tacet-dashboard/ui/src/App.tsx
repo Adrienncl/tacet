@@ -16,6 +16,8 @@ import type {
   ArchiveSearchMatch,
   AuditIntegrityView,
   AuthStatus,
+  ConnectorBinding,
+  ConnectorsView,
   DashboardConfigView,
   DriverInfo,
   HandoffView,
@@ -121,6 +123,10 @@ export function App() {
   );
   const [memoryEntries, setMemoryEntries] = useState<MemoryEntry[]>([]);
   const [drivers, setDrivers] = useState<DriverInfo[]>([]);
+  const [connectors, setConnectors] = useState<ConnectorsView>({
+    templates: [],
+    bindings: [],
+  });
   const [agents, setAgents] = useState<TeamAgent[]>([]);
   const [auditEvents, setAuditEvents] = useState<Record<string, unknown>[]>([]);
   const [auditIntegrity, setAuditIntegrity] =
@@ -278,9 +284,10 @@ export function App() {
   const refreshMemory = useCallback(
     async (query?: string, category?: string) => {
       try {
-        const [memRes, drvRes] = await Promise.allSettled([
+        const [memRes, drvRes, connRes] = await Promise.allSettled([
           api.fetchMemory(query, category),
           api.fetchDrivers(),
+          api.fetchConnectors(),
         ]);
         if (memRes.status === "fulfilled") {
           const list = Array.isArray(memRes.value.entries)
@@ -291,6 +298,9 @@ export function App() {
         if (drvRes.status === "fulfilled") {
           const raw = drvRes.value.drivers ?? drvRes.value;
           setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
+        }
+        if (connRes.status === "fulfilled") {
+          setConnectors(connRes.value);
         }
       } catch (err) {
         pushToast("error", String(err));
@@ -771,6 +781,51 @@ export function App() {
               entries={memoryEntries}
               drivers={drivers}
               sessions={sessions}
+              agents={agents}
+              connectors={connectors}
+              onActivateConnector={async (payload) => {
+                try {
+                  await api.activateConnector(payload);
+                  pushToast(
+                    "success",
+                    `Connecteur ${payload.template} activé pour ${payload.agent}.`,
+                  );
+                  await refreshMemory();
+                } catch (err) {
+                  pushToast("error", String(err));
+                  throw err;
+                }
+              }}
+              onRevokeConnector={async (id) => {
+                try {
+                  await api.revokeConnector(id);
+                  pushToast("info", "Connecteur révoqué et identifiants supprimés.");
+                  await refreshMemory();
+                } catch (err) {
+                  pushToast("error", String(err));
+                }
+              }}
+              onCheckConnector={async (id): Promise<ConnectorBinding | null> => {
+                try {
+                  const binding = await api.fetchConnector(id);
+                  setConnectors((prev) => ({
+                    ...prev,
+                    bindings: prev.bindings.map((item) =>
+                      item.id === binding.id ? binding : item,
+                    ),
+                  }));
+                  pushToast(
+                    binding.status === "active" ? "success" : "error",
+                    binding.status === "active"
+                      ? "Connecteur actif et configuration valide."
+                      : `Connecteur indisponible (${binding.status}).`,
+                  );
+                  return binding;
+                } catch (err) {
+                  pushToast("error", String(err));
+                  return null;
+                }
+              }}
               onRefresh={() => refreshMemory()}
               onSearch={(q, c) => refreshMemory(q, c)}
               onCreateMemory={async (cat, content, src) => {

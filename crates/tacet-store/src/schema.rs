@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -201,6 +201,23 @@ CREATE TABLE handoffs (
 CREATE INDEX idx_handoffs_session ON handoffs(session_id, id DESC);
 "#;
 
+const SCHEMA_V10: &str = r#"
+CREATE TABLE connector_bindings (
+    id TEXT PRIMARY KEY,
+    template TEXT NOT NULL,
+    name TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    network TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    credential_fields_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(agent, name)
+);
+
+CREATE INDEX idx_connector_bindings_agent ON connector_bindings(agent);
+"#;
+
 fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(
         "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
@@ -272,6 +289,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::rust(7, migrate_v7_audit_chain),
     Migration::sql(8, SCHEMA_V8),
     Migration::sql(9, SCHEMA_V9),
+    Migration::sql(10, SCHEMA_V10),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -504,8 +522,8 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 9);
-        assert_eq!(MIGRATIONS.len(), 9);
+        assert_eq!(SCHEMA_VERSION, 10);
+        assert_eq!(MIGRATIONS.len(), 10);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
@@ -515,11 +533,13 @@ mod tests {
         assert_eq!(MIGRATIONS[6].target_version, 7);
         assert_eq!(MIGRATIONS[7].target_version, 8);
         assert_eq!(MIGRATIONS[8].target_version, 9);
+        assert_eq!(MIGRATIONS[9].target_version, 10);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         assert!(table_exists(&conn, "daily_agent_usage"));
+        assert!(table_exists(&conn, "connector_bindings"));
         assert!(table_exists(&conn, "handoffs"));
         let usage_index: i64 = conn
             .query_row(
@@ -907,6 +927,7 @@ mod tests {
         configure_and_initialize(&mut conn).unwrap();
         assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert!(table_exists(&conn, "daily_agent_usage"));
+        assert!(table_exists(&conn, "connector_bindings"));
         assert!(table_exists(&conn, "handoffs"));
         let usage_index: i64 = conn
             .query_row(

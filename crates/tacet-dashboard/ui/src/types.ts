@@ -114,6 +114,51 @@ export interface MemoryEntry {
   updated_at?: number;
 }
 
+export interface ConnectorFieldTemplate {
+  key: string;
+  label: string;
+  kind: "text" | "secret" | "textarea" | "select" | "env_secret" | string;
+  required: boolean;
+  default_value?: string | null;
+  placeholder?: string | null;
+  options?: string[];
+}
+
+export interface ConnectorTemplate {
+  id: string;
+  name: string;
+  description: string;
+  network: "none" | "host" | string;
+  requires_credentials: boolean;
+  skill_filename?: string | null;
+  fields: ConnectorFieldTemplate[];
+}
+
+export interface ConnectorBinding {
+  id: string;
+  template: string;
+  name: string;
+  agent: string;
+  network: string;
+  status: "active" | "missing" | "invalid" | string;
+  credential_fields: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectorsView {
+  templates: ConnectorTemplate[];
+  bindings: ConnectorBinding[];
+}
+
+export interface ActivateConnectorPayload {
+  template: string;
+  name?: string;
+  agent: string;
+  config: Record<string, string>;
+  credentials: Record<string, string>;
+}
+
 export interface DriverInfo {
   name?: string;
   id?: string;

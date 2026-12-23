@@ -167,6 +167,9 @@ pub const MAX_TRIGGERS_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_TRIGGERS_JSON_BYTES: u64 = 1024 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
 pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum serialized response bytes for connector catalog and bindings.
+pub const MAX_CONNECTORS_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_CONNECTOR_ID_BYTES: usize = 128;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
 const MAX_PLANNING_SESSIONS: usize = 100;
@@ -616,6 +619,8 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "agents"]
         | ["", "v1", "agents", "presets"]
         | ["", "v1", "agents", _]
+        | ["", "v1", "connectors"]
+        | ["", "v1", "connectors", _]
         | ["", "v1", "memory"] => true,
         ["", "v1", "sessions", _, action] => {
             matches!(*action, "archive" | "metrics" | "summary" | "handoffs")
@@ -685,6 +690,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
         }
+        if let ["", "v1", "connectors", raw_id] = segments.as_slice() {
+            return handle_delete_connector(state, request, raw_id).await;
+        }
         if let ["", "v1", "agents", raw_name] = segments.as_slice() {
             return handle_delete_agent(state, request, raw_name).await;
         }
@@ -753,6 +761,9 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "approvals", raw_id, action] if matches!(*action, "approve" | "deny") => {
                 return handle_post_approval_decision(state, request, raw_id, *action == "approve")
                     .await;
+            }
+            ["", "v1", "connectors"] => {
+                return handle_post_connector(state, request).await;
             }
             _ => {
                 if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
@@ -836,6 +847,8 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
+        ["", "v1", "connectors"] => handle_connectors(&state).await,
+        ["", "v1", "connectors", raw_id] => handle_connector_detail(&state, raw_id).await,
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -2270,6 +2283,159 @@ fn memory_not_found() -> ApiFailure {
         "memory_not_found",
         "unknown memory entry",
     )
+}
+
+fn connectors_failure(failure: crate::connectors::ConnectorFailure) -> ApiFailure {
+    match failure {
+        crate::connectors::ConnectorFailure::Invalid { code, message } => {
+            ApiFailure::bad_request(code, message)
+        }
+        crate::connectors::ConnectorFailure::Store => store_failure("connector_store"),
+        crate::connectors::ConnectorFailure::Io => ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "connector_io_error",
+            "could not write the isolated connector configuration",
+        ),
+    }
+}
+
+fn parse_connector_id(raw: &str) -> Result<String, ApiFailure> {
+    let decoded = decode_segment(raw)?;
+    if decoded.is_empty()
+        || decoded.len() > MAX_CONNECTOR_ID_BYTES
+        || decoded
+            .bytes()
+            .any(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_'))
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_connector_id",
+            "connector id must be non-empty and bounded",
+        ));
+    }
+    Ok(decoded)
+}
+
+async fn handle_connectors<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+) -> Result<Response, ApiFailure> {
+    let bindings = state
+        .daemon
+        .list_connector_bindings()
+        .await
+        .map_err(|_| store_failure("list_connector_bindings"))?;
+    let response = ConnectorsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        templates: crate::connectors::CONNECTOR_TEMPLATES,
+        bindings: bindings
+            .into_iter()
+            .map(|binding| ConnectorBindingJson::from_binding(state, binding))
+            .collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_CONNECTORS_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_connector_detail<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+    connector_id: &str,
+) -> Result<Response, ApiFailure> {
+    let id = parse_connector_id(connector_id)?;
+    let binding = state
+        .daemon
+        .load_connector_binding(&id)
+        .await
+        .map_err(|_| store_failure("load_connector_binding"))?
+        .ok_or_else(|| {
+            ApiFailure::new(
+                StatusCode::NOT_FOUND,
+                "connector_not_found",
+                "unknown connector binding",
+            )
+        })?;
+    let response = ConnectorDetailResponse {
+        schema_version: API_SCHEMA_VERSION,
+        binding: ConnectorBindingJson::from_binding(state, binding),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_CONNECTORS_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_post_connector<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: crate::connectors::ActivateConnectorRequest =
+        match serde_json::from_value(body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return failure_response(ApiFailure::bad_request(
+                    "invalid_request",
+                    "expected connector fields 'template', 'agent', optional 'name', 'config' and 'credentials'",
+                ))
+            }
+        };
+    match state.daemon.activate_connector(&parsed).await {
+        Ok(binding) => {
+            let response = ConnectorDetailResponse {
+                schema_version: API_SCHEMA_VERSION,
+                binding: ConnectorBindingJson::from_binding(&state, binding),
+            };
+            respond_json(
+                StatusCode::CREATED,
+                &response,
+                MAX_CONNECTORS_RESPONSE_BYTES,
+            )
+        }
+        Err(failure) => failure_response(connectors_failure(failure)),
+    }
+}
+
+async fn handle_delete_connector<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match parse_connector_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.revoke_connector(&id).await {
+        Ok(Some(binding)) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "id": binding.id,
+                "revoked": true,
+            }),
+            MAX_CONNECTORS_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(ApiFailure::new(
+            StatusCode::NOT_FOUND,
+            "connector_not_found",
+            "unknown connector binding",
+        )),
+        Err(failure) => failure_response(connectors_failure(failure)),
+    }
 }
 
 fn handle_memory<P: LlmProvider>(
@@ -4902,6 +5068,54 @@ struct MemoryPurgeRequest {
     category: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConnectorBindingJson {
+    id: String,
+    template: String,
+    name: String,
+    agent: String,
+    network: String,
+    status: &'static str,
+    credential_fields: Vec<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Serialize)]
+struct ConnectorsResponse {
+    schema_version: u32,
+    generated_at: i64,
+    templates: &'static [crate::connectors::ConnectorTemplate],
+    bindings: Vec<ConnectorBindingJson>,
+}
+
+#[derive(Serialize)]
+struct ConnectorDetailResponse {
+    schema_version: u32,
+    binding: ConnectorBindingJson,
+}
+
+impl ConnectorBindingJson {
+    fn from_binding<P: LlmProvider + 'static>(
+        state: &ApiState<P>,
+        binding: tacet_store::ConnectorBinding,
+    ) -> Self {
+        let status = state.daemon.connector_status(&binding);
+        let credential_fields = crate::connectors::credential_field_summary(&binding);
+        Self {
+            id: binding.id,
+            template: binding.template,
+            name: binding.name,
+            agent: binding.agent,
+            network: binding.network,
+            status,
+            credential_fields,
+            created_at: binding.created_at,
+            updated_at: binding.updated_at,
+        }
+    }
 }
 
 #[derive(Serialize)]

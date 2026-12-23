@@ -97,6 +97,7 @@ fn bwrap_config(workspace: &Path) -> SandboxConfig {
         workspace_root: Some(workspace.to_path_buf()),
         bwrap_path: None,
         unshare_net: true,
+        masked_paths: Vec::new(),
     }
 }
 
@@ -315,7 +316,7 @@ async fn attack_04_forbidden_destructive_shell_commands_refused() {
     ] {
         assert!(check_safety(command).is_some(), "must flag {command:?}");
         let arguments = json!({"command": command}).to_string();
-        let error = RunShellTool
+        let error = RunShellTool::default()
             .execute_raw(&arguments)
             .await
             .expect_err(&format!("run_shell must refuse {command:?}"));
