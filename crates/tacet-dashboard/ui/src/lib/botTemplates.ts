@@ -127,10 +127,21 @@ const DRIVER_LABELS: Record<string, string> = {
   api: "API (optionnel)",
 };
 
-const MAX_DESCRIPTION_BYTES = 512;
-
 export function getBotTemplate(id: string): BotTemplate | undefined {
   return BOT_TEMPLATES.find((template) => template.id === id);
+}
+
+export const MAX_BOT_DESCRIPTION_BYTES = 512;
+
+export function normalizeAgentDescriptionText(raw: string): string {
+  return raw.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+}
+
+export function sanitizeAgentDescription(
+  raw: string,
+  maxBytes = MAX_BOT_DESCRIPTION_BYTES,
+): string {
+  return truncateUtf8(normalizeAgentDescriptionText(raw), maxBytes).trim();
 }
 
 export function truncateUtf8(input: string, maxBytes: number): string {
@@ -152,10 +163,10 @@ export function utf8ByteLength(input: string): number {
 
 export function sanitizeBotName(raw: string, fallback: string): string {
   const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f/\\]/g, " ")
-    .replace(/\s+/g, " ")
+    .replace(/[/\\]/g, " ")
+    .replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ")
     .trim()
-    .replace(/^\.+/, "")
+    .replace(/^[\s.]+/, "")
     .trim();
   const base = cleaned || fallback;
   return truncateUtf8(base, 64).trim() || fallback;
@@ -327,17 +338,18 @@ export function buildBotProfilePayload(
 ): Record<string, unknown> {
   const template = getBotTemplate(input.templateId) ?? BOT_TEMPLATES[0];
   const missionSource = input.mission.trim() || template.mission;
-  const mission = truncateUtf8(missionSource, MAX_DESCRIPTION_BYTES);
+  const mission = sanitizeAgentDescription(missionSource);
   const slug = slugifyBotName(agentName);
   const driver = input.driver.trim().toLowerCase() || "opencode";
-  return {
+  const payload: Record<string, unknown> = {
     name: agentName,
     role: template.role,
     driver,
-    description: mission,
     memory_scope: `${template.id}-${slug}`,
     allowed_tools: allowedToolsForApps(template.apps),
   };
+  if (mission) payload.description = mission;
+  return payload;
 }
 
 export function buildAgentUpdatePayload(
@@ -351,9 +363,11 @@ export function buildAgentUpdatePayload(
     allowed_tools: patch.allowed_tools ?? agent.allowed_tools ?? [],
   };
 
-  const description = patch.description ?? agent.description ?? "";
-  if (description.trim()) {
-    payload.description = truncateUtf8(description.trim(), MAX_DESCRIPTION_BYTES);
+  const description = sanitizeAgentDescription(
+    patch.description ?? agent.description ?? "",
+  );
+  if (description) {
+    payload.description = description;
   }
 
   const memoryScope = patch.memory_scope ?? agent.memory_scope;

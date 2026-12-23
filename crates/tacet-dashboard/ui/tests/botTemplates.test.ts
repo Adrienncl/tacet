@@ -98,6 +98,42 @@ describe("bot templates", () => {
     assert.equal(uniqueBotName("Maya", "Maya", ["maya", "Maya 2"]), "Maya 3");
     assert.equal(uniqueBotName("  ../evil ", "Maya", []), "evil");
     assert.equal(uniqueBotName("a/b", "Maya", []), "a b");
+    assert.equal(uniqueBotName(" .. .Maya ", "Fallback", []), "Maya");
+    assert.equal(uniqueBotName(" ... ", "Fallback", []), "Fallback");
+  });
+
+  it("sanitizes multiline and control characters from descriptions before saving", () => {
+    const profilePayload = buildBotProfilePayload(
+      {
+        templateId: "notes",
+        name: "Maya",
+        mission: "  Ligne 1\nLigne 2\tavec\r\ncontrôle\u0007 ",
+        driver: "opencode",
+      },
+      "Maya",
+    );
+    assert.equal(profilePayload.description, "Ligne 1 Ligne 2 avec contrôle");
+    assert.ok(
+      !/[\u0000-\u001f\u007f-\u009f]/.test(
+        String(profilePayload.description),
+      ),
+    );
+
+    const updatePayload = buildAgentUpdatePayload(
+      {
+        name: "Maya",
+        role: "synthesis",
+        driver: "opencode",
+        description: "Ancienne mission",
+      },
+      { description: "A\nB\tC\r\n" },
+    );
+    assert.equal(updatePayload.description, "A B C");
+    assert.ok(
+      !/[\u0000-\u001f\u007f-\u009f]/.test(
+        String(updatePayload.description),
+      ),
+    );
   });
 
   it("builds a valid create profile and truncates long missions to 512 UTF-8 bytes", () => {

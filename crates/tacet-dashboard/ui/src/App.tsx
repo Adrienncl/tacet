@@ -95,6 +95,25 @@ const SECTION_SUBTITLES: Record<NavSection, string> = {
   dev: "Équipe, permissions et journal d'activité.",
 };
 
+function isAgentProfileRejection(error: unknown): boolean {
+  const message = String(error).toLowerCase();
+  if (/erreur http (400|401|403|409|422)\b/.test(message)) return true;
+  if (/\binvalid(_[a-z_]+)?\b/.test(message)) return true;
+  if (
+    message.includes("must be") ||
+    message.includes("must not") ||
+    message.includes("too long") ||
+    message.includes("too many") ||
+    message.includes("already exists") ||
+    message.includes("exceeds") ||
+    message.includes("authentification requise") ||
+    message.includes("accès refusé")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isTerminalTaskStatus(status?: string): boolean {
   const normalized = (status ?? "").toLowerCase();
   return [
@@ -529,7 +548,13 @@ export function App() {
       await api.createAgent(payload);
       await refreshAgents();
       agentSynced = true;
-    } catch {
+    } catch (err) {
+      if (isAgentProfileRejection(err)) {
+        return {
+          ok: false,
+          message: `Le serveur a refusé le profil de l'assistant : ${String(err)}`,
+        };
+      }
       // Offline or an older daemon without the agent profile endpoint: keep a
       // local view so the assistant can still be opened without breaking.
       const optimistic: TeamAgent = {

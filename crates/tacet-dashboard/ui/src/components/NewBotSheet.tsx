@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Loader2, X } from "lucide-react";
 import type { DriverInfo, TeamAgent } from "../types";
 import {
@@ -36,14 +36,17 @@ export function NewBotSheet({
   const [customMission, setCustomMission] = useState("");
   const [creatingId, setCreatingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const wasOpen = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
-    setDriver(defaultDriver);
-    setCustomName("");
-    setCustomMission("");
-    setError(null);
-    setCreatingId(null);
+    if (open && !wasOpen.current) {
+      setDriver(defaultDriver);
+      setCustomName("");
+      setCustomMission("");
+      setError(null);
+      setCreatingId(null);
+    }
+    wasOpen.current = open;
   }, [open, defaultDriver]);
 
   useEffect(() => {

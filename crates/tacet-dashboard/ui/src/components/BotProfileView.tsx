@@ -21,6 +21,7 @@ import { api } from "../lib/tauri";
 import { agentInitials } from "../lib/agents";
 import {
   BOT_APPS,
+  MAX_BOT_DESCRIPTION_BYTES,
   allowedToolsForApps,
   appsFromAllowedTools,
   botEverydayRole,
@@ -29,12 +30,13 @@ import {
   cliSubscriptions,
   driverLabelForKind,
   isDriverActive,
+  normalizeAgentDescriptionText,
+  sanitizeAgentDescription,
   utf8ByteLength,
   type BotAppId,
 } from "../lib/botTemplates";
 import { Badge, Button, Card, EmptyState, Input, Select } from "./ui";
-
-const MAX_INSTRUCTIONS_BYTES = 512;
+import { ConfirmModal } from "./ConfirmModal";
 
 interface BotProfileViewProps {
   agent: TeamAgent;
@@ -70,10 +72,17 @@ export function BotProfileView({
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [memoryText, setMemoryText] = useState("");
   const [memoryLoading, setMemoryLoading] = useState(false);
-  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [addingMemory, setAddingMemory] = useState(false);
+  const [deletingMemoryId, setDeletingMemoryId] = useState<number | null>(null);
+  const [purgingMemory, setPurgingMemory] = useState(false);
+  const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
 
   const scope = profile.memory_scope?.trim() || profile.name;
+
+  useEffect(() => {
+    setProfile(agent);
+  }, [agent]);
 
   const loadMemories = useCallback(async () => {
     setMemoryLoading(true);
@@ -83,11 +92,9 @@ export function BotProfileView({
       const rawEntries = Array.isArray(response.entries)
         ? (response.entries as MemoryEntry[])
         : [];
-      // Keep only this bot's scoped entries, even if an older server ignores
-      // the scope query parameter and returns the whole memory store.
-      const entries = rawEntries.filter(
-        (entry) => !entry.scope || entry.scope === scope,
-      );
+      // Strictly keep only entries scoped to this bot so a bulk purge can
+      // never touch global or other agents' memory.
+      const entries = rawEntries.filter((entry) => entry.scope === scope);
       setMemories(entries);
     } catch (err) {
       setMemories([]);
@@ -101,21 +108,25 @@ export function BotProfileView({
     void loadMemories();
   }, [loadMemories]);
 
-  const instructionBytes = utf8ByteLength(instructions.trim());
+  const normalizedInstructions = normalizeAgentDescriptionText(instructions);
+  const instructionBytes = utf8ByteLength(normalizedInstructions);
+  const sanitizedInstructions = sanitizeAgentDescription(instructions);
   const instructionsDirty =
-    instructions.trim() !== (profile.description ?? "").trim();
-  const instructionsTooLong = instructionBytes > MAX_INSTRUCTIONS_BYTES;
+    sanitizedInstructions !== (profile.description ?? "").trim();
+  const instructionsTooLong = instructionBytes > MAX_BOT_DESCRIPTION_BYTES;
 
   const handleSaveInstructions = async () => {
     if (savingInstructions || instructionsTooLong) return;
     setSavingInstructions(true);
     try {
-      const trimmed = instructions.trim();
-      const payload = buildAgentUpdatePayload(profile, { description: trimmed });
+      const payload = buildAgentUpdatePayload(profile, {
+        description: sanitizedInstructions,
+      });
       await api.updateAgent(profile.name, payload);
+      setInstructions(sanitizedInstructions);
       setProfile((previous) => ({
         ...previous,
-        description: trimmed || undefined,
+        description: sanitizedInstructions || undefined,
       }));
       onToast("success", "Instructions enregistrées.");
       await onAgentsChanged();
@@ -182,8 +193,8 @@ export function BotProfileView({
   const handleAddMemory = async (event: React.FormEvent) => {
     event.preventDefault();
     const content = memoryText.trim();
-    if (!content || memoryBusy) return;
-    setMemoryBusy(true);
+    if (!content || addingMemory) return;
+    setAddingMemory(true);
     setMemoryError(null);
     try {
       await api.createMemory("fact", content, "utilisateur", scope);
@@ -195,13 +206,13 @@ export function BotProfileView({
       setMemoryError(String(err));
       onToast("error", String(err));
     } finally {
-      setMemoryBusy(false);
+      setAddingMemory(false);
     }
   };
 
   const handleDeleteMemory = async (id: number) => {
-    if (memoryBusy) return;
-    setMemoryBusy(true);
+    if (deletingMemoryId !== null) return;
+    setDeletingMemoryId(id);
     setMemoryError(null);
     try {
       await api.deleteMemory(id);
@@ -212,13 +223,14 @@ export function BotProfileView({
       setMemoryError(String(err));
       onToast("error", String(err));
     } finally {
-      setMemoryBusy(false);
+      setDeletingMemoryId(null);
     }
   };
 
   const handlePurgeMemory = async () => {
-    if (memoryBusy || memories.length === 0) return;
-    setMemoryBusy(true);
+    if (purgingMemory || memories.length === 0) return;
+    setPurgeConfirmOpen(false);
+    setPurgingMemory(true);
     setMemoryError(null);
     try {
       await Promise.all(memories.map((entry) => api.deleteMemory(entry.id)));
@@ -229,7 +241,7 @@ export function BotProfileView({
       setMemoryError(String(err));
       onToast("error", String(err));
     } finally {
-      setMemoryBusy(false);
+      setPurgingMemory(false);
     }
   };
 
@@ -343,7 +355,7 @@ export function BotProfileView({
                 instructionsTooLong ? "tabular-nums text-danger" : "tabular-nums"
               }
             >
-              {instructionBytes}/{MAX_INSTRUCTIONS_BYTES} octets
+              {instructionBytes}/{MAX_BOT_DESCRIPTION_BYTES} octets
             </span>
           </div>
         </Card>
@@ -399,9 +411,9 @@ export function BotProfileView({
             <Button
               variant="secondary"
               size="xs"
-              loading={memoryBusy && memories.length > 0}
-              disabled={memoryBusy || memories.length === 0}
-              onClick={() => void handlePurgeMemory()}
+              loading={purgingMemory}
+              disabled={purgingMemory || memories.length === 0}
+              onClick={() => setPurgeConfirmOpen(true)}
               className="hover:border-danger-border hover:bg-danger-soft hover:text-danger"
             >
               <Trash2 className="h-3 w-3" />
@@ -417,16 +429,16 @@ export function BotProfileView({
               placeholder="Ajouter une préférence ou un souvenir…"
               aria-label="Nouveau souvenir"
               className="min-w-0 flex-1 py-1.5 text-xs"
-              disabled={memoryBusy}
+              disabled={addingMemory}
             />
             <Button
               type="submit"
               variant="primary"
               size="sm"
-              loading={memoryBusy && memoryText.trim().length > 0}
-              disabled={!memoryText.trim() || memoryBusy}
+              loading={addingMemory && memoryText.trim().length > 0}
+              disabled={!memoryText.trim() || addingMemory}
             >
-              {!memoryBusy && <Plus className="h-3.5 w-3.5" />}
+              {!addingMemory && <Plus className="h-3.5 w-3.5" />}
               Ajouter
             </Button>
           </form>
@@ -462,12 +474,12 @@ export function BotProfileView({
                   <button
                     type="button"
                     onClick={() => void handleDeleteMemory(entry.id)}
-                    disabled={memoryBusy}
+                    disabled={deletingMemoryId !== null || purgingMemory}
                     title="Oublier"
                     aria-label="Oublier ce souvenir"
                     className="shrink-0 rounded-lg border border-border bg-surface-1 px-2 py-1 text-[10px] font-medium text-ink-secondary transition-colors hover:border-danger-border hover:bg-danger-soft hover:text-danger disabled:opacity-50"
                   >
-                    Oublier
+                    {deletingMemoryId === entry.id ? "…" : "Oublier"}
                   </button>
                 </div>
               ))}
@@ -557,6 +569,16 @@ export function BotProfileView({
           </Card>
         )}
       </div>
+
+      <ConfirmModal
+        open={purgeConfirmOpen}
+        title={`Effacer toute la mémoire de ${profile.name} ?`}
+        description={`${memories.length} souvenir(s) propre(s) à cet assistant seront supprimés définitivement.`}
+        confirmLabel="Tout effacer"
+        danger
+        onCancel={() => setPurgeConfirmOpen(false)}
+        onConfirm={() => void handlePurgeMemory()}
+      />
     </div>
   );
 }
