@@ -8,6 +8,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Palette,
   RefreshCw,
   Server,
   ShieldCheck,
@@ -148,6 +149,7 @@ export function SettingsView({
                   { id: "auto", label: "Auto", icon: Monitor },
                   { id: "light", label: "Clair", icon: Sun },
                   { id: "dark", label: "Sombre", icon: Moon },
+                  { id: "slate", label: "Gris-bleu", icon: Palette },
                 ] as const
               ).map((option) => {
                 const Icon = option.icon;
