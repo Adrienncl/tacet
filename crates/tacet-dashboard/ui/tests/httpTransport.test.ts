@@ -846,4 +846,46 @@ describe("httpTransport", () => {
       }
     }
   });
+
+  it("dispatches desktop updater commands to Tauri IPC", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+    (globalThis as { window?: unknown }).window = {
+      __TAURI__: {
+        core: {
+          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            calls.push({ cmd, args });
+            if (cmd === "desktop_version") return "0.1.0" as T;
+            if (cmd === "check_desktop_update") {
+              return {
+                current_version: "0.1.0",
+                available: true,
+                version: "0.1.0-dev.2",
+              } as T;
+            }
+            return undefined as T;
+          },
+        },
+        event: {
+          listen: async () => () => {},
+        },
+      },
+    };
+    try {
+      assert.equal(await api.desktopVersion(), "0.1.0");
+      const update = await api.checkDesktopUpdate();
+      assert.equal(update.version, "0.1.0-dev.2");
+      await api.installDesktopUpdate();
+      assert.deepEqual(
+        calls.map((c) => c.cmd),
+        ["desktop_version", "check_desktop_update", "install_desktop_update"],
+      );
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
 });

@@ -1,0 +1,177 @@
+name: Dev Desktop
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-desktop
+  cancel-in-progress: true
+
+env:
+  DEV_VERSION: 0.1.0-dev.${{ github.run_number }}
+
+jobs:
+  build-windows:
+    name: Build Windows dev installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/tacet-dashboard/ui/package-lock.json
+
+      - name: Build dashboard frontend
+        working-directory: crates/tacet-dashboard/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Cache Cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-dev-desktop-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install Tauri CLI
+        shell: bash
+        run: |
+          if ! cargo tauri --version >/dev/null 2>&1; then
+            cargo install tauri-cli --version "^2" --locked
+          fi
+
+      - name: Build signed NSIS installer
+        working-directory: crates/tacet-dashboard
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -eu
+          cat > tauri.dev.conf.json <<EOF
+          {
+            "version": "${DEV_VERSION}",
+            "bundle": {
+              "createUpdaterArtifacts": true
+            }
+          }
+          EOF
+          cargo tauri build --bundles nsis --config tauri.dev.conf.json -- --locked
+          rm -f tauri.dev.conf.json
+
+      - name: Collect dev desktop artifacts
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p dist-dev
+          shopt -s nullglob
+          files=(target/release/bundle/nsis/*)
+          test "${#files[@]}" -gt 0
+          cp "${files[@]}" dist-dev/
+          ls -la dist-dev
+          test "$(find dist-dev -maxdepth 1 -name '*.nsis.zip' | wc -l)" -eq 1
+          test "$(find dist-dev -maxdepth 1 -name '*.nsis.zip.sig' | wc -l)" -eq 1
+          test "$(find dist-dev -maxdepth 1 -name '*-setup.exe' | wc -l)" -eq 1
+
+      - name: Upload dev desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-windows
+          path: dist-dev/*
+          if-no-files-found: error
+
+  publish-dev:
+    name: Publish dev-latest prerelease
+    needs: [build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download dev desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dev-windows
+          path: dist-dev
+
+      - name: Build updater manifest and stage assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          mkdir -p published
+          shopt -s nullglob
+          zips=(dist-dev/*.nsis.zip)
+          sigs=(dist-dev/*.nsis.zip.sig)
+          installers=(dist-dev/*-setup.exe)
+          test "${#zips[@]}" -eq 1
+          test "${#sigs[@]}" -eq 1
+          test "${#installers[@]}" -eq 1
+          cp "${zips[0]}" published/Tacet_windows_x86_64.nsis.zip
+          cp "${sigs[0]}" published/Tacet_windows_x86_64.nsis.zip.sig
+          cp "${installers[0]}" published/Tacet_windows_x86_64_setup.exe
+          python3 - "${sigs[0]}" <<'PY' > published/latest.json
+          import datetime
+          import json
+          import os
+          import sys
+
+          signature = open(sys.argv[1], encoding="utf-8").read().strip()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          url = (
+              f"https://github.com/{repo}/releases/download/dev-latest/"
+              "Tacet_windows_x86_64.nsis.zip"
+          )
+          manifest = {
+              "version": os.environ["DEV_VERSION"],
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime(
+                  "%Y-%m-%dT%H:%M:%SZ"
+              ),
+              "notes": (
+                  "Build dev automatique du commit "
+                  f"{os.environ['GITHUB_SHA']} (run {os.environ['GITHUB_RUN_NUMBER']})."
+              ),
+              "platforms": {
+                  "windows-x86_64": {
+                      "signature": signature,
+                      "url": url,
+                  }
+              },
+          }
+          json.dump(manifest, sys.stdout, ensure_ascii=False, indent=2)
+          sys.stdout.write("\n")
+          PY
+          (cd published && sha256sum Tacet_windows_x86_64_setup.exe Tacet_windows_x86_64.nsis.zip > SHA256SUMS)
+
+      - name: Publish rolling prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          notes="Rolling Windows installer built from the latest commit on main (version ${DEV_VERSION}, commit ${GITHUB_SHA})."
+          if gh release view dev-latest >/dev/null 2>&1; then
+            gh release edit dev-latest --prerelease --title "Dev desktop build (latest main)" --notes "$notes"
+          else
+            gh release create dev-latest --prerelease --target "$GITHUB_SHA" --title "Dev desktop build (latest main)" --notes "$notes"
+          fi
+          gh release upload dev-latest \
+            published/Tacet_windows_x86_64_setup.exe \
+            published/Tacet_windows_x86_64.nsis.zip \
+            published/Tacet_windows_x86_64.nsis.zip.sig \
+            published/SHA256SUMS \
+            --clobber
+          gh release upload dev-latest published/latest.json --clobber
