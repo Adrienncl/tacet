@@ -42,12 +42,20 @@ import { TasksView } from "./components/TasksView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
 import { SettingsView } from "./components/SettingsView";
 import { DevModeView } from "./components/DevModeView";
-import { TeammatesPanel } from "./components/TeammatesPanel";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { NavRail, TacetMark } from "./components/NavRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { DetailsDrawer } from "./components/DetailsDrawer";
 import { MobileTabBar } from "./components/MobileTabBar";
+import { BotsView } from "./components/BotsView";
+import { BotProfileView } from "./components/BotProfileView";
+import { NewBotSheet } from "./components/NewBotSheet";
+import {
+  buildBotProfilePayload,
+  getBotTemplate,
+  uniqueBotName,
+  type CreateBotInput,
+} from "./lib/botTemplates";
 
 const MAX_LIVE_EVENTS = 100;
 
@@ -71,6 +79,7 @@ function initialSection(): NavSection {
 
 const SECTION_TITLES: Record<NavSection, string> = {
   chat: "Accueil",
+  agents: "Mes Bots IA",
   tasks: "Tâches & Routines",
   memory: "Mémoire & Outils",
   settings: "Réglages",
@@ -79,6 +88,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
 
 const SECTION_SUBTITLES: Record<NavSection, string> = {
   chat: "Discutez avec vos assistants et suivez vos sessions.",
+  agents: "Chaque assistant a son rôle, sa mémoire et ses limites.",
   tasks: "Missions, routines et approbations en attente.",
   memory: "Vos souvenirs, fichiers et outils connectés.",
   settings: "Connexion, apparence et options avancées.",
@@ -125,7 +135,8 @@ export function App() {
     null,
   );
   const [handoffs, setHandoffs] = useState<HandoffView[]>([]);
-  const [teammatesOpen, setTeammatesOpen] = useState(false);
+  const [newBotOpen, setNewBotOpen] = useState(false);
+  const [profileAgentName, setProfileAgentName] = useState<string | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
   const [sending, setSending] = useState(false);
 
@@ -442,30 +453,39 @@ export function App() {
   }, [refreshApprovals]);
 
   useEffect(() => {
+    if (section === "agents") void refreshAgents();
     if (section === "tasks") void refreshTasks();
     if (section === "memory") void refreshMemory();
     if (section === "settings") {
       void refreshPairedSessions();
     }
     if (section === "dev") void refreshDev();
-  }, [section, refreshTasks, refreshMemory, refreshPairedSessions, refreshDev]);
+  }, [
+    section,
+    refreshAgents,
+    refreshTasks,
+    refreshMemory,
+    refreshPairedSessions,
+    refreshDev,
+  ]);
 
   const handleSelectSession = (id: string) => {
     setSelectedSessionId(id);
     setPreferredAgent("");
+    setProfileAgentName(null);
     setSection("chat");
     void loadSessionDetail(id);
   };
 
   const handleSelectAgent = (name: string) => {
     setPreferredAgent(name);
+    setProfileAgentName(null);
     setSection("chat");
   };
 
   const handleNavigate = (target: PrimaryNavTarget) => {
     if (target === "agents") {
-      setTeammatesOpen(true);
-      return;
+      setProfileAgentName(null);
     }
     if (target === "chat" && section !== "chat") {
       setPreferredAgent("");
@@ -489,6 +509,91 @@ export function App() {
     } catch (err) {
       pushToast("error", String(err));
     }
+  };
+
+  const handleCreateBot = async (
+    input: CreateBotInput,
+  ): Promise<{ ok: boolean; message?: string }> => {
+    const template = getBotTemplate(input.templateId);
+    if (!template) {
+      return { ok: false, message: "Modèle d'assistant inconnu." };
+    }
+    const agentName = uniqueBotName(
+      input.name,
+      template.defaultName,
+      agents.map((agent) => agent.name),
+    );
+    const payload = buildBotProfilePayload({ ...input, name: agentName }, agentName);
+    let agentSynced = false;
+    try {
+      await api.createAgent(payload);
+      await refreshAgents();
+      agentSynced = true;
+    } catch {
+      // Offline or an older daemon without the agent profile endpoint: keep a
+      // local view so the assistant can still be opened without breaking.
+      const optimistic: TeamAgent = {
+        name: agentName,
+        role:
+          typeof payload.role === "string" ? payload.role : template.role,
+        driver:
+          typeof payload.driver === "string" ? payload.driver : input.driver,
+        description:
+          typeof payload.description === "string"
+            ? payload.description
+            : template.mission,
+        memory_scope:
+          typeof payload.memory_scope === "string"
+            ? payload.memory_scope
+            : `${template.id}-${agentName}`,
+        allowed_tools: Array.isArray(payload.allowed_tools)
+          ? (payload.allowed_tools as string[])
+          : [],
+        active: true,
+        status: "idle",
+      };
+      setAgents((previous) => [
+        ...previous.filter((agent) => agent.name !== agentName),
+        optimistic,
+      ]);
+    }
+
+    let sessionId: string | null = null;
+    try {
+      const created = await api.createSession(
+        `${template.everydayRole} · ${agentName}`,
+      );
+      const sessionObj = created.session as { id?: string } | undefined;
+      sessionId =
+        sessionObj?.id ??
+        (typeof created.id === "string" ? created.id : null);
+      if (sessionId) {
+        setSelectedSessionId(sessionId);
+        await loadSessionDetail(sessionId);
+      }
+      const list = await api.fetchSessions(50);
+      setSessions(list.sessions);
+    } catch {
+      // Keep the focused agent composer usable even while the server is offline.
+    }
+
+    setPreferredAgent(agentName);
+    setProfileAgentName(null);
+    setSection("chat");
+    if (agentSynced && sessionId) {
+      pushToast("success", `${agentName} est prêt !`);
+    } else if (agentSynced) {
+      pushToast(
+        "info",
+        `${agentName} est prêt. La discussion sera créée dès que le serveur répondra.`,
+      );
+    } else {
+      pushToast(
+        "info",
+        `${agentName} est prêt localement. Synchronisation dès que le serveur sera disponible.`,
+      );
+    }
+    return { ok: true };
   };
 
   const handleSendMessage = async (prompt: string, agent?: string) => {
@@ -571,13 +676,14 @@ export function App() {
     (task) => !isTerminalTaskStatus(task.status),
   ).length;
   const pendingWorkCount = approvals.length + pendingTaskCount;
-  const activeTarget: PrimaryNavTarget = teammatesOpen
-    ? "agents"
-    : section === "dev"
-      ? "settings"
-      : section;
+  const activeTarget: PrimaryNavTarget =
+    section === "dev" ? "settings" : section;
   const selectedSession =
     sessions.find((session) => session.id === selectedSessionId) ?? null;
+  const profileAgent =
+    section === "agents" && profileAgentName
+      ? (agents.find((agent) => agent.name === profileAgentName) ?? null)
+      : null;
 
   return (
     <div className="flex h-dvh w-screen flex-col overflow-hidden bg-canvas text-ink md:flex-row">
@@ -600,7 +706,7 @@ export function App() {
         onNavigate={handleNavigate}
         onSelectSession={handleSelectSession}
         onSelectAgent={handleSelectAgent}
-        onAddAgent={() => setTeammatesOpen(true)}
+        onAddAgent={() => setNewBotOpen(true)}
         onCreateSession={() => void handleCreateSession()}
       />
 
@@ -739,9 +845,34 @@ export function App() {
               onStopTurn={handleStopTurn}
               onDecideApproval={handleDecideApproval}
               onOpenSettings={() => setSection("settings")}
-              onOpenTeammates={() => setTeammatesOpen(true)}
+              onOpenTeammates={() => handleNavigate("agents")}
             />
           )}
+
+          {section === "agents" &&
+            (profileAgent ? (
+              <BotProfileView
+                key={profileAgent.name}
+                agent={profileAgent}
+                drivers={drivers}
+                connected={connected}
+                onBack={() => setProfileAgentName(null)}
+                onOpenChat={handleSelectAgent}
+                onAgentsChanged={refreshAgents}
+                onMemoryChanged={() => refreshMemory()}
+                onToast={pushToast}
+              />
+            ) : (
+              <BotsView
+                agents={agents}
+                drivers={drivers}
+                connected={connected}
+                onAddBot={() => setNewBotOpen(true)}
+                onRefresh={() => void refreshAgents()}
+                onOpenBot={handleSelectAgent}
+                onConfigureBot={setProfileAgentName}
+              />
+            ))}
 
           {section === "tasks" && (
             <TasksView
@@ -1169,11 +1300,14 @@ export function App() {
         </div>
       )}
 
-      {/* Teammates management panel */}
-      <TeammatesPanel
-        open={teammatesOpen}
-        onClose={() => setTeammatesOpen(false)}
-        onChanged={refreshAgents}
+      {/* 1-click bot template sheet */}
+      <NewBotSheet
+        open={newBotOpen}
+        agents={agents}
+        drivers={drivers}
+        connected={connected}
+        onClose={() => setNewBotOpen(false)}
+        onCreate={handleCreateBot}
       />
 
       {/* Confirmation modal */}
