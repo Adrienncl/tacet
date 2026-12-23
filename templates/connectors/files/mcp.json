@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "files": {
+      "command": "tacet-mcp-files",
+      "args": [
+        "--root",
+        "./documents",
+        "--read-only-default"
+      ],
+      "timeout_ms": 10000,
+      "network": "none",
+      "max_response_bytes": 262144
+    }
+  }
+}
