@@ -116,6 +116,10 @@ impl Driver for AcpDriver {
         self.config.kind
     }
 
+    fn transport(&self) -> crate::DriverTransport {
+        crate::DriverTransport::Acp
+    }
+
     fn run<'a>(&'a self, request: DriverRunRequest, events: DriverEventSender) -> DriverFuture<'a> {
         Box::pin(async move { run_acp(&self.config, request, &self.state, events).await })
     }
