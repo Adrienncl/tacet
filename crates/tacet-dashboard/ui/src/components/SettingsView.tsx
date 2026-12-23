@@ -6,9 +6,13 @@ import {
   Cpu,
   KeyRound,
   LogOut,
+  Monitor,
+  Moon,
   RefreshCw,
   Server,
   ShieldCheck,
+  Sun,
+  SunMoon,
   Trash2,
 } from "lucide-react";
 import type {
@@ -18,6 +22,7 @@ import type {
   HealthView,
   PairedSessionInfo,
 } from "../types";
+import type { ThemePreference } from "../lib/theme";
 import { formatTimestamp } from "../lib/httpTransport";
 import {
   Badge,
@@ -36,9 +41,12 @@ interface SettingsViewProps {
   health: HealthView | null;
   drivers: DriverInfo[];
   devMode: boolean;
+  theme: ThemePreference;
   pairedSessions: PairedSessionInfo[];
   currentAuthSessionId: string | null;
   onToggleDevMode: (enabled: boolean) => void;
+  onThemeChange: (theme: ThemePreference) => void;
+  onOpenDevMode: () => void;
   onConnectDaemon: (url: string) => Promise<void>;
   onPairWithCode: (code: string) => Promise<void>;
   onSetBearerToken: (token: string) => Promise<void>;
@@ -53,9 +61,12 @@ export function SettingsView({
   health,
   drivers,
   devMode,
+  theme,
   pairedSessions,
   currentAuthSessionId,
   onToggleDevMode,
+  onThemeChange,
+  onOpenDevMode,
   onConnectDaemon,
   onPairWithCode,
   onSetBearerToken,
@@ -113,6 +124,56 @@ export function SettingsView({
           description="Connectez votre serveur Tacet (local ou VPS), suivez vos quotas d'abonnement, sécurisez votre session et ajustez le mode d'affichage."
         />
 
+        {/* Appearance / theme */}
+        <Card>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent">
+                <SunMoon className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-ink">Apparence</h2>
+                <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
+                  Choisissez comment Tacet s'affiche sur cet appareil.
+                </p>
+              </div>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label="Thème de l'interface"
+              className="inline-flex rounded-[10px] border border-border bg-surface-1 p-0.5"
+            >
+              {(
+                [
+                  { id: "auto", label: "Auto", icon: Monitor },
+                  { id: "light", label: "Clair", icon: Sun },
+                  { id: "dark", label: "Sombre", icon: Moon },
+                ] as const
+              ).map((option) => {
+                const Icon = option.icon;
+                const active = theme === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onThemeChange(option.id)}
+                    className={
+                      active
+                        ? "inline-flex items-center gap-1.5 rounded-lg bg-canvas px-2.5 py-1 text-[11.5px] font-semibold text-ink shadow-xs transition-colors"
+                        : "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:text-ink"
+                    }
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{option.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </Card>
+
         {/* Developer Mode toggle */}
         <Card>
           <div className="flex items-center justify-between gap-4">
@@ -129,6 +190,17 @@ export function SettingsView({
                   validation de Pull Requests, permissions fines, journal
                   d'audit et options Git.
                 </p>
+                {devMode && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={onOpenDevMode}
+                    className="mt-2.5"
+                  >
+                    <Code2 className="h-3.5 w-3.5" />
+                    Ouvrir le Mode Développeur
+                  </Button>
+                )}
               </div>
             </div>
             <Switch

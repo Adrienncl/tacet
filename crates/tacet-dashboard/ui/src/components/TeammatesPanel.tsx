@@ -236,7 +236,7 @@ export function TeammatesPanel({
       className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/45 p-4 sm:p-8"
       role="dialog"
       aria-modal="true"
-      aria-label="Coéquipiers généralistes"
+      aria-label="Mes Bots IA"
     >
       <div className="w-full max-w-3xl rounded-2xl border border-border bg-canvas p-5 shadow-xl sm:p-6">
         <div className="mb-4 flex items-start justify-between gap-3">
@@ -244,7 +244,7 @@ export function TeammatesPanel({
             <div className="flex items-center gap-2">
               <Users className="h-4 w-4 text-accent" />
               <h2 className="text-base font-semibold text-ink">
-                Coéquipiers généralistes
+                Mes Bots IA
               </h2>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
@@ -437,7 +437,7 @@ export function TeammatesPanel({
             <SectionHeading
               icon={<Users className="h-4 w-4" />}
               title="Coéquipiers configurés"
-              description={`${profiles.length} profil(s) dans .tacet/agents/*.json`}
+              description={`${profiles.length} profil(s) configuré(s)`}
             />
             {profiles.length === 0 ? (
               <EmptyState

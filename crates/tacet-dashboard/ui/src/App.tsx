@@ -2,14 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertOctagon,
-  Brain,
-  CalendarCheck2,
   CheckCircle2,
-  Code2,
   Info,
-  MessageSquare,
-  Settings,
-  ShieldCheck,
+  PanelRight,
   X,
 } from "lucide-react";
 import type {
@@ -27,6 +22,7 @@ import type {
   NavSection,
   PairedSessionInfo,
   PendingApproval,
+  PrimaryNavTarget,
   RoutineInput,
   RoutineItem,
   RoutineRunItem,
@@ -38,6 +34,12 @@ import type {
   ToastMessage,
 } from "./types";
 import { api, listenLiveUpdates } from "./lib/tauri";
+import {
+  applyTheme,
+  readStoredTheme,
+  storeTheme,
+  type ThemePreference,
+} from "./lib/theme";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
@@ -45,7 +47,10 @@ import { SettingsView } from "./components/SettingsView";
 import { DevModeView } from "./components/DevModeView";
 import { TeammatesPanel } from "./components/TeammatesPanel";
 import { ConfirmModal } from "./components/ConfirmModal";
-import { Badge, Button } from "./components/ui";
+import { NavRail, TacetMark } from "./components/NavRail";
+import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
+import { DetailsDrawer } from "./components/DetailsDrawer";
+import { MobileTabBar } from "./components/MobileTabBar";
 
 const MAX_LIVE_EVENTS = 100;
 
@@ -67,36 +72,45 @@ function initialSection(): NavSection {
   return "chat";
 }
 
-function TacetMark({ className = "h-4 w-4" }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      className={className}
-      aria-hidden="true"
-    >
-      <path
-        d="M5 7.5H19M12 7.5V17.5M8.5 17.5H15.5"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 const SECTION_TITLES: Record<NavSection, string> = {
-  chat: "Chat",
+  chat: "Accueil",
   tasks: "Tâches & Routines",
   memory: "Mémoire & Outils",
   settings: "Réglages",
   dev: "Mode Développeur",
 };
 
+const SECTION_SUBTITLES: Record<NavSection, string> = {
+  chat: "Discutez avec vos assistants et suivez vos sessions.",
+  tasks: "Missions, routines et approbations en attente.",
+  memory: "Vos souvenirs, fichiers et outils connectés.",
+  settings: "Connexion, apparence et options avancées.",
+  dev: "Équipe, permissions et journal d'activité.",
+};
+
+function isTerminalTaskStatus(status?: string): boolean {
+  const normalized = (status ?? "").toLowerCase();
+  return [
+    "success",
+    "done",
+    "completed",
+    "fail",
+    "error",
+    "cancel",
+    "interrupt",
+    "stop",
+  ].some((marker) => normalized.includes(marker));
+}
+
 export function App() {
   const [section, setSection] = useState<NavSection>(initialSection);
   const [devMode, setDevMode] = useState(false);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(
+    () => readStoredTheme(),
+  );
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [preferredAgent, setPreferredAgent] = useState("");
+  const [emergencyStopped, setEmergencyStopped] = useState(false);
 
   const [config, setConfig] = useState<DashboardConfigView | null>(null);
   const [authStatus, setAuthStatus] = useState<AuthStatus>({
@@ -225,13 +239,21 @@ export function App() {
       setHealth(healthRes);
       setConnected(true);
 
-      const [sessionsRes, teamRes, approvalsRes, driversRes] =
-        await Promise.allSettled([
-          api.fetchSessions(50),
-          api.fetchTeam(),
-          api.fetchApprovals(),
-          api.fetchDrivers(),
-        ]);
+      const [
+        sessionsRes,
+        teamRes,
+        approvalsRes,
+        driversRes,
+        tasksRes,
+        memoryRes,
+      ] = await Promise.allSettled([
+        api.fetchSessions(50),
+        api.fetchTeam(),
+        api.fetchApprovals(),
+        api.fetchDrivers(),
+        api.fetchTasks(30),
+        api.fetchMemory(),
+      ]);
 
       if (sessionsRes.status === "fulfilled") {
         setSessions(sessionsRes.value.sessions);
@@ -259,6 +281,18 @@ export function App() {
       if (driversRes.status === "fulfilled") {
         const raw = driversRes.value.drivers ?? driversRes.value;
         setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
+      }
+      if (tasksRes.status === "fulfilled") {
+        const list = Array.isArray(tasksRes.value.tasks)
+          ? (tasksRes.value.tasks as TaskItem[])
+          : [];
+        setTasks(list);
+      }
+      if (memoryRes.status === "fulfilled") {
+        const list = Array.isArray(memoryRes.value.entries)
+          ? (memoryRes.value.entries as MemoryEntry[])
+          : [];
+        setMemoryEntries(list);
       }
     } catch {
       setConnected(false);
@@ -381,6 +415,23 @@ export function App() {
   }, [refreshCore]);
 
   useEffect(() => {
+    applyTheme(themePreference);
+    if (themePreference !== "auto" || typeof window === "undefined") return;
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const handleSystemChange = () => {
+      applyTheme("auto");
+    };
+    media.addEventListener?.("change", handleSystemChange);
+    return () => media.removeEventListener?.("change", handleSystemChange);
+  }, [themePreference]);
+
+  const handleThemeChange = (next: ThemePreference) => {
+    setThemePreference(next);
+    storeTheme(next);
+  };
+
+  useEffect(() => {
     let unlisten: (() => void) | null = null;
     void (async () => {
       unlisten = await listenLiveUpdates((update) => {
@@ -412,7 +463,25 @@ export function App() {
 
   const handleSelectSession = (id: string) => {
     setSelectedSessionId(id);
+    setPreferredAgent("");
+    setSection("chat");
     void loadSessionDetail(id);
+  };
+
+  const handleSelectAgent = (name: string) => {
+    setPreferredAgent(name);
+    setSection("chat");
+  };
+
+  const handleNavigate = (target: PrimaryNavTarget) => {
+    if (target === "agents") {
+      setTeammatesOpen(true);
+      return;
+    }
+    if (target === "chat" && section !== "chat") {
+      setPreferredAgent("");
+    }
+    setSection(target);
   };
 
   const handleCreateSession = async () => {
@@ -422,6 +491,8 @@ export function App() {
       const newId = sessionObj?.id;
       const list = await api.fetchSessions(50);
       setSessions(list.sessions);
+      setPreferredAgent("");
+      setSection("chat");
       if (newId) {
         setSelectedSessionId(newId);
         await loadSessionDetail(newId);
@@ -487,255 +558,176 @@ export function App() {
       danger: true,
       action: async () => {
         await api.emergencyStop();
+        setEmergencyStopped(true);
         pushToast("info", "Arrêt d'urgence activé.");
       },
     });
   };
 
-  interface NavItem {
-    id: NavSection;
-    label: string;
-    mobileLabel: string;
-    icon: React.ComponentType<{ className?: string }>;
-    badge?: number;
-  }
+  const requestEmergencyReset = () => {
+    setConfirmDialog({
+      title: "Réinitialiser l'arrêt d'urgence ?",
+      description:
+        "Les nouvelles discussions et tâches pourront redémarrer normalement.",
+      confirmLabel: "Réinitialiser",
+      action: async () => {
+        await api.emergencyReset();
+        setEmergencyStopped(false);
+        pushToast("success", "Arrêt d'urgence réinitialisé.");
+      },
+    });
+  };
 
-  const primaryNavItems: NavItem[] = [
-    {
-      id: "chat",
-      label: "Chat",
-      mobileLabel: "Chat",
-      icon: MessageSquare,
-      badge: approvals.length > 0 ? approvals.length : undefined,
-    },
-    {
-      id: "tasks",
-      label: "Tâches & Routines",
-      mobileLabel: "Tâches",
-      icon: CalendarCheck2,
-    },
-    {
-      id: "memory",
-      label: "Mémoire & Outils",
-      mobileLabel: "Mémoire",
-      icon: Brain,
-    },
-    {
-      id: "settings",
-      label: "Réglages",
-      mobileLabel: "Réglages",
-      icon: Settings,
-    },
-  ];
-
-  const allNavItems: NavItem[] = devMode
-    ? [
-        ...primaryNavItems,
-        {
-          id: "dev",
-          label: "Développeur",
-          mobileLabel: "Dev",
-          icon: Code2,
-        },
-      ]
-    : primaryNavItems;
+  const pendingTaskCount = tasks.filter(
+    (task) => !isTerminalTaskStatus(task.status),
+  ).length;
+  const pendingWorkCount = approvals.length + pendingTaskCount;
+  const activeTarget: PrimaryNavTarget = teammatesOpen
+    ? "agents"
+    : section === "dev"
+      ? "settings"
+      : section;
+  const selectedSession =
+    sessions.find((session) => session.id === selectedSessionId) ?? null;
 
   return (
     <div className="flex h-dvh w-screen flex-col overflow-hidden bg-canvas text-ink md:flex-row">
-      {/* Desktop left navigation sidebar */}
-      <aside
-        aria-label="Navigation principale"
-        className="hidden w-60 shrink-0 flex-col border-r border-border bg-surface-1 md:flex"
-      >
-        {/* Brand header */}
-        <div className="flex h-12 items-center justify-between border-b border-border-subtle px-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent">
-              <TacetMark className="h-4 w-4" />
-            </div>
-            <span className="text-sm font-semibold tracking-tight text-ink">
-              Tacet
-            </span>
-          </div>
-          <span
-            title={connected ? "Daemon connecté" : "Daemon hors ligne"}
-            className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted"
-          >
-            <span
-              className={
-                connected
-                  ? "h-1.5 w-1.5 rounded-full bg-success"
-                  : "h-1.5 w-1.5 rounded-full bg-ink-muted/60"
-              }
-            />
-            <span>{connected ? "Actif" : "Hors ligne"}</span>
-          </span>
-        </div>
+      <NavRail
+        active={activeTarget}
+        pendingCount={pendingWorkCount}
+        onNavigate={handleNavigate}
+      />
 
-        {/* Navigation links */}
-        <nav className="flex-1 overflow-y-auto px-2.5 py-3">
-          <div className="space-y-0.5">
-            {primaryNavItems.map((item) => {
-              const Icon = item.icon;
-              const active = section === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSection(item.id)}
-                  aria-current={active ? "page" : undefined}
-                  className={
-                    active
-                      ? "group relative flex w-full items-center justify-between rounded-xl bg-surface-3 px-3 py-2 text-[13px] font-medium text-ink shadow-xs transition-colors"
-                      : "group relative flex w-full items-center justify-between rounded-xl px-3 py-2 text-[13px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
-                  }
-                >
-                  <span className="flex items-center gap-2.5">
-                    <Icon
-                      className={
-                        active
-                          ? "h-4 w-4 text-accent"
-                          : "h-4 w-4 text-ink-muted transition-colors group-hover:text-ink-secondary"
-                      }
-                    />
-                    <span>{item.label}</span>
-                  </span>
-                  {item.badge !== undefined && (
-                    <span className="tabular-nums rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold leading-none text-accent-ink">
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {devMode && (
-            <div className="mt-5 border-t border-border-subtle pt-4">
-              <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                Avancé
-              </div>
-              <button
-                type="button"
-                onClick={() => setSection("dev")}
-                aria-current={section === "dev" ? "page" : undefined}
-                className={
-                  section === "dev"
-                    ? "group flex w-full items-center gap-2.5 rounded-xl bg-surface-3 px-3 py-2 text-[13px] font-medium text-ink shadow-xs transition-colors"
-                    : "group flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
-                }
-              >
-                <Code2
-                  className={
-                    section === "dev"
-                      ? "h-4 w-4 text-accent"
-                      : "h-4 w-4 text-ink-muted group-hover:text-ink-secondary"
-                  }
-                />
-                <span>Mode Développeur</span>
-              </button>
-            </div>
-          )}
-        </nav>
-
-        {/* Daemon & session footer */}
-        <div className="border-t border-border-subtle p-3">
-          <button
-            type="button"
-            onClick={() => setSection("settings")}
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-2/70 px-3 py-2 text-left transition-colors hover:border-border hover:bg-surface-2"
-          >
-            <div className="min-w-0">
-              <div className="truncate font-mono text-[11px] text-ink-secondary">
-                {(config?.api_url ?? "http://127.0.0.1:7878").replace(
-                  /^https?:\/\//,
-                  "",
-                )}
-              </div>
-              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-ink-muted">
-                <span
-                  className={
-                    authStatus.authenticated
-                      ? "h-1.5 w-1.5 rounded-full bg-success"
-                      : "h-1.5 w-1.5 rounded-full bg-warning"
-                  }
-                />
-                <span>
-                  {authStatus.authenticated ? "Session active" : "Lecture seule"}
-                </span>
-              </div>
-            </div>
-            <ShieldCheck
-              className={
-                authStatus.authenticated
-                  ? "h-4 w-4 shrink-0 text-success"
-                  : "h-4 w-4 shrink-0 text-ink-muted"
-              }
-            />
-          </button>
-        </div>
-      </aside>
+      <WorkspaceSidebar
+        section={activeTarget}
+        sessions={sessions}
+        selectedSessionId={selectedSessionId}
+        selectedAgent={preferredAgent}
+        agents={agents}
+        openTasksCount={pendingWorkCount}
+        memoryCount={memoryEntries.length}
+        connected={connected}
+        emergencyStopped={emergencyStopped}
+        onNavigate={handleNavigate}
+        onSelectSession={handleSelectSession}
+        onSelectAgent={handleSelectAgent}
+        onAddAgent={() => setTeammatesOpen(true)}
+        onCreateSession={() => void handleCreateSession()}
+      />
 
       {/* Main content column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Unified top header (mobile + desktop) */}
-        <header className="safe-top safe-x flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border bg-surface-1/90 px-4 backdrop-blur-md md:bg-canvas/90 md:px-5">
-          {/* Left: brand on mobile, view title on desktop */}
+        <header className="safe-top safe-x flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-canvas/90 px-4 backdrop-blur-xl md:px-5">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex items-center gap-2 md:hidden">
-              <div className="flex h-7 w-7 items-center justify-center rounded-lg border border-accent-border bg-accent-soft text-accent">
+              <div className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-ink text-canvas">
                 <TacetMark className="h-4 w-4" />
               </div>
               <span className="text-sm font-semibold tracking-tight text-ink">
                 Tacet
               </span>
             </div>
-            <h2 className="hidden truncate text-sm font-medium tracking-tight text-ink md:block">
-              {SECTION_TITLES[section]}
-            </h2>
+            <div className="hidden min-w-0 md:block">
+              <h2 className="truncate text-sm font-semibold tracking-tight text-ink">
+                {SECTION_TITLES[section]}
+              </h2>
+              <p className="truncate text-[11px] text-ink-secondary">
+                {SECTION_SUBTITLES[section]}
+              </p>
+            </div>
           </div>
 
-          {/* Right: status indicators & accessible emergency stop */}
           <div className="flex shrink-0 items-center gap-2">
-            <Badge
-              tone={connected ? "success" : "neutral"}
-              dot
-              pulse={connected}
-              className="hidden sm:inline-flex"
-            >
-              {connected ? "Connecté" : "Hors ligne"}
-            </Badge>
-
             <button
               type="button"
               onClick={() => setSection("settings")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface-2 px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-border-strong hover:text-ink"
+              title={
+                authStatus.authenticated
+                  ? "Session active"
+                  : connected
+                    ? "Ouvrir la connexion"
+                    : "Serveur hors ligne"
+              }
+              className="hidden h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink sm:inline-flex"
             >
               <span
                 className={
-                  authStatus.authenticated
+                  connected
                     ? "h-1.5 w-1.5 rounded-full bg-success"
-                    : "h-1.5 w-1.5 rounded-full bg-ink-muted"
+                    : "h-1.5 w-1.5 rounded-full bg-warning"
                 }
               />
               <span>
-                {authStatus.authenticated ? "Session active" : "Connexion"}
+                {authStatus.authenticated
+                  ? "Session active"
+                  : connected
+                    ? "Connexion"
+                    : "Hors ligne"}
               </span>
             </button>
 
-            <Button
-              variant="danger-subtle"
-              size="xs"
-              onClick={requestEmergencyStop}
-              title="Activer l'arrêt d'urgence"
-              aria-label="Arrêt d'urgence"
-              className="rounded-full"
+            <button
+              type="button"
+              onClick={() => setDetailsOpen((open) => !open)}
+              aria-expanded={detailsOpen}
+              className={
+                detailsOpen
+                  ? "inline-flex h-8 items-center gap-1.5 rounded-full border border-transparent bg-accent px-3 text-[11.5px] font-medium text-accent-ink transition-colors"
+                  : "inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-3 text-[11.5px] font-medium text-ink transition-colors hover:bg-surface-2"
+              }
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+              <span>Détails</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={
+                emergencyStopped ? requestEmergencyReset : requestEmergencyStop
+              }
+              title={
+                emergencyStopped
+                  ? "Réinitialiser l'arrêt d'urgence"
+                  : "Activer l'arrêt d'urgence"
+              }
+              aria-label={
+                emergencyStopped
+                  ? "Arrêt d'urgence actif, réinitialiser"
+                  : "Arrêt d'urgence"
+              }
+              className={
+                emergencyStopped
+                  ? "inline-flex h-8 items-center gap-1.5 rounded-full border border-danger-border bg-danger-soft px-2.5 text-[11px] font-semibold text-danger transition-colors"
+                  : "inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-danger-border hover:bg-danger-soft hover:text-danger"
+              }
             >
               <AlertOctagon className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Arrêt d'urgence</span>
-            </Button>
+              <span className={emergencyStopped ? "inline" : "hidden sm:inline"}>
+                {emergencyStopped
+                  ? "Arrêt d'urgence actif"
+                  : "Arrêt d'urgence"}
+              </span>
+            </button>
           </div>
         </header>
+
+        {emergencyStopped && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-center gap-2 border-b border-danger-border bg-danger-soft px-4 py-1.5 text-[11px] font-medium text-danger"
+          >
+            <AlertOctagon className="h-3.5 w-3.5 shrink-0" />
+            <span>Arrêt d'urgence actif — aucune nouvelle tâche ne démarre.</span>
+            <button
+              type="button"
+              onClick={requestEmergencyReset}
+              className="underline underline-offset-2 hover:no-underline"
+            >
+              Réinitialiser
+            </button>
+          </div>
+        )}
 
         {/* Active view */}
         <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas">
@@ -751,6 +743,7 @@ export function App() {
               agents={agents}
               handoffs={handoffs}
               authStatus={authStatus}
+              preselectedAgent={preferredAgent}
               onSelectSession={handleSelectSession}
               onCreateSession={handleCreateSession}
               onSendMessage={handleSendMessage}
@@ -988,6 +981,7 @@ export function App() {
               health={health}
               drivers={drivers}
               devMode={devMode}
+              theme={themePreference}
               pairedSessions={pairedSessions}
               currentAuthSessionId={currentAuthSessionId}
               onToggleDevMode={(enabled) => {
@@ -999,6 +993,8 @@ export function App() {
                     : "Mode Développeur désactivé.",
                 );
               }}
+              onThemeChange={handleThemeChange}
+              onOpenDevMode={() => setSection("dev")}
               onConnectDaemon={async (url) => {
                 try {
                   const next = await api.connectDaemon(url);
@@ -1022,6 +1018,7 @@ export function App() {
                   setPairedSessions([]);
                   setCurrentAuthSessionId(null);
                   setPermissionsJson('{\n  "allow": [],\n  "deny": []\n}');
+                  setEmergencyStopped(false);
                   pushToast("success", "Serveur mis à jour.");
                   await refreshCore();
                   await refreshPairedSessions();
@@ -1172,6 +1169,7 @@ export function App() {
               onEmergencyReset={async () => {
                 try {
                   await api.emergencyReset();
+                  setEmergencyStopped(false);
                   pushToast("success", "Arrêt d'urgence réinitialisé.");
                 } catch (err) {
                   pushToast("error", String(err));
@@ -1182,42 +1180,25 @@ export function App() {
         </main>
       </div>
 
-      {/* Mobile bottom navigation bar */}
-      <nav
-        aria-label="Navigation mobile"
-        className="safe-bottom safe-x flex shrink-0 items-stretch border-t border-border bg-surface-1/95 backdrop-blur-md md:hidden"
-      >
-        {allNavItems.map((item) => {
-          const Icon = item.icon;
-          const active = section === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setSection(item.id)}
-              aria-current={active ? "page" : undefined}
-              className={
-                active
-                  ? "relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[11px] font-medium text-accent transition-colors"
-                  : "relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[11px] font-medium text-ink-muted transition-colors active:bg-surface-2"
-              }
-            >
-              {active && (
-                <span className="absolute top-0 right-4 left-4 h-0.5 rounded-b-full bg-accent" />
-              )}
-              <span className="relative">
-                <Icon className="h-5 w-5" />
-                {item.badge !== undefined && (
-                  <span className="tabular-nums absolute -top-1.5 -right-2.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-bold leading-none text-accent-ink">
-                    {item.badge}
-                  </span>
-                )}
-              </span>
-              <span className="truncate">{item.mobileLabel}</span>
-            </button>
-          );
-        })}
-      </nav>
+      <DetailsDrawer
+        open={detailsOpen}
+        onClose={() => setDetailsOpen(false)}
+        selectedSessionId={selectedSessionId}
+        selectedSession={selectedSession}
+        sessionDetail={sessionDetail}
+        memoryEntries={memoryEntries}
+        agents={agents}
+        drivers={drivers}
+        connected={connected}
+        authStatus={authStatus}
+        emergencyStopped={emergencyStopped}
+      />
+
+      <MobileTabBar
+        active={activeTarget}
+        pendingCount={pendingWorkCount}
+        onNavigate={handleNavigate}
+      />
 
       {/* Floating toast notifications */}
       {toasts.length > 0 && (
