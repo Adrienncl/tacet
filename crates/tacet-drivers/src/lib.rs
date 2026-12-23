@@ -5,6 +5,7 @@
 //! [`DriverEvent`] progress, stop on quota exhaustion, and kill their child
 //! process group on cancellation.
 
+pub mod acp;
 pub mod agents;
 pub mod agy;
 pub mod api;
@@ -19,6 +20,7 @@ pub mod registry;
 pub mod review;
 pub mod sandbox;
 
+pub use acp::AcpDriver;
 pub use agy::AgyDriver;
 pub use api::ApiDriver;
 pub use codex::CodexDriver;
