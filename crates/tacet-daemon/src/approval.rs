@@ -156,6 +156,13 @@ pub(crate) struct ApprovalManager {
     max_pending: usize,
 }
 
+/// Outcome of waiting for a human decision on a registered approval request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApprovalWaitOutcome {
+    Approved,
+    Denied { reason: String, expired: bool },
+}
+
 impl ApprovalManager {
     pub(crate) fn new(
         events: Arc<EventHub>,
@@ -171,6 +178,66 @@ impl ApprovalManager {
             clock,
             timeout,
             max_pending: max_pending.max(1),
+        }
+    }
+
+    /// Waits for a registered approval request to be decided, expired, or
+    /// cancelled by daemon shutdown. Defaults to deny on every non-approval
+    /// outcome and cleans up the pending entry.
+    pub(crate) async fn wait_for_decision(
+        self: &Arc<Self>,
+        ticket: ApprovalTicket,
+        shutdown: &CancellationToken,
+    ) -> ApprovalWaitOutcome {
+        let approval_id = ticket.approval_id;
+        let mut receiver = ticket.receiver;
+        let Some(timeout) = self.timeout else {
+            let reason = "interactive approval is disabled".to_string();
+            self.cancel(&approval_id, ApprovalDecision::Denied, &reason)
+                .await;
+            return ApprovalWaitOutcome::Denied {
+                reason,
+                expired: false,
+            };
+        };
+        let mut guard = PendingApprovalGuard::new(Arc::clone(self), approval_id.clone());
+        let deadline = tokio::time::Instant::now() + timeout;
+        let resolution = tokio::select! {
+            biased;
+            received = &mut receiver => {
+                guard.disarm();
+                match received {
+                    Ok(resolution) => resolution,
+                    Err(_) => {
+                        return ApprovalWaitOutcome::Denied {
+                            reason: "tool approval request cancelled".to_string(),
+                            expired: false,
+                        };
+                    }
+                }
+            }
+            _ = shutdown.cancelled() => {
+                guard.disarm();
+                let reason = "tool approval cancelled: daemon shutting down";
+                self.cancel(&approval_id, ApprovalDecision::Denied, reason).await;
+                return ApprovalWaitOutcome::Denied {
+                    reason: reason.to_string(),
+                    expired: false,
+                };
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                guard.disarm();
+                let reason = format!("tool approval timed out after {}", format_timeout(timeout));
+                self.cancel(&approval_id, ApprovalDecision::Expired, &reason).await;
+                return ApprovalWaitOutcome::Denied { reason, expired: true };
+            }
+        };
+        match resolution.decision {
+            ApprovalDecision::Approved => ApprovalWaitOutcome::Approved,
+            ApprovalDecision::Denied | ApprovalDecision::Expired => ApprovalWaitOutcome::Denied {
+                reason: resolution.reason,
+                expired: resolution.decision == ApprovalDecision::Expired,
+            },
         }
     }
 

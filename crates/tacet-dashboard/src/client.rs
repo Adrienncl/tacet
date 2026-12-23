@@ -440,6 +440,55 @@ impl ApiClient {
         self.get_json_value("/v1/approvals").await
     }
 
+    /// Fetches `GET /v1/routines`.
+    pub async fn list_routines(&self, limit: usize) -> Result<Value, DashboardError> {
+        let limit = clamp_limit(limit, 200);
+        self.get_json_value(&format!("/v1/routines?limit={limit}"))
+            .await
+    }
+
+    /// Fetches `GET /v1/routines/{id}`.
+    pub async fn get_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        self.get_json_value(&format!("/v1/routines/{segment}"))
+            .await
+    }
+
+    /// Creates a guided routine via `POST /v1/routines`.
+    pub async fn create_routine(&self, payload: &Value) -> Result<Value, DashboardError> {
+        self.post_json_value("/v1/routines", Some(payload)).await
+    }
+
+    /// Updates a guided routine via `PUT /v1/routines/{id}`.
+    pub async fn update_routine(&self, id: &str, payload: &Value) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        self.put_json_value(&format!("/v1/routines/{segment}"), payload)
+            .await
+    }
+
+    /// Deletes a guided routine via `DELETE /v1/routines/{id}`.
+    pub async fn delete_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        self.delete_json_value(&format!("/v1/routines/{segment}"))
+            .await
+    }
+
+    /// Starts a guided routine run via `POST /v1/routines/{id}/run`.
+    pub async fn run_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        let payload = json!({});
+        self.post_json_value(&format!("/v1/routines/{segment}/run"), Some(&payload))
+            .await
+    }
+
+    /// Fetches `GET /v1/routines/{id}/runs`.
+    pub async fn list_routine_runs(&self, id: &str, limit: usize) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        let limit = clamp_limit(limit, 100);
+        self.get_json_value(&format!("/v1/routines/{segment}/runs?limit={limit}"))
+            .await
+    }
+
     /// Approves or denies a pending tool approval via `POST /v1/approvals/{id}/approve|deny`.
     pub async fn decide_approval(&self, id: &str, approve: bool) -> Result<Value, DashboardError> {
         let segment = encode_session_id(id)?;

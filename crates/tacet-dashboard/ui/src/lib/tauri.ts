@@ -198,6 +198,34 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_task", { id })
       : httpTransport.api.fetchTask(id),
+  fetchRoutines: (limit = 50) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_routines", { limit })
+      : httpTransport.api.fetchRoutines(limit),
+  fetchRoutine: (id: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_routine", { id })
+      : httpTransport.api.fetchRoutine(id),
+  createRoutine: (payload: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("create_routine", { payload })
+      : httpTransport.api.createRoutine(payload),
+  updateRoutine: (id: string, payload: Record<string, unknown>) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("update_routine", { id, payload })
+      : httpTransport.api.updateRoutine(id, payload),
+  deleteRoutine: (id: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("delete_routine", { id })
+      : httpTransport.api.deleteRoutine(id),
+  runRoutine: (id: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("run_routine", { id })
+      : httpTransport.api.runRoutine(id),
+  fetchRoutineRuns: (id: string, limit = 20) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_routine_runs", { id, limit })
+      : httpTransport.api.fetchRoutineRuns(id, limit),
   launchTask: (
     input: string,
     options?: { push?: boolean; pr?: boolean; agent?: string },

@@ -350,6 +350,77 @@ async fn fetch_tasks(state: State<'_, AppState>, limit: Option<usize>) -> Result
 }
 
 #[tauri::command]
+async fn fetch_routines(state: State<'_, AppState>, limit: Option<usize>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_routines(limit.unwrap_or(50))
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_routine(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .get_routine(&id)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn create_routine(state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .create_routine(&payload)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn update_routine(
+    state: State<'_, AppState>,
+    id: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .update_routine(&id, &payload)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn delete_routine(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .delete_routine(&id)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn run_routine(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .run_routine(&id)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_routine_runs(
+    state: State<'_, AppState>,
+    id: String,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .list_routine_runs(&id, limit.unwrap_or(20))
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_task(state: State<'_, AppState>, id: String) -> Result<Value, String> {
     let backend = state.backend()?;
     backend.get_task(&id).await.map_err(|error| error.message)
@@ -779,6 +850,13 @@ fn main() {
             teardown_browser_session,
             fetch_tasks,
             fetch_task,
+            fetch_routines,
+            fetch_routine,
+            create_routine,
+            update_routine,
+            delete_routine,
+            run_routine,
+            fetch_routine_runs,
             launch_task,
             validate_pr,
             fetch_memory,

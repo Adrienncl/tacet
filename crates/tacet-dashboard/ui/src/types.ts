@@ -142,6 +142,60 @@ export interface TaskItem {
   report?: Record<string, unknown>;
 }
 
+export type RoutineTriggerMode = "manual" | "schedule" | "event";
+
+export interface RoutineStep {
+  title: string;
+  instruction: string;
+  requires_approval: boolean;
+}
+
+export interface RoutineItem {
+  id: string;
+  name: string;
+  description: string;
+  steps: RoutineStep[];
+  trigger_mode: RoutineTriggerMode | string;
+  trigger_config: string;
+  agent?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface RoutineInput {
+  name: string;
+  description: string;
+  steps: RoutineStep[];
+  trigger_mode: RoutineTriggerMode;
+  trigger_config: string;
+  agent?: string;
+}
+
+export interface RoutineRunStep {
+  index: number;
+  title?: string;
+  requires_approval?: boolean;
+  status: string;
+  answer?: string | null;
+  error?: string | null;
+}
+
+export interface RoutineRunItem {
+  id: string;
+  routine_id: string;
+  status: string;
+  trigger: string;
+  current_step: number;
+  session_id?: string | null;
+  started_at?: number;
+  finished_at?: number | null;
+  steps?: RoutineRunStep[];
+  error_code?: string | null;
+  error?: string | null;
+  created_at?: number;
+  updated_at?: number;
+}
+
 export interface MemoryEntry {
   id: number;
   category: "fact" | "lesson" | "rule" | string;

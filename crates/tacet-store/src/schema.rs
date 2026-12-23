@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -218,6 +218,36 @@ CREATE TABLE connector_bindings (
 CREATE INDEX idx_connector_bindings_agent ON connector_bindings(agent);
 "#;
 
+const SCHEMA_V11: &str = r#"
+CREATE TABLE routines (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    trigger_mode TEXT NOT NULL CHECK (trigger_mode IN ('manual', 'schedule', 'event')),
+    trigger_config TEXT NOT NULL,
+    agent TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE routine_runs (
+    id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (
+        status IN ('running', 'awaiting_approval', 'success', 'failed', 'denied')
+    ),
+    trigger TEXT NOT NULL CHECK (trigger IN ('manual', 'schedule', 'event')),
+    current_step INTEGER NOT NULL DEFAULT 0,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_routine_runs_routine_created
+    ON routine_runs(routine_id, created_at DESC, id DESC);
+"#;
+
 fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(
         "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
@@ -290,6 +320,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(8, SCHEMA_V8),
     Migration::sql(9, SCHEMA_V9),
     Migration::sql(10, SCHEMA_V10),
+    Migration::sql(11, SCHEMA_V11),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -503,6 +534,8 @@ mod tests {
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         assert!(table_exists(&conn, "daily_agent_usage"));
+        assert!(table_exists(&conn, "routines"));
+        assert!(table_exists(&conn, "routine_runs"));
         let sessions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE id = 'old'",
@@ -522,8 +555,8 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 10);
-        assert_eq!(MIGRATIONS.len(), 10);
+        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(MIGRATIONS.len(), 11);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
@@ -534,11 +567,14 @@ mod tests {
         assert_eq!(MIGRATIONS[7].target_version, 8);
         assert_eq!(MIGRATIONS[8].target_version, 9);
         assert_eq!(MIGRATIONS[9].target_version, 10);
+        assert_eq!(MIGRATIONS[10].target_version, 11);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         assert!(table_exists(&conn, "daily_agent_usage"));
+        assert!(table_exists(&conn, "routines"));
+        assert!(table_exists(&conn, "routine_runs"));
         assert!(table_exists(&conn, "connector_bindings"));
         assert!(table_exists(&conn, "handoffs"));
         let usage_index: i64 = conn
@@ -643,7 +679,10 @@ mod tests {
             "task_runs",
             "long_term_memory",
             "mission_checkpoints",
+            "routines",
+            "routine_runs",
             "handoffs",
+            "connector_bindings",
         ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
@@ -953,5 +992,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(runs, 3);
+    }
+
+    #[test]
+    fn migration_v11_adds_routines_without_losing_existing_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_with_migrations(
+            &mut conn,
+            &[
+                Migration::sql(1, SCHEMA_V1),
+                Migration::sql(2, SCHEMA_V2),
+                Migration::sql(3, SCHEMA_V3),
+                Migration::sql(4, SCHEMA_V4),
+                Migration::sql(5, SCHEMA_V5),
+                Migration::sql(6, SCHEMA_V6),
+                Migration::rust(7, migrate_v7_audit_chain),
+                Migration::sql(8, SCHEMA_V8),
+            ],
+            8,
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions (id, created_at, updated_at) VALUES ('s1', 1, 2);
+             INSERT INTO settings (key, value) VALUES ('model', 'kept');
+             INSERT INTO long_term_memory (category, content, source, created_at)
+             VALUES ('rule', 'kept memory', 'user', 1);",
+        )
+        .unwrap();
+        configure_and_initialize(&mut conn).unwrap();
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
+        assert!(table_exists(&conn, "routines"));
+        assert!(table_exists(&conn, "routine_runs"));
+        let routine_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_routine_runs_routine_created'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(routine_index, 1);
+        let model: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, "kept");
+        let memory: String = conn
+            .query_row("SELECT content FROM long_term_memory", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(memory, "kept memory");
     }
 }
