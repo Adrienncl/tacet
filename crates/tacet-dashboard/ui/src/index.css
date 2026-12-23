@@ -2,46 +2,127 @@
 
 /*
  * Tacet Design System Tokens
- * Sober dark-first palette with warm precision accents and hairline elevation.
+ * Neutral light/dark surfaces with a blue primary accent, hairline borders
+ * and calm, spacious typography. Runtime values resolve from
+ * data-theme="light" | "dark" on the document root.
  */
-@theme {
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --tacet-canvas: #ffffff;
+  --tacet-rail: #efeff2;
+  --tacet-surface-1: #f7f7f9;
+  --tacet-surface-2: #f2f2f5;
+  --tacet-surface-3: #e8e8ed;
+  --tacet-surface-hover: #e2e2e7;
+
+  --tacet-border-subtle: rgba(0, 0, 0, 0.055);
+  --tacet-border: rgba(0, 0, 0, 0.08);
+  --tacet-border-strong: rgba(0, 0, 0, 0.14);
+
+  --tacet-ink: #1d1d1f;
+  --tacet-ink-secondary: #6e6e73;
+  --tacet-ink-muted: #86868b;
+
+  --tacet-accent: #0071e3;
+  --tacet-accent-hover: #0077ed;
+  --tacet-accent-ink: #ffffff;
+  --tacet-accent-soft: rgba(0, 113, 227, 0.1);
+  --tacet-accent-border: rgba(0, 113, 227, 0.26);
+
+  --tacet-success: #28cd41;
+  --tacet-success-soft: rgba(40, 205, 65, 0.12);
+  --tacet-success-border: rgba(40, 205, 65, 0.28);
+
+  --tacet-warning: #ff9500;
+  --tacet-warning-soft: rgba(255, 149, 0, 0.13);
+  --tacet-warning-border: rgba(255, 149, 0, 0.28);
+
+  --tacet-danger: #ff3b30;
+  --tacet-danger-solid: #d70015;
+  --tacet-danger-soft: rgba(255, 59, 48, 0.1);
+  --tacet-danger-border: rgba(255, 59, 48, 0.25);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --tacet-canvas: #141416;
+  --tacet-rail: #101012;
+  --tacet-surface-1: #1a1a1d;
+  --tacet-surface-2: #232327;
+  --tacet-surface-3: #2a2a2f;
+  --tacet-surface-hover: #323238;
+
+  --tacet-border-subtle: rgba(255, 255, 255, 0.055);
+  --tacet-border: rgba(255, 255, 255, 0.085);
+  --tacet-border-strong: rgba(255, 255, 255, 0.16);
+
+  --tacet-ink: #f5f5f7;
+  --tacet-ink-secondary: #98989f;
+  --tacet-ink-muted: #7c7c85;
+
+  --tacet-accent: #0a84ff;
+  --tacet-accent-hover: #409cff;
+  --tacet-accent-ink: #ffffff;
+  --tacet-accent-soft: rgba(10, 132, 255, 0.16);
+  --tacet-accent-border: rgba(10, 132, 255, 0.35);
+
+  --tacet-success: #30d158;
+  --tacet-success-soft: rgba(48, 209, 88, 0.14);
+  --tacet-success-border: rgba(48, 209, 88, 0.3);
+
+  --tacet-warning: #ff9f0a;
+  --tacet-warning-soft: rgba(255, 159, 10, 0.14);
+  --tacet-warning-border: rgba(255, 159, 10, 0.3);
+
+  --tacet-danger: #ff453a;
+  --tacet-danger-solid: #d70015;
+  --tacet-danger-soft: rgba(255, 69, 58, 0.14);
+  --tacet-danger-border: rgba(255, 69, 58, 0.32);
+}
+
+@theme inline {
   /* Surface hierarchy */
-  --color-canvas: #090a0c;
-  --color-surface-1: #0e1014;
-  --color-surface-2: #14171c;
-  --color-surface-3: #1b1f26;
-  --color-surface-hover: #21262f;
+  --color-canvas: var(--tacet-canvas);
+  --color-rail: var(--tacet-rail);
+  --color-surface-1: var(--tacet-surface-1);
+  --color-surface-2: var(--tacet-surface-2);
+  --color-surface-3: var(--tacet-surface-3);
+  --color-surface-hover: var(--tacet-surface-hover);
 
   /* Hairline borders */
-  --color-border-subtle: rgba(255, 255, 255, 0.055);
-  --color-border: rgba(255, 255, 255, 0.09);
-  --color-border-strong: rgba(255, 255, 255, 0.15);
+  --color-border-subtle: var(--tacet-border-subtle);
+  --color-border: var(--tacet-border);
+  --color-border-strong: var(--tacet-border-strong);
 
-  /* Ink (text) hierarchy */
-  --color-ink: #f3f4f6;
-  --color-ink-secondary: #a1a7b3;
-  --color-ink-muted: #6c727f;
+  /* Ink hierarchy */
+  --color-ink: var(--tacet-ink);
+  --color-ink-secondary: var(--tacet-ink-secondary);
+  --color-ink-muted: var(--tacet-ink-muted);
 
-  /* Measured warm accent */
-  --color-accent: #e5a03b;
-  --color-accent-hover: #f0b152;
-  --color-accent-ink: #120e07;
-  --color-accent-soft: rgba(229, 160, 59, 0.11);
-  --color-accent-border: rgba(229, 160, 59, 0.28);
+  /* Primary blue accent */
+  --color-accent: var(--tacet-accent);
+  --color-accent-hover: var(--tacet-accent-hover);
+  --color-accent-ink: var(--tacet-accent-ink);
+  --color-accent-soft: var(--tacet-accent-soft);
+  --color-accent-border: var(--tacet-accent-border);
 
   /* Semantic statuses */
-  --color-success: #34d399;
-  --color-success-soft: rgba(52, 211, 153, 0.11);
-  --color-success-border: rgba(52, 211, 153, 0.26);
+  --color-success: var(--tacet-success);
+  --color-success-soft: var(--tacet-success-soft);
+  --color-success-border: var(--tacet-success-border);
 
-  --color-warning: #f59e0b;
-  --color-warning-soft: rgba(245, 158, 11, 0.11);
-  --color-warning-border: rgba(245, 158, 11, 0.28);
+  --color-warning: var(--tacet-warning);
+  --color-warning-soft: var(--tacet-warning-soft);
+  --color-warning-border: var(--tacet-warning-border);
 
-  --color-danger: #f87171;
-  --color-danger-solid: #dc2626;
-  --color-danger-soft: rgba(248, 113, 113, 0.11);
-  --color-danger-border: rgba(248, 113, 113, 0.28);
+  --color-danger: var(--tacet-danger);
+  --color-danger-solid: var(--tacet-danger-solid);
+  --color-danger-soft: var(--tacet-danger-soft);
+  --color-danger-border: var(--tacet-danger-border);
 
   /* Radii */
   --radius-sm: 0.5rem;
@@ -50,12 +131,8 @@
   --radius-xl: 1.25rem;
 
   /* Typography */
-  --font-sans:
-    "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
-  --font-mono:
-    "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco,
-    Consolas, monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
@@ -70,8 +147,9 @@
     color: var(--color-ink);
     overscroll-behavior-y: none;
     -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     font-family: var(--font-sans);
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     text-rendering: optimizeLegibility;
   }
 
@@ -120,10 +198,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(161, 167, 179, 0.2);
+  background: color-mix(in srgb, var(--tacet-ink-muted) 30%, transparent);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(161, 167, 179, 0.36);
+  background: color-mix(in srgb, var(--tacet-ink-muted) 48%, transparent);
 }

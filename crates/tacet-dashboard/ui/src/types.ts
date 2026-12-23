@@ -1,4 +1,10 @@
 export type NavSection = "chat" | "tasks" | "memory" | "settings" | "dev";
+export type PrimaryNavTarget =
+  | "chat"
+  | "agents"
+  | "tasks"
+  | "memory"
+  | "settings";
 
 export interface DashboardConfigView {
   api_url: string;

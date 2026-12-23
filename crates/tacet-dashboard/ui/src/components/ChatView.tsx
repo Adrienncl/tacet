@@ -10,7 +10,6 @@ import {
   FilePenLine,
   Loader2,
   Mail,
-  MessageSquare,
   MessageSquarePlus,
   ShieldAlert,
   Square,
@@ -67,6 +66,7 @@ interface ChatViewProps {
   agents: TeamAgent[];
   handoffs: HandoffView[];
   authStatus: AuthStatus;
+  preselectedAgent?: string;
   onSelectSession: (id: string) => void;
   onCreateSession: () => Promise<void>;
   onSendMessage: (prompt: string, agent?: string) => Promise<void>;
@@ -87,6 +87,7 @@ export function ChatView({
   agents,
   handoffs,
   authStatus,
+  preselectedAgent,
   onSelectSession,
   onCreateSession,
   onSendMessage,
@@ -100,6 +101,12 @@ export function ChatView({
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (preselectedAgent !== undefined) {
+      setSelectedAgent(preselectedAgent);
+    }
+  }, [preselectedAgent]);
 
   const visibleMessages = (sessionDetail?.messages ?? []).filter(
     (msg) => msg.role !== "system",
@@ -139,82 +146,6 @@ export function ChatView({
 
   return (
     <div className="flex h-full min-h-0">
-      {/* Desktop conversations sidebar */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-border bg-surface-1/45 md:flex">
-        <div className="flex items-center justify-between border-b border-border-subtle px-3.5 py-2.5">
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
-              Discussions
-            </span>
-            {sessions.length > 0 && (
-              <span className="tabular-nums rounded-md bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary">
-                {sessions.length}
-              </span>
-            )}
-          </div>
-          <Button
-            variant="secondary"
-            size="xs"
-            onClick={() => void onCreateSession()}
-            title="Nouvelle discussion"
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5" />
-            <span>Nouveau</span>
-          </Button>
-        </div>
-
-        <div className="border-b border-border-subtle px-2 py-2">
-          <button
-            type="button"
-            onClick={onOpenTeammates}
-            className="flex w-full items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-2/70 px-3 py-2 text-left text-xs font-medium text-ink-secondary transition-colors hover:border-accent-border hover:bg-surface-2 hover:text-ink"
-          >
-            <span className="flex items-center gap-2">
-              <Users className="h-3.5 w-3.5 text-accent" />
-              <span>Coéquipiers</span>
-            </span>
-            <span className="tabular-nums rounded-md bg-surface-3 px-1.5 py-0.5 text-[10px] text-ink-muted">
-              {agents.length}
-            </span>
-          </button>
-        </div>
-
-        <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
-          {sessions.length === 0 ? (
-            <div className="px-3 py-8 text-center">
-              <MessageSquare className="mx-auto mb-2 h-5 w-5 text-ink-muted/60" />
-              <p className="text-xs text-ink-muted">
-                Aucune discussion pour le moment.
-              </p>
-            </div>
-          ) : (
-            sessions.map((s) => {
-              const active = s.id === selectedSessionId;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => onSelectSession(s.id)}
-                  className={
-                    active
-                      ? "w-full rounded-xl border border-border bg-surface-2 px-3 py-2.5 text-left transition-colors"
-                      : "w-full rounded-xl border border-transparent px-3 py-2.5 text-left text-ink-secondary transition-colors hover:bg-surface-2/60 hover:text-ink"
-                  }
-                >
-                  <div className="truncate text-[13px] font-medium text-ink">
-                    {s.id}
-                  </div>
-                  <div className="tabular-nums mt-0.5 flex items-center justify-between text-[11px] text-ink-muted">
-                    <span>{s.message_count} msg</span>
-                    <span className="truncate">{s.updated_at}</span>
-                  </div>
-                </button>
-              );
-            })
-          )}
-        </div>
-      </aside>
-
       {/* Main chat stage */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Mobile discussions selector */}
@@ -444,7 +375,7 @@ export function ChatView({
                       className={isUser ? "flex justify-end" : "flex justify-start"}
                     >
                       {isUser ? (
-                        <div className="max-w-[84%] rounded-2xl rounded-br-sm border border-border-strong bg-surface-3 px-4 py-3 text-[14.5px] leading-relaxed text-ink">
+                        <div className="max-w-[84%] rounded-2xl rounded-br-md bg-accent px-4 py-2.5 text-[14px] leading-relaxed text-accent-ink shadow-xs">
                           <p className="whitespace-pre-wrap">{msg.content}</p>
                         </div>
                       ) : (

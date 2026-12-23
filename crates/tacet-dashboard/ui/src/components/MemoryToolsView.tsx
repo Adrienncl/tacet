@@ -446,7 +446,7 @@ export function MemoryToolsView({
               <SectionHeading
                 icon={<Globe className="h-4 w-4" />}
                 title="Connecteurs guidés du quotidien"
-                description="Activez Email, Calendrier, Fichiers ou un serveur MCP personnalisé avec des identifiants isolés par agent et une révocation en un clic."
+                description="Activez Email, Calendrier, Fichiers ou un outil personnalisé avec des identifiants isolés par agent et une révocation en un clic."
                 action={
                   <Button
                     variant="secondary"
