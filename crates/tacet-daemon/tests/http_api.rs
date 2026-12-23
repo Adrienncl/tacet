@@ -6950,6 +6950,348 @@ async fn http_tool_approval_wait_is_cancelled_by_turn_interrupt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_agent_profiles_mentions_handoffs_and_scoped_memory() {
+    let tmp = TempDir::new("agent_teammates");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.agents_dir = tmp.path().join("agents");
+    config.approval_timeout = None;
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let presets = http_get(addr, "/v1/agents/presets").await;
+    assert_eq!(presets.status, 200);
+    let preset_roles: Vec<String> = presets.json()["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|preset| preset["role"].as_str().unwrap().to_string())
+        .collect();
+    for role in ["research", "inbox", "monitor", "synthesis", "ops"] {
+        assert!(preset_roles.iter().any(|value| value == role));
+    }
+    assert!(http_get(addr, "/v1/agents").await.json()["agents"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let research = json!({
+        "name": "research",
+        "role": "research",
+        "driver": "opencode",
+        "model": "deepseek-v4",
+        "description": "Researches topics into concise briefs",
+        "memory_scope": "research-memory",
+        "allowed_tools": ["read_file", "search_text"],
+        "permissions": {
+            "allow": [{"tool": "read_file"}],
+            "deny": [{"tool": "run_shell"}]
+        }
+    });
+    let unauth = http_post_json(addr, "/v1/agents", None, &research).await;
+    assert_eq!(unauth.status, 401);
+    let created = http_post_json(addr, "/v1/agents", Some(TEST_API_TOKEN), &research).await;
+    assert_eq!(created.status, 201, "create: {}", created.text());
+    let created_body = created.json();
+    assert_eq!(created_body["agent"]["name"], "research");
+    assert_eq!(created_body["agent"]["role"], "research");
+    assert_eq!(created_body["agent"]["memory_scope"], "research-memory");
+    assert_eq!(
+        created_body["agent"]["description"],
+        research["description"]
+    );
+    assert_eq!(
+        created_body["agent"]["permissions"]["allow"][0]["tool"],
+        "read_file"
+    );
+    assert_eq!(
+        http_post_json(addr, "/v1/agents", Some(TEST_API_TOKEN), &research)
+            .await
+            .status,
+        409
+    );
+    let invalid = http_post_json(
+        addr,
+        "/v1/agents",
+        Some(TEST_API_TOKEN),
+        &json!({"name": "bad", "role": "architect", "driver": "opencode"}),
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(invalid.json()["error"]["code"], "invalid_agent_profile");
+
+    let inbox = json!({
+        "name": "inbox",
+        "role": "inbox",
+        "driver": "agy",
+        "description": "Triages incoming mail",
+        "memory_scope": "inbox-memory",
+        "allowed_tools": ["read_file"]
+    });
+    assert_eq!(
+        http_post_json(addr, "/v1/agents", Some(TEST_API_TOKEN), &inbox)
+            .await
+            .status,
+        201
+    );
+    let listed = http_get(addr, "/v1/agents").await.json();
+    assert_eq!(listed["agents"].as_array().unwrap().len(), 2);
+    let detail = http_get(addr, "/v1/agents/research").await;
+    assert_eq!(detail.status, 200);
+    assert_eq!(detail.json()["agent"]["model"], "deepseek-v4");
+
+    let updated = http_put_json(
+        addr,
+        "/v1/agents/research",
+        Some(TEST_API_TOKEN),
+        &json!({"role": "research", "driver": "opencode", "description": "Updated briefs"}),
+    )
+    .await;
+    assert_eq!(updated.status, 200, "update: {}", updated.text());
+    assert_eq!(updated.json()["agent"]["description"], "Updated briefs");
+    assert_eq!(
+        http_put_json(
+            addr,
+            "/v1/agents/missing",
+            Some(TEST_API_TOKEN),
+            &json!({"role": "research", "driver": "opencode"}),
+        )
+        .await
+        .status,
+        404
+    );
+
+    let session = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"members": ["research", "inbox"]}),
+    )
+    .await;
+    assert_eq!(session.status, 201);
+    let session_body = session.json();
+    assert_eq!(
+        session_body["session"]["members"],
+        json!(["research", "inbox"])
+    );
+    let session_id = session_body["session"]["id"].as_str().unwrap().to_string();
+
+    let unknown_member = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"members": ["ghost"]}),
+    )
+    .await;
+    assert_eq!(unknown_member.status, 400);
+    assert_eq!(unknown_member.json()["error"]["code"], "unknown_agent");
+
+    let unknown_mention = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "bonjour @ghost"}),
+    )
+    .await;
+    assert_eq!(unknown_mention.status, 400);
+    assert_eq!(unknown_mention.json()["error"]["code"], "unknown_agent");
+
+    let turn = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "@research résume et transmet à @inbox"}),
+    )
+    .await;
+    assert_eq!(turn.status, 200, "turn: {}", turn.text());
+    let turn_body = turn.json();
+    assert_eq!(turn_body["agent"], "research");
+    assert_eq!(turn_body["mentions"], json!(["research", "inbox"]));
+
+    let handoffs = http_get(addr, &format!("/v1/sessions/{session_id}/handoffs")).await;
+    assert_eq!(handoffs.status, 200);
+    let handoff_list = handoffs.json();
+    let rows = handoff_list["handoffs"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["from_agent"] == "user"));
+    let to_research = rows
+        .iter()
+        .find(|row| row["to_agent"] == "research")
+        .unwrap();
+    let to_inbox = rows.iter().find(|row| row["to_agent"] == "inbox").unwrap();
+    for row in [to_research, to_inbox] {
+        assert!(row["report"].as_str().unwrap().contains("answer for"));
+    }
+
+    let session_detail = http_get(addr, &format!("/v1/sessions/{session_id}"))
+        .await
+        .json();
+    assert_eq!(
+        session_detail["session"]["members"],
+        json!(["research", "inbox"])
+    );
+    let messages = session_detail["messages"].as_array().unwrap();
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant["agent"], "research");
+
+    // Scoped profile permissions are enforced per agent in isolation.
+    let locked = json!({
+        "name": "locked",
+        "role": "ops",
+        "driver": "opencode",
+        "permissions": {"allow": [{"tool": "read_file"}]}
+    });
+    assert_eq!(
+        http_post_json(addr, "/v1/agents", Some(TEST_API_TOKEN), &locked)
+            .await
+            .status,
+        201
+    );
+    let allowed = json!({
+        "name": "allowed",
+        "role": "monitor",
+        "driver": "opencode",
+        "permissions": {"allow": [{"tool": "list_files"}]}
+    });
+    assert_eq!(
+        http_post_json(addr, "/v1/agents", Some(TEST_API_TOKEN), &allowed)
+            .await
+            .status,
+        201
+    );
+    let denied_turn = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "use-tool", "agent": "locked"}),
+    )
+    .await;
+    assert_eq!(denied_turn.status, 200, "{}", denied_turn.text());
+    assert!(denied_turn.json()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |event| event["type"] == "tool_permission_denied" && event["tool_name"] == "list_files"
+        ));
+    let allowed_turn = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "use-tool", "agent": "allowed"}),
+    )
+    .await;
+    assert_eq!(allowed_turn.status, 200, "{}", allowed_turn.text());
+    assert!(allowed_turn.json()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "tool_started" && event["tool_name"] == "list_files"));
+
+    let scoped = http_post_json(
+        addr,
+        "/v1/memory",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "category": "fact",
+            "content": "recherche les sources primaires",
+            "source": "research",
+            "scope": "research-memory"
+        }),
+    )
+    .await;
+    assert_eq!(scoped.status, 201);
+    assert_eq!(scoped.json()["entry"]["scope"], "research-memory");
+    assert_eq!(
+        http_post_json(
+            addr,
+            "/v1/memory",
+            Some(TEST_API_TOKEN),
+            &json!({
+                "category": "fact",
+                "content": "trier les messages importants",
+                "source": "inbox",
+                "scope": "inbox-memory"
+            }),
+        )
+        .await
+        .status,
+        201
+    );
+    let research_memory = http_get(addr, "/v1/memory?scope=research-memory")
+        .await
+        .json();
+    assert_eq!(research_memory["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(research_memory["entries"][0]["scope"], "research-memory");
+    assert_eq!(http_get(addr, "/v1/memory?scope=../bad").await.status, 400);
+    let purge = http_post_json(
+        addr,
+        "/v1/memory/purge",
+        Some(TEST_API_TOKEN),
+        &json!({"scope": "inbox-memory"}),
+    )
+    .await;
+    assert_eq!(purge.status, 200);
+    assert_eq!(purge.json()["deleted"], 1);
+    assert_eq!(
+        http_get(addr, "/v1/memory?scope=inbox-memory").await.json()["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let deleted = http_delete_json(
+        addr,
+        "/v1/agents/research",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["deleted"], true);
+    assert_eq!(
+        http_delete_json(
+            addr,
+            "/v1/agents/research",
+            Some(TEST_API_TOKEN),
+            &json!({})
+        )
+        .await
+        .status,
+        404
+    );
+
+    let audit = http_get(addr, "/v1/audit?limit=100").await.json();
+    let actions: Vec<String> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["action"].as_str().unwrap().to_string())
+        .collect();
+    for expected in [
+        "agent_create",
+        "agent_update",
+        "agent_delete",
+        "mention_route",
+        "handoff_recorded",
+    ] {
+        assert!(
+            actions.iter().any(|action| action == expected),
+            "missing audit action {expected}: {actions:?}"
+        );
+    }
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_triggers_endpoint_exposes_bounded_source_and_state_status() {
     let tmp = TempDir::new("triggers_status");
     let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));

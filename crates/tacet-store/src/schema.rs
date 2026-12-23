@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -182,6 +182,25 @@ CREATE TABLE daily_agent_usage (
 CREATE INDEX idx_daily_agent_usage_day ON daily_agent_usage(day);
 "#;
 
+const SCHEMA_V9: &str = r#"
+ALTER TABLE long_term_memory ADD COLUMN scope TEXT NOT NULL DEFAULT 'general';
+
+CREATE INDEX idx_long_term_memory_scope ON long_term_memory(scope, created_at DESC, id DESC);
+
+ALTER TABLE messages ADD COLUMN agent TEXT;
+
+CREATE TABLE handoffs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    from_agent TEXT NOT NULL,
+    to_agent TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_handoffs_session ON handoffs(session_id, id DESC);
+"#;
+
 fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(
         "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
@@ -252,6 +271,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(6, SCHEMA_V6),
     Migration::rust(7, migrate_v7_audit_chain),
     Migration::sql(8, SCHEMA_V8),
+    Migration::sql(9, SCHEMA_V9),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -461,7 +481,7 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 8);
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         assert!(table_exists(&conn, "daily_agent_usage"));
@@ -484,8 +504,8 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 8);
-        assert_eq!(MIGRATIONS.len(), 8);
+        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(MIGRATIONS.len(), 9);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
@@ -494,11 +514,13 @@ mod tests {
         assert_eq!(MIGRATIONS[5].target_version, 6);
         assert_eq!(MIGRATIONS[6].target_version, 7);
         assert_eq!(MIGRATIONS[7].target_version, 8);
+        assert_eq!(MIGRATIONS[8].target_version, 9);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
         assert!(table_exists(&conn, "daily_task_usage"));
         assert!(table_exists(&conn, "daily_agent_usage"));
+        assert!(table_exists(&conn, "handoffs"));
         let usage_index: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_daily_agent_usage_day'",
@@ -540,7 +562,7 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 8);
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         let rows: Vec<(i64, String, String, String, String)> = {
             let mut stmt = conn
                 .prepare(
@@ -601,6 +623,7 @@ mod tests {
             "task_runs",
             "long_term_memory",
             "mission_checkpoints",
+            "handoffs",
         ] {
             assert!(table_exists(&conn, table), "missing table {table}");
         }
@@ -882,8 +905,9 @@ mod tests {
         )
         .unwrap();
         configure_and_initialize(&mut conn).unwrap();
-        assert_eq!(pragma_i64(&conn, "user_version"), 8);
+        assert_eq!(pragma_i64(&conn, "user_version"), SCHEMA_VERSION);
         assert!(table_exists(&conn, "daily_agent_usage"));
+        assert!(table_exists(&conn, "handoffs"));
         let usage_index: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_daily_agent_usage_day'",
