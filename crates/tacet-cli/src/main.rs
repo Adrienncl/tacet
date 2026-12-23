@@ -9,6 +9,7 @@ mod restore;
 mod session;
 mod task;
 mod task_lock;
+mod trigger_sources;
 mod triggers;
 mod update;
 
