@@ -20,7 +20,7 @@ function CodeBlock({
 
   if (!isBlock) {
     return (
-      <code className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[0.85em] text-amber-200">
+      <code className="rounded-md border border-border-subtle bg-surface-3 px-1.5 py-0.5 font-mono text-[0.84em] text-accent">
         {children}
       </code>
     );
@@ -39,18 +39,18 @@ function CodeBlock({
   };
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5 text-xs text-zinc-400">
+    <div className="my-3.5 overflow-hidden rounded-xl border border-border bg-canvas">
+      <div className="flex items-center justify-between border-b border-border-subtle bg-surface-1 px-3.5 py-1.5 text-[11px] text-ink-muted">
         <span className="font-mono uppercase tracking-wider">{language}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-zinc-300 transition hover:bg-zinc-800 hover:text-white"
+          className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-ink-secondary transition-colors hover:bg-surface-3 hover:text-ink"
         >
           {copied ? (
             <>
-              <Check className="h-3.5 w-3.5 text-emerald-400" />
-              <span>Copié</span>
+              <Check className="h-3.5 w-3.5 text-success" />
+              <span className="text-success">Copié</span>
             </>
           ) : (
             <>
@@ -60,7 +60,7 @@ function CodeBlock({
           )}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3.5 font-mono text-[13px] leading-relaxed text-zinc-200">
+      <pre className="overflow-x-auto p-3.5 font-mono text-[13px] leading-relaxed text-ink">
         <code>{text}</code>
       </pre>
     </div>
@@ -69,50 +69,69 @@ function CodeBlock({
 
 export function MarkdownMessage({ content }: MarkdownMessageProps) {
   return (
-    <div className="space-y-2.5 text-[14.5px] leading-relaxed text-zinc-100">
+    <div className="space-y-3 text-[14.5px] leading-[1.68] text-ink">
       <Markdown
         remarkPlugins={[remarkGfm]}
         components={{
-          p: ({ children }) => <p className="whitespace-pre-wrap">{children}</p>,
+          p: ({ children }) => (
+            <p className="whitespace-pre-wrap">{children}</p>
+          ),
+          a: ({ href, children }) => (
+            <a
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+              className="text-accent underline decoration-accent/40 underline-offset-2 transition-colors hover:text-accent-hover hover:decoration-accent"
+            >
+              {children}
+            </a>
+          ),
           ul: ({ children }) => (
-            <ul className="list-disc space-y-1 pl-5">{children}</ul>
+            <ul className="list-disc space-y-1.5 pl-5 marker:text-ink-muted">
+              {children}
+            </ul>
           ),
           ol: ({ children }) => (
-            <ol className="list-decimal space-y-1 pl-5">{children}</ol>
+            <ol className="list-decimal space-y-1.5 pl-5 marker:text-ink-muted">
+              {children}
+            </ol>
           ),
           li: ({ children }) => <li className="leading-relaxed">{children}</li>,
           h1: ({ children }) => (
-            <h1 className="mt-3 text-lg font-semibold text-white">{children}</h1>
+            <h1 className="mt-4 text-lg font-semibold tracking-tight text-ink">
+              {children}
+            </h1>
           ),
           h2: ({ children }) => (
-            <h2 className="mt-3 text-base font-semibold text-white">
+            <h2 className="mt-4 text-base font-semibold tracking-tight text-ink">
               {children}
             </h2>
           ),
           h3: ({ children }) => (
-            <h3 className="mt-2 text-sm font-semibold text-zinc-100">
+            <h3 className="mt-3 text-sm font-semibold tracking-tight text-ink">
               {children}
             </h3>
           ),
+          hr: () => <hr className="my-4 border-border-subtle" />,
           blockquote: ({ children }) => (
-            <blockquote className="border-l-2 border-amber-500/60 pl-3 text-zinc-300 italic">
+            <blockquote className="border-l-2 border-accent-border bg-surface-1/60 py-1 pr-3 pl-3.5 text-ink-secondary italic">
               {children}
             </blockquote>
           ),
           table: ({ children }) => (
-            <div className="my-2 overflow-x-auto rounded-lg border border-zinc-800">
+            <div className="my-3 overflow-x-auto rounded-xl border border-border">
               <table className="w-full border-collapse text-left text-xs">
                 {children}
               </table>
             </div>
           ),
           th: ({ children }) => (
-            <th className="border-b border-zinc-800 bg-zinc-900/80 px-3 py-2 font-medium text-zinc-200">
+            <th className="border-b border-border bg-surface-1 px-3.5 py-2 font-medium text-ink">
               {children}
             </th>
           ),
           td: ({ children }) => (
-            <td className="border-b border-zinc-800/60 px-3 py-2 text-zinc-300">
+            <td className="border-b border-border-subtle px-3.5 py-2 text-ink-secondary">
               {children}
             </td>
           ),

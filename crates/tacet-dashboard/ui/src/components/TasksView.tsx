@@ -3,12 +3,24 @@ import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  GitBranch,
+  ListChecks,
   Loader2,
   Play,
   RefreshCw,
+  X,
   XCircle,
 } from "lucide-react";
 import type { TaskItem } from "../types";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  PageHeader,
+  SectionHeading,
+  Textarea,
+} from "./ui";
 
 interface TasksViewProps {
   tasks: TaskItem[];
@@ -26,29 +38,33 @@ function StatusBadge({ status }: { status?: string }) {
   const s = (status ?? "unknown").toLowerCase();
   if (s.includes("success") || s.includes("done") || s.includes("completed")) {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-        <CheckCircle2 className="h-3 w-3" /> Terminée
-      </span>
+      <Badge tone="success">
+        <CheckCircle2 className="h-3 w-3" />
+        Terminée
+      </Badge>
     );
   }
   if (s.includes("run") || s.includes("progress") || s.includes("pending")) {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300">
-        <Loader2 className="h-3 w-3 animate-spin" /> En cours
-      </span>
+      <Badge tone="warning" dot pulse>
+        <Loader2 className="h-3 w-3 animate-spin" />
+        En cours
+      </Badge>
     );
   }
   if (s.includes("fail") || s.includes("error") || s.includes("cancel")) {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-red-500/15 px-2.5 py-0.5 text-xs font-medium text-red-300">
-        <XCircle className="h-3 w-3" /> Interrompue
-      </span>
+      <Badge tone="danger">
+        <XCircle className="h-3 w-3" />
+        Interrompue
+      </Badge>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs font-medium text-zinc-300">
-      <Clock className="h-3 w-3" /> {status || "En attente"}
-    </span>
+    <Badge tone="neutral">
+      <Clock className="h-3 w-3" />
+      {status || "En attente"}
+    </Badge>
   );
 }
 
@@ -64,6 +80,7 @@ export function TasksView({
   const [push, setPush] = useState(false);
   const [pr, setPr] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] = useState<Record<
     string,
     unknown
@@ -90,186 +107,237 @@ export function TasksView({
   };
 
   const handleInspect = async (id: string) => {
+    setSelectedTaskId(id);
     const detail = await onSelectTask(id);
     setSelectedDetail(detail);
   };
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-6 sm:px-10">
-      <div className="mx-auto max-w-4xl space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-semibold text-white">
-              Tâches &amp; Routines
-            </h1>
-            <p className="mt-1 text-sm text-zinc-400">
-              Confiez une mission en arrière-plan à votre assistant ou consultez
-              vos routines automatiques.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void onRefresh()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Actualiser
-          </button>
-        </div>
-
-        {/* Launch a background task */}
-        <form
-          onSubmit={(e) => void handleLaunch(e)}
-          className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5"
-        >
-          <label
-            htmlFor="new-task-input"
-            className="block text-sm font-medium text-zinc-200"
-          >
-            Nouvelle mission en arrière-plan
-          </label>
-          <textarea
-            id="new-task-input"
-            rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={
-              devMode
-                ? "Ex. #42 ou une instruction complète pour votre dépôt…"
-                : "Ex. Prépare une synthèse structurée des points clés du projet…"
-            }
-            className="mt-2 w-full resize-none rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-500/50"
-          />
-
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-4">
-              {devMode && (
-                <>
-                  <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
-                    <input
-                      type="checkbox"
-                      checked={push}
-                      onChange={(e) => setPush(e.target.checked)}
-                      className="rounded border-zinc-700 bg-zinc-950 accent-amber-500"
-                    />
-                    Pousser la branche Git
-                  </label>
-                  <label className="inline-flex items-center gap-2 text-xs text-zinc-300">
-                    <input
-                      type="checkbox"
-                      checked={pr}
-                      onChange={(e) => setPr(e.target.checked)}
-                      className="rounded border-zinc-700 bg-zinc-950 accent-amber-500"
-                    />
-                    Ouvrir une Pull Request
-                  </label>
-                </>
-              )}
-            </div>
-            <button
-              type="submit"
-              disabled={!input.trim() || launching}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-40"
+    <div className="h-full overflow-y-auto px-5 py-6 sm:px-8 lg:px-10">
+      <div className="mx-auto max-w-4xl space-y-7">
+        <PageHeader
+          title="Tâches & Routines"
+          description="Confiez une mission en arrière-plan à votre assistant ou suivez vos routines automatiques."
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => void onRefresh()}
             >
-              {launching ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Play className="h-3.5 w-3.5 fill-current" />
-              )}
-              Lancer la mission
-            </button>
-          </div>
-        </form>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Actualiser
+            </Button>
+          }
+        />
+
+        {/* Quick task launcher */}
+        <Card>
+          <form onSubmit={(e) => void handleLaunch(e)} className="space-y-3.5">
+            <div>
+              <label
+                htmlFor="new-task-input"
+                className="block text-sm font-medium text-ink"
+              >
+                Nouvelle mission en arrière-plan
+              </label>
+              <p className="mt-0.5 text-xs text-ink-muted">
+                {devMode
+                  ? "Indiquez un numéro d'issue ou une consigne technique pour le dépôt."
+                  : "Décrivez le résultat attendu : Tacet travaille en autonomie puis vous rend compte."}
+              </p>
+            </div>
+
+            <Textarea
+              id="new-task-input"
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder={
+                devMode
+                  ? "Ex. #42 ou une instruction complète pour votre dépôt…"
+                  : "Ex. Prépare une synthèse structurée des points clés du projet…"
+              }
+              className="w-full resize-none"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+              <div className="flex flex-wrap items-center gap-4">
+                {devMode && (
+                  <>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-secondary hover:text-ink">
+                      <input
+                        type="checkbox"
+                        checked={push}
+                        onChange={(e) => setPush(e.target.checked)}
+                        className="rounded border-border bg-canvas accent-accent"
+                      />
+                      Pousser la branche Git
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-ink-secondary hover:text-ink">
+                      <input
+                        type="checkbox"
+                        checked={pr}
+                        onChange={(e) => setPr(e.target.checked)}
+                        className="rounded border-border bg-canvas accent-accent"
+                      />
+                      Ouvrir une Pull Request
+                    </label>
+                  </>
+                )}
+              </div>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                loading={launching}
+                disabled={!input.trim()}
+              >
+                {!launching && <Play className="h-3.5 w-3.5 fill-current" />}
+                Lancer la mission
+              </Button>
+            </div>
+          </form>
+        </Card>
 
         {/* Routines */}
-        <section className="space-y-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-200">
-            <CalendarClock className="h-4 w-4 text-amber-400" />
-            <span>Routines automatiques</span>
-          </div>
+        <section className="space-y-3.5">
+          <SectionHeading
+            icon={<CalendarClock className="h-4 w-4" />}
+            title="Routines automatiques"
+            action={
+              jobs.length > 0 ? (
+                <Badge tone="neutral" className="tabular-nums">
+                  {jobs.length} configurée{jobs.length > 1 ? "s" : ""}
+                </Badge>
+              ) : undefined
+            }
+          />
           {jobs.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-5 text-sm text-zinc-400">
-              Aucune routine planifiée pour le moment. Vous pourrez bientôt
-              programmer ici vos briefings du matin, rappels ou veilles
-              automatiques.
-            </div>
+            <EmptyState
+              compact
+              icon={<CalendarClock className="h-5 w-5" />}
+              title="Aucune routine planifiée"
+              description="Vous pourrez programmer ici vos briefings du matin, rappels récurrents ou veilles automatiques."
+            />
           ) : (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {jobs.map((job, idx) => (
-                <div
-                  key={String(job.id ?? idx)}
-                  className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-zinc-100">
-                      {String(job.name ?? job.id ?? "Routine")}
-                    </span>
-                    <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[11px] text-zinc-300">
-                      {job.enabled === false ? "En pause" : "Active"}
-                    </span>
-                  </div>
-                  <p className="mt-1 text-xs text-zinc-400">
-                    Fréquence : {String(job.cron ?? job.schedule ?? "Planifiée")}
-                  </p>
-                </div>
-              ))}
+              {jobs.map((job, idx) => {
+                const enabled = job.enabled !== false;
+                return (
+                  <Card key={String(job.id ?? idx)} padding="sm">
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-sm font-medium text-ink">
+                        {String(job.name ?? job.id ?? "Routine")}
+                      </span>
+                      <Badge tone={enabled ? "success" : "neutral"} dot>
+                        {enabled ? "Active" : "En pause"}
+                      </Badge>
+                    </div>
+                    <div className="mt-2 flex items-center gap-2 text-xs text-ink-secondary">
+                      <span>Fréquence</span>
+                      <code className="rounded-md border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink">
+                        {String(job.cron ?? job.schedule ?? "Planifiée")}
+                      </code>
+                    </div>
+                  </Card>
+                );
+              })}
             </div>
           )}
         </section>
 
         {/* Recent tasks */}
-        <section className="space-y-3">
-          <h2 className="text-sm font-semibold text-zinc-200">
-            Missions récentes
-          </h2>
+        <section className="space-y-3.5">
+          <SectionHeading
+            icon={<ListChecks className="h-4 w-4" />}
+            title="Missions récentes"
+            action={
+              tasks.length > 0 ? (
+                <Badge tone="neutral" className="tabular-nums">
+                  {tasks.length}
+                </Badge>
+              ) : undefined
+            }
+          />
           {tasks.length === 0 ? (
-            <div className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-6 text-center text-sm text-zinc-500">
-              Aucune mission lancée pour le moment.
-            </div>
+            <EmptyState
+              compact
+              icon={<ListChecks className="h-5 w-5" />}
+              title="Aucune mission lancée"
+              description="Vos missions en arrière-plan apparaîtront ici avec leur statut et leur rapport d'exécution."
+            />
           ) : (
-            <div className="space-y-2.5">
-              {tasks.map((task) => (
-                <button
-                  key={task.id}
-                  type="button"
-                  onClick={() => void handleInspect(task.id)}
-                  className="flex w-full items-center justify-between gap-4 rounded-2xl border border-zinc-800 bg-zinc-900/60 px-4 py-3.5 text-left transition hover:border-zinc-700 hover:bg-zinc-900"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium text-zinc-100">
-                      {task.title || task.input || task.id}
+            <div className="space-y-2">
+              {tasks.map((task) => {
+                const selected = selectedTaskId === task.id && selectedDetail;
+                return (
+                  <button
+                    key={task.id}
+                    type="button"
+                    onClick={() => void handleInspect(task.id)}
+                    className={`flex w-full items-center justify-between gap-4 rounded-2xl border px-4 py-3.5 text-left transition-colors ${
+                      selected
+                        ? "border-accent-border bg-surface-3/80"
+                        : "border-border bg-surface-2/75 hover:border-border-strong hover:bg-surface-2"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm font-medium text-ink">
+                        {task.title || task.input || task.id}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+                        <span className="font-mono text-[11px]">{task.id}</span>
+                        {task.agent && (
+                          <span className="rounded-md bg-surface-3 px-1.5 py-0.5 text-[11px] text-ink-secondary">
+                            {task.agent}
+                          </span>
+                        )}
+                        {task.branch && devMode && (
+                          <span className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-secondary">
+                            <GitBranch className="h-3 w-3" />
+                            {task.branch}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-0.5 flex items-center gap-3 text-xs text-zinc-500">
-                      <span>{task.id}</span>
-                      {task.agent && <span>· {task.agent}</span>}
-                      {task.branch && devMode && <span>· {task.branch}</span>}
-                    </div>
-                  </div>
-                  <StatusBadge status={task.status} />
-                </button>
-              ))}
+                    <StatusBadge status={task.status} />
+                  </button>
+                );
+              })}
             </div>
           )}
         </section>
 
+        {/* Task detail inspector */}
         {selectedDetail && (
-          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/80 p-5">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">
-                Détail de la mission
-              </h3>
-              <button
-                type="button"
-                onClick={() => setSelectedDetail(null)}
-                className="text-xs text-zinc-400 hover:text-white"
+          <Card tone="subtle">
+            <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-3">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-ink">
+                  Détail de la mission
+                </h3>
+                {selectedTaskId && (
+                  <span className="font-mono text-xs text-ink-muted">
+                    {selectedTaskId}
+                  </span>
+                )}
+              </div>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  setSelectedDetail(null);
+                  setSelectedTaskId(null);
+                }}
               >
+                <X className="h-3.5 w-3.5" />
                 Fermer
-              </button>
+              </Button>
             </div>
-            <pre className="mt-3 max-h-72 overflow-auto rounded-xl bg-zinc-950 p-3 font-mono text-xs text-zinc-300">
+            <pre className="mt-3 max-h-72 overflow-auto rounded-xl border border-border-subtle bg-canvas p-3.5 font-mono text-xs leading-relaxed text-ink-secondary">
               {JSON.stringify(selectedDetail, null, 2)}
             </pre>
-          </section>
+          </Card>
         )}
       </div>
     </div>

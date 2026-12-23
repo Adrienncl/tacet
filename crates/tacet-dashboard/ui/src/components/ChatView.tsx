@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  ArrowUp,
+  BookOpen,
+  CalendarDays,
   CheckCircle2,
   ChevronDown,
+  FilePenLine,
   Loader2,
+  Mail,
+  MessageSquare,
   MessageSquarePlus,
-  Send,
   ShieldAlert,
-  Sparkles,
   Square,
   XCircle,
 } from "lucide-react";
@@ -19,25 +23,30 @@ import type {
   TeamAgent,
 } from "../types";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { Badge, Button, LoadingState, Select } from "./ui";
 
 const QUICK_PROMPTS = [
   {
     title: "Rédiger un email",
+    icon: Mail,
     prompt:
       "Aide-moi à rédiger un email clair, poli et concis pour faire un point d'avancement à un client.",
   },
   {
     title: "Organiser ma journée",
+    icon: CalendarDays,
     prompt:
       "Aide-moi à structurer mes priorités de la journée en 3 blocs de travail efficaces.",
   },
   {
     title: "Résumer un sujet",
+    icon: BookOpen,
     prompt:
       "Explique-moi de façon simple et structurée un sujet complexe : demande-moi d'abord ce que je veux comprendre.",
   },
   {
     title: "Préparer une note",
+    icon: FilePenLine,
     prompt:
       "Aide-moi à transformer des idées en vrac en une note claire avec plan et prochaines actions.",
   },
@@ -122,28 +131,38 @@ export function ChatView({
 
   return (
     <div className="flex h-full min-h-0">
-      {/* Conversations list */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-800/80 bg-zinc-950/60 md:flex">
-        <div className="flex items-center justify-between border-b border-zinc-800/80 px-4 py-3">
-          <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Discussions
-          </span>
-          <button
-            type="button"
+      {/* Desktop conversations sidebar */}
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-border bg-surface-1/45 md:flex">
+        <div className="flex items-center justify-between border-b border-border-subtle px-3.5 py-2.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+              Discussions
+            </span>
+            {sessions.length > 0 && (
+              <span className="tabular-nums rounded-md bg-surface-3 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary">
+                {sessions.length}
+              </span>
+            )}
+          </div>
+          <Button
+            variant="secondary"
+            size="xs"
             onClick={() => void onCreateSession()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-800 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 hover:text-white"
             title="Nouvelle discussion"
           >
             <MessageSquarePlus className="h-3.5 w-3.5" />
             <span>Nouveau</span>
-          </button>
+          </Button>
         </div>
 
-        <div className="flex-1 space-y-1 overflow-y-auto p-2">
+        <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
           {sessions.length === 0 ? (
-            <p className="px-3 py-6 text-center text-xs text-zinc-500">
-              Aucune discussion pour le moment.
-            </p>
+            <div className="px-3 py-8 text-center">
+              <MessageSquare className="mx-auto mb-2 h-5 w-5 text-ink-muted/60" />
+              <p className="text-xs text-ink-muted">
+                Aucune discussion pour le moment.
+              </p>
+            </div>
           ) : (
             sessions.map((s) => {
               const active = s.id === selectedSessionId;
@@ -154,14 +173,14 @@ export function ChatView({
                   onClick={() => onSelectSession(s.id)}
                   className={
                     active
-                      ? "w-full rounded-xl bg-zinc-800/90 px-3 py-2.5 text-left transition"
-                      : "w-full rounded-xl px-3 py-2.5 text-left text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200"
+                      ? "w-full rounded-xl border border-border bg-surface-2 px-3 py-2.5 text-left transition-colors"
+                      : "w-full rounded-xl border border-transparent px-3 py-2.5 text-left text-ink-secondary transition-colors hover:bg-surface-2/60 hover:text-ink"
                   }
                 >
-                  <div className="truncate text-sm font-medium text-zinc-100">
+                  <div className="truncate text-[13px] font-medium text-ink">
                     {s.id}
                   </div>
-                  <div className="mt-0.5 flex items-center justify-between text-[11px] text-zinc-500">
+                  <div className="tabular-nums mt-0.5 flex items-center justify-between text-[11px] text-ink-muted">
                     <span>{s.message_count} msg</span>
                     <span className="truncate">{s.updated_at}</span>
                   </div>
@@ -174,14 +193,14 @@ export function ChatView({
 
       {/* Main chat stage */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* Mobile discussions bar */}
-        <div className="border-b border-zinc-800/80 bg-zinc-950/80 px-4 py-2 md:hidden">
+        {/* Mobile discussions selector */}
+        <div className="border-b border-border-subtle bg-surface-1/70 px-4 py-2 md:hidden">
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => setMobileSessionsOpen((prev) => !prev)}
               aria-expanded={mobileSessionsOpen}
-              className="flex min-h-[40px] min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/80 px-3 py-1.5 text-left text-xs font-medium text-zinc-200"
+              className="flex min-h-[38px] min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 py-1.5 text-left text-xs font-medium text-ink"
             >
               <span className="truncate">
                 {selectedSessionId ?? "Discussions"}
@@ -189,28 +208,29 @@ export function ChatView({
               <ChevronDown
                 className={
                   mobileSessionsOpen
-                    ? "h-4 w-4 shrink-0 rotate-180 text-zinc-400 transition"
-                    : "h-4 w-4 shrink-0 text-zinc-400 transition"
+                    ? "h-4 w-4 shrink-0 rotate-180 text-ink-muted transition-transform"
+                    : "h-4 w-4 shrink-0 text-ink-muted transition-transform"
                 }
               />
             </button>
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => {
                 setMobileSessionsOpen(false);
                 void onCreateSession();
               }}
-              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-100 transition active:bg-zinc-700"
               title="Nouvelle discussion"
+              className="min-h-[38px]"
             >
               <MessageSquarePlus className="h-4 w-4" />
               <span>Nouveau</span>
-            </button>
+            </Button>
           </div>
           {mobileSessionsOpen && (
-            <div className="mt-2 max-h-56 space-y-1 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-900 p-1.5">
+            <div className="mt-2 max-h-56 space-y-1 overflow-y-auto rounded-xl border border-border bg-surface-2 p-1.5 shadow-lg">
               {sessions.length === 0 ? (
-                <p className="px-3 py-4 text-center text-xs text-zinc-500">
+                <p className="px-3 py-4 text-center text-xs text-ink-muted">
                   Aucune discussion pour le moment.
                 </p>
               ) : (
@@ -226,14 +246,14 @@ export function ChatView({
                       }}
                       className={
                         active
-                          ? "flex min-h-[44px] w-full flex-col justify-center rounded-lg bg-zinc-800 px-3 py-2 text-left"
-                          : "flex min-h-[44px] w-full flex-col justify-center rounded-lg px-3 py-2 text-left text-zinc-300 active:bg-zinc-800"
+                          ? "flex min-h-[44px] w-full flex-col justify-center rounded-lg bg-surface-3 px-3 py-2 text-left"
+                          : "flex min-h-[44px] w-full flex-col justify-center rounded-lg px-3 py-2 text-left text-ink-secondary active:bg-surface-3"
                       }
                     >
-                      <span className="truncate text-xs font-medium text-zinc-100">
+                      <span className="truncate text-xs font-medium text-ink">
                         {s.id}
                       </span>
-                      <span className="text-[11px] text-zinc-500">
+                      <span className="tabular-nums text-[11px] text-ink-muted">
                         {s.message_count} msg · {s.updated_at}
                       </span>
                     </button>
@@ -244,56 +264,65 @@ export function ChatView({
           )}
         </div>
 
-        {/* Pending approvals strip */}
+        {/* Pending tool approvals strip */}
         {approvals.length > 0 && (
-          <div className="border-b border-amber-500/30 bg-amber-500/10 px-6 py-3">
+          <div className="border-b border-accent-border bg-accent-soft/80 px-4 py-3 sm:px-6">
             <div className="mx-auto max-w-3xl space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-300">
-                <ShieldAlert className="h-4 w-4" />
-                <span>
-                  {approvals.length} action{approvals.length > 1 ? "s" : ""} en
-                  attente de votre accord
-                </span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-accent">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  <span>
+                    {approvals.length} action{approvals.length > 1 ? "s" : ""}{" "}
+                    en attente de votre validation
+                  </span>
+                </div>
+                <Badge tone="accent" dot>
+                  Contrôle humain
+                </Badge>
               </div>
               {approvals.map((item) => (
                 <div
                   key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-zinc-900/90 px-4 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-surface-2/95 px-4 py-3 shadow-xs"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-medium text-white">
-                      {item.tool_name || item.tool || "Action demandée"}
-                      {item.agent ? (
-                        <span className="ml-2 text-xs font-normal text-zinc-400">
-                          par {item.agent}
-                        </span>
-                      ) : null}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-ink">
+                      <span className="font-mono text-[13px]">
+                        {item.tool_name || item.tool || "Action demandée"}
+                      </span>
+                      {item.agent && (
+                        <Badge tone="neutral">par {item.agent}</Badge>
+                      )}
                     </div>
                     {(item.summary || item.arguments_preview) && (
-                      <p className="mt-0.5 truncate text-xs text-zinc-400">
+                      <p className="truncate font-mono text-xs text-ink-secondary">
                         {item.summary || item.arguments_preview}
                       </p>
                     )}
                   </div>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       disabled={decidingId === item.id}
                       onClick={() => void handleApproval(item.id, false)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50 md:min-h-0 md:px-3 md:py-1.5"
+                      className="min-h-[36px] md:min-h-0"
                     >
-                      <XCircle className="h-3.5 w-3.5 text-red-400" />
+                      <XCircle className="h-3.5 w-3.5 text-danger" />
                       Refuser
-                    </button>
-                    <button
-                      type="button"
-                      disabled={decidingId === item.id}
+                    </Button>
+                    <Button
+                      variant="success"
+                      size="sm"
+                      loading={decidingId === item.id}
                       onClick={() => void handleApproval(item.id, true)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50 md:min-h-0 md:px-3 md:py-1.5"
+                      className="min-h-[36px] md:min-h-0"
                     >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {decidingId !== item.id && (
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      )}
                       Approuver
-                    </button>
+                    </Button>
                   </div>
                 </div>
               ))}
@@ -301,64 +330,74 @@ export function ChatView({
           </div>
         )}
 
-        {/* Messages area */}
+        {/* Messages stream */}
         <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
           <div className="mx-auto max-w-3xl">
             {!authStatus.authenticated && (
-              <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-800 bg-zinc-900/80 px-4 py-3 text-sm">
-                <span className="text-zinc-300">
+              <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface-2 px-4 py-3 text-sm">
+                <span className="text-xs leading-relaxed text-ink-secondary sm:text-sm">
                   Connectez votre session (code d'appairage ou jeton) pour
-                  envoyer des messages à votre assistant.
+                  échanger avec votre assistant.
                 </span>
-                <button
-                  type="button"
-                  onClick={onOpenSettings}
-                  className="rounded-xl bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400"
-                >
+                <Button variant="primary" size="sm" onClick={onOpenSettings}>
                   Connecter
-                </button>
+                </Button>
               </div>
             )}
 
             {loadingSession ? (
-              <div className="flex items-center justify-center py-20 text-zinc-400">
-                <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-                <span>Chargement de la discussion…</span>
-              </div>
+              <LoadingState label="Chargement de la discussion…" />
             ) : visibleMessages.length === 0 ? (
-              <div className="flex flex-col items-center justify-center py-14 text-center">
-                <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/30">
-                  <Sparkles className="h-7 w-7" />
+              <div className="flex flex-col items-center justify-center py-10 text-center sm:py-16">
+                <div className="mb-5 flex h-12 w-12 items-center justify-center rounded-2xl border border-accent-border bg-accent-soft text-accent">
+                  <svg
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    className="h-6 w-6"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M5 7.5H19M12 7.5V17.5M8.5 17.5H15.5"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
                 </div>
-                <h2 className="text-2xl font-semibold tracking-tight text-white">
-                  Comment puis-je vous aider aujourd'hui ?
+                <h2 className="text-2xl font-semibold tracking-tight text-ink">
+                  Comment puis-je vous aider ?
                 </h2>
-                <p className="mt-2 max-w-md text-sm text-zinc-400">
-                  Votre assistant personnel fonctionne avec vos abonnements,
-                  garde votre mémoire et vous demande toujours votre accord
-                  avant d'agir.
+                <p className="mt-2 max-w-md text-sm leading-relaxed text-ink-secondary">
+                  Votre assistant personnel fonctionne sur vos abonnements,
+                  conserve votre mémoire et demande toujours votre accord avant
+                  d'agir.
                 </p>
 
-                <div className="mt-8 grid w-full grid-cols-1 gap-3 sm:grid-cols-2">
-                  {QUICK_PROMPTS.map((item) => (
-                    <button
-                      key={item.title}
-                      type="button"
-                      onClick={() => setDraft(item.prompt)}
-                      className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 text-left transition hover:border-zinc-700 hover:bg-zinc-900"
-                    >
-                      <div className="text-sm font-medium text-zinc-100">
-                        {item.title}
-                      </div>
-                      <div className="mt-1 line-clamp-2 text-xs text-zinc-400">
-                        {item.prompt}
-                      </div>
-                    </button>
-                  ))}
+                <div className="mt-8 grid w-full grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {QUICK_PROMPTS.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.title}
+                        type="button"
+                        onClick={() => setDraft(item.prompt)}
+                        className="group rounded-2xl border border-border bg-surface-2/70 p-4 text-left transition-colors hover:border-border-strong hover:bg-surface-2"
+                      >
+                        <div className="flex items-center gap-2 text-sm font-medium text-ink">
+                          <Icon className="h-4 w-4 text-ink-muted transition-colors group-hover:text-accent" />
+                          <span>{item.title}</span>
+                        </div>
+                        <p className="mt-1.5 line-clamp-2 text-xs leading-relaxed text-ink-muted">
+                          {item.prompt}
+                        </p>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             ) : (
-              <div className="space-y-6">
+              <div className="space-y-6 pb-4">
                 {visibleMessages.map((msg) => {
                   const isUser = msg.role === "user";
                   return (
@@ -366,43 +405,50 @@ export function ChatView({
                       key={`${msg.position}-${msg.created_at}`}
                       className={isUser ? "flex justify-end" : "flex justify-start"}
                     >
-                      <div
-                        className={
-                          isUser
-                            ? "max-w-[82%] rounded-2xl rounded-br-md bg-amber-500/15 px-4 py-3 text-[14.5px] leading-relaxed text-zinc-100 ring-1 ring-amber-500/25"
-                            : "w-full rounded-2xl border border-zinc-800/80 bg-zinc-900/60 px-5 py-4"
-                        }
-                      >
-                        {!isUser && (
-                          <div className="mb-2 flex items-center justify-between text-xs text-zinc-500">
-                            <span className="font-medium text-amber-400">
-                              Tacet
-                            </span>
-                            <span>{msg.created_at}</span>
-                          </div>
-                        )}
-                        {isUser ? (
+                      {isUser ? (
+                        <div className="max-w-[84%] rounded-2xl rounded-br-sm border border-border-strong bg-surface-3 px-4 py-3 text-[14.5px] leading-relaxed text-ink">
                           <p className="whitespace-pre-wrap">{msg.content}</p>
-                        ) : (
+                        </div>
+                      ) : (
+                        <article className="w-full rounded-2xl border border-border-subtle bg-surface-1/70 px-5 py-4">
+                          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2">
+                              <span className="flex h-5 w-5 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-[10px] font-bold text-accent">
+                                T
+                              </span>
+                              <span className="font-medium text-ink">
+                                Tacet
+                              </span>
+                            </div>
+                            <span className="tabular-nums text-[11px] text-ink-muted">
+                              {msg.created_at}
+                            </span>
+                          </div>
                           <MarkdownMessage content={msg.content} />
-                        )}
-                      </div>
+                        </article>
+                      )}
                     </div>
                   );
                 })}
 
                 {sending && (
-                  <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 px-5 py-4">
-                    <div className="flex items-center gap-2 text-sm text-amber-300">
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>Tacet réfléchit…</span>
+                  <div className="rounded-2xl border border-border bg-surface-1/80 px-5 py-4">
+                    <div className="flex items-center gap-2.5 text-sm text-ink">
+                      <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                      <span className="font-medium">Tacet réfléchit…</span>
                     </div>
                     {activeSessionEvents.length > 0 && (
-                      <ul className="mt-2.5 space-y-1 text-xs text-zinc-400">
+                      <ul className="mt-3 space-y-1.5 border-t border-border-subtle pt-3 font-mono text-[11px] text-ink-secondary">
                         {activeSessionEvents.map((ev) => (
-                          <li key={ev.cursor} className="truncate">
-                            · {ev.event_label}
-                            {ev.summary ? ` — ${ev.summary}` : ""}
+                          <li
+                            key={ev.cursor}
+                            className="flex items-center gap-2 truncate"
+                          >
+                            <span className="h-1 w-1 shrink-0 rounded-full bg-accent" />
+                            <span className="truncate">
+                              {ev.event_label}
+                              {ev.summary ? ` — ${ev.summary}` : ""}
+                            </span>
                           </li>
                         ))}
                       </ul>
@@ -415,29 +461,29 @@ export function ChatView({
           </div>
         </div>
 
-        {/* Composer */}
-        <div className="border-t border-zinc-800/80 bg-zinc-950/90 px-4 py-4 sm:px-8">
+        {/* Modern composer */}
+        <div className="border-t border-border-subtle bg-canvas/95 px-4 py-3.5 sm:px-8 sm:py-4">
           <form
             onSubmit={(e) => void handleSubmit(e)}
             className="mx-auto max-w-3xl"
           >
-            <div className="rounded-2xl border border-zinc-800 bg-zinc-900/90 p-2.5 transition focus-within:border-amber-500/50">
+            <div className="rounded-2xl border border-border-strong bg-surface-2 p-2.5 shadow-sm transition-colors focus-within:border-accent-border">
               <textarea
                 rows={2}
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Écrivez un message à Tacet… (Entrée pour envoyer, Maj+Entrée pour un saut de ligne)"
-                className="w-full resize-none bg-transparent px-2 py-1 text-sm text-zinc-100 placeholder-zinc-500 outline-none"
+                placeholder="Écrivez un message à Tacet…"
+                className="w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-ink placeholder:text-ink-muted outline-none"
               />
-              <div className="mt-2 flex items-center justify-between gap-2 px-1">
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle px-1 pt-2">
                 <div className="flex items-center gap-2">
                   {agents.length > 0 && (
-                    <select
+                    <Select
                       aria-label="Choisir un assistant"
                       value={selectedAgent}
                       onChange={(e) => setSelectedAgent(e.target.value)}
-                      className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-xs text-zinc-300 outline-none focus:border-amber-500/50"
+                      className="h-8 py-1 text-xs"
                     >
                       <option value="">Assistant par défaut</option>
                       {agents.map((a) => (
@@ -446,29 +492,35 @@ export function ChatView({
                           {a.model ? ` (${a.model})` : ""}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   )}
+                  <span className="hidden text-[11px] text-ink-muted sm:inline">
+                    Entrée pour envoyer · Maj+Entrée nouvelle ligne
+                  </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   {sending ? (
-                    <button
-                      type="button"
+                    <Button
+                      variant="danger"
+                      size="sm"
                       onClick={() => void onStopTurn()}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-red-500 md:min-h-0 md:px-3.5"
+                      className="min-h-[36px] md:min-h-0"
                     >
-                      <Square className="h-3.5 w-3.5 fill-current" />
+                      <Square className="h-3 w-3 fill-current" />
                       Arrêter
-                    </button>
+                    </Button>
                   ) : (
-                    <button
+                    <Button
                       type="submit"
+                      variant="primary"
+                      size="sm"
                       disabled={!draft.trim()}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40 md:min-h-0 md:px-3.5"
+                      className="min-h-[36px] md:min-h-0"
                     >
-                      <Send className="h-3.5 w-3.5" />
+                      <ArrowUp className="h-3.5 w-3.5" />
                       Envoyer
-                    </button>
+                    </Button>
                   )}
                 </div>
               </div>

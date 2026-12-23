@@ -1,7 +1,9 @@
 import { useState } from "react";
 import {
+  Activity,
   CheckCircle2,
   Code2,
+  Cpu,
   KeyRound,
   LogOut,
   RefreshCw,
@@ -12,15 +14,27 @@ import {
 import type {
   AuthStatus,
   DashboardConfigView,
+  DriverInfo,
   HealthView,
   PairedSessionInfo,
 } from "../types";
 import { formatTimestamp } from "../lib/httpTransport";
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  PageHeader,
+  SectionHeading,
+  Switch,
+} from "./ui";
 
 interface SettingsViewProps {
   config: DashboardConfigView | null;
   authStatus: AuthStatus;
   health: HealthView | null;
+  drivers: DriverInfo[];
   devMode: boolean;
   pairedSessions: PairedSessionInfo[];
   currentAuthSessionId: string | null;
@@ -37,6 +51,7 @@ export function SettingsView({
   config,
   authStatus,
   health,
+  drivers,
   devMode,
   pairedSessions,
   currentAuthSessionId,
@@ -91,203 +106,246 @@ export function SettingsView({
   };
 
   return (
-    <div className="h-full overflow-y-auto px-6 py-6 sm:px-10">
+    <div className="h-full overflow-y-auto px-5 py-6 sm:px-8 lg:px-10">
       <div className="mx-auto max-w-3xl space-y-6">
-        <div>
-          <h1 className="text-xl font-semibold text-white">Réglages</h1>
-          <p className="mt-1 text-sm text-zinc-400">
-            Connectez votre serveur Tacet (local ou VPS Tailscale), sécurisez
-            votre session et choisissez votre mode d'affichage.
-          </p>
-        </div>
+        <PageHeader
+          title="Réglages"
+          description="Connectez votre serveur Tacet (local ou VPS), suivez vos quotas d'abonnement, sécurisez votre session et ajustez le mode d'affichage."
+        />
 
-        {/* Mode Développeur toggle */}
-        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5">
+        {/* Developer Mode toggle */}
+        <Card>
           <div className="flex items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent">
                 <Code2 className="h-5 w-5" />
               </div>
-              <div>
-                <h2 className="text-sm font-semibold text-white">
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-ink">
                   Mode Développeur
                 </h2>
-                <p className="mt-0.5 text-xs text-zinc-400">
+                <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
                   Active les outils avancés pour le code : équipe multi-agents,
-                  validation de Pull Requests, permissions détaillées, audit et
-                  arrêt d'urgence.
+                  validation de Pull Requests, permissions fines, journal
+                  d'audit et options Git.
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={devMode}
-              onClick={() => onToggleDevMode(!devMode)}
-              className={
-                devMode
-                  ? "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full bg-amber-500 transition-colors"
-                  : "relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full bg-zinc-700 transition-colors"
-              }
-            >
-              <span
-                className={
-                  devMode
-                    ? "pointer-events-none mt-0.5 inline-block h-5 w-5 translate-x-5 rounded-full bg-zinc-950 shadow transition"
-                    : "pointer-events-none mt-0.5 inline-block h-5 w-5 translate-x-0.5 rounded-full bg-white shadow transition"
-                }
-              />
-            </button>
+            <Switch
+              checked={devMode}
+              onChange={onToggleDevMode}
+              ariaLabel="Activer le Mode Développeur"
+            />
           </div>
-        </section>
+        </Card>
 
         {/* Server connection */}
-        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <Server className="h-4 w-4 text-amber-400" />
-              <span>Serveur Tacet (local ou VPS)</span>
-            </div>
-            {health && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
-                <CheckCircle2 className="h-3 w-3" />
-                {health.state_label}
-              </span>
-            )}
-          </div>
+        <Card className="space-y-4">
+          <SectionHeading
+            icon={<Server className="h-4 w-4" />}
+            title="Serveur Tacet (local ou VPS)"
+            action={
+              health ? (
+                <Badge tone="success" dot>
+                  <CheckCircle2 className="h-3 w-3" />
+                  {health.state_label}
+                </Badge>
+              ) : (
+                <Badge tone="neutral" dot>
+                  Hors ligne
+                </Badge>
+              )
+            }
+          />
 
-          <form onSubmit={(e) => void handleConnect(e)} className="flex gap-2">
-            <input
+          <form
+            onSubmit={(e) => void handleConnect(e)}
+            className="flex flex-wrap gap-2 sm:flex-nowrap"
+          >
+            <Input
               type="text"
               value={serverUrl}
               onChange={(e) => setServerUrl(e.target.value)}
               placeholder="http://127.0.0.1:7878 ou https://mon-vps.example.com"
-              className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-500/50"
+              className="min-w-0 flex-1 font-mono text-xs"
             />
-            <button
-              type="submit"
-              disabled={busy}
-              className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-40"
-            >
+            <Button type="submit" variant="primary" size="md" loading={busy}>
               Connecter
-            </button>
+            </Button>
           </form>
-          <p className="text-xs text-zinc-500">
+          <p className="text-xs leading-relaxed text-ink-muted">
             En local, laissez{" "}
-            <code className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">
+            <code className="rounded-md border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
               http://127.0.0.1:7878
             </code>
             . Pour un VPS distant, utilisez son adresse{" "}
-            <code className="rounded bg-zinc-800 px-1 py-0.5 text-zinc-300">
+            <code className="rounded-md border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
               https://
             </code>{" "}
             (Tailscale Serve).
           </p>
-        </section>
+        </Card>
 
-        {/* Authentication / Pairing */}
-        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-sm font-semibold text-white">
-              <KeyRound className="h-4 w-4 text-amber-400" />
-              <span>Session &amp; Appairage</span>
+        {/* Subscription quotas overview */}
+        <Card className="space-y-4">
+          <SectionHeading
+            icon={<Cpu className="h-4 w-4" />}
+            title="Abonnements & Quotas"
+            description="État des abonnements IA détectés sur le serveur, sans clé API obligatoire."
+          />
+
+          {drivers.length === 0 ? (
+            <EmptyState
+              compact
+              icon={<Cpu className="h-4 w-4" />}
+              title="Aucun abonnement remonté"
+              description="Assurez-vous que le daemon est connecté et qu'au moins un CLI d'abonnement est authentifié."
+            />
+          ) : (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {drivers.map((drv, idx) => {
+                const name = drv.name || drv.id || `Driver ${idx + 1}`;
+                const active = Boolean(drv.authenticated ?? drv.available);
+                return (
+                  <div
+                    key={name}
+                    className="rounded-xl border border-border-subtle bg-canvas/75 p-3.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold capitalize text-ink">
+                        {name}
+                      </span>
+                      <Badge tone={active ? "success" : "neutral"} dot>
+                        {active ? "Connecté" : "Inactif"}
+                      </Badge>
+                    </div>
+                    {(drv.quota_summary || drv.status || drv.detail) && (
+                      <p className="mt-1.5 text-xs text-ink-secondary">
+                        {drv.quota_summary || drv.status || drv.detail}
+                      </p>
+                    )}
+                    {drv.reset_at && (
+                      <p className="tabular-nums mt-1 text-[11px] text-ink-muted">
+                        Reset : {drv.reset_at}
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-            <span
-              className={
-                authStatus.authenticated
-                  ? "inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300"
-                  : "rounded-full bg-zinc-800 px-2.5 py-0.5 text-xs text-zinc-400"
-              }
-            >
-              {authStatus.authenticated ? (
-                <>
+          )}
+        </Card>
+
+        {/* Authentication & Pairing */}
+        <Card className="space-y-5">
+          <SectionHeading
+            icon={<KeyRound className="h-4 w-4" />}
+            title="Session & Appairage"
+            action={
+              authStatus.authenticated ? (
+                <Badge tone="success">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   {authStatus.mode === "paired"
                     ? "Session appairée"
                     : "Jeton actif"}
-                </>
+                </Badge>
               ) : (
-                "Non connecté"
-              )}
-            </span>
-          </div>
+                <Badge tone="neutral">Non connecté</Badge>
+              )
+            }
+          />
 
           <form onSubmit={(e) => void handlePair(e)} className="space-y-2">
-            <label className="block text-xs font-medium text-zinc-300">
-              Code d'appairage à usage unique (recommandé — débloque aussi les
-              approbations d'outils)
+            <label
+              htmlFor="pairing-code-input"
+              className="block text-xs font-medium text-ink"
+            >
+              Code d'appairage à usage unique{" "}
+              <span className="font-normal text-ink-muted">
+                (recommandé — débloque aussi les approbations d'outils)
+              </span>
             </label>
-            <div className="flex gap-2">
-              <input
+            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+              <Input
+                id="pairing-code-input"
                 type="password"
                 value={pairingCode}
                 onChange={(e) => setPairingCode(e.target.value)}
                 placeholder="Collez le code d'appairage…"
-                className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-500/50"
+                className="min-w-0 flex-1"
               />
-              <button
+              <Button
                 type="submit"
+                variant="primary"
+                size="md"
                 disabled={!pairingCode.trim() || busy}
-                className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400 disabled:opacity-40"
               >
                 Appairer
-              </button>
+              </Button>
             </div>
           </form>
 
           <form onSubmit={(e) => void handleToken(e)} className="space-y-2">
-            <label className="block text-xs font-medium text-zinc-400">
+            <label
+              htmlFor="bearer-token-input"
+              className="block text-xs font-medium text-ink-secondary"
+            >
               Ou jeton API local (optionnel)
             </label>
-            <div className="flex gap-2">
-              <input
+            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+              <Input
+                id="bearer-token-input"
                 type="password"
                 value={bearerToken}
                 onChange={(e) => setBearerToken(e.target.value)}
                 placeholder="Jeton Bearer local…"
-                className="flex-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-sm text-zinc-100 placeholder-zinc-500 outline-none focus:border-amber-500/50"
+                className="min-w-0 flex-1"
               />
-              <button
+              <Button
                 type="submit"
+                variant="secondary"
+                size="md"
                 disabled={!bearerToken.trim() || busy}
-                className="rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-40"
               >
                 Utiliser
-              </button>
+              </Button>
             </div>
           </form>
 
           {authStatus.authenticated && (
-            <div className="pt-1">
-              <button
-                type="button"
+            <div className="pt-0.5">
+              <Button
+                variant="danger-subtle"
+                size="sm"
                 onClick={() => void onLogout()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:border-red-500/40 hover:text-red-300"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 Se déconnecter
-              </button>
+              </Button>
             </div>
           )}
 
           {/* Paired sessions list */}
-          <div className="border-t border-zinc-800/80 pt-4 space-y-3">
+          <div className="space-y-3 border-t border-border-subtle pt-4">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-zinc-200">
-                Appareils &amp; sessions appairées ({pairedSessions.length})
+              <h3 className="text-xs font-semibold text-ink">
+                Appareils &amp; sessions appairées{" "}
+                <span className="tabular-nums text-ink-muted">
+                  ({pairedSessions.length})
+                </span>
               </h3>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
+                size="xs"
                 onClick={() => void onRefreshPairedSessions()}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800"
               >
                 <RefreshCw className="h-3 w-3" />
                 Actualiser
-              </button>
+              </Button>
             </div>
 
             {pairedSessions.length === 0 ? (
-              <p className="text-xs text-zinc-500">
+              <p className="text-xs text-ink-muted">
                 Aucune session appairée active sur ce serveur.
               </p>
             ) : (
@@ -299,66 +357,68 @@ export function SettingsView({
                   return (
                     <div
                       key={sess.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-canvas/75 px-3.5 py-2.5"
                     >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink">
                           <span className="truncate font-mono">{sess.id}</span>
                           {isCurrent && (
-                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                              Session actuelle
-                            </span>
+                            <Badge tone="success">Session actuelle</Badge>
                           )}
                         </div>
-                        <div className="text-[11px] text-zinc-500">
+                        <div className="tabular-nums text-[11px] text-ink-muted">
                           Créée : {formatTimestamp(sess.created_at)} · Dernière
                           activité : {formatTimestamp(sess.last_seen_at)} ·
                           Expire : {formatTimestamp(sess.expires_at)}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onRevokePairedSession(sess.id, isCurrent)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-red-500/50 hover:text-red-300"
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() =>
+                          onRevokePairedSession(sess.id, isCurrent)
+                        }
+                        className="border border-border hover:border-danger-border hover:bg-danger-soft hover:text-danger"
                       >
                         <Trash2 className="h-3 w-3" />
                         Révoquer
-                      </button>
+                      </Button>
                     </div>
                   );
                 })}
               </div>
             )}
           </div>
-        </section>
+        </Card>
 
         {/* Health summary */}
         {health && (
-          <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5">
-            <h2 className="text-sm font-semibold text-white">
-              État du service
-            </h2>
-            <dl className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
-              <div className="rounded-xl bg-zinc-950/70 p-3">
-                <dt className="text-zinc-500">Tours réussis</dt>
-                <dd className="mt-1 text-base font-semibold text-zinc-100">
+          <Card tone="subtle" className="space-y-4">
+            <SectionHeading
+              icon={<Activity className="h-4 w-4" />}
+              title="État du service"
+            />
+            <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
+              <div className="rounded-xl border border-border-subtle bg-canvas/80 p-3.5">
+                <dt className="text-ink-muted">Tours réussis</dt>
+                <dd className="tabular-nums mt-1 text-lg font-semibold text-ink">
                   {health.turns_completed}
                 </dd>
               </div>
-              <div className="rounded-xl bg-zinc-950/70 p-3">
-                <dt className="text-zinc-500">Routines actives</dt>
-                <dd className="mt-1 text-base font-semibold text-zinc-100">
+              <div className="rounded-xl border border-border-subtle bg-canvas/80 p-3.5">
+                <dt className="text-ink-muted">Routines actives</dt>
+                <dd className="tabular-nums mt-1 text-lg font-semibold text-ink">
                   {health.scheduler_enabled_jobs}
                 </dd>
               </div>
-              <div className="rounded-xl bg-zinc-950/70 p-3">
-                <dt className="text-zinc-500">Dernière activité</dt>
-                <dd className="mt-1 truncate text-sm font-medium text-zinc-200">
+              <div className="col-span-2 rounded-xl border border-border-subtle bg-canvas/80 p-3.5 sm:col-span-1">
+                <dt className="text-ink-muted">Dernière activité</dt>
+                <dd className="tabular-nums mt-1.5 truncate text-sm font-medium text-ink">
                   {health.last_turn_at}
                 </dd>
               </div>
             </dl>
-          </section>
+          </Card>
         )}
       </div>
     </div>
