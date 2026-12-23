@@ -816,6 +816,8 @@ pub fn event_label_fr(event_type: &str) -> String {
         "tool_budget_exhausted" => "Budget d'outils épuisé".to_string(),
         "turn_completed" => "Tour terminé".to_string(),
         "scheduler_run_finished" => "Job planifié terminé".to_string(),
+        "browser_state_changed" => "Navigateur : état".to_string(),
+        "browser_frame" => "Navigateur : aperçu".to_string(),
         other => format!("Événement {}", truncate_label(other, 48)),
     }
 }

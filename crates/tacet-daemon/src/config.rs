@@ -24,6 +24,10 @@ pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default directory holding optional per-agent JSON profiles.
 pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
+/// Default root directory holding isolated browser profiles per agent.
+pub const DEFAULT_BROWSER_PROFILES_DIR: &str = ".tacet/browser-profiles";
+/// Default browser sandbox network policy file.
+pub const DEFAULT_BROWSER_NETWORK_POLICY_PATH: &str = ".tacet/browser-network.json";
 /// Maximum UTF-8 byte length of a trimmed agent name or attribution value.
 pub const MAX_AGENT_NAME_BYTES: usize = 128;
 /// Default local write API bearer token file (owner-only, generated on first start).
@@ -370,6 +374,10 @@ pub struct DaemonConfig {
     pub permissions_path: PathBuf,
     /// Optional directory of `*.json` agent profiles shown by the team view.
     pub agents_dir: PathBuf,
+    /// Root directory holding isolated per-agent browser profiles.
+    pub browser_profiles_dir: PathBuf,
+    /// Allow/deny network policy applied to browser navigation and downloads.
+    pub browser_network_policy_path: PathBuf,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -430,6 +438,8 @@ impl DaemonConfig {
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
+            browser_profiles_dir: PathBuf::from(DEFAULT_BROWSER_PROFILES_DIR),
+            browser_network_policy_path: PathBuf::from(DEFAULT_BROWSER_NETWORK_POLICY_PATH),
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),

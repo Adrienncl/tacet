@@ -41,6 +41,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 
 use crate::approval::{ApprovalResolveError, MAX_APPROVAL_ID_BYTES};
+use crate::browser::{BrowserActionInput, BrowserError};
 use crate::config::{
     ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES,
     MAX_API_PAIRING_CODE_TTL_SECS, MAX_API_PAIRING_MAX_OUTSTANDING, MAX_API_PROMPT_BYTES,
@@ -152,6 +153,8 @@ pub const MAX_PLANNING_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_SETTINGS_RESPONSE_BYTES: usize = 32 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
 pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum serialized response bytes for browser session endpoints.
+pub const MAX_BROWSER_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
 const MAX_PLANNING_SESSIONS: usize = 100;
@@ -597,10 +600,28 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "settings"]
         | ["", "v1", "approvals"]
         | ["", "v1", "auth", "sessions"]
-        | ["", "v1", "memory"] => true,
+        | ["", "v1", "memory"]
+        | ["", "v1", "browser", "sessions"] => true,
         ["", "v1", "sessions", _, action] => matches!(*action, "archive" | "metrics" | "summary"),
+        ["", "v1", "browser", "sessions", _] | ["", "v1", "browser", "sessions", _, "events"] => {
+            true
+        }
         _ => false,
     }
+}
+
+fn is_browser_post_only_route(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        [
+            "",
+            "v1",
+            "browser",
+            "sessions",
+            _,
+            "actions" | "human-actions" | "takeover" | "handback" | "teardown"
+        ] | ["", "v1", "browser", "sessions", _, "tabs", _, "permission"]
+    )
 }
 
 async fn handle_request<P: LlmProvider + 'static>(
@@ -631,6 +652,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
         }
+        if is_browser_post_only_route(&segments) {
+            return post_only_response();
+        }
         if matches!(
             segments.as_slice(),
             ["", "v1", "prs", _, "validate"]
@@ -660,6 +684,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         let segments: Vec<&str> = path.split('/').collect();
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
+        }
+        if is_browser_post_only_route(&segments) {
+            return post_only_response();
         }
         if matches!(
             segments.as_slice(),
@@ -724,6 +751,28 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "approvals", raw_id, action] if matches!(*action, "approve" | "deny") => {
                 return handle_post_approval_decision(state, request, raw_id, *action == "approve")
+                    .await;
+            }
+            ["", "v1", "browser", "sessions"] => {
+                return handle_post_browser_session(state, request).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "actions"] => {
+                return handle_post_browser_action(state, request, raw_agent, false).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "human-actions"] => {
+                return handle_post_browser_action(state, request, raw_agent, true).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "takeover"] => {
+                return handle_post_browser_takeover(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "handback"] => {
+                return handle_post_browser_handback(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "teardown"] => {
+                return handle_post_browser_teardown(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "tabs", raw_tab, "permission"] => {
+                return handle_post_browser_tab_permission(state, request, raw_agent, raw_tab)
                     .await;
             }
             _ => {
@@ -794,11 +843,20 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
+        ["", "v1", "browser", "sessions"] => handle_browser_sessions(&state),
+        ["", "v1", "browser", "sessions", raw_agent] => {
+            decode_agent_name(raw_agent).and_then(|agent| handle_browser_session(&state, &agent))
+        }
+        ["", "v1", "browser", "sessions", raw_agent, "events"] => {
+            decode_agent_name(raw_agent).and_then(|agent| handle_browser_stream(&state, &agent))
+        }
         ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
+        ["", "v1", "browser", "sessions", _, "actions" | "human-actions" | "takeover" | "handback" | "teardown"]
+        | ["", "v1", "browser", "sessions", _, "tabs", _, "permission"] => Ok(post_only_response()),
         ["", "v1", "memory"] => handle_memory(&state, &params),
         ["", "v1", "memory", "purge"] => Ok(post_only_response()),
         ["", "v1", "emergency-stop", ..] => {
@@ -1109,6 +1167,24 @@ fn validate_session_id(session_id: &str) -> Result<(), ApiFailure> {
         ));
     }
     Ok(())
+}
+
+fn validate_agent_name(raw: &str) -> Result<String, ApiFailure> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_AGENT_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_agent",
+            "agent name is too long",
+        ));
+    }
+    normalize_agent_name(trimmed).map_err(|message| {
+        ApiFailure::bad_request("invalid_agent", format!("invalid agent name: {message}"))
+    })
+}
+
+fn decode_agent_name(raw_segment: &str) -> Result<String, ApiFailure> {
+    let decoded = decode_segment(raw_segment)?;
+    validate_agent_name(&decoded)
 }
 
 async fn handle_post_session<P: LlmProvider + 'static>(
@@ -2932,6 +3008,336 @@ impl ApprovalResolveError {
     }
 }
 
+fn browser_actor<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> &'static str {
+    let Some(token) = session_cookie_token(headers) else {
+        return "api";
+    };
+    let now = (state.daemon.clock)();
+    if lock_auth(&state.auth)
+        .validate_session_cookie(token, now)
+        .is_some()
+    {
+        "panel"
+    } else {
+        "api"
+    }
+}
+
+fn browser_failure(error: BrowserError) -> ApiFailure {
+    let status = match error.code() {
+        "browser_session_not_found" | "browser_tab_not_found" => StatusCode::NOT_FOUND,
+        "browser_session_exists"
+        | "browser_human_takeover_active"
+        | "browser_human_takeover_required"
+        | "browser_tab_limit_reached" => StatusCode::CONFLICT,
+        "browser_tab_permission_required" | "browser_network_denied" => StatusCode::FORBIDDEN,
+        "too_many_browser_sessions" => StatusCode::TOO_MANY_REQUESTS,
+        "browser_profile_error" | "internal_error" | "browser_internal_error" => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiFailure::new(status, error.code(), error.message())
+}
+
+fn handle_browser_sessions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    let sessions = state.daemon.browsers.list();
+    Ok(respond_json(
+        StatusCode::OK,
+        &json!({
+            "schema_version": API_SCHEMA_VERSION,
+            "generated_at": generated_at,
+            "sessions": sessions,
+        }),
+        MAX_BROWSER_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_browser_session<P: LlmProvider>(
+    state: &ApiState<P>,
+    agent: &str,
+) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    match state.daemon.browsers.get(agent) {
+        Ok(session) => Ok(respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "generated_at": generated_at,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        )),
+        Err(error) => Err(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(raw_agent) = body.get("agent").and_then(Value::as_str) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "expected string field 'agent'",
+        ));
+    };
+    let agent = match validate_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    match state.daemon.browsers.start(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::CREATED,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_action<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+    human: bool,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let input: BrowserActionInput = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_browser_action",
+                "expected a browser action JSON object",
+            ))
+        }
+    };
+    let result = if human {
+        state
+            .daemon
+            .browsers
+            .human_action(actor, &agent, input)
+            .await
+    } else {
+        state
+            .daemon
+            .browsers
+            .agent_action(actor, &agent, input)
+            .await
+    };
+    match result {
+        Ok(result) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "action": result.action,
+                "tab_id": result.tab_id,
+                "session": result.view,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_takeover<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.take_over(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "control": session.control,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_handback<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.hand_back(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "control": session.control,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_teardown<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.teardown(actor, &agent).await {
+        Ok(outcome) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "agent": outcome.agent,
+                "profile_removed": outcome.profile_removed,
+            }),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_tab_permission<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+    raw_tab: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    let tab_id = match decode_segment(raw_tab) {
+        Ok(tab_id) => tab_id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let granted = match body.get("granted") {
+        Some(Value::Bool(granted)) => *granted,
+        _ => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "'granted' must be a boolean",
+            ))
+        }
+    };
+    match state
+        .daemon
+        .browsers
+        .set_tab_permission(actor, &agent, &tab_id, granted)
+        .await
+    {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "tab_id": tab_id,
+                "granted": granted,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+fn handle_browser_stream<P: LlmProvider>(
+    state: &ApiState<P>,
+    agent: &str,
+) -> Result<Response, ApiFailure> {
+    if let Err(error) = state.daemon.browsers.get(agent) {
+        return Err(browser_failure(error));
+    }
+    let receiver = state.events.subscribe();
+    let stream = browser_sse_stream(
+        receiver,
+        state.shutdown.clone(),
+        state.keepalive,
+        agent.to_string(),
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
+}
+
 fn handle_permissions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
     let rules = crate::daemon::load_permission_rules(&state.daemon.config.permissions_path)
         .map_err(|_| permissions_failure("permissions_read_failed"))?;
@@ -3545,6 +3951,124 @@ fn sse_stream(
                     received = receiver.recv() => {
                         match received {
                             Ok(event) => {
+                                match encode_sse_event(&event) {
+                                    Some(bytes) => break SseOutcome::Item(bytes),
+                                    None => continue,
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                break SseOutcome::Lagged(skipped);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break SseOutcome::Closed,
+                        }
+                    }
+                    _ = interval.tick() => {
+                        break SseOutcome::Item(Bytes::from_static(b": keepalive\n\n"));
+                    }
+                }
+            }
+        };
+        match outcome {
+            SseOutcome::Item(bytes) => Some((Ok(bytes), state)),
+            SseOutcome::Closed => None,
+            SseOutcome::Lagged(skipped) => {
+                log_event("warn", "api_subscriber_lagged", json!({"skipped": skipped}));
+                let payload = json!({
+                    "schema_version": API_SCHEMA_VERSION,
+                    "error": {
+                        "code": "subscriber_lagged",
+                        "message": "subscriber fell behind the bounded event queue; stream closed"
+                    }
+                });
+                state.done = true;
+                Some((
+                    Ok(Bytes::from(format!("event: error\ndata: {payload}\n\n"))),
+                    state,
+                ))
+            }
+        }
+    })
+}
+
+fn browser_event_for_agent(event: &EventRecord, agent: &str) -> bool {
+    match event {
+        EventRecord::BrowserStateChanged {
+            agent: event_agent, ..
+        }
+        | EventRecord::BrowserFrame {
+            agent: event_agent, ..
+        } => event_agent == agent,
+        _ => false,
+    }
+}
+
+fn browser_sse_stream(
+    receiver: broadcast::Receiver<StreamEvent>,
+    shutdown: watch::Receiver<ShutdownPhase>,
+    keepalive: Duration,
+    agent: String,
+) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    struct BrowserSseState {
+        receiver: broadcast::Receiver<StreamEvent>,
+        shutdown: watch::Receiver<ShutdownPhase>,
+        interval: tokio::time::Interval,
+        connected: bool,
+        done: bool,
+        agent: String,
+    }
+
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive,
+        keepalive.max(Duration::from_millis(1)),
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let initial = BrowserSseState {
+        receiver,
+        shutdown,
+        interval,
+        connected: false,
+        done: false,
+        agent,
+    };
+
+    stream::unfold(initial, |mut state| async move {
+        if state.done {
+            return None;
+        }
+        if !state.connected {
+            state.connected = true;
+            return Some((Ok(Bytes::from_static(b": connected\n\n")), state));
+        }
+        let outcome = {
+            let BrowserSseState {
+                receiver,
+                shutdown,
+                interval,
+                agent,
+                ..
+            } = &mut state;
+            loop {
+                if current_shutdown_phase(shutdown).is_some() {
+                    break SseOutcome::Closed;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                if current_shutdown_phase(shutdown).is_some() {
+                                    break SseOutcome::Closed;
+                                }
+                            }
+                            Err(_) => break SseOutcome::Closed,
+                        }
+                    }
+                    received = receiver.recv() => {
+                        match received {
+                            Ok(event) => {
+                                if !browser_event_for_agent(&event.event, agent) {
+                                    continue;
+                                }
                                 match encode_sse_event(&event) {
                                     Some(bytes) => break SseOutcome::Item(bytes),
                                     None => continue,

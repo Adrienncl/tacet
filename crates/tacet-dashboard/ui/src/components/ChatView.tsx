@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   FilePenLine,
+  Globe,
   Loader2,
   Mail,
   MessageSquare,
@@ -23,6 +24,7 @@ import type {
   TeamAgent,
 } from "../types";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { BrowserPanel } from "./BrowserPanel";
 import { Badge, Button, LoadingState, Select } from "./ui";
 
 const QUICK_PROMPTS = [
@@ -91,6 +93,7 @@ export function ChatView({
   const [selectedAgent, setSelectedAgent] = useState("");
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
+  const [browserOpen, setBrowserOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const visibleMessages = (sessionDetail?.messages ?? []).filter(
@@ -262,6 +265,23 @@ export function ChatView({
               )}
             </div>
           )}
+        </div>
+
+        {/* Opt-in isolated browser side panel toggle */}
+        <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-1/50 px-4 py-2 sm:px-6">
+          <span className="truncate text-[11px] text-ink-muted">
+            Navigateur isolé par agent · aperçu en direct et prise de main
+          </span>
+          <Button
+            variant={browserOpen ? "primary" : "secondary"}
+            size="xs"
+            aria-pressed={browserOpen}
+            onClick={() => setBrowserOpen((previous) => !previous)}
+            title="Ouvrir ou fermer le panneau navigateur"
+          >
+            <Globe className="h-3.5 w-3.5" />
+            Navigateur
+          </Button>
         </div>
 
         {/* Pending tool approvals strip */}
@@ -528,6 +548,17 @@ export function ChatView({
           </form>
         </div>
       </div>
+
+      {browserOpen && (
+        <div className="fixed inset-x-0 top-12 bottom-0 z-30 flex min-h-0 bg-canvas md:static md:z-auto md:w-80 md:shrink-0 md:border-l md:border-border">
+          <BrowserPanel
+            agents={agents}
+            liveEvents={liveEvents}
+            authStatus={authStatus}
+            onClose={() => setBrowserOpen(false)}
+          />
+        </div>
+      )}
     </div>
   );
 }

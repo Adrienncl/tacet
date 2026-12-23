@@ -499,4 +499,140 @@ describe("httpTransport", () => {
       }
     }
   });
+
+  it("routes isolated browser endpoints and maps live browser events", async () => {
+    const { fetchImpl, requests } = createMockFetch(() => ({
+      body: { ok: true },
+    }));
+    const transport = createHttpTransport({
+      fetchImpl,
+      eventSourceCtor: null,
+      getOrigin: () => "http://127.0.0.1:7878",
+    });
+
+    await transport.api.fetchBrowserSessions();
+    await transport.api.fetchBrowserSession("research agent");
+    await transport.api.startBrowserSession("research agent");
+    await transport.api.browserAction("research agent", {
+      action: "navigate",
+      url: "https://example.com",
+    });
+    await transport.api.browserHumanAction("research agent", {
+      action: "navigate",
+      url: "https://example.org",
+    });
+    await transport.api.browserTakeover("research agent");
+    await transport.api.browserHandback("research agent");
+    await transport.api.setBrowserTabPermission("research agent", "tab-1", true);
+    await transport.api.teardownBrowserSession("research agent");
+
+    const summary = requests.map((r) => `${r.method} ${r.url}`);
+    assert.deepEqual(summary, [
+      "GET /v1/browser/sessions",
+      "GET /v1/browser/sessions/research%20agent",
+      "POST /v1/browser/sessions",
+      "POST /v1/browser/sessions/research%20agent/actions",
+      "POST /v1/browser/sessions/research%20agent/human-actions",
+      "POST /v1/browser/sessions/research%20agent/takeover",
+      "POST /v1/browser/sessions/research%20agent/handback",
+      "POST /v1/browser/sessions/research%20agent/tabs/tab-1/permission",
+      "POST /v1/browser/sessions/research%20agent/teardown",
+    ]);
+    assert.deepEqual(JSON.parse(requests[2].body ?? "{}"), {
+      agent: "research agent",
+    });
+    assert.deepEqual(JSON.parse(requests[7].body ?? "{}"), { granted: true });
+    assert.deepEqual(JSON.parse(requests[6].body ?? "{}"), {});
+    for (const req of requests.slice(2)) {
+      assert.equal(req.headers["content-type"], "application/json");
+    }
+
+    const stateView = mapStreamEventToLiveView(
+      JSON.stringify({
+        schema_version: 1,
+        cursor: 21,
+        timestamp: 1700000500,
+        session_id: "browser:research",
+        type: "browser_state_changed",
+        agent: "research",
+        control: "human",
+        reason: "human_takeover",
+      }),
+    );
+    assert.ok(stateView);
+    assert.equal(stateView.event_label, "Navigateur : état");
+    assert.match(stateView.summary, /research.*human_takeover/);
+
+    const frameView = mapStreamEventToLiveView(
+      JSON.stringify({
+        schema_version: 1,
+        cursor: 22,
+        timestamp: 1700000501,
+        session_id: "browser:research",
+        type: "browser_frame",
+        agent: "research",
+      }),
+    );
+    assert.ok(frameView);
+    assert.equal(frameView.event_label, "Navigateur : aperçu");
+    assert.match(frameView.summary, /research/);
+  });
+
+  it("dispatches browser commands to Tauri IPC with aligned arguments", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+    (globalThis as { window?: unknown }).window = {
+      __TAURI__: {
+        core: {
+          invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+            calls.push({ cmd, args });
+            return { ok: true } as T;
+          },
+        },
+        event: {
+          listen: async () => () => {},
+        },
+      },
+    };
+    try {
+      await api.fetchBrowserSessions();
+      await api.fetchBrowserSession("research");
+      await api.startBrowserSession("research");
+      await api.browserAction("research", { action: "screenshot" });
+      await api.browserHumanAction("research", { action: "new_tab" });
+      await api.browserTakeover("research");
+      await api.browserHandback("research");
+      await api.setBrowserTabPermission("research", "tab-1", false);
+      await api.teardownBrowserSession("research");
+      assert.deepEqual(
+        calls.map((c) => c.cmd),
+        [
+          "fetch_browser_sessions",
+          "fetch_browser_session",
+          "start_browser_session",
+          "browser_action",
+          "browser_human_action",
+          "browser_takeover",
+          "browser_handback",
+          "set_browser_tab_permission",
+          "teardown_browser_session",
+        ],
+      );
+      assert.deepEqual(calls[3]?.args, {
+        agent: "research",
+        payload: { action: "screenshot" },
+      });
+      assert.deepEqual(calls[7]?.args, {
+        agent: "research",
+        tabId: "tab-1",
+        granted: false,
+      });
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
 });

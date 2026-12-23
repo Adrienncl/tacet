@@ -145,6 +145,57 @@ impl DashboardBackend {
         self.client.decide_approval(id, approve).await
     }
 
+    pub async fn list_browser_sessions(&self) -> Result<Value, DashboardError> {
+        self.client.list_browser_sessions().await
+    }
+
+    pub async fn get_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        self.client.get_browser_session(agent).await
+    }
+
+    pub async fn start_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        self.client.start_browser_session(agent).await
+    }
+
+    pub async fn browser_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        self.client.browser_action(agent, payload).await
+    }
+
+    pub async fn browser_human_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        self.client.browser_human_action(agent, payload).await
+    }
+
+    pub async fn browser_takeover(&self, agent: &str) -> Result<Value, DashboardError> {
+        self.client.browser_takeover(agent).await
+    }
+
+    pub async fn browser_handback(&self, agent: &str) -> Result<Value, DashboardError> {
+        self.client.browser_handback(agent).await
+    }
+
+    pub async fn set_browser_tab_permission(
+        &self,
+        agent: &str,
+        tab_id: &str,
+        granted: bool,
+    ) -> Result<Value, DashboardError> {
+        self.client
+            .set_browser_tab_permission(agent, tab_id, granted)
+            .await
+    }
+
+    pub async fn teardown_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        self.client.teardown_browser_session(agent).await
+    }
+
     pub async fn list_tasks(&self, limit: usize) -> Result<Value, DashboardError> {
         self.client.list_tasks(limit).await
     }

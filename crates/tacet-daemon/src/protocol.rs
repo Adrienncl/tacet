@@ -139,6 +139,21 @@ pub enum EventRecord {
         actor: String,
         resolved_at: i64,
     },
+    BrowserStateChanged {
+        agent: String,
+        control: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_tab_id: Option<String>,
+        tabs_count: usize,
+        actor: String,
+        reason: String,
+    },
+    BrowserFrame {
+        agent: String,
+        tab_id: String,
+        frame_data: String,
+        captured_at: i64,
+    },
 }
 
 /// Redacts credential patterns from event text, then applies the shared bound.
@@ -225,6 +240,32 @@ impl EventRecord {
                 *decision = redact_event_text(decision);
                 *reason = redact_event_text(reason);
                 *actor = redact_event_text(actor);
+            }
+            Self::BrowserStateChanged {
+                agent,
+                control,
+                active_tab_id,
+                actor,
+                reason,
+                ..
+            } => {
+                *agent = redact_event_text(agent);
+                *control = redact_event_text(control);
+                if let Some(tab_id) = active_tab_id {
+                    *tab_id = redact_event_text(tab_id);
+                }
+                *actor = redact_event_text(actor);
+                *reason = redact_event_text(reason);
+            }
+            Self::BrowserFrame {
+                agent,
+                tab_id,
+                frame_data,
+                ..
+            } => {
+                *agent = redact_event_text(agent);
+                *tab_id = redact_event_text(tab_id);
+                *frame_data = redact_event_text(frame_data);
             }
             Self::TurnStarted
             | Self::ScratchpadPurged { .. }

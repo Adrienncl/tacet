@@ -449,6 +449,103 @@ impl ApiClient {
         self.post_json_value(&path, Some(&payload)).await
     }
 
+    /// Lists isolated per-agent browser sessions via `GET /v1/browser/sessions`.
+    pub async fn list_browser_sessions(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/browser/sessions").await
+    }
+
+    /// Fetches one browser session via `GET /v1/browser/sessions/{agent}`.
+    pub async fn get_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.get_json_value(&format!("/v1/browser/sessions/{segment}"))
+            .await
+    }
+
+    /// Starts an isolated browser session via `POST /v1/browser/sessions`.
+    pub async fn start_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let payload = json!({ "agent": agent });
+        self.post_json_value("/v1/browser/sessions", Some(&payload))
+            .await
+    }
+
+    /// Sends a bounded agent browser action through `POST .../actions`.
+    pub async fn browser_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/actions"),
+            Some(payload),
+        )
+        .await
+    }
+
+    /// Sends a human browser action through `POST .../human-actions`.
+    pub async fn browser_human_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/human-actions"),
+            Some(payload),
+        )
+        .await
+    }
+
+    /// Pauses agent browser control for human takeover via `POST .../takeover`.
+    pub async fn browser_takeover(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/takeover"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Resumes agent browser control via `POST .../handback`.
+    pub async fn browser_handback(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/handback"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Grants or revokes explicit per-tab agent permission via `POST .../tabs/{id}/permission`.
+    pub async fn set_browser_tab_permission(
+        &self,
+        agent: &str,
+        tab_id: &str,
+        granted: bool,
+    ) -> Result<Value, DashboardError> {
+        let agent_segment = encode_session_id(agent)?;
+        let tab_segment = encode_session_id(tab_id)?;
+        let payload = json!({ "granted": granted });
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{agent_segment}/tabs/{tab_segment}/permission"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Tears down one browser session and its isolated profile via `POST .../teardown`.
+    pub async fn teardown_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/teardown"),
+            Some(&payload),
+        )
+        .await
+    }
+
     /// Fetches `GET /v1/tasks`.
     pub async fn list_tasks(&self, limit: usize) -> Result<Value, DashboardError> {
         let limit = limit.clamp(1, 100);

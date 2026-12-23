@@ -62,6 +62,8 @@ fn frontend_uses_only_local_static_assets_and_strict_html() {
     assert!(APP_JS.contains("Mode Développeur"));
     assert!(APP_JS.contains("Tâches & Routines"));
     assert!(APP_JS.contains("Mémoire & Outils"));
+    assert!(APP_JS.contains("Navigateur isolé"));
+    assert!(APP_JS.contains("Prendre la main"));
     assert!(STYLES_CSS.contains("system-ui"));
 
     let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/src");
@@ -69,6 +71,7 @@ fn frontend_uses_only_local_static_assets_and_strict_html() {
         "App.tsx",
         "main.tsx",
         "lib/tauri.ts",
+        "components/BrowserPanel.tsx",
         "components/ChatView.tsx",
         "components/ConfirmModal.tsx",
         "components/DevModeView.tsx",
