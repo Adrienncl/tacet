@@ -116,6 +116,10 @@ impl DashboardBackend {
         self.client.auth_sessions().await
     }
 
+    pub async fn mint_pairing_code(&self) -> Result<Value, DashboardError> {
+        self.client.mint_pairing_code().await
+    }
+
     pub async fn revoke_auth_session(&self, session_id: &str) -> Result<Value, DashboardError> {
         self.client.revoke_auth_session(session_id).await
     }

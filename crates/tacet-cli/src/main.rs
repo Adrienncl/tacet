@@ -4,6 +4,7 @@ mod connectors;
 mod detection;
 mod eval;
 mod init;
+mod open;
 mod queue;
 mod restore;
 mod session;
@@ -132,6 +133,30 @@ async fn main() {
             return;
         }
         let code = restore::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("open") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            open::print_open_help();
+            return;
+        }
+        let code = open::run_open(&args[1..]).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("pair") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            open::print_pair_help();
+            return;
+        }
+        let code = open::run_pair(&args[1..]).await;
         if code != 0 {
             std::process::exit(code);
         }

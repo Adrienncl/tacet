@@ -1239,6 +1239,14 @@ export function App() {
                   pushToast("error", String(err));
                 }
               }}
+              onMintPairingCode={async () => {
+                try {
+                  return await api.mintPairingCode();
+                } catch (err) {
+                  pushToast("error", String(err));
+                  return null;
+                }
+              }}
               onSetBearerToken={async (token) => {
                 try {
                   const status = await api.setBearerToken(token);

@@ -370,6 +370,13 @@ impl ApiClient {
         self.get_json_value("/v1/auth/sessions").await
     }
 
+    /// Mints a short-lived single-use pairing code via `POST /v1/auth/pairing-codes`.
+    pub async fn mint_pairing_code(&self) -> Result<Value, DashboardError> {
+        let payload = json!({});
+        self.post_json_value("/v1/auth/pairing-codes", Some(&payload))
+            .await
+    }
+
     /// Revokes a paired session via `POST /v1/auth/sessions/revoke`.
     pub async fn revoke_auth_session(&self, session_id: &str) -> Result<Value, DashboardError> {
         let trimmed = session_id.trim();

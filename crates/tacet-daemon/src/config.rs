@@ -208,6 +208,17 @@ impl ApiPublicUrl {
                 && self.matches_host(authority)
         })
     }
+
+    /// Returns the normalized origin string (`scheme://host[:port]`) without a trailing slash.
+    pub fn origin_url(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        let default_port = if self.https { 443 } else { 80 };
+        if self.port == default_port {
+            format!("{scheme}://{}", self.host)
+        } else {
+            format!("{scheme}://{}:{}", self.host, self.port)
+        }
+    }
 }
 
 pub fn parse_api_public_url(value: &str) -> Result<ApiPublicUrl, DaemonError> {

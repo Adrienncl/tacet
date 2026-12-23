@@ -18,6 +18,16 @@ export interface AuthStatus {
   mode: "paired" | "token" | "none" | string;
 }
 
+export interface MintedPairingCode {
+  ok: boolean;
+  code: string;
+  expires_at: number;
+  ttl_secs: number;
+  magic_path: string;
+  public_url?: string;
+  magic_url?: string;
+}
+
 export interface HealthView {
   pid: number;
   state: string;

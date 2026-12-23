@@ -117,6 +117,15 @@ async fn fetch_auth_sessions(state: State<'_, AppState>) -> Result<Value, String
 }
 
 #[tauri::command]
+async fn mint_pairing_code(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .mint_pairing_code()
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn revoke_auth_session(state: State<'_, AppState>, id: String) -> Result<Value, String> {
     let backend = state.backend()?;
     backend
@@ -828,6 +837,7 @@ fn main() {
             pair_with_code,
             logout_auth,
             fetch_auth_sessions,
+            mint_pairing_code,
             revoke_auth_session,
             fetch_health,
             fetch_sessions,

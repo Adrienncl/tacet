@@ -2820,6 +2820,184 @@ async fn http_pairing_code_ttl_bounds_sessions_listing_and_revocation() {
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_magic_link_consumes_code_sets_cookie_redirects_and_is_single_use() {
+    let tmp = TempDir::new("magic_link_local");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_pairing_code_ttl = Duration::from_secs(60);
+    let clock = Arc::new(AtomicI64::new(1_800_000_000));
+    let daemon_clock = Arc::clone(&clock);
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_clock(Arc::new(move || daemon_clock.load(Ordering::SeqCst)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    // Mint a code with the bearer token.
+    let mint = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(mint.status, 200);
+    let mint_json = mint.json();
+    let code = mint_json["code"].as_str().unwrap().to_string();
+    let magic_path = mint_json["magic_path"].as_str().unwrap().to_string();
+    assert_eq!(magic_path, format!("/v1/auth/magic?code={code}"));
+    assert!(mint_json.get("magic_url").is_none());
+
+    // POST is refused on the magic link endpoint.
+    let post_refused = http_post_json(addr, "/v1/auth/magic", None, &json!({})).await;
+    assert_eq!(post_refused.status, 405);
+    assert_eq!(post_refused.header("allow"), Some("GET"));
+
+    // Missing or extra query parameters are rejected without consuming the code.
+    let missing_param = http_get(addr, "/v1/auth/magic").await;
+    assert_eq!(missing_param.status, 400);
+    assert_eq!(missing_param.header("cache-control"), Some("no-store"));
+    assert_eq!(missing_param.header("referrer-policy"), Some("no-referrer"));
+
+    let extra_param = http_get(addr, &format!("/v1/auth/magic?code={code}&extra=1")).await;
+    assert_eq!(extra_param.status, 400);
+
+    // Valid magic link atomically consumes the code, sets the cookie, and redirects to /.
+    let magic = http_get(addr, &magic_path).await;
+    assert_eq!(magic.status, 303);
+    assert_eq!(magic.header("location"), Some("/"));
+    assert_eq!(magic.header("cache-control"), Some("no-store"));
+    assert_eq!(magic.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(magic.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(magic.header("x-frame-options"), Some("DENY"));
+    assert!(magic.body.is_empty());
+    assert!(!magic.text().contains(&code));
+    let set_cookie = magic.header("set-cookie").unwrap().to_string();
+    assert!(set_cookie.contains("tacet_session="));
+    assert!(set_cookie.contains("HttpOnly; SameSite=Strict"));
+    assert!(!set_cookie.contains("Secure"));
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    // The issued session cookie authenticates write routes and can mint a new pairing code for another device.
+    let origin = format!("http://{addr}");
+    let mint_from_cookie = http_post_custom(
+        addr,
+        "/v1/auth/pairing-codes",
+        &[
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie.as_str()),
+            ("Content-Type", "application/json"),
+            ("Content-Length", "2"),
+        ],
+        b"{}",
+    )
+    .await;
+    assert_eq!(mint_from_cookie.status, 200);
+    let second_code = mint_from_cookie.json()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(second_code, code);
+
+    // Replaying the first magic link fails with 401 (single-use).
+    let replay = http_get(addr, &magic_path).await;
+    assert_eq!(replay.status, 401);
+    assert_eq!(replay.header("cache-control"), Some("no-store"));
+    assert_eq!(replay.header("referrer-policy"), Some("no-referrer"));
+    assert!(!replay.text().contains(&code));
+
+    // Expired code is rejected.
+    clock.store(1_800_000_060, Ordering::SeqCst);
+    let expired = http_get(addr, &format!("/v1/auth/magic?code={second_code}")).await;
+    assert_eq!(expired.status, 401);
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_magic_link_public_url_secure_cookie_origin_and_lockout() {
+    let tmp = TempDir::new("magic_link_public");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.api_public_url =
+        Some(tacet_daemon::parse_api_public_url("https://tacet.example.com").unwrap());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let mint = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(mint.status, 200);
+    let mint_json = mint.json();
+    let code = mint_json["code"].as_str().unwrap().to_string();
+    assert_eq!(mint_json["public_url"], "https://tacet.example.com");
+    assert_eq!(
+        mint_json["magic_url"],
+        format!("https://tacet.example.com/v1/auth/magic?code={code}")
+    );
+
+    // Cross-origin request is rejected without consuming the code.
+    let bad_origin = send_raw_http(
+        addr,
+        format!(
+            "GET /v1/auth/magic?code={code} HTTP/1.1\r\nHost: tacet.example.com\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_origin.status, 403);
+    assert_eq!(bad_origin.header("cache-control"), Some("no-store"));
+
+    // Valid request through the public host sets Secure cookie and redirects to /.
+    let magic = send_raw_http(
+        addr,
+        format!(
+            "GET /v1/auth/magic?code={code} HTTP/1.1\r\nHost: tacet.example.com\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(magic.status, 303);
+    assert_eq!(magic.header("location"), Some("/"));
+    let set_cookie = magic.header("set-cookie").unwrap();
+    assert!(set_cookie.contains("HttpOnly; SameSite=Strict"));
+    assert!(set_cookie.contains("Secure"));
+
+    // Mint a fresh code to verify lockout blocks valid magic links after repeated failures.
+    let fresh_code = http_post_json(
+        addr,
+        "/v1/auth/pairing-codes",
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await
+    .json()["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for _ in 0..5 {
+        let wrong = http_get(addr, "/v1/auth/magic?code=wrong-code").await;
+        assert_eq!(wrong.status, 401);
+    }
+    let locked = http_get(addr, &format!("/v1/auth/magic?code={fresh_code}")).await;
+    assert_eq!(locked.status, 429);
+    assert_eq!(locked.json()["error"]["code"], "too_many_attempts");
+    assert_eq!(locked.header("cache-control"), Some("no-store"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_write_api_authenticates_sessions_turns_and_guards() {
     let tmp = TempDir::new("write_api");

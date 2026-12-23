@@ -7,6 +7,7 @@ import type {
   HealthView,
   LiveStatusView,
   LiveUpdate,
+  MintedPairingCode,
   SessionDetailView,
   SessionsPageView,
 } from "../types";
@@ -101,6 +102,10 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_auth_sessions")
       : httpTransport.api.fetchAuthSessions(),
+  mintPairingCode: () =>
+    isTauriRuntime()
+      ? invoke<MintedPairingCode>("mint_pairing_code")
+      : httpTransport.api.mintPairingCode(),
   revokeAuthSession: (id: string) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("revoke_auth_session", { id })
