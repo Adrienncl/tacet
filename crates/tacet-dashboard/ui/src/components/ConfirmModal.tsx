@@ -1,4 +1,6 @@
-import { AlertTriangle } from "lucide-react";
+import { useEffect } from "react";
+import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { Button } from "./ui";
 
 interface ConfirmModalProps {
   open: boolean;
@@ -19,53 +21,68 @@ export function ConfirmModal({
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onCancel]);
+
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
+      onClick={onCancel}
     >
-      <div className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 shadow-2xl">
-        <div className="flex items-start gap-3">
-          {danger && (
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-red-500/15 text-red-400">
+      <div
+        className="w-full max-w-md rounded-2xl border border-border-strong bg-surface-2 p-6 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start gap-3.5">
+          <div
+            className={
+              danger
+                ? "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-danger-border bg-danger-soft text-danger"
+                : "flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent"
+            }
+          >
+            {danger ? (
               <AlertTriangle className="h-5 w-5" />
-            </div>
-          )}
-          <div className="space-y-1.5">
+            ) : (
+              <ShieldAlert className="h-5 w-5" />
+            )}
+          </div>
+          <div className="min-w-0 space-y-1.5">
             <h3
               id="confirm-modal-title"
-              className="text-base font-semibold text-white"
+              className="text-base font-semibold tracking-tight text-ink"
             >
               {title}
             </h3>
-            <p className="text-sm leading-relaxed text-zinc-400">
+            <p className="text-sm leading-relaxed text-ink-secondary">
               {description}
             </p>
           </div>
         </div>
         <div className="mt-6 flex justify-end gap-2.5">
-          <button
-            type="button"
-            onClick={onCancel}
-            className="rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2 text-sm font-medium text-zinc-200 transition hover:bg-zinc-700"
-          >
+          <Button variant="secondary" size="md" onClick={onCancel}>
             Annuler
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            variant={danger ? "danger" : "primary"}
+            size="md"
             onClick={onConfirm}
-            className={
-              danger
-                ? "rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-500"
-                : "rounded-xl bg-amber-500 px-4 py-2 text-sm font-medium text-zinc-950 transition hover:bg-amber-400"
-            }
           >
             {confirmLabel}
-          </button>
+          </Button>
         </div>
       </div>
     </div>
