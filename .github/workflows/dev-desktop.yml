@@ -82,9 +82,11 @@ jobs:
           set -eu
           mkdir -p dist-dev
           shopt -s nullglob
-          files=(target/release/bundle/nsis/*)
-          test "${#files[@]}" -gt 0
-          cp "${files[@]}" dist-dev/
+          installers=(target/release/bundle/nsis/Tacet_${DEV_VERSION}_*-setup.exe)
+          sigs=(target/release/bundle/nsis/Tacet_${DEV_VERSION}_*-setup.exe.sig)
+          test "${#installers[@]}" -eq 1
+          test "${#sigs[@]}" -eq 1
+          cp "${installers[0]}" "${sigs[0]}" dist-dev/
           ls -la dist-dev
           test "$(find dist-dev -maxdepth 1 -name '*-setup.exe' | wc -l)" -eq 1
           test "$(find dist-dev -maxdepth 1 -name '*-setup.exe.sig' | wc -l)" -eq 1
