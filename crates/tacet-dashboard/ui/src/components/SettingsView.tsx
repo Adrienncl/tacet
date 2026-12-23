@@ -4,21 +4,33 @@ import {
   Code2,
   KeyRound,
   LogOut,
+  RefreshCw,
   Server,
   ShieldCheck,
+  Trash2,
 } from "lucide-react";
-import type { AuthStatus, DashboardConfigView, HealthView } from "../types";
+import type {
+  AuthStatus,
+  DashboardConfigView,
+  HealthView,
+  PairedSessionInfo,
+} from "../types";
+import { formatTimestamp } from "../lib/httpTransport";
 
 interface SettingsViewProps {
   config: DashboardConfigView | null;
   authStatus: AuthStatus;
   health: HealthView | null;
   devMode: boolean;
+  pairedSessions: PairedSessionInfo[];
+  currentAuthSessionId: string | null;
   onToggleDevMode: (enabled: boolean) => void;
   onConnectDaemon: (url: string) => Promise<void>;
   onPairWithCode: (code: string) => Promise<void>;
   onSetBearerToken: (token: string) => Promise<void>;
   onLogout: () => Promise<void>;
+  onRefreshPairedSessions: () => Promise<void>;
+  onRevokePairedSession: (id: string, isCurrent: boolean) => void;
 }
 
 export function SettingsView({
@@ -26,11 +38,15 @@ export function SettingsView({
   authStatus,
   health,
   devMode,
+  pairedSessions,
+  currentAuthSessionId,
   onToggleDevMode,
   onConnectDaemon,
   onPairWithCode,
   onSetBearerToken,
   onLogout,
+  onRefreshPairedSessions,
+  onRevokePairedSession,
 }: SettingsViewProps) {
   const [serverUrl, setServerUrl] = useState(
     config?.api_url || "http://127.0.0.1:7878",
@@ -253,6 +269,67 @@ export function SettingsView({
               </button>
             </div>
           )}
+
+          {/* Paired sessions list */}
+          <div className="border-t border-zinc-800/80 pt-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-zinc-200">
+                Appareils &amp; sessions appairées ({pairedSessions.length})
+              </h3>
+              <button
+                type="button"
+                onClick={() => void onRefreshPairedSessions()}
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-zinc-800"
+              >
+                <RefreshCw className="h-3 w-3" />
+                Actualiser
+              </button>
+            </div>
+
+            {pairedSessions.length === 0 ? (
+              <p className="text-xs text-zinc-500">
+                Aucune session appairée active sur ce serveur.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {pairedSessions.map((sess) => {
+                  const isCurrent =
+                    currentAuthSessionId !== null &&
+                    sess.id === currentAuthSessionId;
+                  return (
+                    <div
+                      key={sess.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/70 px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 text-xs font-medium text-zinc-100">
+                          <span className="truncate font-mono">{sess.id}</span>
+                          {isCurrent && (
+                            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                              Session actuelle
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-500">
+                          Créée : {formatTimestamp(sess.created_at)} · Dernière
+                          activité : {formatTimestamp(sess.last_seen_at)} ·
+                          Expire : {formatTimestamp(sess.expires_at)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onRevokePairedSession(sess.id, isCurrent)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:border-red-500/50 hover:text-red-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Révoquer
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Health summary */}

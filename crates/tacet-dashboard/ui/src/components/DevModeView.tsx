@@ -1,23 +1,28 @@
 import { useEffect, useState } from "react";
 import {
   AlertOctagon,
+  Download,
   GitPullRequest,
   RefreshCw,
   Shield,
+  ShieldCheck,
   Square,
   Users,
 } from "lucide-react";
-import type { TeamAgent } from "../types";
+import type { AuditIntegrityView, TeamAgent } from "../types";
 
 interface DevModeViewProps {
   agents: TeamAgent[];
   auditEvents: Record<string, unknown>[];
+  auditIntegrity: AuditIntegrityView | null;
   permissionsJson: string;
   onRefresh: () => Promise<void>;
   onStopAgent: (name: string) => Promise<void>;
   onStopTeam: () => void;
   onValidatePr: (prNumber: number) => void;
   onSavePermissions: (rawJson: string) => Promise<void>;
+  onVerifyAuditIntegrity: () => Promise<void>;
+  onExportAudit: () => Promise<void>;
   onEmergencyStop: () => void;
   onEmergencyReset: () => Promise<void>;
 }
@@ -25,12 +30,15 @@ interface DevModeViewProps {
 export function DevModeView({
   agents,
   auditEvents,
+  auditIntegrity,
   permissionsJson,
   onRefresh,
   onStopAgent,
   onStopTeam,
   onValidatePr,
   onSavePermissions,
+  onVerifyAuditIntegrity,
+  onExportAudit,
   onEmergencyStop,
   onEmergencyReset,
 }: DevModeViewProps) {
@@ -38,6 +46,8 @@ export function DevModeView({
   const [permDraft, setPermDraft] = useState(permissionsJson);
   const [permDirty, setPermDirty] = useState(false);
   const [savingPerm, setSavingPerm] = useState(false);
+  const [checkingIntegrity, setCheckingIntegrity] = useState(false);
+  const [exportingAudit, setExportingAudit] = useState(false);
 
   useEffect(() => {
     if (!permDirty) {
@@ -238,9 +248,60 @@ export function DevModeView({
 
         {/* Audit log */}
         <section className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-5 space-y-3">
-          <h2 className="text-sm font-semibold text-white">
-            Journal d'audit récent
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-white">
+              Journal d'audit récent
+            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={checkingIntegrity}
+                onClick={async () => {
+                  setCheckingIntegrity(true);
+                  try {
+                    await onVerifyAuditIntegrity();
+                  } finally {
+                    setCheckingIntegrity(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-800 disabled:opacity-40"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                {checkingIntegrity ? "Vérification…" : "Vérifier l'intégrité"}
+              </button>
+              <button
+                type="button"
+                disabled={exportingAudit}
+                onClick={async () => {
+                  setExportingAudit(true);
+                  try {
+                    await onExportAudit();
+                  } finally {
+                    setExportingAudit(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-amber-500/50 hover:text-amber-300 disabled:opacity-40"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {exportingAudit ? "Export…" : "Exporter JSON"}
+              </button>
+            </div>
+          </div>
+
+          {auditIntegrity && (
+            <div
+              className={
+                (auditIntegrity.valid ?? auditIntegrity.ok ?? false)
+                  ? "rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200"
+                  : "rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200"
+              }
+            >
+              {(auditIntegrity.valid ?? auditIntegrity.ok ?? false)
+                ? `Chaîne d'audit intègre (${auditIntegrity.checked_events ?? auditIntegrity.events_checked ?? auditIntegrity.total_events ?? 0} événement(s) vérifié(s)).`
+                : `Anomalie détectée dans la chaîne d'audit${auditIntegrity.first_broken_id != null ? ` (événement #${auditIntegrity.first_broken_id})` : ""}${auditIntegrity.error || auditIntegrity.detail ? ` : ${auditIntegrity.error ?? auditIntegrity.detail}` : "."}`}
+            </div>
+          )}
+
           {auditEvents.length === 0 ? (
             <p className="text-xs text-zinc-500">Aucun événement d'audit.</p>
           ) : (

@@ -8,6 +8,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import type {
+  ArchiveSearchMatch,
+  AuditIntegrityView,
   AuthStatus,
   DashboardConfigView,
   DriverInfo,
@@ -15,9 +17,11 @@ import type {
   LiveEventView,
   MemoryEntry,
   NavSection,
+  PairedSessionInfo,
   PendingApproval,
   SessionDetailView,
   SessionListItemView,
+  SessionSummaryView,
   TaskItem,
   TeamAgent,
   ToastMessage,
@@ -82,6 +86,12 @@ export function App() {
   const [drivers, setDrivers] = useState<DriverInfo[]>([]);
   const [agents, setAgents] = useState<TeamAgent[]>([]);
   const [auditEvents, setAuditEvents] = useState<Record<string, unknown>[]>([]);
+  const [auditIntegrity, setAuditIntegrity] =
+    useState<AuditIntegrityView | null>(null);
+  const [pairedSessions, setPairedSessions] = useState<PairedSessionInfo[]>([]);
+  const [currentAuthSessionId, setCurrentAuthSessionId] = useState<
+    string | null
+  >(null);
   const [permissionsJson, setPermissionsJson] = useState(
     '{\n  "allow": [],\n  "deny": []\n}',
   );
@@ -259,6 +269,24 @@ export function App() {
     }
   }, [pushToast]);
 
+  const refreshPairedSessions = useCallback(async () => {
+    try {
+      const res = await api.fetchAuthSessions();
+      const list = Array.isArray(res.sessions)
+        ? (res.sessions as PairedSessionInfo[])
+        : [];
+      setPairedSessions(list);
+      setCurrentAuthSessionId(
+        typeof res.current_session_id === "string"
+          ? res.current_session_id
+          : null,
+      );
+    } catch {
+      setPairedSessions([]);
+      setCurrentAuthSessionId(null);
+    }
+  }, []);
+
   useEffect(() => {
     void refreshCore();
   }, [refreshCore]);
@@ -287,8 +315,9 @@ export function App() {
   useEffect(() => {
     if (section === "tasks") void refreshTasks();
     if (section === "memory") void refreshMemory();
+    if (section === "settings") void refreshPairedSessions();
     if (section === "dev") void refreshDev();
-  }, [section, refreshTasks, refreshMemory, refreshDev]);
+  }, [section, refreshTasks, refreshMemory, refreshPairedSessions, refreshDev]);
 
   const handleSelectSession = (id: string) => {
     setSelectedSessionId(id);
@@ -557,6 +586,7 @@ export function App() {
           <MemoryToolsView
             entries={memoryEntries}
             drivers={drivers}
+            sessions={sessions}
             onRefresh={() => refreshMemory()}
             onSearch={(q, c) => refreshMemory(q, c)}
             onCreateMemory={async (cat, content, src) => {
@@ -586,6 +616,58 @@ export function App() {
                 pushToast("error", String(err));
               }
             }}
+            onSearchArchive={async (q, session, limit) => {
+              try {
+                const res = await api.searchArchive(q, session, limit);
+                return Array.isArray(res.matches)
+                  ? (res.matches as ArchiveSearchMatch[])
+                  : [];
+              } catch (err) {
+                pushToast("error", String(err));
+                return [];
+              }
+            }}
+            onFetchSessionSummary={async (session) => {
+              try {
+                const res = await api.fetchSessionSummary(session);
+                return {
+                  session_id: String(res.session_id ?? session),
+                  max_chars:
+                    typeof res.max_chars === "number"
+                      ? res.max_chars
+                      : undefined,
+                  message_count:
+                    typeof res.message_count === "number"
+                      ? res.message_count
+                      : undefined,
+                  system_messages:
+                    typeof res.system_messages === "number"
+                      ? res.system_messages
+                      : undefined,
+                  user_messages:
+                    typeof res.user_messages === "number"
+                      ? res.user_messages
+                      : undefined,
+                  assistant_messages:
+                    typeof res.assistant_messages === "number"
+                      ? res.assistant_messages
+                      : undefined,
+                  included_messages:
+                    typeof res.included_messages === "number"
+                      ? res.included_messages
+                      : undefined,
+                  omitted_messages:
+                    typeof res.omitted_messages === "number"
+                      ? res.omitted_messages
+                      : undefined,
+                  truncated: Boolean(res.truncated),
+                  text: typeof res.text === "string" ? res.text : "",
+                } satisfies SessionSummaryView;
+              } catch (err) {
+                pushToast("error", String(err));
+                return null;
+              }
+            }}
           />
         )}
 
@@ -595,6 +677,8 @@ export function App() {
             authStatus={authStatus}
             health={health}
             devMode={devMode}
+            pairedSessions={pairedSessions}
+            currentAuthSessionId={currentAuthSessionId}
             onToggleDevMode={(enabled) => {
               setDevMode(enabled);
               pushToast(
@@ -622,9 +706,13 @@ export function App() {
                 setDrivers([]);
                 setAgents([]);
                 setAuditEvents([]);
+                setAuditIntegrity(null);
+                setPairedSessions([]);
+                setCurrentAuthSessionId(null);
                 setPermissionsJson('{\n  "allow": [],\n  "deny": []\n}');
                 pushToast("success", "Serveur mis à jour.");
                 await refreshCore();
+                await refreshPairedSessions();
                 await api.startLive().catch(() => {});
               } catch (err) {
                 pushToast("error", String(err));
@@ -636,6 +724,7 @@ export function App() {
                 setAuthStatus(status);
                 pushToast("success", "Application appairée avec succès.");
                 await refreshCore();
+                await refreshPairedSessions();
               } catch (err) {
                 pushToast("error", String(err));
               }
@@ -646,6 +735,7 @@ export function App() {
                 setAuthStatus(status);
                 pushToast("success", "Jeton API configuré.");
                 await refreshCore();
+                await refreshPairedSessions();
               } catch (err) {
                 pushToast("error", String(err));
               }
@@ -655,10 +745,31 @@ export function App() {
                 const status = await api.logoutAuth();
                 setAuthStatus(status);
                 pushToast("info", "Session déconnectée.");
+                await refreshPairedSessions();
               } catch (err) {
                 pushToast("error", String(err));
               }
             }}
+            onRefreshPairedSessions={refreshPairedSessions}
+            onRevokePairedSession={(id, isCurrent) =>
+              setConfirmDialog({
+                title: "Révoquer cette session appairée ?",
+                description: isCurrent
+                  ? `La session actuelle (${id}) sera déconnectée immédiatement.`
+                  : `L'appareil associé à la session ${id} devra s'appairer à nouveau.`,
+                confirmLabel: "Révoquer",
+                danger: true,
+                action: async () => {
+                  await api.revokeAuthSession(id);
+                  pushToast("info", "Session révoquée.");
+                  const nextAuth = await api
+                    .authStatus()
+                    .catch(() => ({ authenticated: false, mode: "none" }));
+                  setAuthStatus(nextAuth);
+                  await refreshPairedSessions();
+                },
+              })
+            }
           />
         )}
 
@@ -666,6 +777,7 @@ export function App() {
           <DevModeView
             agents={agents}
             auditEvents={auditEvents}
+            auditIntegrity={auditIntegrity}
             permissionsJson={permissionsJson}
             onRefresh={refreshDev}
             onStopAgent={async (name) => {
@@ -709,6 +821,34 @@ export function App() {
                 await api.savePermissions(parsed);
                 pushToast("success", "Permissions enregistrées.");
                 await refreshDev();
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onVerifyAuditIntegrity={async () => {
+              try {
+                const res = await api.fetchAuditIntegrity();
+                setAuditIntegrity(res as AuditIntegrityView);
+                pushToast("info", "Vérification d'intégrité terminée.");
+              } catch (err) {
+                pushToast("error", String(err));
+              }
+            }}
+            onExportAudit={async () => {
+              try {
+                const payload = await api.exportAudit(100);
+                const blob = new Blob([JSON.stringify(payload, null, 2)], {
+                  type: "application/json",
+                });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = "tacet-audit-export.json";
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                URL.revokeObjectURL(url);
+                pushToast("success", "Export JSON du journal d'audit téléchargé.");
               } catch (err) {
                 pushToast("error", String(err));
               }

@@ -25,6 +25,16 @@ pub const MAX_ARCHIVE_LIMIT: usize = 100;
 pub const DEFAULT_METRICS_LIMIT: usize = 50;
 /// Maximum page size accepted by the daemon for turn metrics.
 pub const MAX_METRICS_LIMIT: usize = 200;
+/// Default number of events returned by `GET /v1/audit/export`.
+pub const DEFAULT_AUDIT_EXPORT_LIMIT: usize = 100;
+/// Maximum number of events accepted by the daemon for audit export.
+pub const MAX_AUDIT_EXPORT_LIMIT: usize = 500;
+/// Default number of matches returned by `GET /v1/archive/search`.
+pub const DEFAULT_ARCHIVE_SEARCH_LIMIT: usize = 20;
+/// Maximum number of matches accepted by the daemon for archive search.
+pub const MAX_ARCHIVE_SEARCH_LIMIT: usize = 100;
+/// Maximum character budget accepted by the daemon for session summaries.
+pub const MAX_SESSION_SUMMARY_CHARS: usize = 4_000;
 
 const MAX_SESSION_ID_BYTES: usize = 2048;
 const MAX_CURSOR_BYTES: usize = 1024;
@@ -355,6 +365,43 @@ impl ApiClient {
         Ok(self.auth_status())
     }
 
+    /// Lists active paired browser/desktop sessions via `GET /v1/auth/sessions`.
+    pub async fn auth_sessions(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/auth/sessions").await
+    }
+
+    /// Revokes a paired session via `POST /v1/auth/sessions/revoke`.
+    pub async fn revoke_auth_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_SESSION_ID_BYTES {
+            return Err(DashboardError::new(
+                ErrorKind::Protocol,
+                "Identifiant de session invalide.",
+            ));
+        }
+        let payload = json!({ "session_id": trimmed });
+        let (bytes, set_cookies) = self
+            .send_json_request(
+                &self.http,
+                reqwest::Method::POST,
+                "/v1/auth/sessions/revoke",
+                Some(&payload),
+                DEFAULT_JSON_MAX_BYTES,
+            )
+            .await?;
+        if set_cookies
+            .iter()
+            .any(|header| is_cleared_session_cookie(header))
+        {
+            let mut guard = self
+                .auth
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.session_cookie = None;
+        }
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
     /// Creates a new chat session via `POST /v1/sessions`.
     pub async fn create_session(&self, title: Option<&str>) -> Result<Value, DashboardError> {
         let payload = match title.map(str::trim).filter(|value| !value.is_empty()) {
@@ -573,6 +620,49 @@ impl ApiClient {
         self.get_json_value("/v1/audit/integrity").await
     }
 
+    /// Exports recent audit events as JSON via `GET /v1/audit/export`.
+    pub async fn export_audit(&self, limit: usize) -> Result<Value, DashboardError> {
+        let limit = limit.clamp(1, MAX_AUDIT_EXPORT_LIMIT);
+        self.get_json_value(&format!("/v1/audit/export?limit={limit}"))
+            .await
+    }
+
+    /// Searches archived tool turns via `GET /v1/archive/search`.
+    pub async fn search_archive(
+        &self,
+        query: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, DashboardError> {
+        let limit = limit.clamp(1, MAX_ARCHIVE_SEARCH_LIMIT);
+        let mut params = vec![format!("limit={limit}")];
+        if let Some(q) = query.map(str::trim).filter(|v| !v.is_empty()) {
+            params.push(format!("query={}", encode_query_component(q)));
+        }
+        if let Some(sid) = session_id.map(str::trim).filter(|v| !v.is_empty()) {
+            params.push(format!("session_id={}", encode_query_component(sid)));
+        }
+        self.get_json_value(&format!("/v1/archive/search?{}", params.join("&")))
+            .await
+    }
+
+    /// Fetches a deterministic session summary via `GET /v1/sessions/{id}/summary`.
+    pub async fn session_summary(
+        &self,
+        session_id: &str,
+        max_chars: Option<usize>,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(session_id)?;
+        let path = match max_chars {
+            Some(chars) => {
+                let bounded = chars.clamp(1, MAX_SESSION_SUMMARY_CHARS);
+                format!("/v1/sessions/{segment}/summary?max_chars={bounded}")
+            }
+            None => format!("/v1/sessions/{segment}/summary"),
+        };
+        self.get_json_value(&path).await
+    }
+
     /// Activates persistent emergency stop via `POST /v1/emergency-stop`.
     pub async fn emergency_stop(&self) -> Result<Value, DashboardError> {
         let payload = json!({ "source": "ui" });
@@ -740,6 +830,12 @@ fn extract_session_cookie(set_cookies: &[String]) -> Option<String> {
         .filter_map(|header| header.split(';').next().map(str::trim))
         .find(|pair| pair.starts_with("tacet_session="))
         .map(str::to_string)
+}
+
+fn is_cleared_session_cookie(header: &str) -> bool {
+    let pair = header.split(';').next().map(str::trim).unwrap_or("");
+    pair == "tacet_session="
+        || (pair.starts_with("tacet_session=") && header.to_ascii_lowercase().contains("max-age=0"))
 }
 
 fn encode_query_component(raw: &str) -> String {

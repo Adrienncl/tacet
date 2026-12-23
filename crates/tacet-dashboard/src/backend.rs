@@ -112,6 +112,14 @@ impl DashboardBackend {
         self.client.logout().await
     }
 
+    pub async fn auth_sessions(&self) -> Result<Value, DashboardError> {
+        self.client.auth_sessions().await
+    }
+
+    pub async fn revoke_auth_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        self.client.revoke_auth_session(session_id).await
+    }
+
     pub async fn create_session(&self, title: Option<&str>) -> Result<Value, DashboardError> {
         self.client.create_session(title).await
     }
@@ -234,6 +242,27 @@ impl DashboardBackend {
 
     pub async fn audit_integrity(&self) -> Result<Value, DashboardError> {
         self.client.audit_integrity().await
+    }
+
+    pub async fn export_audit(&self, limit: usize) -> Result<Value, DashboardError> {
+        self.client.export_audit(limit).await
+    }
+
+    pub async fn search_archive(
+        &self,
+        query: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Value, DashboardError> {
+        self.client.search_archive(query, session_id, limit).await
+    }
+
+    pub async fn session_summary(
+        &self,
+        session_id: &str,
+        max_chars: Option<usize>,
+    ) -> Result<Value, DashboardError> {
+        self.client.session_summary(session_id, max_chars).await
     }
 
     pub async fn emergency_stop(&self) -> Result<Value, DashboardError> {

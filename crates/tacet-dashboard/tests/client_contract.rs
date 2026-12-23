@@ -177,3 +177,119 @@ async fn validate_pr_uses_timeout_exceeding_daemon_merge_timeout() {
     assert_eq!(response["ok"], json!(true));
     assert_eq!(response["number"], json!(77));
 }
+
+#[tokio::test]
+async fn auth_sessions_audit_export_archive_search_and_summary_contracts() {
+    let captured: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&captured);
+    let server = TestServer::start(move |request, mut stream| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().unwrap().push(request.clone());
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/v1/auth/sessions") => {
+                    write_value(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "sessions": [{ "id": "auth-1", "created_at": 1700000000 }],
+                            "current_session_id": "auth-1"
+                        }),
+                    )
+                    .await;
+                }
+                ("POST", "/v1/auth/sessions/revoke") => {
+                    write_value(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "revoked": 1, "remaining": 0 }),
+                    )
+                    .await;
+                }
+                ("GET", "/v1/audit/export?limit=500") => {
+                    write_value(
+                        &mut stream,
+                        200,
+                        &json!({ "events": [], "truncated": false }),
+                    )
+                    .await;
+                }
+                ("GET", "/v1/archive/search?limit=100&query=rust%20test&session_id=sess%2F1") => {
+                    write_value(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "count": 1,
+                            "matches": [{
+                                "session_id": "sess/1",
+                                "turn_index": 2,
+                                "created_at": 1700000200,
+                                "snippet": "cargo test ok"
+                            }]
+                        }),
+                    )
+                    .await;
+                }
+                ("GET", "/v1/sessions/sess%2F1/summary?max_chars=4000") => {
+                    write_value(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "session_id": "sess/1",
+                            "message_count": 4,
+                            "text": "User: hi\nAssistant: hello"
+                        }),
+                    )
+                    .await;
+                }
+                _ => {
+                    write_value(&mut stream, 404, &json!({ "error": "unexpected_route" })).await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let client = client_for(&server, ClientLimits::default());
+    client.set_bearer_token(Some("synthetic_token".to_string()));
+
+    let sessions = client.auth_sessions().await.unwrap();
+    assert_eq!(sessions["current_session_id"], json!("auth-1"));
+
+    let revoked = client.revoke_auth_session("auth-1").await.unwrap();
+    assert_eq!(revoked["revoked"], json!(1));
+
+    let exported = client.export_audit(999).await.unwrap();
+    assert_eq!(exported["truncated"], json!(false));
+
+    let search = client
+        .search_archive(Some("rust test"), Some("sess/1"), 999)
+        .await
+        .unwrap();
+    assert_eq!(search["count"], json!(1));
+
+    let summary = client.session_summary("sess/1", Some(9_999)).await.unwrap();
+    assert_eq!(summary["session_id"], json!("sess/1"));
+
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/v1/auth/sessions");
+    assert_json_post_contract(
+        &requests[1],
+        "/v1/auth/sessions/revoke",
+        &json!({ "session_id": "auth-1" }),
+    );
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(requests[2].path, "/v1/audit/export?limit=500");
+    assert_eq!(requests[3].method, "GET");
+    assert_eq!(
+        requests[3].path,
+        "/v1/archive/search?limit=100&query=rust%20test&session_id=sess%2F1"
+    );
+    assert_eq!(requests[4].method, "GET");
+    assert_eq!(
+        requests[4].path,
+        "/v1/sessions/sess%2F1/summary?max_chars=4000"
+    );
+}
