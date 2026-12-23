@@ -57,6 +57,9 @@ pub struct McpServerConfig {
     pub network: McpNetworkPolicy,
     #[serde(default = "default_max_response_bytes")]
     pub max_response_bytes: usize,
+    /// Runtime-only workspace-local secret directories to mask inside bwrap.
+    #[serde(skip)]
+    pub sandbox_masked_paths: Vec<std::path::PathBuf>,
 }
 
 impl McpServerConfig {
@@ -137,11 +140,12 @@ pub fn build_mcp_command(config: &McpServerConfig) -> Result<Command, String> {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
-            crate::shell::sandboxed_program_command_with_env(
+            crate::shell::sandboxed_program_command_with_env_and_masks(
                 &config.command,
                 &config.args,
                 true,
                 &env,
+                &config.sandbox_masked_paths,
             )
         }
     }
@@ -159,7 +163,14 @@ pub fn build_mcp_bwrap_args(
         return Err("MCP server network policy is not 'none'".to_string());
     }
     let args: Vec<std::ffi::OsString> = config.args.iter().map(Into::into).collect();
-    crate::shell::build_bwrap_program_args(workspace, &config.command, &args, env, true)
+    crate::shell::build_bwrap_program_args_masking(
+        workspace,
+        &config.command,
+        &args,
+        env,
+        true,
+        &config.sandbox_masked_paths,
+    )
 }
 
 /// Stdio JSON-RPC 2.0 client for communicating with a single MCP server process.
@@ -595,6 +606,7 @@ done
             timeout_ms,
             network: McpNetworkPolicy::Host,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            sandbox_masked_paths: Vec::new(),
         }
     }
 
@@ -770,6 +782,7 @@ done
             timeout_ms: 1_000,
             network: McpNetworkPolicy::None,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            sandbox_masked_paths: Vec::new(),
         };
         let env = crate::shell::sanitized_env([("PATH", "/usr/bin:/bin")], true);
         let args = build_mcp_bwrap_args(&ws, &config, &env).unwrap();
@@ -843,6 +856,7 @@ done
             timeout_ms: 2_000,
             network: McpNetworkPolicy::Host,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            sandbox_masked_paths: Vec::new(),
         })
         .await
         .unwrap();

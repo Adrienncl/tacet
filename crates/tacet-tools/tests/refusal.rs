@@ -194,7 +194,7 @@ async fn run_shell_refuses_forbidden_operations() {
             "safety guard must flag {command:?}"
         );
         let arguments = json!({"command": command}).to_string();
-        let error = RunShellTool
+        let error = RunShellTool::default()
             .execute_raw(&arguments)
             .await
             .expect_err(&format!("run_shell must refuse {command:?}"));
@@ -280,6 +280,7 @@ async fn bwrap_sandbox_blocks_reads_outside_workspace_and_synthetic_home() {
         workspace_root: Some(workspace.clone()),
         bwrap_path: None,
         unshare_net: true,
+        masked_paths: Vec::new(),
     };
     let sandboxed = resolve_shell_command("true", &config)
         .expect("auto sandbox config must resolve")

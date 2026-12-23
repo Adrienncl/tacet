@@ -3515,7 +3515,8 @@ async fn build_daemon_tools_for_agent(
     connectors_dir: &Path,
     agent: Option<&str>,
 ) -> Vec<Box<dyn Tool>> {
-    let mut tools = tacet_tools::default_tools();
+    let mut tools =
+        tacet_tools::default_tools_with_sandbox_masks(vec![connectors_dir.to_path_buf()]);
     let mut config = match tacet_tools::load_mcp_config(mcp_config_path) {
         Ok(Some(config)) => config,
         Ok(None) => tacet_tools::McpConfig::default(),
@@ -3529,6 +3530,11 @@ async fn build_daemon_tools_for_agent(
         for (name, server) in isolated.mcp_servers {
             config.mcp_servers.insert(name, server);
         }
+    }
+    for server in config.mcp_servers.values_mut() {
+        server
+            .sandbox_masked_paths
+            .push(connectors_dir.to_path_buf());
     }
     if config.mcp_servers.is_empty() {
         return tools;

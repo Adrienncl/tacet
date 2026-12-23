@@ -737,7 +737,8 @@ export function MemoryToolsView({
                         </p>
                         <p>
                           <span className="font-medium text-ink">Réseau :</span>{" "}
-                          {selectedTemplate.network}
+                          {connectorFieldValues.network ||
+                            selectedTemplate.network}
                         </p>
                         <p className="leading-relaxed">
                           Les secrets sont écrits dans un fichier isolé par agent

@@ -470,6 +470,7 @@ fn prepare_email(
         timeout_ms: 15_000,
         network: McpNetworkPolicy::Host,
         max_response_bytes: 262_144,
+        sandbox_masked_paths: Vec::new(),
     };
     Ok((server, BTreeMap::new(), vec!["token".to_string()]))
 }
@@ -505,6 +506,7 @@ fn prepare_calendar(
         timeout_ms: 15_000,
         network: McpNetworkPolicy::Host,
         max_response_bytes: 131_072,
+        sandbox_masked_paths: Vec::new(),
     };
     Ok((server, BTreeMap::new(), vec!["token".to_string()]))
 }
@@ -533,6 +535,7 @@ fn prepare_files(
         timeout_ms: 10_000,
         network: McpNetworkPolicy::None,
         max_response_bytes: 262_144,
+        sandbox_masked_paths: Vec::new(),
     };
     Ok((server, BTreeMap::new(), Vec::new()))
 }
@@ -602,6 +605,7 @@ fn prepare_custom(
         timeout_ms: 10_000,
         network,
         max_response_bytes: 262_144,
+        sandbox_masked_paths: Vec::new(),
     };
     let mut sanitized = BTreeMap::new();
     if let Some(args) = config.get("args") {
