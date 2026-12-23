@@ -122,6 +122,85 @@ async fn write_post_methods_match_daemon_json_and_actor_contracts() {
 }
 
 #[tokio::test]
+async fn browser_write_methods_match_daemon_json_contracts() {
+    let captured: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&captured);
+    let server = TestServer::start(move |request, mut stream| {
+        let recorded = Arc::clone(&recorded);
+        async move {
+            recorded.lock().unwrap().push(request);
+            write_value(&mut stream, 200, &json!({ "ok": true })).await;
+        }
+    })
+    .await;
+
+    let client = client_for(&server, ClientLimits::default());
+    client.set_bearer_token(Some("synthetic_token".to_string()));
+
+    client
+        .start_browser_session("research agent")
+        .await
+        .unwrap();
+    let action = json!({"action": "navigate", "url": "https://example.com"});
+    client
+        .browser_action("research/agent", &action)
+        .await
+        .unwrap();
+    client
+        .browser_human_action("research agent", &json!({"action": "new_tab"}))
+        .await
+        .unwrap();
+    client.browser_takeover("research agent").await.unwrap();
+    client.browser_handback("research agent").await.unwrap();
+    client
+        .set_browser_tab_permission("research agent", "tab/1", true)
+        .await
+        .unwrap();
+    client
+        .teardown_browser_session("research agent")
+        .await
+        .unwrap();
+
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 7);
+    assert_json_post_contract(
+        &requests[0],
+        "/v1/browser/sessions",
+        &json!({ "agent": "research agent" }),
+    );
+    assert_json_post_contract(
+        &requests[1],
+        "/v1/browser/sessions/research%2Fagent/actions",
+        &action,
+    );
+    assert_json_post_contract(
+        &requests[2],
+        "/v1/browser/sessions/research%20agent/human-actions",
+        &json!({ "action": "new_tab" }),
+    );
+    assert_json_post_contract(
+        &requests[3],
+        "/v1/browser/sessions/research%20agent/takeover",
+        &json!({}),
+    );
+    assert_json_post_contract(
+        &requests[4],
+        "/v1/browser/sessions/research%20agent/handback",
+        &json!({}),
+    );
+    assert_json_post_contract(
+        &requests[5],
+        "/v1/browser/sessions/research%20agent/tabs/tab%2F1/permission",
+        &json!({ "granted": true }),
+    );
+    assert_json_post_contract(
+        &requests[6],
+        "/v1/browser/sessions/research%20agent/teardown",
+        &json!({}),
+    );
+}
+
+#[tokio::test]
 async fn post_json_value_defaults_none_body_to_empty_json_object() {
     let captured: Arc<Mutex<Vec<Request>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&captured);

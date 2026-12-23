@@ -397,6 +397,72 @@ impl MemoryCategory {
     }
 }
 
+/// Trigger mode configured for a guided routine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineTriggerMode {
+    Manual,
+    Schedule,
+    Event,
+}
+
+impl RoutineTriggerMode {
+    /// Canonical text stored in SQLite and accepted by the table `CHECK`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RoutineTriggerMode::Manual => "manual",
+            RoutineTriggerMode::Schedule => "schedule",
+            RoutineTriggerMode::Event => "event",
+        }
+    }
+
+    /// Parses a stored trigger mode strictly; unknown values are rejected.
+    pub fn from_db(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "manual" => Ok(Self::Manual),
+            "schedule" => Ok(Self::Schedule),
+            "event" => Ok(Self::Event),
+            other => Err(StoreError::InvalidStoredValue(format!(
+                "invalid routine trigger mode: {other}"
+            ))),
+        }
+    }
+}
+
+/// One ordered workflow step in a reusable routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineStep {
+    pub title: String,
+    pub instruction: String,
+    pub requires_approval: bool,
+}
+
+/// A reusable, persisted workflow with trigger metadata and approval gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routine {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub steps: Vec<RoutineStep>,
+    pub trigger_mode: RoutineTriggerMode,
+    pub trigger_config: String,
+    pub agent: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One persisted execution of a routine, with safe status and step summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutineRun {
+    pub id: String,
+    pub routine_id: String,
+    pub status: String,
+    pub trigger: String,
+    pub current_step: u32,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// One classified long-term memory entry persisted across sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryEntry {

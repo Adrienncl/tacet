@@ -440,6 +440,55 @@ impl ApiClient {
         self.get_json_value("/v1/approvals").await
     }
 
+    /// Fetches `GET /v1/routines`.
+    pub async fn list_routines(&self, limit: usize) -> Result<Value, DashboardError> {
+        let limit = clamp_limit(limit, 200);
+        self.get_json_value(&format!("/v1/routines?limit={limit}"))
+            .await
+    }
+
+    /// Fetches `GET /v1/routines/{id}`.
+    pub async fn get_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        self.get_json_value(&format!("/v1/routines/{segment}"))
+            .await
+    }
+
+    /// Creates a guided routine via `POST /v1/routines`.
+    pub async fn create_routine(&self, payload: &Value) -> Result<Value, DashboardError> {
+        self.post_json_value("/v1/routines", Some(payload)).await
+    }
+
+    /// Updates a guided routine via `PUT /v1/routines/{id}`.
+    pub async fn update_routine(&self, id: &str, payload: &Value) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        self.put_json_value(&format!("/v1/routines/{segment}"), payload)
+            .await
+    }
+
+    /// Deletes a guided routine via `DELETE /v1/routines/{id}`.
+    pub async fn delete_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        self.delete_json_value(&format!("/v1/routines/{segment}"))
+            .await
+    }
+
+    /// Starts a guided routine run via `POST /v1/routines/{id}/run`.
+    pub async fn run_routine(&self, id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        let payload = json!({});
+        self.post_json_value(&format!("/v1/routines/{segment}/run"), Some(&payload))
+            .await
+    }
+
+    /// Fetches `GET /v1/routines/{id}/runs`.
+    pub async fn list_routine_runs(&self, id: &str, limit: usize) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(id)?;
+        let limit = clamp_limit(limit, 100);
+        self.get_json_value(&format!("/v1/routines/{segment}/runs?limit={limit}"))
+            .await
+    }
+
     /// Approves or denies a pending tool approval via `POST /v1/approvals/{id}/approve|deny`.
     pub async fn decide_approval(&self, id: &str, approve: bool) -> Result<Value, DashboardError> {
         let segment = encode_session_id(id)?;
@@ -447,6 +496,103 @@ impl ApiClient {
         let path = format!("/v1/approvals/{segment}/{action}");
         let payload = json!({});
         self.post_json_value(&path, Some(&payload)).await
+    }
+
+    /// Lists isolated per-agent browser sessions via `GET /v1/browser/sessions`.
+    pub async fn list_browser_sessions(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/browser/sessions").await
+    }
+
+    /// Fetches one browser session via `GET /v1/browser/sessions/{agent}`.
+    pub async fn get_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.get_json_value(&format!("/v1/browser/sessions/{segment}"))
+            .await
+    }
+
+    /// Starts an isolated browser session via `POST /v1/browser/sessions`.
+    pub async fn start_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let payload = json!({ "agent": agent });
+        self.post_json_value("/v1/browser/sessions", Some(&payload))
+            .await
+    }
+
+    /// Sends a bounded agent browser action through `POST .../actions`.
+    pub async fn browser_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/actions"),
+            Some(payload),
+        )
+        .await
+    }
+
+    /// Sends a human browser action through `POST .../human-actions`.
+    pub async fn browser_human_action(
+        &self,
+        agent: &str,
+        payload: &Value,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/human-actions"),
+            Some(payload),
+        )
+        .await
+    }
+
+    /// Pauses agent browser control for human takeover via `POST .../takeover`.
+    pub async fn browser_takeover(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/takeover"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Resumes agent browser control via `POST .../handback`.
+    pub async fn browser_handback(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/handback"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Grants or revokes explicit per-tab agent permission via `POST .../tabs/{id}/permission`.
+    pub async fn set_browser_tab_permission(
+        &self,
+        agent: &str,
+        tab_id: &str,
+        granted: bool,
+    ) -> Result<Value, DashboardError> {
+        let agent_segment = encode_session_id(agent)?;
+        let tab_segment = encode_session_id(tab_id)?;
+        let payload = json!({ "granted": granted });
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{agent_segment}/tabs/{tab_segment}/permission"),
+            Some(&payload),
+        )
+        .await
+    }
+
+    /// Tears down one browser session and its isolated profile via `POST .../teardown`.
+    pub async fn teardown_browser_session(&self, agent: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(agent)?;
+        let payload = json!({});
+        self.post_json_value(
+            &format!("/v1/browser/sessions/{segment}/teardown"),
+            Some(&payload),
+        )
+        .await
     }
 
     /// Fetches `GET /v1/tasks`.

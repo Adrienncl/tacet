@@ -35,7 +35,8 @@ use tacet_core::permissions::PermissionRulesConfig;
 use tacet_drivers::agents::{AgentProfile, GeneralistPreset};
 use tacet_store::{
     ArchiveSearchQuery, AuditChainVerification, AuditEvent, AuditExportQuery, MemoryCategory,
-    MemoryEntry, Session, Store, TaskBudgetKind, TaskRunState,
+    MemoryEntry, Routine, RoutineRun, RoutineStep, RoutineTriggerMode, Session, Store,
+    TaskBudgetKind, TaskRunState,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -46,6 +47,7 @@ use crate::agents_admin::{
     resolve_mention_routing, update_profile, ProfileError,
 };
 use crate::approval::{ApprovalResolveError, MAX_APPROVAL_ID_BYTES};
+use crate::browser::{BrowserActionInput, BrowserError};
 use crate::config::{
     ApiPublicUrl, ApiToken, MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES,
     MAX_API_PAIRING_CODE_TTL_SECS, MAX_API_PAIRING_MAX_OUTSTANDING, MAX_API_PROMPT_BYTES,
@@ -53,7 +55,8 @@ use crate::config::{
 };
 use crate::daemon::{
     current_shutdown_phase, log_event, session_members_setting_key, session_title_setting_key,
-    Clock, PrValidationError, ShutdownPhase, State as DaemonState, TaskLaunchError, TurnFailure,
+    Clock, PrValidationError, RoutineLaunchError, ShutdownPhase, State as DaemonState,
+    TaskLaunchError, TurnFailure,
 };
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
@@ -167,6 +170,32 @@ pub const MAX_TRIGGERS_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_TRIGGERS_JSON_BYTES: u64 = 1024 * 1024;
 /// Maximum serialized response bytes for `GET /v1/approvals`.
 pub const MAX_APPROVALS_RESPONSE_BYTES: usize = 256 * 1024;
+/// Default page size for `GET /v1/routines`.
+pub const DEFAULT_ROUTINES_LIMIT: usize = 50;
+/// Maximum page size for `GET /v1/routines`; larger values are capped.
+pub const MAX_ROUTINES_LIMIT: usize = 200;
+/// Default page size for `GET /v1/routines/{id}/runs`.
+pub const DEFAULT_ROUTINE_RUNS_LIMIT: usize = 20;
+/// Maximum page size for `GET /v1/routines/{id}/runs`; larger values are capped.
+pub const MAX_ROUTINE_RUNS_LIMIT: usize = 100;
+/// Maximum serialized response bytes for a routines page.
+pub const MAX_ROUTINES_RESPONSE_BYTES: usize = 512 * 1024;
+/// Maximum serialized response bytes for a routine runs page.
+pub const MAX_ROUTINE_RUNS_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 bytes in a routine name.
+pub const MAX_ROUTINE_NAME_BYTES: usize = 128;
+/// Maximum UTF-8 bytes in a routine description.
+pub const MAX_ROUTINE_DESCRIPTION_BYTES: usize = 2048;
+/// Maximum UTF-8 bytes in a routine trigger configuration.
+pub const MAX_ROUTINE_TRIGGER_CONFIG_BYTES: usize = 256;
+/// Maximum number of ordered steps in one routine.
+pub const MAX_ROUTINE_STEPS: usize = 50;
+/// Maximum UTF-8 bytes in one routine step title.
+pub const MAX_ROUTINE_STEP_TITLE_BYTES: usize = 128;
+/// Maximum UTF-8 bytes in one routine step instruction.
+pub const MAX_ROUTINE_STEP_INSTRUCTION_BYTES: usize = 4096;
+/// Maximum serialized response bytes for browser session endpoints.
+pub const MAX_BROWSER_RESPONSE_BYTES: usize = 512 * 1024;
 /// Maximum serialized response bytes for connector catalog and bindings.
 pub const MAX_CONNECTORS_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_CONNECTOR_ID_BYTES: usize = 128;
@@ -615,18 +644,39 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "settings"]
         | ["", "v1", "triggers"]
         | ["", "v1", "approvals"]
+        | ["", "v1", "routines"]
+        | ["", "v1", "routines", _]
+        | ["", "v1", "routines", _, "runs"]
         | ["", "v1", "auth", "sessions"]
         | ["", "v1", "agents"]
         | ["", "v1", "agents", "presets"]
         | ["", "v1", "agents", _]
         | ["", "v1", "connectors"]
         | ["", "v1", "connectors", _]
-        | ["", "v1", "memory"] => true,
+        | ["", "v1", "memory"]
+        | ["", "v1", "browser", "sessions"] => true,
         ["", "v1", "sessions", _, action] => {
             matches!(*action, "archive" | "metrics" | "summary" | "handoffs")
         }
+        ["", "v1", "browser", "sessions", _] | ["", "v1", "browser", "sessions", _, "events"] => {
+            true
+        }
         _ => false,
     }
+}
+
+fn is_browser_post_only_route(segments: &[&str]) -> bool {
+    matches!(
+        segments,
+        [
+            "",
+            "v1",
+            "browser",
+            "sessions",
+            _,
+            "actions" | "human-actions" | "takeover" | "handback" | "teardown"
+        ] | ["", "v1", "browser", "sessions", _, "tabs", _, "permission"]
+    )
 }
 
 async fn handle_request<P: LlmProvider + 'static>(
@@ -656,6 +706,12 @@ async fn handle_request<P: LlmProvider + 'static>(
         }
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
+        }
+        if let ["", "v1", "routines", raw_id] = segments.as_slice() {
+            return handle_put_routine(state, request, raw_id).await;
+        }
+        if is_browser_post_only_route(&segments) {
+            return post_only_response();
         }
         if let ["", "v1", "agents", raw_name] = segments.as_slice() {
             return handle_put_agent(state, request, raw_name).await;
@@ -689,6 +745,12 @@ async fn handle_request<P: LlmProvider + 'static>(
         let segments: Vec<&str> = path.split('/').collect();
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
+        }
+        if let ["", "v1", "routines", raw_id] = segments.as_slice() {
+            return handle_delete_routine(state, request, raw_id).await;
+        }
+        if is_browser_post_only_route(&segments) {
+            return post_only_response();
         }
         if let ["", "v1", "connectors", raw_id] = segments.as_slice() {
             return handle_delete_connector(state, request, raw_id).await;
@@ -730,6 +792,10 @@ async fn handle_request<P: LlmProvider + 'static>(
             ["", "v1", "memory", "purge"] => {
                 return handle_post_memory_purge(state, request).await;
             }
+            ["", "v1", "routines"] => return handle_post_routine(state, request).await,
+            ["", "v1", "routines", raw_id, "run"] => {
+                return handle_post_routine_run(state, request, raw_id).await;
+            }
             ["", "v1", "sessions", raw_id, "turns"] => {
                 return handle_post_turn(state, request, raw_id).await;
             }
@@ -760,6 +826,28 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "approvals", raw_id, action] if matches!(*action, "approve" | "deny") => {
                 return handle_post_approval_decision(state, request, raw_id, *action == "approve")
+                    .await;
+            }
+            ["", "v1", "browser", "sessions"] => {
+                return handle_post_browser_session(state, request).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "actions"] => {
+                return handle_post_browser_action(state, request, raw_agent, false).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "human-actions"] => {
+                return handle_post_browser_action(state, request, raw_agent, true).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "takeover"] => {
+                return handle_post_browser_takeover(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "handback"] => {
+                return handle_post_browser_handback(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "teardown"] => {
+                return handle_post_browser_teardown(state, request, raw_agent).await;
+            }
+            ["", "v1", "browser", "sessions", raw_agent, "tabs", raw_tab, "permission"] => {
+                return handle_post_browser_tab_permission(state, request, raw_agent, raw_tab)
                     .await;
             }
             ["", "v1", "connectors"] => {
@@ -842,11 +930,28 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "settings"] => handle_settings(&state),
         ["", "v1", "triggers"] => handle_triggers(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
+        ["", "v1", "browser", "sessions"] => handle_browser_sessions(&state),
+        ["", "v1", "browser", "sessions", raw_agent] => {
+            decode_agent_name(raw_agent).and_then(|agent| handle_browser_session(&state, &agent))
+        }
+        ["", "v1", "browser", "sessions", raw_agent, "events"] => {
+            decode_agent_name(raw_agent).and_then(|agent| handle_browser_stream(&state, &agent))
+        }
         ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()),
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
+        ["", "v1", "routines", _, "run"] => Ok(post_only_response()),
+        ["", "v1", "routines"] => handle_routines(&state, &params),
+        ["", "v1", "routines", raw_id] => {
+            decode_routine_id(raw_id).and_then(|id| handle_routine_detail(&state, &id))
+        }
+        ["", "v1", "routines", raw_id, "runs"] => {
+            decode_routine_id(raw_id).and_then(|id| handle_routine_runs(&state, &id, &params))
+        }
+        ["", "v1", "browser", "sessions", _, "actions" | "human-actions" | "takeover" | "handback" | "teardown"]
+        | ["", "v1", "browser", "sessions", _, "tabs", _, "permission"] => Ok(post_only_response()),
         ["", "v1", "connectors"] => handle_connectors(&state).await,
         ["", "v1", "connectors", raw_id] => handle_connector_detail(&state, raw_id).await,
         ["", "v1", "memory"] => handle_memory(&state, &params),
@@ -1159,6 +1264,24 @@ fn validate_session_id(session_id: &str) -> Result<(), ApiFailure> {
         ));
     }
     Ok(())
+}
+
+fn validate_agent_name(raw: &str) -> Result<String, ApiFailure> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_AGENT_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_agent",
+            "agent name is too long",
+        ));
+    }
+    normalize_agent_name(trimmed).map_err(|message| {
+        ApiFailure::bad_request("invalid_agent", format!("invalid agent name: {message}"))
+    })
+}
+
+fn decode_agent_name(raw_segment: &str) -> Result<String, ApiFailure> {
+    let decoded = decode_segment(raw_segment)?;
+    validate_agent_name(&decoded)
 }
 
 async fn handle_post_session<P: LlmProvider + 'static>(
@@ -2643,6 +2766,542 @@ async fn handle_post_memory_purge<P: LlmProvider + 'static>(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutineStepRequest {
+    #[serde(default)]
+    title: String,
+    instruction: String,
+    #[serde(default)]
+    requires_approval: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutineWriteRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    steps: Vec<RoutineStepRequest>,
+    trigger_mode: String,
+    #[serde(default)]
+    trigger_config: String,
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RoutineStepJson {
+    title: String,
+    instruction: String,
+    requires_approval: bool,
+}
+
+impl From<&RoutineStep> for RoutineStepJson {
+    fn from(step: &RoutineStep) -> Self {
+        Self {
+            title: step.title.clone(),
+            instruction: step.instruction.clone(),
+            requires_approval: step.requires_approval,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoutineJson {
+    id: String,
+    name: String,
+    description: String,
+    steps: Vec<RoutineStepJson>,
+    trigger_mode: String,
+    trigger_config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<Routine> for RoutineJson {
+    fn from(routine: Routine) -> Self {
+        Self {
+            id: routine.id,
+            name: routine.name,
+            description: routine.description,
+            steps: routine.steps.iter().map(RoutineStepJson::from).collect(),
+            trigger_mode: routine.trigger_mode.as_str().to_string(),
+            trigger_config: routine.trigger_config,
+            agent: routine.agent,
+            created_at: routine.created_at,
+            updated_at: routine.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoutineRunJson {
+    id: String,
+    routine_id: String,
+    status: String,
+    trigger: String,
+    current_step: u32,
+    session_id: Option<String>,
+    started_at: i64,
+    finished_at: Option<i64>,
+    steps: Value,
+    error_code: Option<String>,
+    error: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<RoutineRun> for RoutineRunJson {
+    fn from(run: RoutineRun) -> Self {
+        let payload = &run.payload;
+        Self {
+            id: run.id,
+            routine_id: run.routine_id,
+            status: run.status,
+            trigger: run.trigger,
+            current_step: run.current_step,
+            session_id: payload
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            started_at: payload
+                .get("started_at")
+                .and_then(Value::as_i64)
+                .unwrap_or(run.created_at),
+            finished_at: payload.get("finished_at").and_then(Value::as_i64),
+            steps: payload.get("steps").cloned().unwrap_or_else(|| json!([])),
+            error_code: payload
+                .get("error_code")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            error: payload
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            created_at: run.created_at,
+            updated_at: run.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RoutineEnvelope {
+    routine: RoutineJson,
+}
+
+#[derive(Serialize)]
+struct RoutinesResponse {
+    schema_version: u32,
+    generated_at: i64,
+    limit: usize,
+    routines: Vec<RoutineJson>,
+}
+
+#[derive(Serialize)]
+struct RoutineRunsResponse {
+    schema_version: u32,
+    generated_at: i64,
+    routine_id: String,
+    limit: usize,
+    runs: Vec<RoutineRunJson>,
+}
+
+#[derive(Serialize)]
+struct RoutineRunEnvelope {
+    ok: bool,
+    run: RoutineRunJson,
+}
+
+struct ParsedRoutineWrite {
+    name: String,
+    description: String,
+    steps: Vec<RoutineStep>,
+    trigger_mode: RoutineTriggerMode,
+    trigger_config: String,
+    agent: Option<String>,
+}
+
+fn has_forbidden_routine_layout_control(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn parse_routine_write(body: Value, agents_dir: &Path) -> Result<ParsedRoutineWrite, ApiFailure> {
+    let parsed: RoutineWriteRequest = serde_json::from_value(body).map_err(|_| {
+        ApiFailure::bad_request(
+            "invalid_request",
+            "expected fields 'name', 'description', 'steps', 'trigger_mode', 'trigger_config' and optional 'agent'",
+        )
+    })?;
+    let name = parsed.name.trim();
+    if name.is_empty() || name.len() > MAX_ROUTINE_NAME_BYTES || name.chars().any(char::is_control)
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_name",
+            format!("routine name must be non-empty, at most {MAX_ROUTINE_NAME_BYTES} bytes and free of control characters"),
+        ));
+    }
+    let description = parsed.description;
+    if description.len() > MAX_ROUTINE_DESCRIPTION_BYTES
+        || has_forbidden_routine_layout_control(&description)
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_description",
+            format!("routine description must be at most {MAX_ROUTINE_DESCRIPTION_BYTES} bytes and free of control characters"),
+        ));
+    }
+    if parsed.steps.is_empty() || parsed.steps.len() > MAX_ROUTINE_STEPS {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_steps",
+            format!("routine must define between 1 and {MAX_ROUTINE_STEPS} steps"),
+        ));
+    }
+    let mut steps = Vec::with_capacity(parsed.steps.len());
+    for raw in parsed.steps {
+        let title = raw.title.trim().to_string();
+        if title.len() > MAX_ROUTINE_STEP_TITLE_BYTES || title.chars().any(char::is_control) {
+            return Err(ApiFailure::bad_request(
+                "invalid_routine_steps",
+                format!("step title must be at most {MAX_ROUTINE_STEP_TITLE_BYTES} bytes and free of control characters"),
+            ));
+        }
+        let instruction = raw.instruction.trim().to_string();
+        if instruction.is_empty()
+            || instruction.len() > MAX_ROUTINE_STEP_INSTRUCTION_BYTES
+            || has_forbidden_routine_layout_control(&instruction)
+        {
+            return Err(ApiFailure::bad_request(
+                "invalid_routine_steps",
+                format!("step instruction must be non-empty, at most {MAX_ROUTINE_STEP_INSTRUCTION_BYTES} bytes and free of control characters"),
+            ));
+        }
+        steps.push(RoutineStep {
+            title,
+            instruction,
+            requires_approval: raw.requires_approval,
+        });
+    }
+    let trigger_mode = match parsed.trigger_mode.trim() {
+        "manual" => RoutineTriggerMode::Manual,
+        "schedule" => RoutineTriggerMode::Schedule,
+        "event" => RoutineTriggerMode::Event,
+        _ => {
+            return Err(ApiFailure::bad_request(
+                "invalid_trigger_mode",
+                "'trigger_mode' must be one of manual, schedule, event",
+            ));
+        }
+    };
+    let trigger_config = parsed.trigger_config.trim().to_string();
+    if trigger_config.len() > MAX_ROUTINE_TRIGGER_CONFIG_BYTES
+        || trigger_config.chars().any(char::is_control)
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_trigger_config",
+            format!("trigger configuration must be at most {MAX_ROUTINE_TRIGGER_CONFIG_BYTES} bytes and free of control characters"),
+        ));
+    }
+    let trigger_config = match trigger_mode {
+        RoutineTriggerMode::Manual => String::new(),
+        RoutineTriggerMode::Schedule => {
+            if trigger_config.is_empty() {
+                return Err(ApiFailure::bad_request(
+                    "invalid_trigger_config",
+                    "schedule trigger requires a 5-field UTC cron expression",
+                ));
+            }
+            crate::scheduler::CronSchedule::parse(&trigger_config).map_err(|reason| {
+                ApiFailure::bad_request(
+                    "invalid_trigger_config",
+                    format!("invalid cron expression: {reason}"),
+                )
+            })?;
+            trigger_config
+        }
+        RoutineTriggerMode::Event => {
+            if trigger_config.is_empty() {
+                return Err(ApiFailure::bad_request(
+                    "invalid_trigger_config",
+                    "event trigger requires a non-empty event name",
+                ));
+            }
+            trigger_config
+        }
+    };
+    let agent = match parsed
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_agent_attribution(raw, agents_dir)?),
+        None => None,
+    };
+    Ok(ParsedRoutineWrite {
+        name: name.to_string(),
+        description,
+        steps,
+        trigger_mode,
+        trigger_config,
+        agent,
+    })
+}
+
+fn decode_routine_id(raw: &str) -> Result<String, ApiFailure> {
+    let id = decode_segment(raw)?;
+    if id.is_empty() || id.len() > MAX_SESSION_ID_BYTES || id.chars().any(char::is_control) {
+        return Err(ApiFailure::bad_request(
+            "invalid_routine_id",
+            "routine id must be non-empty, bounded and free of control characters",
+        ));
+    }
+    Ok(id)
+}
+
+fn routine_not_found() -> ApiFailure {
+    ApiFailure::new(
+        StatusCode::NOT_FOUND,
+        "routine_not_found",
+        "unknown routine",
+    )
+}
+
+fn handle_routines<P: LlmProvider>(
+    state: &ApiState<P>,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_ROUTINES_LIMIT, MAX_ROUTINES_LIMIT)?;
+    let routines = {
+        let store = lock_store(&state.store);
+        store
+            .list_routines(limit)
+            .map_err(|_| store_failure("list_routines"))?
+    };
+    let response = RoutinesResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        limit,
+        routines: routines.into_iter().map(RoutineJson::from).collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_ROUTINES_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_routine_detail<P: LlmProvider>(
+    state: &ApiState<P>,
+    routine_id: &str,
+) -> Result<Response, ApiFailure> {
+    let routine = {
+        let store = lock_store(&state.store);
+        store
+            .load_routine(routine_id)
+            .map_err(|_| store_failure("load_routine"))?
+    };
+    match routine {
+        Some(routine) => Ok(respond_json(
+            StatusCode::OK,
+            &RoutineEnvelope {
+                routine: RoutineJson::from(routine),
+            },
+            MAX_ROUTINES_RESPONSE_BYTES,
+        )),
+        None => Err(routine_not_found()),
+    }
+}
+
+fn handle_routine_runs<P: LlmProvider>(
+    state: &ApiState<P>,
+    routine_id: &str,
+    params: &[(String, String)],
+) -> Result<Response, ApiFailure> {
+    let limit = parse_limit(params, DEFAULT_ROUTINE_RUNS_LIMIT, MAX_ROUTINE_RUNS_LIMIT)?;
+    let (routine_exists, runs) = {
+        let store = lock_store(&state.store);
+        let routine = store
+            .load_routine(routine_id)
+            .map_err(|_| store_failure("load_routine"))?;
+        if routine.is_none() {
+            (false, Vec::new())
+        } else {
+            let runs = store
+                .list_routine_runs(routine_id, limit)
+                .map_err(|_| store_failure("list_routine_runs"))?;
+            (true, runs)
+        }
+    };
+    if !routine_exists {
+        return Err(routine_not_found());
+    }
+    let response = RoutineRunsResponse {
+        schema_version: API_SCHEMA_VERSION,
+        generated_at: (state.daemon.clock)(),
+        routine_id: routine_id.to_string(),
+        limit,
+        runs: runs.into_iter().map(RoutineRunJson::from).collect(),
+    };
+    Ok(respond_json(
+        StatusCode::OK,
+        &response,
+        MAX_ROUTINE_RUNS_RESPONSE_BYTES,
+    ))
+}
+
+async fn handle_post_routine<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed = match parse_routine_write(body, &state.daemon.config.agents_dir) {
+        Ok(parsed) => parsed,
+        Err(failure) => return failure_response(failure),
+    };
+    match state
+        .daemon
+        .create_routine(
+            &parsed.name,
+            &parsed.description,
+            &parsed.steps,
+            parsed.trigger_mode,
+            &parsed.trigger_config,
+            parsed.agent.as_deref(),
+        )
+        .await
+    {
+        Ok(routine) => respond_json(
+            StatusCode::CREATED,
+            &RoutineEnvelope {
+                routine: RoutineJson::from(routine),
+            },
+            MAX_ROUTINES_RESPONSE_BYTES,
+        ),
+        Err(_) => failure_response(store_failure("insert_routine")),
+    }
+}
+
+async fn handle_put_routine<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match decode_routine_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed = match parse_routine_write(body, &state.daemon.config.agents_dir) {
+        Ok(parsed) => parsed,
+        Err(failure) => return failure_response(failure),
+    };
+    match state
+        .daemon
+        .update_routine(
+            &id,
+            &parsed.name,
+            &parsed.description,
+            &parsed.steps,
+            parsed.trigger_mode,
+            &parsed.trigger_config,
+            parsed.agent.as_deref(),
+        )
+        .await
+    {
+        Ok(Some(routine)) => respond_json(
+            StatusCode::OK,
+            &RoutineEnvelope {
+                routine: RoutineJson::from(routine),
+            },
+            MAX_ROUTINES_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(routine_not_found()),
+        Err(_) => failure_response(store_failure("update_routine")),
+    }
+}
+
+async fn handle_delete_routine<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match decode_routine_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.delete_routine(&id).await {
+        Ok(true) => respond_json(
+            StatusCode::OK,
+            &json!({"ok": true, "id": id, "deleted": true}),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Ok(false) => failure_response(routine_not_found()),
+        Err(_) => failure_response(store_failure("delete_routine")),
+    }
+}
+
+async fn handle_post_routine_run<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let id = match decode_routine_id(raw_id) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    let daemon = Arc::clone(&state.daemon);
+    match daemon.start_routine_run(&id, "manual").await {
+        Ok(Some(run)) => respond_json(
+            StatusCode::ACCEPTED,
+            &RoutineRunEnvelope {
+                ok: true,
+                run: RoutineRunJson::from(run),
+            },
+            MAX_ROUTINE_RUNS_RESPONSE_BYTES,
+        ),
+        Ok(None) => failure_response(routine_not_found()),
+        Err(RoutineLaunchError::ShuttingDown) => failure_response(ApiFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "daemon is shutting down",
+        )),
+        Err(RoutineLaunchError::EmergencyStopped) => failure_response(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "emergency_stop_active",
+            "emergency stop is active; reset it before running routines",
+        )),
+        Err(RoutineLaunchError::Store) => failure_response(store_failure("start_routine_run")),
+    }
+}
+
 fn handle_tasks<P: LlmProvider>(
     state: &ApiState<P>,
     params: &[(String, String)],
@@ -3309,22 +3968,41 @@ async fn handle_approvals<P: LlmProvider + 'static>(
     ))
 }
 
-fn require_paired_session_cookie<P: LlmProvider>(
+fn require_paired_session_cookie_for<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
+    message: &'static str,
 ) -> Result<String, Response> {
     let Some(token) = session_cookie_token(headers) else {
-        return Err(unauthorized_response(
-            "a paired panel session cookie is required for approval decisions",
-        ));
+        return Err(unauthorized_response(message));
     };
     let now = (state.daemon.clock)();
     match lock_auth(&state.auth).validate_session_cookie(token, now) {
         Some(session_id) => Ok(session_id),
-        None => Err(unauthorized_response(
-            "a paired panel session cookie is required for approval decisions",
-        )),
+        None => Err(unauthorized_response(message)),
     }
+}
+
+fn require_paired_session_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    require_paired_session_cookie_for(
+        state,
+        headers,
+        "a paired panel session cookie is required for approval decisions",
+    )
+}
+
+fn require_paired_browser_cookie<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    require_paired_session_cookie_for(
+        state,
+        headers,
+        "a paired panel session cookie is required for human browser controls",
+    )
 }
 
 async fn handle_post_approval_decision<P: LlmProvider + 'static>(
@@ -3395,6 +4073,355 @@ impl ApprovalResolveError {
             ),
         }
     }
+}
+
+fn browser_actor<P: LlmProvider>(state: &ApiState<P>, headers: &HeaderMap) -> &'static str {
+    let Some(token) = session_cookie_token(headers) else {
+        return "api";
+    };
+    let now = (state.daemon.clock)();
+    if lock_auth(&state.auth)
+        .validate_session_cookie(token, now)
+        .is_some()
+    {
+        "panel"
+    } else {
+        "api"
+    }
+}
+
+fn browser_failure(error: BrowserError) -> ApiFailure {
+    let status = match error.code() {
+        "browser_session_not_found" | "browser_tab_not_found" => StatusCode::NOT_FOUND,
+        "browser_session_exists"
+        | "browser_human_takeover_active"
+        | "browser_human_takeover_required"
+        | "browser_tab_limit_reached" => StatusCode::CONFLICT,
+        "browser_tab_permission_required" | "browser_network_denied" => StatusCode::FORBIDDEN,
+        "too_many_browser_sessions" => StatusCode::TOO_MANY_REQUESTS,
+        "browser_profile_error" | "internal_error" | "browser_internal_error" => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiFailure::new(status, error.code(), error.message())
+}
+
+fn handle_browser_sessions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    let sessions = state.daemon.browsers.list();
+    Ok(respond_json(
+        StatusCode::OK,
+        &json!({
+            "schema_version": API_SCHEMA_VERSION,
+            "generated_at": generated_at,
+            "sessions": sessions,
+        }),
+        MAX_BROWSER_RESPONSE_BYTES,
+    ))
+}
+
+fn handle_browser_session<P: LlmProvider>(
+    state: &ApiState<P>,
+    agent: &str,
+) -> Result<Response, ApiFailure> {
+    let generated_at = (state.daemon.clock)();
+    match state.daemon.browsers.get(agent) {
+        Ok(session) => Ok(respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "generated_at": generated_at,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        )),
+        Err(error) => Err(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(raw_agent) = body.get("agent").and_then(Value::as_str) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "expected string field 'agent'",
+        ));
+    };
+    let agent = match validate_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    match state.daemon.browsers.start(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::CREATED,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_action<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+    human: bool,
+) -> Response {
+    let actor = if human {
+        if let Err(response) = origin_prelude(&state, &request) {
+            return response;
+        }
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+            return response;
+        }
+        "panel"
+    } else {
+        if let Err(response) = write_prelude(&state, &request) {
+            return response;
+        }
+        browser_actor(&state, request.headers())
+    };
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let input: BrowserActionInput = match serde_json::from_value(body) {
+        Ok(input) => input,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_browser_action",
+                "expected a browser action JSON object",
+            ))
+        }
+    };
+    let result = if human {
+        state
+            .daemon
+            .browsers
+            .human_action(actor, &agent, input)
+            .await
+    } else {
+        state
+            .daemon
+            .browsers
+            .agent_action(actor, &agent, input)
+            .await
+    };
+    match result {
+        Ok(result) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "action": result.action,
+                "tab_id": result.tab_id,
+                "session": result.view,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_takeover<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.take_over(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "control": session.control,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_handback<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.hand_back(actor, &agent).await {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "control": session.control,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_teardown<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, &request) {
+        return response;
+    }
+    let actor = browser_actor(&state, request.headers());
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.browsers.teardown(actor, &agent).await {
+        Ok(outcome) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "agent": outcome.agent,
+                "profile_removed": outcome.profile_removed,
+            }),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+async fn handle_post_browser_tab_permission<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_agent: &str,
+    raw_tab: &str,
+) -> Response {
+    if let Err(response) = origin_prelude(&state, &request) {
+        return response;
+    }
+    if let Err(response) = require_paired_browser_cookie(&state, request.headers()) {
+        return response;
+    }
+    let actor = "panel";
+    let agent = match decode_agent_name(raw_agent) {
+        Ok(agent) => agent,
+        Err(failure) => return failure_response(failure),
+    };
+    let tab_id = match decode_segment(raw_tab) {
+        Ok(tab_id) => tab_id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let granted = match body.get("granted") {
+        Some(Value::Bool(granted)) => *granted,
+        _ => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "'granted' must be a boolean",
+            ))
+        }
+    };
+    match state
+        .daemon
+        .browsers
+        .set_tab_permission(actor, &agent, &tab_id, granted)
+        .await
+    {
+        Ok(session) => respond_json(
+            StatusCode::OK,
+            &json!({
+                "schema_version": API_SCHEMA_VERSION,
+                "ok": true,
+                "tab_id": tab_id,
+                "granted": granted,
+                "session": session,
+            }),
+            MAX_BROWSER_RESPONSE_BYTES,
+        ),
+        Err(error) => failure_response(browser_failure(error)),
+    }
+}
+
+fn handle_browser_stream<P: LlmProvider>(
+    state: &ApiState<P>,
+    agent: &str,
+) -> Result<Response, ApiFailure> {
+    if let Err(error) = state.daemon.browsers.get(agent) {
+        return Err(browser_failure(error));
+    }
+    let receiver = state.events.subscribe();
+    let stream = browser_sse_stream(
+        receiver,
+        state.shutdown.clone(),
+        state.keepalive,
+        agent.to_string(),
+    );
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(response)
 }
 
 fn handle_permissions<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
@@ -4337,6 +5364,124 @@ fn sse_stream(
                     received = receiver.recv() => {
                         match received {
                             Ok(event) => {
+                                match encode_sse_event(&event) {
+                                    Some(bytes) => break SseOutcome::Item(bytes),
+                                    None => continue,
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                break SseOutcome::Lagged(skipped);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break SseOutcome::Closed,
+                        }
+                    }
+                    _ = interval.tick() => {
+                        break SseOutcome::Item(Bytes::from_static(b": keepalive\n\n"));
+                    }
+                }
+            }
+        };
+        match outcome {
+            SseOutcome::Item(bytes) => Some((Ok(bytes), state)),
+            SseOutcome::Closed => None,
+            SseOutcome::Lagged(skipped) => {
+                log_event("warn", "api_subscriber_lagged", json!({"skipped": skipped}));
+                let payload = json!({
+                    "schema_version": API_SCHEMA_VERSION,
+                    "error": {
+                        "code": "subscriber_lagged",
+                        "message": "subscriber fell behind the bounded event queue; stream closed"
+                    }
+                });
+                state.done = true;
+                Some((
+                    Ok(Bytes::from(format!("event: error\ndata: {payload}\n\n"))),
+                    state,
+                ))
+            }
+        }
+    })
+}
+
+fn browser_event_for_agent(event: &EventRecord, agent: &str) -> bool {
+    match event {
+        EventRecord::BrowserStateChanged {
+            agent: event_agent, ..
+        }
+        | EventRecord::BrowserFrame {
+            agent: event_agent, ..
+        } => event_agent == agent,
+        _ => false,
+    }
+}
+
+fn browser_sse_stream(
+    receiver: broadcast::Receiver<StreamEvent>,
+    shutdown: watch::Receiver<ShutdownPhase>,
+    keepalive: Duration,
+    agent: String,
+) -> impl Stream<Item = Result<Bytes, Infallible>> {
+    struct BrowserSseState {
+        receiver: broadcast::Receiver<StreamEvent>,
+        shutdown: watch::Receiver<ShutdownPhase>,
+        interval: tokio::time::Interval,
+        connected: bool,
+        done: bool,
+        agent: String,
+    }
+
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + keepalive,
+        keepalive.max(Duration::from_millis(1)),
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let initial = BrowserSseState {
+        receiver,
+        shutdown,
+        interval,
+        connected: false,
+        done: false,
+        agent,
+    };
+
+    stream::unfold(initial, |mut state| async move {
+        if state.done {
+            return None;
+        }
+        if !state.connected {
+            state.connected = true;
+            return Some((Ok(Bytes::from_static(b": connected\n\n")), state));
+        }
+        let outcome = {
+            let BrowserSseState {
+                receiver,
+                shutdown,
+                interval,
+                agent,
+                ..
+            } = &mut state;
+            loop {
+                if current_shutdown_phase(shutdown).is_some() {
+                    break SseOutcome::Closed;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown.changed() => {
+                        match changed {
+                            Ok(()) => {
+                                if current_shutdown_phase(shutdown).is_some() {
+                                    break SseOutcome::Closed;
+                                }
+                            }
+                            Err(_) => break SseOutcome::Closed,
+                        }
+                    }
+                    received = receiver.recv() => {
+                        match received {
+                            Ok(event) => {
+                                if !browser_event_for_agent(&event.event, agent) {
+                                    continue;
+                                }
                                 match encode_sse_event(&event) {
                                     Some(bytes) => break SseOutcome::Item(bytes),
                                     None => continue,
