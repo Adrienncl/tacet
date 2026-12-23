@@ -24,9 +24,31 @@ Chaque pack contient deux fichiers :
 
 ## Démarrage rapide
 
-### 1. Activer un seul connecteur
+### 1. Lister et installer des connecteurs via la CLI (recommandé)
 
-Depuis la racine de votre espace de travail Tacet :
+Tous les packs de démarrage sont embarqués dans le binaire `tacet`, ce qui permet d'exécuter ces commandes depuis n'importe quel espace de travail :
+
+```bash
+# Afficher les packs disponibles, leur politique réseau et leur état d'installation
+tacet connectors list
+
+# Installer un connecteur dans ./.tacet/
+tacet connectors install files
+
+# Combiner plusieurs connecteurs en toute sécurité (fusionne dans .tacet/mcp.json sans écraser les serveurs existants)
+tacet connectors install email
+tacet connectors install calendar
+```
+
+Options utiles :
+- `--dir <chemin>` — cibler un autre répertoire de travail que `.`.
+- `--force` — écraser un fichier skill ou une entrée serveur MCP du même nom déjà présents (refusé par défaut pour protéger vos modifications locales).
+
+Après l'installation d'**Email** ou de **Calendrier**, modifiez `.tacet/mcp.json` en local pour remplacer les valeurs factices (`imap.example.com`, `smtp.example.com`, `caldav.example.com`, `assistant@example.com`, `your_token_here`) et faire pointer `command` vers votre binaire serveur MCP stdio installé. Sous Unix, `tacet connectors install` applique automatiquement des droits `0600` (propriétaire uniquement) sur `.tacet/mcp.json`.
+
+### 2. Installation manuelle (référence)
+
+Si vous préférez copier les modèles manuellement depuis un clone du dépôt :
 
 ```bash
 mkdir -p .tacet/skills
@@ -35,11 +57,7 @@ cp templates/connectors/files/files-assistant.md .tacet/skills/
 chmod 600 .tacet/mcp.json
 ```
 
-Pour **Email** ou **Calendrier**, copiez les fichiers correspondants puis modifiez `.tacet/mcp.json` en local pour remplacer les valeurs factices (`imap.example.com`, `smtp.example.com`, `caldav.example.com`, `assistant@example.com`, `your_token_here`) et faire pointer `command` vers votre binaire serveur MCP stdio installé.
-
-### 2. Combiner plusieurs connecteurs
-
-Tacet lit un seul fichier `.tacet/mcp.json` contenant la table racine `mcpServers`. Pour activer Email, Calendrier et Fichiers locaux ensemble, fusionnez leurs entrées dans `mcpServers` (les noms `email`, `calendar` et `files` sont uniques par conception) :
+Tacet lit un seul fichier `.tacet/mcp.json` contenant la table racine `mcpServers`. Une fois Email, Calendrier et Fichiers locaux combinés (via `tacet connectors install` ou manuellement), la configuration fusionnée ressemble à ceci :
 
 ```json
 {

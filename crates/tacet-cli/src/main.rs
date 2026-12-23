@@ -1,5 +1,6 @@
 mod archive;
 mod commands;
+mod connectors;
 mod detection;
 mod eval;
 mod init;
@@ -82,6 +83,18 @@ async fn main() {
             return;
         }
         let code = archive::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("connectors") {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            connectors::print_help();
+            return;
+        }
+        let code = connectors::run(&args[1..]);
         if code != 0 {
             std::process::exit(code);
         }
