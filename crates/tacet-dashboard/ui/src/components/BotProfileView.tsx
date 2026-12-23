@@ -18,7 +18,6 @@ import type {
   ToastMessage,
 } from "../types";
 import { api } from "../lib/tauri";
-import { agentInitials } from "../lib/agents";
 import { AgentAvatar } from "./AgentAvatar";
 import {
   AVATAR_PRESET_COLORS,
@@ -33,7 +32,6 @@ import {
   allowedToolsForApps,
   appsFromAllowedTools,
   botEverydayRole,
-  botGradient,
   buildAgentUpdatePayload,
   cliSubscriptions,
   driverLabelForKind,

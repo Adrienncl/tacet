@@ -18,6 +18,68 @@ use tacet_dashboard::view::{
 };
 use tacet_dashboard::{ApiConfig, DashboardBackend, DashboardError};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_updater::UpdaterExt;
+
+#[derive(serde::Serialize)]
+struct DesktopUpdateView {
+    current_version: String,
+    available: bool,
+    version: Option<String>,
+    notes: Option<String>,
+}
+
+#[tauri::command]
+fn desktop_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateView, String> {
+    let current_version = app.package_info().version.to_string();
+    let update = app
+        .updater()
+        .map_err(|error| error.to_string())?
+        .check()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(match update {
+        Some(update) => DesktopUpdateView {
+            current_version,
+            available: true,
+            version: Some(update.version.clone()),
+            notes: update.body.clone(),
+        },
+        None => DesktopUpdateView {
+            current_version,
+            available: false,
+            version: None,
+            notes: None,
+        },
+    })
+}
+
+#[tauri::command]
+async fn install_desktop_update(app: AppHandle) -> Result<(), String> {
+    let update = app
+        .updater()
+        .map_err(|error| error.to_string())?
+        .check()
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Aucune mise à jour disponible.".to_string())?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "windows"))]
+    {
+        app.restart()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(())
+    }
+}
 
 struct AppState {
     backend: Mutex<Result<Arc<DashboardBackend>, DashboardError>>,
@@ -835,6 +897,7 @@ fn live_status(state: State<'_, AppState>) -> LiveStatusView {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new())
         .setup(|app| {
             if let Ok(backend) = app.state::<AppState>().backend() {
@@ -920,7 +983,10 @@ fn main() {
             pause_live,
             resume_live,
             stop_live,
-            live_status
+            live_status,
+            desktop_version,
+            check_desktop_update,
+            install_desktop_update
         ])
         .on_window_event(|window, event| {
             if matches!(
