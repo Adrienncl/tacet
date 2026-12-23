@@ -10,6 +10,7 @@ import type {
   LiveStatusView,
   LiveUpdate,
   MessageView,
+  MintedPairingCode,
   SessionDetailView,
   SessionListItemView,
   SessionsPageView,
@@ -809,6 +810,9 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
 
     fetchAuthSessions: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/auth/sessions"),
+
+    mintPairingCode: (): Promise<MintedPairingCode> =>
+      requestJson<MintedPairingCode>("POST", "/v1/auth/pairing-codes", {}),
 
     revokeAuthSession: (id: string): Promise<Record<string, unknown>> => {
       const trimmed = id.trim();

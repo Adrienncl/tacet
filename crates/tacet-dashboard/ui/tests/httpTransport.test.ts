@@ -192,6 +192,17 @@ describe("httpTransport", () => {
         hasCookie = true;
         return { body: { ok: true } };
       }
+      if (req.url === "/v1/auth/pairing-codes" && req.method === "POST") {
+        return {
+          body: {
+            ok: true,
+            code: "minted-code-456",
+            expires_at: 1800000600,
+            ttl_secs: 600,
+            magic_path: "/v1/auth/magic?code=minted-code-456",
+          },
+        };
+      }
       if (req.url === "/v1/auth/logout" && req.method === "POST") {
         hasCookie = false;
         return { body: { ok: true, revoked: true } };
@@ -221,6 +232,14 @@ describe("httpTransport", () => {
       authenticated: true,
       mode: "paired",
     });
+
+    const minted = await transport.api.mintPairingCode();
+    assert.equal(minted.code, "minted-code-456");
+    assert.equal(minted.magic_path, "/v1/auth/magic?code=minted-code-456");
+    assert.equal(
+      requests.find((r) => r.url === "/v1/auth/pairing-codes")?.method,
+      "POST",
+    );
 
     const loggedOut = await transport.api.logoutAuth();
     assert.deepEqual(loggedOut, { authenticated: false, mode: "none" });

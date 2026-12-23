@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
+import QRCode from "qrcode";
 import {
   Activity,
+  Check,
   CheckCircle2,
   Code2,
+  Copy,
   Cpu,
   Download,
   KeyRound,
@@ -10,6 +13,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  QrCode,
   RefreshCw,
   Server,
   ShieldCheck,
@@ -23,6 +27,7 @@ import type {
   DesktopUpdateView,
   DriverInfo,
   HealthView,
+  MintedPairingCode,
   PairedSessionInfo,
 } from "../types";
 import type { ThemePreference } from "../lib/theme";
@@ -53,6 +58,7 @@ interface SettingsViewProps {
   onOpenDevMode: () => void;
   onConnectDaemon: (url: string) => Promise<void>;
   onPairWithCode: (code: string) => Promise<void>;
+  onMintPairingCode: () => Promise<MintedPairingCode | null>;
   onSetBearerToken: (token: string) => Promise<void>;
   onLogout: () => Promise<void>;
   onRefreshPairedSessions: () => Promise<void>;
@@ -73,6 +79,7 @@ export function SettingsView({
   onOpenDevMode,
   onConnectDaemon,
   onPairWithCode,
+  onMintPairingCode,
   onSetBearerToken,
   onLogout,
   onRefreshPairedSessions,
@@ -84,6 +91,58 @@ export function SettingsView({
   const [pairingCode, setPairingCode] = useState("");
   const [bearerToken, setBearerToken] = useState("");
   const [busy, setBusy] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [qrLoginUrl, setQrLoginUrl] = useState<string | null>(null);
+  const [qrTtlSecs, setQrTtlSecs] = useState<number | null>(null);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [qrCopied, setQrCopied] = useState(false);
+
+  const handleGenerateQr = async () => {
+    if (qrBusy) return;
+    setQrBusy(true);
+    setQrError(null);
+    setQrCopied(false);
+    try {
+      const minted = await onMintPairingCode();
+      if (!minted) {
+        return;
+      }
+      const baseOrigin = (config?.api_url || window.location.origin).replace(
+        /\/+$/,
+        "",
+      );
+      const magicPath =
+        minted.magic_path || `/v1/auth/magic?code=${minted.code}`;
+      const url = minted.magic_url || `${baseOrigin}${magicPath}`;
+      const dataUrl = await QRCode.toDataURL(url, {
+        width: 220,
+        margin: 2,
+        errorCorrectionLevel: "M",
+      });
+      setQrLoginUrl(url);
+      setQrDataUrl(dataUrl);
+      setQrTtlSecs(minted.ttl_secs ?? null);
+    } catch (err) {
+      setQrError(String(err));
+      setQrDataUrl(null);
+      setQrLoginUrl(null);
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
+  const handleCopyLoginLink = async () => {
+    if (!qrLoginUrl) return;
+    try {
+      await navigator.clipboard.writeText(qrLoginUrl);
+      setQrCopied(true);
+      window.setTimeout(() => setQrCopied(false), 2000);
+    } catch {
+      setQrError("Impossible de copier le lien automatiquement.");
+    }
+  };
+
   const desktop = isTauriRuntime();
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<DesktopUpdateView | null>(null);
@@ -501,6 +560,92 @@ export function SettingsView({
               </Button>
             </div>
           </form>
+
+          {authStatus.authenticated && (
+            <div className="space-y-3 border-t border-border-subtle pt-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-ink">
+                    Appairer un téléphone / PWA (QR Code)
+                  </h3>
+                  <p className="mt-0.5 text-[11px] text-ink-muted">
+                    Génère un lien de connexion unique (sans saisir de jeton).
+                    Utilise{" "}
+                    <code className="rounded border border-border-subtle bg-canvas px-1 py-0.5 font-mono text-[10px]">
+                      TACET_DAEMON_API_PUBLIC_URL
+                    </code>{" "}
+                    si configuré.
+                  </p>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={qrBusy}
+                  onClick={() => void handleGenerateQr()}
+                >
+                  <QrCode className="h-3.5 w-3.5" />
+                  {qrDataUrl ? "Régénérer le QR Code" : "Générer un QR Code"}
+                </Button>
+              </div>
+              {qrError && (
+                <p className="text-xs text-danger">{qrError}</p>
+              )}
+              {qrDataUrl && qrLoginUrl && (
+                <div className="flex flex-col items-center gap-4 rounded-xl border border-border-subtle bg-canvas/75 p-4 sm:flex-row sm:items-start">
+                  <img
+                    src={qrDataUrl}
+                    alt="QR code d'appairage Tacet à usage unique"
+                    width={176}
+                    height={176}
+                    className="h-44 w-44 shrink-0 rounded-lg border border-border-subtle bg-white p-1"
+                  />
+                  <div className="min-w-0 flex-1 space-y-2.5 text-center sm:text-left">
+                    <p className="text-xs text-ink">
+                      Scannez ce code avec votre téléphone pour ouvrir une
+                      session appairée immédiatement.
+                    </p>
+                    {qrTtlSecs !== null && qrTtlSecs > 0 && (
+                      <p className="tabular-nums text-[11px] text-ink-muted">
+                        Usage unique · expire dans environ{" "}
+                        {Math.max(1, Math.round(qrTtlSecs / 60))} min.
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        onClick={() => void handleCopyLoginLink()}
+                      >
+                        {qrCopied ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" />
+                            Lien copié
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copier le lien de connexion
+                          </>
+                        )}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setQrDataUrl(null);
+                          setQrLoginUrl(null);
+                          setQrTtlSecs(null);
+                          setQrCopied(false);
+                        }}
+                      >
+                        Masquer
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {authStatus.authenticated && (
             <div className="pt-0.5">

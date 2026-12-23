@@ -615,6 +615,7 @@ fn is_known_get_route(segments: &[&str]) -> bool {
         | ["", "v1", "routines", _]
         | ["", "v1", "routines", _, "runs"]
         | ["", "v1", "auth", "sessions"]
+        | ["", "v1", "auth", "magic"]
         | ["", "v1", "agents"]
         | ["", "v1", "agents", "presets"]
         | ["", "v1", "agents", _]
@@ -905,6 +906,9 @@ async fn handle_request<P: LlmProvider + 'static>(
             decode_agent_name(raw_agent).and_then(|agent| handle_browser_stream(&state, &agent))
         }
         ["", "v1", "auth", "sessions"] => handle_auth_sessions(&state, request.headers()).await,
+        ["", "v1", "auth", "magic"] => {
+            return handle_get_auth_magic(&state, request.headers(), &params).await;
+        }
         ["", "v1", "team", "stop"] | ["", "v1", "agents", _, "stop"] => Ok(post_only_response()),
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
@@ -1916,11 +1920,8 @@ async fn handle_post_pairing_codes<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = origin_prelude(&state, &request) {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
         return response;
-    }
-    if !has_valid_bearer_token(request.headers(), &state.api_token) {
-        return unauthorized_response("missing or invalid bearer token");
     }
     if let Err(failure) = read_empty_or_json_body(request).await {
         return failure_response(failure);
@@ -1948,16 +1949,116 @@ async fn handle_post_pairing_codes<P: LlmProvider + 'static>(
             ))
         }
     };
-    respond_json(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "code": code,
-            "expires_at": expires_at,
-            "ttl_secs": ttl_secs,
-        }),
-        MAX_AUTH_RESPONSE_BYTES,
-    )
+    let magic_path = format!("/v1/auth/magic?code={code}");
+    let public_url = state.api_public_url.as_ref().map(ApiPublicUrl::origin_url);
+    let magic_url = public_url
+        .as_deref()
+        .map(|origin| format!("{origin}{magic_path}"));
+    let mut payload = json!({
+        "ok": true,
+        "code": code,
+        "expires_at": expires_at,
+        "ttl_secs": ttl_secs,
+        "magic_path": magic_path,
+    });
+    if let Some(origin) = public_url {
+        payload["public_url"] = json!(origin);
+    }
+    if let Some(url) = magic_url {
+        payload["magic_url"] = json!(url);
+    }
+    respond_json(StatusCode::OK, &payload, MAX_AUTH_RESPONSE_BYTES)
+}
+
+fn with_magic_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    response
+}
+
+async fn handle_get_auth_magic<P: LlmProvider>(
+    state: &ApiState<P>,
+    headers: &HeaderMap,
+    params: &[(String, String)],
+) -> Response {
+    if !has_allowed_origin(headers, state.api_public_url.as_ref()) {
+        return with_magic_security_headers(error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "Origin must name localhost, a 127.0.0.0/8 address, [::1] or the configured public URL",
+        ));
+    }
+    let now = (state.daemon.clock)();
+    if lock_auth(&state.auth).is_locked(now) {
+        return with_magic_security_headers(failure_response(ApiFailure::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_attempts",
+            "too many failed pairing attempts; try again later",
+        )));
+    }
+    if params.len() != 1 || params[0].0 != "code" {
+        return with_magic_security_headers(failure_response(ApiFailure::bad_request(
+            "invalid_query",
+            "expected a single 'code' query parameter",
+        )));
+    }
+    let code = params[0].1.trim();
+    if code.is_empty() || code.len() > MAX_PAIRING_CODE_BYTES {
+        lock_auth(&state.auth).record_failed_attempt(now);
+        return with_magic_security_headers(unauthorized_response(
+            "invalid or expired pairing code",
+        ));
+    }
+    let consumed = {
+        let mut auth = lock_auth(&state.auth);
+        if auth.consume_pairing_code(code, now) {
+            auth.clear_lockout();
+            true
+        } else {
+            auth.record_failed_attempt(now);
+            false
+        }
+    };
+    if !consumed {
+        return with_magic_security_headers(unauthorized_response(
+            "invalid or expired pairing code",
+        ));
+    }
+    let session_token = match issue_persisted_session(state, now).await {
+        Ok(token) => token,
+        Err(()) => {
+            return with_magic_security_headers(failure_response(ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "could not create session",
+            )))
+        }
+    };
+    let secure = cookie_is_secure(&state.api_public_url);
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::SEE_OTHER;
+    response
+        .headers_mut()
+        .insert(header::LOCATION, HeaderValue::from_static("/"));
+    insert_session_cookie(
+        &mut response,
+        &session_token,
+        session_ttl_secs(state),
+        secure,
+    );
+    with_magic_security_headers(response)
 }
 
 async fn handle_post_auth_pair<P: LlmProvider + 'static>(
