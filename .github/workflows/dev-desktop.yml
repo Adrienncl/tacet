@@ -159,14 +159,14 @@ jobs:
         run: |
           set -eu
           notes="Rolling Windows installer built from the latest commit on main (version ${DEV_VERSION}, commit ${GITHUB_SHA})."
-          if gh release view dev-latest >/dev/null 2>&1; then
-            gh release edit dev-latest --prerelease --title "Dev desktop build (latest main)" --notes "$notes"
+          if gh release view dev-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit dev-latest --repo "$GITHUB_REPOSITORY" --prerelease --title "Dev desktop build (latest main)" --notes "$notes"
           else
-            gh release create dev-latest --prerelease --target "$GITHUB_SHA" --title "Dev desktop build (latest main)" --notes "$notes"
+            gh release create dev-latest --repo "$GITHUB_REPOSITORY" --prerelease --target "$GITHUB_SHA" --title "Dev desktop build (latest main)" --notes "$notes"
           fi
-          gh release upload dev-latest \
+          gh release upload dev-latest --repo "$GITHUB_REPOSITORY" \
             published/Tacet_windows_x86_64_setup.exe \
             published/Tacet_windows_x86_64_setup.exe.sig \
             published/SHA256SUMS \
             --clobber
-          gh release upload dev-latest published/latest.json --clobber
+          gh release upload dev-latest --repo "$GITHUB_REPOSITORY" published/latest.json --clobber
