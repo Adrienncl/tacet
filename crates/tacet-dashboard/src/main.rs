@@ -133,10 +133,13 @@ async fn connect_daemon(
     url: String,
 ) -> Result<DashboardConfigView, String> {
     let config = ApiConfig::parse_connection(&url).map_err(|error| error.message)?;
-    let next_backend = DashboardBackend::from_config(config)
-        .map(Arc::new)
-        .map_err(|error| error.message)?;
-    if next_backend.config().is_loopback() {
+    let next_backend = DashboardBackend::from_config_with_session_store(
+        config,
+        Some(ApiConfig::default_session_store_path()),
+    )
+    .map(Arc::new)
+    .map_err(|error| error.message)?;
+    if !next_backend.auth_status().authenticated && next_backend.config().is_loopback() {
         let _ = next_backend.auto_authenticate_local().await;
     }
     state.live_generation.fetch_add(1, Ordering::SeqCst);
@@ -910,7 +913,7 @@ fn main() {
         .manage(AppState::new())
         .setup(|app| {
             if let Ok(backend) = app.state::<AppState>().backend() {
-                if backend.config().is_loopback() {
+                if !backend.auth_status().authenticated && backend.config().is_loopback() {
                     tauri::async_runtime::spawn(async move {
                         let _ = backend.auto_authenticate_local().await;
                     });
