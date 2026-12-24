@@ -413,6 +413,8 @@ pub struct DaemonConfig {
     pub browser_profiles_dir: PathBuf,
     /// Allow/deny network policy applied to browser navigation and downloads.
     pub browser_network_policy_path: PathBuf,
+    /// Preferred browser engine backend (`auto`, `cdp`, or `simulated`).
+    pub browser_backend_preference: crate::browser_cdp::BrowserBackendPreference,
     /// Shared workspace MCP config loaded for every turn.
     pub mcp_config_path: PathBuf,
     /// Isolated per-agent connector config directory managed by the daemon API.
@@ -485,6 +487,7 @@ impl DaemonConfig {
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
             browser_profiles_dir: PathBuf::from(DEFAULT_BROWSER_PROFILES_DIR),
             browser_network_policy_path: PathBuf::from(DEFAULT_BROWSER_NETWORK_POLICY_PATH),
+            browser_backend_preference: crate::browser_cdp::BrowserBackendPreference::Auto,
             mcp_config_path: PathBuf::from(DEFAULT_MCP_CONFIG_PATH),
             connectors_dir: PathBuf::from(DEFAULT_CONNECTORS_DIR),
             triggers_rules_path: PathBuf::from(DEFAULT_TRIGGERS_RULES_PATH),

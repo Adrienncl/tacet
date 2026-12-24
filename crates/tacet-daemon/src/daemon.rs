@@ -46,7 +46,7 @@ use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, S
 use crate::approval::{
     ApprovalManager, ApprovalWaitOutcome, DaemonApprovalGate, MAX_PENDING_APPROVALS,
 };
-use crate::browser::BrowserManager;
+use crate::browser::{build_browser_tools, BrowserManager};
 use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
@@ -671,12 +671,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.approval_timeout,
             MAX_PENDING_APPROVALS,
         ));
-        let browsers = Arc::new(BrowserManager::new(
+        let browsers = Arc::new(BrowserManager::new_with_preference(
             Arc::clone(&events),
             Arc::clone(&store),
             Arc::clone(&clock),
             config.browser_profiles_dir.clone(),
             config.browser_network_policy_path.clone(),
+            config.browser_backend_preference,
         ));
         let state = Arc::new(State {
             config: config.clone(),
@@ -2661,12 +2662,17 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         };
 
-        let tools = build_daemon_tools_for_agent(
+        let mut tools = build_daemon_tools_for_agent(
             &self.config.mcp_config_path,
             &self.config.connectors_dir,
             normalized_agent.as_deref(),
         )
         .await;
+        let browser_agent = normalized_agent.as_deref().unwrap_or("assistant");
+        tools.extend(build_browser_tools(
+            Arc::clone(&self.browsers),
+            browser_agent,
+        ));
         let mut engine = TacetEngine::with_history(
             SharedProvider(Arc::clone(&self.provider)),
             history,

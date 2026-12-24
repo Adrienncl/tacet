@@ -3408,6 +3408,7 @@ dependencies = [
  "tacet-store",
  "tacet-tools",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
