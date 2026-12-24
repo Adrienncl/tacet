@@ -1,8 +1,10 @@
 {
   "mcpServers": {
     "files": {
-      "command": "tacet-mcp-files",
+      "command": "tacet",
       "args": [
+        "mcp",
+        "files",
         "--root",
         "./documents",
         "--read-only-default"

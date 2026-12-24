@@ -15,6 +15,7 @@ mod daemon;
 mod driver_provider;
 mod error;
 mod health;
+mod memory_tools;
 mod notifications;
 mod protocol;
 mod scheduler;
@@ -69,8 +70,10 @@ pub use config::{
 pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
 pub use driver_provider::{
-    build_driver_prompt, parse_driver_kind, resolve_driver_config, resolve_subscription_driver,
-    DriverLlmProvider,
+    build_driver_prompt, parse_driver_kind, resolve_driver_config,
+    resolve_driver_config_with_transport, resolve_subscription_driver,
+    resolve_subscription_driver_with_gate, DaemonPermissionGateSlot, DriverLlmProvider,
+    DriverStatusSnapshot, SharedDriverState, MAX_DRIVER_SYSTEM_PROMPT_CHARS,
 };
 pub use error::DaemonError;
 pub use health::{

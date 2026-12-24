@@ -129,6 +129,14 @@ export const api = {
           title: title || undefined,
         })
       : httpTransport.api.createSession(title),
+  renameSession: (session: string, title: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("rename_session", { session, title })
+      : httpTransport.api.renameSession(session, title),
+  deleteSession: (session: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("delete_session", { session })
+      : httpTransport.api.deleteSession(session),
   fetchSession: (session: string) =>
     isTauriRuntime()
       ? invoke<SessionDetailView>("fetch_session", { session })

@@ -248,6 +248,28 @@ async fn create_session(
 }
 
 #[tauri::command]
+async fn rename_session(
+    state: State<'_, AppState>,
+    session: String,
+    title: String,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .rename_session(&session, &title)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn delete_session(state: State<'_, AppState>, session: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .delete_session(&session)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_session(
     state: State<'_, AppState>,
     session: String,
@@ -946,6 +968,8 @@ fn main() {
             fetch_health,
             fetch_sessions,
             create_session,
+            rename_session,
+            delete_session,
             fetch_session,
             send_turn,
             interrupt_session,

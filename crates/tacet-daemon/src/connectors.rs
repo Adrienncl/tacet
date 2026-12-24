@@ -50,8 +50,8 @@ static EMAIL_FIELDS: &[ConnectorFieldTemplate] = &[
         label: "Binaire serveur MCP",
         kind: "text",
         required: true,
-        default_value: Some("tacet-mcp-email"),
-        placeholder: Some("tacet-mcp-email"),
+        default_value: Some("tacet"),
+        placeholder: Some("tacet"),
         options: &[],
     },
     ConnectorFieldTemplate {
@@ -98,8 +98,8 @@ static CALENDAR_FIELDS: &[ConnectorFieldTemplate] = &[
         label: "Binaire serveur MCP",
         kind: "text",
         required: true,
-        default_value: Some("tacet-mcp-calendar"),
-        placeholder: Some("tacet-mcp-calendar"),
+        default_value: Some("tacet"),
+        placeholder: Some("tacet"),
         options: &[],
     },
     ConnectorFieldTemplate {
@@ -137,8 +137,8 @@ static FILES_FIELDS: &[ConnectorFieldTemplate] = &[
         label: "Binaire serveur MCP",
         kind: "text",
         required: true,
-        default_value: Some("tacet-mcp-files"),
-        placeholder: Some("tacet-mcp-files"),
+        default_value: Some("tacet"),
+        placeholder: Some("tacet"),
         options: &[],
     },
     ConnectorFieldTemplate {
@@ -457,16 +457,17 @@ fn prepare_email(
             ));
         }
     }
-    let mut args = Vec::new();
+    let mut args = vec!["mcp".to_string(), "email".to_string()];
     insert_arg(&mut args, "--imap-host", imap_host);
     insert_arg(&mut args, "--smtp-host", smtp_host);
     insert_arg(&mut args, "--account", account);
-    insert_arg(&mut args, "--token", token);
     args.push("--read-only-default".to_string());
+    let mut env = BTreeMap::new();
+    env.insert("TACET_EMAIL_TOKEN".to_string(), token);
     let server = McpServerConfig {
         command,
         args,
-        env: BTreeMap::new(),
+        env,
         timeout_ms: 15_000,
         network: McpNetworkPolicy::Host,
         max_response_bytes: 262_144,
@@ -495,14 +496,16 @@ fn prepare_calendar(
             ));
         }
     }
-    let mut args = Vec::new();
+    let mut args = vec!["mcp".to_string(), "calendar".to_string()];
     insert_arg(&mut args, "--caldav-url", caldav_url);
-    insert_arg(&mut args, "--token", token);
     insert_arg(&mut args, "--timezone", timezone);
+    args.push("--read-only-default".to_string());
+    let mut env = BTreeMap::new();
+    env.insert("TACET_CALENDAR_TOKEN".to_string(), token);
     let server = McpServerConfig {
         command,
         args,
-        env: BTreeMap::new(),
+        env,
         timeout_ms: 15_000,
         network: McpNetworkPolicy::Host,
         max_response_bytes: 131_072,
@@ -527,6 +530,8 @@ fn prepare_files(
     let server = McpServerConfig {
         command,
         args: vec![
+            "mcp".to_string(),
+            "files".to_string(),
             "--root".to_string(),
             root,
             "--read-only-default".to_string(),
@@ -830,11 +835,73 @@ pub(crate) fn revoke_connector(
     Ok(Some(binding))
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Checks whether an MCP server executable can be resolved without spawning it
+/// or exposing any environment credentials.
+pub(crate) fn command_is_available(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let cmd_path = Path::new(trimmed);
+    if cmd_path.is_absolute()
+        || trimmed.contains(std::path::MAIN_SEPARATOR)
+        || trimmed.contains('/')
+    {
+        return is_executable_file(cmd_path);
+    }
+    // Check sibling binary next to the current executable (e.g. `tacet` next to `tacetd`).
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if is_executable_file(&dir.join(trimmed)) {
+                return true;
+            }
+            #[cfg(windows)]
+            if is_executable_file(&dir.join(format!("{trimmed}.exe"))) {
+                return true;
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if is_executable_file(&dir.join(trimmed)) {
+                return true;
+            }
+            #[cfg(windows)]
+            if is_executable_file(&dir.join(format!("{trimmed}.exe"))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn binding_status(connectors_dir: &Path, binding: &ConnectorBinding) -> &'static str {
     let path = activation_file_path(connectors_dir, &binding.agent, &binding.name);
     match load_mcp_config(&path) {
-        Ok(Some(config)) if config.mcp_servers.contains_key(&binding.name) => "active",
-        Ok(_) => "missing",
+        Ok(Some(config)) => match config.mcp_servers.get(&binding.name) {
+            Some(server) if command_is_available(&server.command) => "active",
+            Some(_) => "missing_binary",
+            None => "missing",
+        },
+        Ok(None) => "missing",
         Err(_) => "invalid",
     }
 }
@@ -946,6 +1013,20 @@ mod tests {
         }
         let config_a = load_agent_connector_config(&connectors_dir, "inbox-agent");
         assert!(config_a.mcp_servers.contains_key("email"));
+        let email_srv = &config_a.mcp_servers["email"];
+        assert_eq!(email_srv.command, "tacet");
+        assert_eq!(email_srv.args[..2], ["mcp", "email"]);
+        assert!(
+            !email_srv
+                .args
+                .iter()
+                .any(|arg| arg == "--token" || arg.contains("synthetic-email-token-value")),
+            "token must never appear on argv"
+        );
+        assert_eq!(
+            email_srv.env.get("TACET_EMAIL_TOKEN").map(String::as_str),
+            Some("synthetic-email-token-value")
+        );
         // A different agent sees no tools or credentials from the inbox binding.
         let config_b = load_agent_connector_config(&connectors_dir, "calendar-agent");
         assert!(config_b.mcp_servers.is_empty());
@@ -1054,5 +1135,87 @@ mod tests {
                 "expected refusal: {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn binding_status_checks_config_and_executable_availability() {
+        let root = temp_dir("status");
+        let connectors_dir = root.join(".tacet/connectors");
+        let mut store = Store::open_in_memory().unwrap();
+
+        // Missing binary reports `missing_binary`.
+        let missing_bin_req = ActivateConnectorRequest {
+            template: "custom".to_string(),
+            name: Some("missing-bin".to_string()),
+            agent: "status-agent".to_string(),
+            config: BTreeMap::from([(
+                "command".to_string(),
+                "definitely-not-a-real-tacet-mcp-binary".to_string(),
+            )]),
+            credentials: BTreeMap::new(),
+        };
+        let missing_bin =
+            activate_connector(&mut store, &connectors_dir, &missing_bin_req, 10).unwrap();
+        assert_eq!(
+            binding_status(&connectors_dir, &missing_bin),
+            "missing_binary"
+        );
+
+        // Existing executable reports `active`.
+        let current_exe = std::env::current_exe().unwrap();
+        let active_req = ActivateConnectorRequest {
+            template: "custom".to_string(),
+            name: Some("real-bin".to_string()),
+            agent: "status-agent".to_string(),
+            config: BTreeMap::from([(
+                "command".to_string(),
+                current_exe.to_string_lossy().into_owned(),
+            )]),
+            credentials: BTreeMap::new(),
+        };
+        let active = activate_connector(&mut store, &connectors_dir, &active_req, 20).unwrap();
+        assert_eq!(binding_status(&connectors_dir, &active), "active");
+
+        // Deleting the file reports `missing`; corrupting it reports `invalid`.
+        let active_path = activation_file_path(&connectors_dir, "status-agent", "real-bin");
+        fs::write(&active_path, "{broken json").unwrap();
+        assert_eq!(binding_status(&connectors_dir, &active), "invalid");
+        fs::remove_file(&active_path).unwrap();
+        assert_eq!(binding_status(&connectors_dir, &active), "missing");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn calendar_connector_uses_env_token_not_argv() {
+        let request = ActivateConnectorRequest {
+            template: "calendar".to_string(),
+            name: None,
+            agent: "cal-agent".to_string(),
+            config: BTreeMap::new(),
+            credentials: BTreeMap::from([(
+                "token".to_string(),
+                "synthetic-cal-secret".to_string(),
+            )]),
+        };
+        let prepared = prepare_activation(&request).unwrap();
+        assert_eq!(prepared.server.command, "tacet");
+        assert_eq!(prepared.server.args[..2], ["mcp", "calendar"]);
+        assert!(
+            !prepared
+                .server
+                .args
+                .iter()
+                .any(|arg| arg == "--token" || arg.contains("synthetic-cal-secret")),
+            "calendar token must never appear on argv"
+        );
+        assert_eq!(
+            prepared
+                .server
+                .env
+                .get("TACET_CALENDAR_TOKEN")
+                .map(String::as_str),
+            Some("synthetic-cal-secret")
+        );
     }
 }
