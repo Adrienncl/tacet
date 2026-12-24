@@ -862,7 +862,7 @@ async fn handle_request<P: LlmProvider + 'static>(
     let result = match segments.as_slice() {
         ["", "v1", "health"] => handle_health(&state),
         ["", "v1", "permissions"] => handle_permissions(&state),
-        ["", "v1", "drivers"] => Ok(handle_drivers()),
+        ["", "v1", "drivers"] => Ok(handle_drivers(&state)),
         ["", "v1", "sessions"] => handle_sessions(&state, &params),
         ["", "v1", "sessions", raw_id] => {
             decode_segment(raw_id).and_then(|id| handle_session_detail(&state, &id))
@@ -4635,22 +4635,62 @@ fn executable_on_path(name: &str) -> bool {
     })
 }
 
-fn handle_drivers() -> Response {
-    let quota =
-        |status: &str| json!({"status": status, "remaining_percent": null, "resets_at": null});
+fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
+    match transport {
+        tacet_drivers::DriverTransport::Auto => "auto",
+        tacet_drivers::DriverTransport::Acp => "acp",
+        tacet_drivers::DriverTransport::Cli => "cli",
+    }
+}
+
+fn handle_drivers<P: LlmProvider>(state: &ApiState<P>) -> Response {
+    let quota_json = |status: &str, resets_at: Option<&str>, message: Option<&str>| {
+        json!({
+            "status": status,
+            "remaining_percent": null,
+            "resets_at": resets_at,
+            "message": message,
+        })
+    };
     let mut drivers: Vec<Value> = DRIVER_CATALOG
         .iter()
         .map(|(kind, label, binary)| {
+            let driver_kind = crate::driver_provider::parse_driver_kind(kind)
+                .unwrap_or(tacet_drivers::DriverKind::Api);
+            let snap = state.daemon.driver_state.status_for_kind(driver_kind);
+            let quota = match snap.quota {
+                Some(tacet_drivers::DriverQuotaStatus::Available) => {
+                    quota_json("available", None, None)
+                }
+                Some(tacet_drivers::DriverQuotaStatus::Exhausted { reset_at, message }) => {
+                    quota_json("exhausted", reset_at.as_deref(), Some(message.as_str()))
+                }
+                None => quota_json("unknown", None, None),
+            };
             json!({
-                "kind": kind, "label": label, "binary": binary,
-                "detected": executable_on_path(binary), "configured": false,
-                "quota": quota("unknown"),
+                "kind": kind,
+                "label": label,
+                "binary": binary,
+                "detected": executable_on_path(binary),
+                "configured": snap.configured,
+                "active": snap.active,
+                "transport": snap.transport.map(transport_label),
+                "quota": quota,
             })
         })
         .collect();
+    let api_snap = state
+        .daemon
+        .driver_state
+        .status_for_kind(tacet_drivers::DriverKind::Api);
     drivers.push(json!({
-        "kind": "api", "label": "API key (optional)", "detected": false,
-        "configured": false, "quota": quota("not_applicable"),
+        "kind": "api",
+        "label": "API key (optional)",
+        "detected": false,
+        "configured": api_snap.configured,
+        "active": api_snap.active,
+        "transport": null,
+        "quota": quota_json("not_applicable", None, None),
     }));
     respond_json(
         StatusCode::OK,
