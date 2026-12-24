@@ -41,6 +41,7 @@ import {
   storeTheme,
   type ThemePreference,
 } from "./lib/theme";
+import { maybeShowDesktopNotification } from "./lib/notifications";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
 import { FilesView } from "./components/FilesView";
@@ -577,6 +578,23 @@ export function App() {
           setLiveEvents((prev) => [ev, ...prev].slice(0, MAX_LIVE_EVENTS));
           if (ev.event_type.includes("approval")) {
             void refreshApprovals();
+          }
+          if (ev.event_type === "routine_run_finished") {
+            void api
+              .fetchRoutines(50)
+              .then((res) => {
+                const list = Array.isArray(res.routines)
+                  ? (res.routines as RoutineItem[])
+                  : [];
+                setRoutines(list);
+              })
+              .catch(() => {});
+          }
+          if (
+            ev.event_type === "tool_approval_requested" ||
+            ev.event_type === "routine_run_finished"
+          ) {
+            maybeShowDesktopNotification(ev);
           }
         }
       });

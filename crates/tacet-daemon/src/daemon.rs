@@ -3219,9 +3219,12 @@ async fn persist_routine_run<P: LlmProvider>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_routine_run<P: LlmProvider + 'static>(
     state: &State<P>,
     routine_id: &str,
+    routine_name: &str,
+    session_id: &str,
     run_id: &str,
     payload: &mut Value,
     status: &str,
@@ -3283,6 +3286,16 @@ async fn finalize_routine_run<P: LlmProvider + 'static>(
             ),
         )
         .await;
+    state.events.publish(
+        session_id,
+        EventRecord::RoutineRunFinished {
+            routine_id: routine_id.to_string(),
+            routine_name: routine_name.to_string(),
+            run_id: run_id.to_string(),
+            status: status.to_string(),
+            error_code: error_code.map(str::to_string),
+        },
+    );
     log_event(
         if outcome == "success" { "info" } else { "warn" },
         "routine_run_finished",
@@ -3317,6 +3330,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3337,6 +3352,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3395,6 +3412,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
                     finalize_routine_run(
                         &state,
                         &routine.id,
+                        &routine.name,
+                        &session_id,
                         &run_id,
                         &mut payload,
                         "denied",
@@ -3420,6 +3439,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3440,6 +3461,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3467,6 +3490,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
                 finalize_routine_run(
                     &state,
                     &routine.id,
+                    &routine.name,
+                    &session_id,
                     &run_id,
                     &mut payload,
                     "failed",
@@ -3481,6 +3506,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
     finalize_routine_run(
         &state,
         &routine.id,
+        &routine.name,
+        &session_id,
         &run_id,
         &mut payload,
         "success",
@@ -4028,6 +4055,22 @@ async fn observe_notifications<P: LlmProvider + 'static>(
     }
 }
 
+const ROUTINE_SCHEDULE_POLL_SECS: u64 = 15;
+const MAX_SCHEDULED_ROUTINES_SCAN: usize = 256;
+
+struct DueRoutine {
+    due_at: i64,
+    routine_id: String,
+    expression: String,
+    schedule: CronSchedule,
+}
+
+enum SchedulerTick {
+    Job { due_at: i64, job: ScheduleJob },
+    Routine(DueRoutine),
+    Idle { earliest: Option<i64> },
+}
+
 async fn run_scheduler<P: LlmProvider + 'static>(
     state: Arc<State<P>>,
     jobs: Vec<ScheduleJob>,
@@ -4046,9 +4089,11 @@ async fn run_scheduler<P: LlmProvider + 'static>(
             break;
         }
         let now = (state.clock)();
+        let emergency_stopped = state.emergency_stop_active();
         let selection = {
             let mut store = state.store.lock().await;
-            let mut due: Option<(i64, ScheduleJob)> = None;
+            let mut due_job: Option<(i64, ScheduleJob)> = None;
+            let mut due_routine: Option<DueRoutine> = None;
             let mut earliest: Option<i64> = None;
             let mut store_failed = false;
             for job in jobs.iter().filter(|job| job.enabled) {
@@ -4080,12 +4125,12 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                     }
                 };
                 if state_row.next_run_at <= now {
-                    let replace = due.as_ref().is_none_or(|(time, selected)| {
+                    let replace = due_job.as_ref().is_none_or(|(time, selected)| {
                         state_row.next_run_at < *time
                             || (state_row.next_run_at == *time && job.id < selected.id)
                     });
                     if replace {
-                        due = Some((state_row.next_run_at, job.clone()));
+                        due_job = Some((state_row.next_run_at, job.clone()));
                     }
                 } else {
                     earliest = Some(match earliest {
@@ -4094,10 +4139,102 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                     });
                 }
             }
+            if !store_failed {
+                let routines = match store.list_routines(MAX_SCHEDULED_ROUTINES_SCAN) {
+                    Ok(rows) => rows,
+                    Err(_) => {
+                        store_failed = true;
+                        Vec::new()
+                    }
+                };
+                for routine in routines {
+                    if routine.trigger_mode != RoutineTriggerMode::Schedule {
+                        continue;
+                    }
+                    let expression = routine.trigger_config.trim();
+                    let Ok(schedule) = CronSchedule::parse(expression) else {
+                        continue;
+                    };
+                    let state_row = match store.load_routine_schedule(&routine.id) {
+                        Ok(Some(row)) if row.expression == expression => row,
+                        Ok(_) => {
+                            let next = schedule
+                                .next_after(now)
+                                .unwrap_or_else(|| now.saturating_add(60));
+                            if store
+                                .set_routine_schedule_next(&routine.id, expression, next, now)
+                                .is_err()
+                            {
+                                store_failed = true;
+                                break;
+                            }
+                            earliest = Some(match earliest {
+                                Some(current) => current.min(next),
+                                None => next,
+                            });
+                            continue;
+                        }
+                        Err(_) => {
+                            store_failed = true;
+                            break;
+                        }
+                    };
+                    if state_row.next_run_at <= now {
+                        if emergency_stopped {
+                            let next = schedule
+                                .next_after(now)
+                                .unwrap_or_else(|| now.saturating_add(60));
+                            if store
+                                .set_routine_schedule_next(&routine.id, expression, next, now)
+                                .is_err()
+                            {
+                                store_failed = true;
+                                break;
+                            }
+                            log_event(
+                                "info",
+                                "scheduled_routine_skipped_emergency_stop",
+                                json!({
+                                    "routine_id": routine.id.as_str(),
+                                    "due_at": state_row.next_run_at,
+                                    "next_run_at": next,
+                                }),
+                            );
+                            earliest = Some(match earliest {
+                                Some(current) => current.min(next),
+                                None => next,
+                            });
+                        } else {
+                            let replace = due_routine.as_ref().is_none_or(|selected| {
+                                state_row.next_run_at < selected.due_at
+                                    || (state_row.next_run_at == selected.due_at
+                                        && routine.id < selected.routine_id)
+                            });
+                            if replace {
+                                due_routine = Some(DueRoutine {
+                                    due_at: state_row.next_run_at,
+                                    routine_id: routine.id,
+                                    expression: expression.to_string(),
+                                    schedule,
+                                });
+                            }
+                        }
+                    } else {
+                        earliest = Some(match earliest {
+                            Some(current) => current.min(state_row.next_run_at),
+                            None => state_row.next_run_at,
+                        });
+                    }
+                }
+            }
             if store_failed {
                 Err(())
+            } else if let Some((due_at, job)) = due_job {
+                Ok(SchedulerTick::Job { due_at, job })
+            } else if let Some(routine) = due_routine {
+                Ok(SchedulerTick::Routine(routine))
             } else {
-                Ok((due, earliest))
+                Ok(SchedulerTick::Idle { earliest })
             }
         };
 
@@ -4112,7 +4249,7 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                     break;
                 }
             }
-            Ok((Some((due_at, job)), _)) => {
+            Ok(SchedulerTick::Job { due_at, job }) => {
                 let request = TurnRequest {
                     session_id: job.session_id.clone(),
                     prompt: job.prompt.clone(),
@@ -4207,9 +4344,75 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                 }
                 refresh_scheduler_health(&state, &jobs).await;
             }
-            Ok((None, earliest)) => {
-                let sleep_secs = earliest.map(|time| (time - now).max(1) as u64);
-                if !wait_scheduler_sleep(shutdown_rx, &mut watch_open, sleep_secs).await {
+            Ok(SchedulerTick::Routine(due)) => {
+                let now_after = (state.clock)();
+                let next_run_at = due
+                    .schedule
+                    .next_after(now_after)
+                    .unwrap_or_else(|| now_after.saturating_add(60));
+                let recorded = {
+                    let mut store = state.store.lock().await;
+                    store.record_routine_schedule_fire(
+                        &due.routine_id,
+                        &due.expression,
+                        due.due_at,
+                        next_run_at,
+                        now_after,
+                    )
+                };
+                if recorded.is_err() {
+                    log_event(
+                        "error",
+                        "routine_schedule_record_failed",
+                        json!({"routine_id": due.routine_id.as_str(), "kind": "store_error"}),
+                    );
+                    if !wait_scheduler_sleep(shutdown_rx, &mut watch_open, Some(1)).await {
+                        break;
+                    }
+                    continue;
+                }
+                match state.start_routine_run(&due.routine_id, "schedule").await {
+                    Ok(Some(run)) => {
+                        log_event(
+                            "info",
+                            "scheduled_routine_started",
+                            json!({
+                                "routine_id": due.routine_id.as_str(),
+                                "run_id": run.id.as_str(),
+                                "due_at": due.due_at,
+                                "next_run_at": next_run_at,
+                            }),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(RoutineLaunchError::ShuttingDown) => break,
+                    Err(RoutineLaunchError::EmergencyStopped) => {
+                        log_event(
+                            "info",
+                            "scheduled_routine_skipped_emergency_stop",
+                            json!({
+                                "routine_id": due.routine_id.as_str(),
+                                "due_at": due.due_at,
+                                "next_run_at": next_run_at,
+                            }),
+                        );
+                    }
+                    Err(RoutineLaunchError::Store) => {
+                        log_event(
+                            "error",
+                            "scheduled_routine_launch_failed",
+                            json!({"routine_id": due.routine_id.as_str(), "kind": "store_error"}),
+                        );
+                    }
+                }
+            }
+            Ok(SchedulerTick::Idle { earliest }) => {
+                // Poll periodically so SQLite routines created, edited, or deleted
+                // through the API/UI take effect without restarting the daemon.
+                let sleep_secs = earliest
+                    .map(|time| ((time - now).max(1) as u64).min(ROUTINE_SCHEDULE_POLL_SECS))
+                    .unwrap_or(ROUTINE_SCHEDULE_POLL_SECS);
+                if !wait_scheduler_sleep(shutdown_rx, &mut watch_open, Some(sleep_secs)).await {
                     break;
                 }
             }

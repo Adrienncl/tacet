@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import {
   Activity,
+  Bell,
   Check,
   CheckCircle2,
   Code2,
@@ -31,6 +32,13 @@ import type {
   PairedSessionInfo,
 } from "../types";
 import type { ThemePreference } from "../lib/theme";
+import {
+  getNotificationPermission,
+  getNotificationsEnabled,
+  requestNotificationPermission,
+  setNotificationsEnabled,
+  type NotificationPermissionState,
+} from "../lib/notifications";
 import { formatTimestamp } from "../lib/httpTransport";
 import { api, isTauriRuntime } from "../lib/tauri";
 import {
@@ -88,6 +96,31 @@ export function SettingsView({
   const [serverUrl, setServerUrl] = useState(
     config?.api_url || "http://127.0.0.1:7878",
   );
+  const [notifEnabled, setNotifEnabled] = useState(() =>
+    getNotificationsEnabled(),
+  );
+  const [notifPermission, setNotifPermission] =
+    useState<NotificationPermissionState>(() => getNotificationPermission());
+
+  const handleToggleNotifications = async (checked: boolean) => {
+    if (!checked) {
+      setNotificationsEnabled(false);
+      setNotifEnabled(false);
+      return;
+    }
+    let perm = getNotificationPermission();
+    if (perm === "default") {
+      perm = await requestNotificationPermission();
+    }
+    setNotifPermission(perm);
+    if (perm === "granted") {
+      setNotificationsEnabled(true);
+      setNotifEnabled(true);
+    } else {
+      setNotificationsEnabled(false);
+      setNotifEnabled(false);
+    }
+  };
   const [pairingCode, setPairingCode] = useState("");
   const [bearerToken, setBearerToken] = useState("");
   const [busy, setBusy] = useState(false);
@@ -348,6 +381,46 @@ export function SettingsView({
                 );
               })}
             </div>
+          </div>
+        </Card>
+
+        {/* Desktop notifications */}
+        <Card>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent">
+                <Bell className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-ink">
+                  Notifications bureau
+                </h2>
+                <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
+                  Alerte lorsque l'application est en arrière-plan pour les
+                  approbations en attente et les routines terminées (sans
+                  arguments ni secrets).
+                </p>
+                {notifPermission === "denied" && (
+                  <p className="mt-1 text-[11px] text-warning">
+                    Permission refusée par le navigateur ou le système.
+                  </p>
+                )}
+                {notifPermission === "unsupported" && (
+                  <p className="mt-1 text-[11px] text-ink-muted">
+                    Les notifications natives ne sont pas disponibles ici.
+                  </p>
+                )}
+              </div>
+            </div>
+            {notifPermission !== "unsupported" && (
+              <Switch
+                checked={notifEnabled && notifPermission === "granted"}
+                onChange={(checked) => {
+                  void handleToggleNotifications(checked);
+                }}
+                ariaLabel="Activer les notifications bureau"
+              />
+            )}
           </div>
         </Card>
 
