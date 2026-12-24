@@ -33,11 +33,13 @@ use tacet_core::permissions::{
 };
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
-use tacet_drivers::agents::{AgentHandoff, HandoffArtifact};
+use tacet_drivers::agents::{AgentHandoff, AgentProfile, HandoffArtifact};
+use tacet_drivers::{build_driver, ApiDriver, DriverKind};
 use tacet_store::{
     AuditEventInput, CompletedTurn, ConnectorBinding, MemoryCategory, MemoryEntry, MessageRole,
     Routine, RoutineRun, RoutineStep, RoutineTriggerMode, SchedulerRunUpdate, Session, Store,
     StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    DEFAULT_MEMORY_SCOPE,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
@@ -52,15 +54,21 @@ use crate::config::{
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
 };
 use crate::connectors::{ActivateConnectorRequest, ConnectorFailure};
-use crate::driver_provider::{DaemonPermissionGateSlot, SharedDriverState};
+use crate::driver_provider::{
+    resolve_driver_config, DaemonPermissionGateSlot, DriverLlmProvider, SharedDriverState,
+};
 use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
 };
+use crate::memory_tools::{
+    apply_system_context_addendum, format_agent_context_block, load_scoped_memory_for_turn,
+    RecallMemoryTool, SaveMemoryTool,
+};
 use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
-use crate::team::{load_agent_profile, load_agent_role, normalize_agent_name};
+use crate::team::{driver_label, load_agent_profile, normalize_agent_name};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -2759,24 +2767,69 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
-        let mut permission_rules = load_permission_rules(&self.config.permissions_path)
-            .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
         let normalized_agent = request
             .agent
             .as_deref()
             .and_then(|raw| normalize_agent_name(raw).ok());
+        let agent_profile = normalized_agent
+            .as_deref()
+            .and_then(|name| load_agent_profile(&self.config.agents_dir, name));
+        let active_memory_scope = agent_profile
+            .as_ref()
+            .map(AgentProfile::effective_memory_scope)
+            .or_else(|| normalized_agent.clone())
+            .unwrap_or_else(|| DEFAULT_MEMORY_SCOPE.to_string());
+        let memory_source = match normalized_agent.as_deref() {
+            Some(name) => format!("agent:{name}"),
+            None => "assistant".to_string(),
+        };
+
+        let context_addendum = {
+            let store = self.store.lock().await;
+            let (scoped_entries, general_entries) =
+                load_scoped_memory_for_turn(&store, &active_memory_scope);
+            format_agent_context_block(agent_profile.as_ref(), &scoped_entries, &general_entries)
+        };
+        let effective_history = match context_addendum.as_deref() {
+            Some(addendum) => {
+                let mut messages = history.messages().to_vec();
+                if let Some(first_sys) = messages
+                    .iter_mut()
+                    .find(|msg| msg.role == ConversationRole::System)
+                {
+                    first_sys.content =
+                        apply_system_context_addendum(&first_sys.content, Some(addendum));
+                } else {
+                    messages.insert(
+                        0,
+                        ConversationMessage {
+                            role: ConversationRole::System,
+                            content: apply_system_context_addendum("", Some(addendum)),
+                        },
+                    );
+                }
+                SessionHistory::from_messages(messages).map_err(|err| {
+                    TurnFailure::new(
+                        "history_invalid",
+                        format!("could not apply agent context to history: {err}"),
+                    )
+                })?
+            }
+            None => history,
+        };
+
+        let mut permission_rules = load_permission_rules(&self.config.permissions_path)
+            .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
         let permission_gate = {
             let agent = normalized_agent.clone();
-            if let Some(name) = agent.as_deref() {
-                if let Some(profile) = load_agent_profile(&self.config.agents_dir, name) {
-                    if profile.permissions.is_some() {
-                        permission_rules = Some(profile.scoped_permission_rules(permission_rules));
-                    }
+            if let Some(profile) = agent_profile.as_ref() {
+                if profile.permissions.is_some() {
+                    permission_rules = Some(profile.scoped_permission_rules(permission_rules));
                 }
             }
-            let role = agent
-                .as_deref()
-                .and_then(|name| load_agent_role(&self.config.agents_dir, name));
+            let role = agent_profile
+                .as_ref()
+                .map(|profile| profile.role.as_str().to_string());
             let inner: Arc<dyn ToolPermissionGate> = match self.config.approval_timeout {
                 Some(timeout) => Arc::new(DaemonApprovalGate::new(
                     Arc::clone(&self.approvals),
@@ -2799,15 +2852,34 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         };
 
+        let turn_provider: Arc<dyn LlmProvider> = match agent_profile.as_ref() {
+            Some(profile) => match resolve_profile_provider_override(
+                profile,
+                self.config.active_driver.as_deref(),
+                self.config.active_model.as_deref(),
+                &self.config.drivers_config_path,
+            ) {
+                Ok(Some(provider)) => provider,
+                Ok(None) => Arc::clone(&self.provider) as Arc<dyn LlmProvider>,
+                Err(err) => return Err(TurnFailure::new("driver_override_failed", err)),
+            },
+            None => Arc::clone(&self.provider) as Arc<dyn LlmProvider>,
+        };
+
         let tools = build_daemon_tools_for_agent(
             &self.config.mcp_config_path,
             &self.config.connectors_dir,
             normalized_agent.as_deref(),
+            Some((
+                Arc::clone(&self.store),
+                active_memory_scope.clone(),
+                memory_source,
+            )),
         )
         .await;
         let mut engine = TacetEngine::with_history(
-            SharedProvider(Arc::clone(&self.provider)),
-            history,
+            DynProvider(turn_provider),
+            effective_history,
             tools,
             self.config.engine_config.clone(),
         )
@@ -3802,9 +3874,58 @@ fn persistence_failure(err: StoreError, action: &str) -> TurnFailure {
     TurnFailure::new(code, format!("could not persist {action}: {err}"))
 }
 
-struct SharedProvider<P>(Arc<P>);
+/// Resolves a per-turn provider when an agent profile requests a `driver` or
+/// `model` that differs from the daemon's configured global default. Returns
+/// `Ok(None)` when the daemon runs without a configured driver (e.g. mock test
+/// providers) or when the profile matches the global default.
+pub(crate) fn resolve_profile_provider_override(
+    profile: &AgentProfile,
+    active_driver: Option<&str>,
+    active_model: Option<&str>,
+    drivers_config_path: &Path,
+) -> Result<Option<Arc<dyn LlmProvider>>, String> {
+    let Some(global_driver) = active_driver.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let profile_driver = driver_label(profile.driver);
+    let profile_model = profile
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let global_model = active_model.map(str::trim).filter(|s| !s.is_empty());
+    let driver_differs = global_driver != profile_driver;
+    let model_differs = profile_model.is_some() && profile_model != global_model;
+    if !driver_differs && !model_differs {
+        return Ok(None);
+    }
 
-impl<P: LlmProvider> LlmProvider for SharedProvider<P> {
+    let Some((_name, config)) = resolve_driver_config(
+        Some(profile_driver),
+        drivers_config_path,
+        profile_model.map(str::to_string),
+    )?
+    else {
+        return Ok(None);
+    };
+
+    if config.kind == DriverKind::Api {
+        let driver = ApiDriver::from_config(&config).map_err(|err| err.to_string())?;
+        return Ok(Some(Arc::new(driver)));
+    }
+    let workdir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let model = config.model.clone();
+    let driver = build_driver(&config).map_err(|err| err.to_string())?;
+    Ok(Some(Arc::new(DriverLlmProvider::new(
+        Arc::from(driver),
+        workdir,
+        model,
+    ))))
+}
+
+struct DynProvider(Arc<dyn LlmProvider>);
+
+impl LlmProvider for DynProvider {
     fn complete<'a>(
         &'a self,
         history: &'a SessionHistory,
@@ -4422,6 +4543,7 @@ async fn build_daemon_tools(mcp_config_path: &Path) -> Vec<Box<dyn Tool>> {
         mcp_config_path,
         Path::new(crate::config::DEFAULT_CONNECTORS_DIR),
         None,
+        None,
     )
     .await
 }
@@ -4430,9 +4552,18 @@ async fn build_daemon_tools_for_agent(
     mcp_config_path: &Path,
     connectors_dir: &Path,
     agent: Option<&str>,
+    memory_context: Option<(Arc<AsyncMutex<Store>>, String, String)>,
 ) -> Vec<Box<dyn Tool>> {
     let mut tools =
         tacet_tools::default_tools_with_sandbox_masks(vec![connectors_dir.to_path_buf()]);
+    if let Some((store, active_scope, source)) = memory_context {
+        tools.push(Box::new(SaveMemoryTool::new(
+            Arc::clone(&store),
+            active_scope.clone(),
+            source,
+        )));
+        tools.push(Box::new(RecallMemoryTool::new(store, active_scope)));
+    }
     let mut config = match tacet_tools::load_mcp_config(mcp_config_path) {
         Ok(Some(config)) => config,
         Ok(None) => tacet_tools::McpConfig::default(),
@@ -4744,5 +4875,56 @@ done
         assert!(tools.iter().any(|t| t.spec().name == "mcp__mock__echo"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_profile_provider_override_honors_driver_model_and_falls_back() {
+        let profile = AgentProfile {
+            name: "writer".to_string(),
+            role: tacet_drivers::agents::AgentRole::Dev,
+            driver: DriverKind::Claude,
+            model: Some("claude-sonnet-4".to_string()),
+            allowed_tools: Vec::new(),
+            quota_budget: None,
+            description: Some("Clear prose writer".to_string()),
+            memory_scope: Some("writing".to_string()),
+            permissions: None,
+        };
+        let missing_cfg = PathBuf::from("/nonexistent/drivers.toml");
+
+        // No configured daemon driver (mock/test provider): always falls back to self.provider.
+        let none_when_mock = resolve_profile_provider_override(&profile, None, None, &missing_cfg)
+            .expect("mock fallback must succeed");
+        assert!(none_when_mock.is_none());
+
+        // Matching driver and model: reuses self.provider.
+        let none_when_same = resolve_profile_provider_override(
+            &profile,
+            Some("claude"),
+            Some("claude-sonnet-4"),
+            &missing_cfg,
+        )
+        .expect("matching profile must succeed");
+        assert!(none_when_same.is_none());
+
+        // Different driver: resolves a dedicated DriverLlmProvider.
+        let override_driver = resolve_profile_provider_override(
+            &profile,
+            Some("opencode"),
+            Some("deepseek-v4.1-flash"),
+            &missing_cfg,
+        )
+        .expect("driver override should resolve");
+        assert!(override_driver.is_some());
+
+        // Same driver, different model: resolves a dedicated DriverLlmProvider.
+        let override_model = resolve_profile_provider_override(
+            &profile,
+            Some("claude"),
+            Some("claude-haiku"),
+            &missing_cfg,
+        )
+        .expect("model override should resolve");
+        assert!(override_model.is_some());
     }
 }
