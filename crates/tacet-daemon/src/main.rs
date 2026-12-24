@@ -206,6 +206,7 @@ async fn main() {
         notifications,
         active_driver: Some(active_driver),
         active_model,
+        drivers_config_path,
         effective_config_summary: Some(settings.render_summary_with_env_file(&loaded_env_keys)),
         effective_config_env_file_overrides: settings
             .loaded_env_overrides(&loaded_env_keys)
