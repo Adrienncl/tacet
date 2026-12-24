@@ -46,6 +46,7 @@ pub(crate) async fn send_ipc_request(
         ));
     }
     let label = endpoint.display_target();
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let effective_connect = if timeout.is_zero() {
         connect_timeout
     } else {
