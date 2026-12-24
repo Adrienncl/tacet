@@ -7898,10 +7898,15 @@ async fn http_connectors_guided_activation_isolation_status_redaction_and_one_cl
     assert!(catalog_json["bindings"].as_array().unwrap().is_empty());
 
     let secret = "synthetic-email-app-password-value";
+    let real_bin = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let payload = json!({
         "template": "email",
         "agent": "inbox-agent",
         "config": {
+            "command": real_bin,
             "imap_host": "imap.example.com",
             "smtp_host": "smtp.example.com",
             "account": "assistant@example.com"
@@ -8043,6 +8048,7 @@ async fn http_connectors_guided_activation_isolation_status_redaction_and_one_cl
         custom.json()["binding"]["credential_fields"],
         json!(["NOTES_MCP_TOKEN"])
     );
+    assert_eq!(custom.json()["binding"]["status"], "missing_binary");
     let custom_path = connectors_dir
         .join("agents")
         .join("notes-agent")
@@ -8912,6 +8918,133 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         missing_stream.json()["error"]["code"],
         "browser_session_not_found"
     );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_drivers_reports_configured_active_transport_and_exhausted_quota() {
+    let tmp = TempDir::new("drivers_real_status");
+    let drivers_path = tmp.path().join("drivers.json");
+    fs::write(
+        &drivers_path,
+        r#"{
+            "profiles": {
+                "claude-main": { "kind": "claude", "transport": "acp" },
+                "codex-backup": { "kind": "codex", "transport": "cli" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let driver_state = tacet_daemon::SharedDriverState::from_config_path(&drivers_path);
+    driver_state.set_active(
+        "claude-main",
+        tacet_drivers::DriverKind::Claude,
+        tacet_drivers::DriverTransport::Acp,
+    );
+    driver_state.record_error(
+        "claude-main",
+        tacet_drivers::DriverKind::Claude,
+        &tacet_drivers::DriverError::QuotaExhausted {
+            reset_at: Some("2026-12-25T12:00:00Z".to_string()),
+            message: "usage limit reached".to_string(),
+        },
+    );
+
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_driver_state(driver_state);
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let drivers = http_get(addr, "/v1/drivers").await;
+    assert_eq!(drivers.status, 200);
+    let body = drivers.json();
+    let list = body["drivers"].as_array().unwrap();
+
+    let claude = list.iter().find(|entry| entry["kind"] == "claude").unwrap();
+    assert_eq!(claude["configured"], true);
+    assert_eq!(claude["active"], true);
+    assert_eq!(claude["transport"], "acp");
+    assert_eq!(claude["quota"]["status"], "exhausted");
+    assert_eq!(claude["quota"]["resets_at"], "2026-12-25T12:00:00Z");
+    assert_eq!(claude["quota"]["message"], "usage limit reached");
+
+    let codex = list.iter().find(|entry| entry["kind"] == "codex").unwrap();
+    assert_eq!(codex["configured"], true);
+    assert_eq!(codex["active"], false);
+    assert_eq!(codex["transport"], "cli");
+    assert_eq!(codex["quota"]["status"], "available");
+
+    let agy = list.iter().find(|entry| entry["kind"] == "agy").unwrap();
+    assert_eq!(agy["configured"], false);
+    assert_eq!(agy["active"], false);
+    assert_eq!(agy["quota"]["status"], "unknown");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_acp_permission_gate_slot_bridges_approvals_with_default_deny() {
+    use tacet_core::permissions::{ToolPermissionDecision, ToolPermissionGate};
+
+    let tmp = TempDir::new("acp_permission_gate");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(5));
+    let slot = tacet_daemon::DaemonPermissionGateSlot::new();
+
+    // Before the daemon binds the slot, calls must be denied by default.
+    let before_bind = slot.check("write_file", r#"{"path":"README.md"}"#).await;
+    assert!(matches!(before_bind, ToolPermissionDecision::Deny(_)));
+
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_permission_gate_slot(slot.clone());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let slot_for_check = slot.clone();
+    let check_task = tokio::spawn(async move {
+        slot_for_check
+            .check("write_file", r#"{"path":"notes.txt"}"#)
+            .await
+    });
+
+    // Wait for the approval request to appear in GET /v1/approvals.
+    let approval_id = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let resp = http_get(addr, "/v1/approvals").await;
+            if let Some(id) = resp.json()["approvals"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_string)
+            {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for approval");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+
+    let cookie = paired_panel_cookie(addr).await;
+    let approve = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{approval_id}/approve"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(approve.status, 200, "{}", approve.text());
+
+    let decision = check_task.await.unwrap();
+    assert_eq!(decision, ToolPermissionDecision::Allow);
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
