@@ -150,10 +150,15 @@ async fn main() {
     if notification_status == NotificationConfigStatus::Invalid {
         log_notification_config();
     }
+    let database_path = env_path("TACET_DB_PATH", tacet_store::default_path());
+    let api_socket_path = env::var_os("TACET_DAEMON_API_SOCKET")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tacet_daemon::default_api_ipc_path(&database_path));
     let config = DaemonConfig {
         socket_path: env_path("TACET_DAEMON_SOCKET", DEFAULT_DAEMON_SOCKET_PATH),
         health_path: env_path("TACET_DAEMON_HEALTH", DEFAULT_DAEMON_HEALTH_PATH),
-        database_path: env_path("TACET_DB_PATH", tacet_store::default_path()),
+        database_path,
         schedules_path: env_path("TACET_SCHEDULES_PATH", DEFAULT_SCHEDULES_PATH),
         browser_profiles_dir: env_path("TACET_BROWSER_PROFILES_DIR", DEFAULT_BROWSER_PROFILES_DIR),
         browser_network_policy_path: env_path(
@@ -196,6 +201,7 @@ async fn main() {
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         shutdown_grace: Duration::from_secs(grace_secs),
         api_bind,
+        api_socket_path,
         api_token: None,
         api_public_url,
         api_token_path: env_path("TACET_DAEMON_API_TOKEN_PATH", DEFAULT_DAEMON_API_TOKEN_PATH),

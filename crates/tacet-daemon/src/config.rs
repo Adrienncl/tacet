@@ -456,6 +456,10 @@ pub struct DaemonConfig {
     pub system_prompt: String,
     pub shutdown_grace: Duration,
     pub api_bind: SocketAddr,
+    /// OS-native local IPC endpoint for the HTTP/JSON API (`api.sock` on Unix,
+    /// user-scoped Named Pipe on Windows). Separate from `socket_path` used by
+    /// the CLI control protocol.
+    pub api_socket_path: PathBuf,
     pub api_event_queue_capacity: usize,
     pub api_sse_keepalive: Duration,
     pub api_token: Option<ApiToken>,
@@ -499,6 +503,7 @@ impl DaemonConfig {
         database_path: impl Into<PathBuf>,
     ) -> Self {
         let database_path = database_path.into();
+        let api_socket_path = crate::ipc::default_api_ipc_path(&database_path);
         let api_token_path = database_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -530,6 +535,7 @@ impl DaemonConfig {
             // parallel daemons never collide; the binary reads
             // TACET_DAEMON_API_BIND with the documented 127.0.0.1:7878 default.
             api_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            api_socket_path,
             api_event_queue_capacity: DEFAULT_API_EVENT_QUEUE_CAPACITY,
             api_sse_keepalive: DEFAULT_API_SSE_KEEPALIVE,
             api_token: None,

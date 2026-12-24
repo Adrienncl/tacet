@@ -35,7 +35,11 @@ import type {
   ToastMessage,
   TriggerStatusView,
 } from "./types";
-import { api, listenLiveUpdates } from "./lib/tauri";
+import { api, isTauriRuntime, listenLiveUpdates } from "./lib/tauri";
+import {
+  getHeaderAuthStatusText,
+  isLocalSession,
+} from "./lib/auth";
 import {
   applyTheme,
   readStoredTheme,
@@ -632,16 +636,24 @@ export function App() {
     };
   }, [refreshApprovals]);
 
+  const desktop = isTauriRuntime();
+  const isLocal = isLocalSession({
+    authStatus,
+    apiUrl: config?.api_url,
+    isDesktop: desktop,
+  });
+
   useEffect(() => {
     if (section === "agents") void refreshAgents();
     if (section === "tasks") void refreshTasks();
     if (section === "memory" || section === "files") void refreshMemory();
-    if (section === "settings") {
+    if (section === "settings" && !isLocal) {
       void refreshPairedSessions();
     }
     if (section === "dev") void refreshDev();
   }, [
     section,
+    isLocal,
     refreshAgents,
     refreshTasks,
     refreshMemory,
@@ -996,13 +1008,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setSection("settings")}
-              title={
-                authStatus.authenticated
-                  ? "Session active"
-                  : connected
-                    ? "Ouvrir la connexion"
-                    : "Serveur hors ligne"
-              }
+              title={getHeaderAuthStatusText(authStatus, connected, isLocal)}
               className="hidden h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink sm:inline-flex"
             >
               <span
@@ -1013,11 +1019,7 @@ export function App() {
                 }
               />
               <span>
-                {authStatus.authenticated
-                  ? "Session active"
-                  : connected
-                    ? "Connexion"
-                    : "Hors ligne"}
+                {getHeaderAuthStatusText(authStatus, connected, isLocal)}
               </span>
             </button>
 
@@ -1102,6 +1104,7 @@ export function App() {
               tasks={tasks}
               handoffs={handoffs}
               authStatus={authStatus}
+              isLocal={isLocal}
               preselectedAgent={preferredAgent}
               browserOpen={browserOpen}
               onCloseBrowser={() => setBrowserOpen(false)}
@@ -1344,6 +1347,7 @@ export function App() {
             <SettingsView
               config={config}
               authStatus={authStatus}
+              isLocal={isLocal}
               health={health}
               drivers={drivers}
               activeDriver={activeDriver}
@@ -1400,7 +1404,14 @@ export function App() {
                   setEmergencyStopped(false);
                   pushToast("success", "Serveur mis à jour.");
                   await refreshCore();
-                  await refreshPairedSessions();
+                  const nextIsLocal = isLocalSession({
+                    authStatus: { authenticated: false, mode: "none" },
+                    apiUrl: next.api_url,
+                    isDesktop: desktop,
+                  });
+                  if (!nextIsLocal) {
+                    await refreshPairedSessions();
+                  }
                   await api.startLive().catch(() => {});
                 } catch (err) {
                   pushToast("error", String(err));
@@ -1578,6 +1589,7 @@ export function App() {
         drivers={drivers}
         connected={connected}
         authStatus={authStatus}
+        isLocal={isLocal}
         emergencyStopped={emergencyStopped}
         browserOpen={browserOpen}
         onToggleBrowser={() => setBrowserOpen((open) => !open)}

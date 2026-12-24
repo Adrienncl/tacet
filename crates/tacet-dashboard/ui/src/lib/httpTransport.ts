@@ -807,10 +807,17 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
 
     authStatus: async (): Promise<AuthStatus> => {
       try {
-        const res = await requestJson<{ current_session_id?: string | null }>(
-          "GET",
-          "/v1/auth/sessions",
-        );
+        const res = await requestJson<{
+          current_session_id?: string | null;
+          mode?: string | null;
+          auth_mode?: string | null;
+        }>("GET", "/v1/auth/sessions");
+        const reportedMode = (res.mode ?? res.auth_mode ?? "")
+          .trim()
+          .toLowerCase();
+        if (reportedMode === "local_ipc" || reportedMode === "local") {
+          return { authenticated: true, mode: reportedMode };
+        }
         if (
           typeof res.current_session_id === "string" &&
           res.current_session_id.length > 0

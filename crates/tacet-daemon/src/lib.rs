@@ -16,6 +16,7 @@ mod daemon;
 mod driver_provider;
 mod error;
 mod health;
+mod ipc;
 mod memory_tools;
 mod notifications;
 mod protocol;
@@ -81,6 +82,7 @@ pub use error::DaemonError;
 pub use health::{
     EmergencyStopHealth, HealthSnapshot, HealthState, SchedulerHealth, TaskBudgetHealth,
 };
+pub use ipc::{default_api_ipc_path, DEFAULT_DAEMON_API_SOCKET_PATH};
 pub use notifications::{
     notification_text, resolve_notification_config, DiscordNotificationConfig, NotificationConfig,
     NotificationConfigStatus, NotificationDispatcher, NotificationToken,

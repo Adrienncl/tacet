@@ -44,6 +44,7 @@ import {
   DEFAULT_DRIVER_OPTIONS,
   validateDriverSelection,
 } from "../lib/onboarding";
+import { getAuthBadgeText, isLocalAuthMode } from "../lib/auth";
 import { api, isTauriRuntime } from "../lib/tauri";
 import {
   Badge,
@@ -59,6 +60,7 @@ import {
 interface SettingsViewProps {
   config: DashboardConfigView | null;
   authStatus: AuthStatus;
+  isLocal?: boolean;
   health: HealthView | null;
   drivers: DriverInfo[];
   activeDriver: string | null;
@@ -83,6 +85,7 @@ interface SettingsViewProps {
 export function SettingsView({
   config,
   authStatus,
+  isLocal,
   health,
   drivers,
   activeDriver,
@@ -207,6 +210,7 @@ export function SettingsView({
   };
 
   const desktop = isTauriRuntime();
+  const localMode = isLocal ?? isLocalAuthMode(authStatus.mode);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<DesktopUpdateView | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -565,15 +569,12 @@ export function SettingsView({
             </Button>
           </form>
           <p className="text-xs leading-relaxed text-ink-muted">
-            En local, laissez{" "}
-            <code className="rounded-md border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
-              http://127.0.0.1:7878
-            </code>
-            . Pour un VPS distant, utilisez son adresse{" "}
+            En local, Tacet utilise une connexion locale sécurisée sans jeton.
+            Pour un serveur distant (VPS), saisissez son adresse{" "}
             <code className="rounded-md border border-border-subtle bg-canvas px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary">
               https://
             </code>{" "}
-            (Tailscale Serve).
+            (Tailscale Serve) pour activer l'appairage.
           </p>
         </Card>
 
@@ -701,7 +702,27 @@ export function SettingsView({
           )}
         </Card>
 
-        {/* Authentication & Pairing */}
+        {/* Authentication & Pairing (remote mode only) / Local status */}
+        {localMode ? (
+          <Card className="space-y-3">
+            <SectionHeading
+              icon={<ShieldCheck className="h-4 w-4" />}
+              title="Connexion locale"
+              action={
+                <Badge tone="success">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {getAuthBadgeText(authStatus, true)}
+                </Badge>
+              }
+            />
+            <div className="rounded-xl border border-border-subtle bg-canvas/75 px-3.5 py-3 text-xs leading-relaxed text-ink-secondary">
+              Connexion locale sécurisée (sans jeton). L'application communique
+              directement avec le service Tacet sur cet ordinateur : aucun code
+              d'appairage ni jeton n'est nécessaire. L'appairage s'affiche
+              uniquement lorsque vous vous connectez à un serveur distant (VPS).
+            </div>
+          </Card>
+        ) : (
         <Card className="space-y-5">
           <SectionHeading
             icon={<KeyRound className="h-4 w-4" />}
@@ -710,9 +731,7 @@ export function SettingsView({
               authStatus.authenticated ? (
                 <Badge tone="success">
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  {authStatus.mode === "paired"
-                    ? "Session appairée"
-                    : "Jeton actif"}
+                  {getAuthBadgeText(authStatus, false)}
                 </Badge>
               ) : (
                 <Badge tone="neutral">Non connecté</Badge>
@@ -981,6 +1000,7 @@ export function SettingsView({
             )}
           </div>
         </Card>
+        )}
 
         {/* Health summary */}
         {health && (

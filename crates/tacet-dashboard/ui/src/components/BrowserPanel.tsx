@@ -17,12 +17,14 @@ import type {
   TeamAgent,
 } from "../types";
 import { api } from "../lib/tauri";
+import { isLocalAuthMode, isRemoteAuthRequired } from "../lib/auth";
 import { Badge, Button, Input } from "./ui";
 
 interface BrowserPanelProps {
   agents: TeamAgent[];
   liveEvents: LiveEventView[];
   authStatus: AuthStatus;
+  isLocal?: boolean;
   onClose: () => void;
 }
 
@@ -36,6 +38,7 @@ export function BrowserPanel({
   agents,
   liveEvents,
   authStatus,
+  isLocal,
   onClose,
 }: BrowserPanelProps) {
   const [sessions, setSessions] = useState<BrowserSession[]>([]);
@@ -293,7 +296,10 @@ export function BrowserPanel({
       </div>
 
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
-        {!authStatus.authenticated && (
+        {isRemoteAuthRequired(
+          authStatus,
+          isLocal ?? isLocalAuthMode(authStatus.mode),
+        ) && (
           <div className="rounded-xl border border-warning-border bg-warning-soft px-3 py-2 text-[11px] leading-relaxed text-ink-secondary">
             Connectez la session (code d'appairage ou jeton) pour piloter le
             navigateur. La prévisualisation reste visible en lecture.

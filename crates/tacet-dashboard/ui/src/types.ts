@@ -15,7 +15,7 @@ export interface DashboardConfigView {
 
 export interface AuthStatus {
   authenticated: boolean;
-  mode: "paired" | "token" | "none" | string;
+  mode: "local_ipc" | "local" | "paired" | "token" | "none" | string;
 }
 
 export interface MintedPairingCode {

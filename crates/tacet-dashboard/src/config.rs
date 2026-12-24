@@ -16,12 +16,48 @@ pub const API_URL_ENV: &str = "TACET_DASHBOARD_API_URL";
 pub const API_TOKEN_PATH_ENV: &str = "TACET_DASHBOARD_API_TOKEN_PATH";
 /// Daemon token path env var checked as fallback when `TACET_DASHBOARD_API_TOKEN_PATH` is unset.
 pub const DAEMON_API_TOKEN_PATH_ENV: &str = "TACET_DAEMON_API_TOKEN_PATH";
+/// Environment variable overriding the local daemon OS IPC endpoint (Unix socket path or Windows named pipe).
+pub const DAEMON_API_SOCKET_ENV: &str = "TACET_DAEMON_API_SOCKET";
+/// Daemon database path env var used to locate the sibling `api.sock` on Unix.
+pub const DAEMON_DB_PATH_ENV: &str = "TACET_DB_PATH";
 /// Environment variable overriding the owner-only persisted paired session store path.
 pub const SESSION_STORE_PATH_ENV: &str = "TACET_DASHBOARD_SESSION_STORE_PATH";
 /// Environment variable overriding the owner-only persisted daemon connection URL path.
 pub const CONNECTION_STORE_PATH_ENV: &str = "TACET_DASHBOARD_CONNECTION_STORE_PATH";
 /// Default owner-only local daemon API token path.
 pub const DEFAULT_API_TOKEN_PATH: &str = ".tacet/api-token";
+/// Default local Unix domain socket path for the daemon API.
+pub const DEFAULT_API_SOCKET_PATH: &str = ".tacet/api.sock";
+/// Default Windows named pipe prefix for the local daemon API.
+#[cfg(windows)]
+pub const DEFAULT_WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\tacet-daemon-api-";
+
+/// Returns the deterministic user-scoped Windows named pipe path matching
+/// `tacet-daemon`'s `pipe_name_for_identity`. The identity is hashed with
+/// 64-bit FNV-1a so no raw username or domain appears in pipe paths or logs.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_pipe_name_for_identity(identity: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in identity.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!(r"\\.\pipe\tacet-daemon-api-{hash:016x}")
+}
+
+#[cfg(windows)]
+fn default_windows_pipe_name() -> String {
+    let user = env::var("USERNAME").unwrap_or_default();
+    let domain = env::var("USERDOMAIN").unwrap_or_default();
+    let identity = if user.is_empty() && domain.is_empty() {
+        "default".to_string()
+    } else if domain.is_empty() {
+        user
+    } else {
+        format!("{domain}\\{user}")
+    };
+    windows_pipe_name_for_identity(&identity)
+}
 /// Default fallback session store path when no OS user data directory is available.
 pub const DEFAULT_SESSION_STORE_PATH: &str = ".tacet/dashboard-sessions.json";
 /// Default fallback connection store path when no OS user data directory is available.
@@ -30,18 +66,80 @@ pub const DEFAULT_CONNECTION_STORE_PATH: &str = ".tacet/dashboard-connection.jso
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7878";
 const MAX_CONNECTION_STORE_BYTES: usize = 4 * 1024;
 
-/// Validated loopback API configuration.
+/// Platform-native local OS IPC endpoint for communicating with the local daemon
+/// without pairing tokens or session cookies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalIpcEndpoint {
+    /// Unix domain socket path (Linux/macOS), e.g. `.tacet/api.sock`.
+    UnixSocket(PathBuf),
+    /// Windows named pipe path, e.g. `\\.\pipe\tacet-daemon-api-...`.
+    #[cfg(windows)]
+    NamedPipe(String),
+}
+
+impl LocalIpcEndpoint {
+    /// Returns a safe, secret-free label describing this IPC endpoint.
+    pub fn display_target(&self) -> String {
+        match self {
+            Self::UnixSocket(path) => format!("unix:{}", path.display()),
+            #[cfg(windows)]
+            Self::NamedPipe(name) => format!("pipe:{name}"),
+        }
+    }
+
+    /// Returns `true` when this endpoint exists / is usable on the current host.
+    pub fn is_available(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::UnixSocket(path) => is_unix_socket_path(path),
+            #[cfg(not(unix))]
+            Self::UnixSocket(_) => false,
+            #[cfg(windows)]
+            Self::NamedPipe(name) => name.starts_with(r"\\.\pipe\"),
+        }
+    }
+}
+
+/// Validated loopback, remote HTTPS, or local OS IPC API configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiConfig {
     base_url: String,
+    ipc_endpoint: Option<LocalIpcEndpoint>,
 }
 
 impl ApiConfig {
-    /// Default configuration pointing at `http://127.0.0.1:7878`.
+    /// Default HTTP configuration pointing at `http://127.0.0.1:7878`.
     pub fn default_config() -> Self {
         Self {
             base_url: DEFAULT_API_URL.to_string(),
+            ipc_endpoint: None,
         }
+    }
+
+    /// Builds a configuration targeting a local OS IPC endpoint directly.
+    pub fn from_ipc(endpoint: LocalIpcEndpoint) -> Self {
+        Self {
+            base_url: DEFAULT_API_URL.to_string(),
+            ipc_endpoint: Some(endpoint),
+        }
+    }
+
+    /// Builds a configuration keeping `base_url` as fallback display URL while
+    /// routing requests over `endpoint`.
+    pub fn with_ipc(base_url: impl Into<String>, endpoint: LocalIpcEndpoint) -> Self {
+        Self {
+            base_url: base_url.into(),
+            ipc_endpoint: Some(endpoint),
+        }
+    }
+
+    /// Attaches the detected local OS IPC endpoint when this configuration
+    /// targets a local loopback daemon. Remote URLs are never downgraded.
+    pub fn with_preferred_local_ipc(mut self) -> Self {
+        if self.is_loopback() && self.ipc_endpoint.is_none() {
+            self.ipc_endpoint = Self::resolve_local_ipc();
+        }
+        self
     }
 
     /// Reads `TACET_DASHBOARD_API_URL` from the process environment.
@@ -52,16 +150,23 @@ impl ApiConfig {
     /// Reads `TACET_DASHBOARD_API_URL` from the process environment, falling back
     /// to a persisted desktop connection URL (if present and valid) before
     /// defaulting to `http://127.0.0.1:7878`.
+    ///
+    /// For local loopback targets, automatically prefers the daemon's OS IPC
+    /// endpoint (`TACET_DAEMON_API_SOCKET` or sibling `api.sock` / default
+    /// `.tacet/api.sock`). Explicit remote HTTPS URLs are never downgraded.
     pub fn from_env_or_store(connection_store_path: Option<&Path>) -> Result<Self, DashboardError> {
-        match std::env::var(API_URL_ENV) {
-            Ok(value) => Self::parse(&value),
-            Err(std::env::VarError::NotPresent) => Ok(connection_store_path
+        let base = match std::env::var(API_URL_ENV) {
+            Ok(value) => Self::parse(&value)?,
+            Err(std::env::VarError::NotPresent) => connection_store_path
                 .and_then(load_persisted_connection_url)
-                .unwrap_or_else(Self::default_config)),
-            Err(std::env::VarError::NotUnicode(_)) => Err(DashboardError::invalid_config(format!(
-                "{API_URL_ENV} invalide : la valeur n'est pas du texte UTF-8."
-            ))),
-        }
+                .unwrap_or_else(Self::default_config),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(DashboardError::invalid_config(format!(
+                    "{API_URL_ENV} invalide : la valeur n'est pas du texte UTF-8."
+                )));
+            }
+        };
+        Ok(base.with_preferred_local_ipc())
     }
 
     /// Parses a raw value; only `http://localhost`, `http://127.0.0.0/8` and
@@ -103,7 +208,10 @@ impl ApiConfig {
             )));
         }
         let base_url = url.origin().ascii_serialization();
-        Ok(Self { base_url })
+        Ok(Self {
+            base_url,
+            ipc_endpoint: None,
+        })
     }
 
     /// Parses a connection URL for the desktop app: accepts local loopback
@@ -155,7 +263,10 @@ impl ApiConfig {
             }
         }
         let base_url = url.origin().ascii_serialization();
-        Ok(Self { base_url })
+        Ok(Self {
+            base_url,
+            ipc_endpoint: None,
+        })
     }
 
     /// Normalized base URL without trailing slash.
@@ -163,9 +274,91 @@ impl ApiConfig {
         &self.base_url
     }
 
+    /// Returns the active local OS IPC endpoint when configured/detected.
+    pub fn ipc_endpoint(&self) -> Option<&LocalIpcEndpoint> {
+        self.ipc_endpoint.as_ref()
+    }
+
+    /// Returns `true` when requests will travel over the local OS IPC transport.
+    pub fn is_local_ipc(&self) -> bool {
+        self.ipc_endpoint.is_some()
+    }
+
     /// Returns `true` when this configuration targets a local loopback `http://` daemon.
     pub fn is_loopback(&self) -> bool {
         is_loopback_base_url(&self.base_url)
+    }
+
+    /// Resolves the preferred local OS IPC endpoint for the current environment.
+    ///
+    /// When `TACET_DAEMON_API_SOCKET` is explicitly set to a non-empty value,
+    /// that endpoint is returned directly (even if the daemon has not yet
+    /// created the socket) so callers fail explicitly instead of silently
+    /// downgrading to HTTP/token auth. Otherwise, returns the first existing
+    /// local socket (Unix) or configured default pipe (Windows).
+    pub fn resolve_local_ipc() -> Option<LocalIpcEndpoint> {
+        if let Some(raw) = std::env::var(DAEMON_API_SOCKET_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            #[cfg(windows)]
+            {
+                if raw.starts_with(r"\\.\pipe\") {
+                    return Some(LocalIpcEndpoint::NamedPipe(raw));
+                }
+                return None;
+            }
+            #[cfg(not(windows))]
+            {
+                return Some(LocalIpcEndpoint::UnixSocket(PathBuf::from(raw)));
+            }
+        }
+        Self::local_ipc_candidate_endpoints()
+            .into_iter()
+            .find(LocalIpcEndpoint::is_available)
+    }
+
+    /// Resolves candidate local OS IPC endpoints in priority order.
+    pub fn local_ipc_candidate_endpoints() -> Vec<LocalIpcEndpoint> {
+        if let Some(raw) = std::env::var(DAEMON_API_SOCKET_ENV)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            #[cfg(windows)]
+            {
+                return if raw.starts_with(r"\\.\pipe\") {
+                    vec![LocalIpcEndpoint::NamedPipe(raw)]
+                } else {
+                    Vec::new()
+                };
+            }
+            #[cfg(not(windows))]
+            {
+                return vec![LocalIpcEndpoint::UnixSocket(PathBuf::from(raw))];
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            vec![LocalIpcEndpoint::NamedPipe(default_windows_pipe_name())]
+        }
+
+        #[cfg(not(windows))]
+        {
+            let db_path = non_empty_env_path(DAEMON_DB_PATH_ENV);
+            let xdg_data = non_empty_env_path("XDG_DATA_HOME");
+            let home = non_empty_env_path("HOME");
+            build_local_ipc_candidate_paths(
+                db_path.as_deref(),
+                xdg_data.as_deref(),
+                home.as_deref(),
+            )
+            .into_iter()
+            .map(LocalIpcEndpoint::UnixSocket)
+            .collect()
+        }
     }
 
     /// Resolves the owner-only local daemon API token file path.
@@ -429,6 +622,56 @@ fn default_dashboard_store_path(env_key: &str, file_name: &str, fallback: &str) 
     PathBuf::from(fallback)
 }
 
+#[cfg(unix)]
+pub(crate) fn is_unix_socket_path(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_socket() && !meta.file_type().is_symlink(),
+        Err(_) => false,
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn build_local_ipc_candidate_paths(
+    db_path: Option<&Path>,
+    xdg_data: Option<&Path>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = db_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        push_unique_path(&mut candidates, parent.join("api.sock"));
+    }
+    push_unique_path(&mut candidates, PathBuf::from(DEFAULT_API_SOCKET_PATH));
+    if let Some(xdg_data) = xdg_data {
+        push_unique_path(
+            &mut candidates,
+            xdg_data.join("tacet-daemon").join("api.sock"),
+        );
+    }
+    if let Some(home) = home {
+        push_unique_path(
+            &mut candidates,
+            home.join(".local")
+                .join("share")
+                .join("tacet-daemon")
+                .join("api.sock"),
+        );
+        #[cfg(target_os = "macos")]
+        push_unique_path(
+            &mut candidates,
+            home.join("Library")
+                .join("Application Support")
+                .join("tacet-daemon")
+                .join("api.sock"),
+        );
+        push_unique_path(&mut candidates, home.join(".tacet").join("api.sock"));
+    }
+    candidates
+}
+
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
     if !paths.contains(&candidate) {
         paths.push(candidate);
@@ -599,5 +842,70 @@ mod tests {
         assert!(candidates.contains(&PathBuf::from(
             "example-userprofile/.local/share/tacet-daemon/api-token"
         )));
+    }
+
+    #[test]
+    fn local_ipc_candidate_paths_prefer_db_sibling_then_defaults() {
+        let db_path = Path::new("example-data/custom/tacet.db");
+        let xdg_data = Path::new("example-xdg");
+        let home = Path::new("example-home");
+
+        let candidates = build_local_ipc_candidate_paths(Some(db_path), Some(xdg_data), Some(home));
+        assert_eq!(candidates[0], PathBuf::from("example-data/custom/api.sock"));
+        assert_eq!(candidates[1], PathBuf::from(DEFAULT_API_SOCKET_PATH));
+        assert!(candidates.contains(&PathBuf::from("example-xdg/tacet-daemon/api.sock")));
+        assert!(candidates.contains(&PathBuf::from(
+            "example-home/.local/share/tacet-daemon/api.sock"
+        )));
+        assert!(candidates.contains(&PathBuf::from("example-home/.tacet/api.sock")));
+    }
+
+    #[test]
+    fn remote_config_never_downgrades_to_local_ipc() {
+        let remote = ApiConfig::parse_connection("https://tacet.example.com")
+            .unwrap()
+            .with_preferred_local_ipc();
+        assert!(!remote.is_local_ipc());
+        assert!(remote.ipc_endpoint().is_none());
+        assert!(!remote.is_loopback());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_availability_checks_socket_type_and_refuses_symlinks_and_files() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("tacet-ipc-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("regular.sock");
+        fs::write(&regular, "not a socket").unwrap();
+        assert!(!LocalIpcEndpoint::UnixSocket(regular.clone()).is_available());
+
+        let sock = dir.join("api.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(LocalIpcEndpoint::UnixSocket(sock.clone()).is_available());
+
+        let link = dir.join("api-link.sock");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(!LocalIpcEndpoint::UnixSocket(link).is_available());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_pipe_name_matches_daemon_fnv1a_contract() {
+        let a = windows_pipe_name_for_identity("EXAMPLE\\alice");
+        let b = windows_pipe_name_for_identity("EXAMPLE\\bob");
+        assert!(a.starts_with(r"\\.\pipe\tacet-daemon-api-"));
+        assert_eq!(
+            a.len(),
+            r"\\.\pipe\tacet-daemon-api-".len() + 16,
+            "pipe suffix must be 16 lowercase hex chars"
+        );
+        assert_eq!(a, windows_pipe_name_for_identity("EXAMPLE\\alice"));
+        assert_ne!(a, b);
+        assert!(!a.to_ascii_lowercase().contains("alice"));
     }
 }

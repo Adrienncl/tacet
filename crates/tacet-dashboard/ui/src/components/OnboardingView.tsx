@@ -186,8 +186,9 @@ export function OnboardingView({
         {mode === "local" ? (
           <div className="space-y-3 rounded-xl border border-border-subtle bg-canvas/60 p-4">
             <p className="text-xs leading-relaxed text-ink-secondary">
-              Démarrez le service local Tacet en un clic. Vos données et vos
-              abonnements restent sur cet appareil.
+              Démarrez le service local Tacet en un clic. Connexion locale
+              sécurisée (sans jeton) — vos données et vos abonnements restent
+              sur cet appareil.
             </p>
             <Button
               variant="primary"
