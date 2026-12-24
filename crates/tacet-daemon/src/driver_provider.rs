@@ -4,17 +4,226 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use tacet_core::llm::{LlmProvider, LlmResponse, LlmTurnOutput, TokenUsage};
 use tacet_core::memory::{ConversationRole, SessionHistory, TurnScratchpad};
+use tacet_core::permissions::{ToolPermissionDecision, ToolPermissionGate};
+use tacet_core::redact::redact_secrets;
 use tacet_core::tool::ToolSpec;
 use tacet_drivers::sandbox::DriverSandboxConfig;
 use tacet_drivers::{
-    build_driver, Driver, DriverConfig, DriverError, DriverEvent, DriverKind, DriverRegistry,
-    DriverRunRequest,
+    build_driver_with_transport_and_gate, Driver, DriverConfig, DriverError, DriverEvent,
+    DriverKind, DriverQuotaStatus, DriverRegistry, DriverRunRequest, DriverTransport,
 };
 use tokio::sync::mpsc;
+
+/// Maximum number of Unicode scalar values of system instructions included in
+/// prompts sent to subscription CLI/ACP drivers.
+pub const MAX_DRIVER_SYSTEM_PROMPT_CHARS: usize = 8_000;
+
+/// Permission gate passed to ACP drivers at startup and bound to the daemon's
+/// `ApprovalManager` once `Daemon::serve` initializes it.
+///
+/// Fails closed (denies by default) until bound or when no interactive approval
+/// gate is configured.
+#[derive(Clone, Default)]
+pub struct DaemonPermissionGateSlot {
+    inner: Arc<StdMutex<Option<Arc<dyn ToolPermissionGate>>>>,
+}
+
+impl DaemonPermissionGateSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds the live interactive permission gate.
+    pub fn bind(&self, gate: Arc<dyn ToolPermissionGate>) {
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
+    fn current(&self) -> Option<Arc<dyn ToolPermissionGate>> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl ToolPermissionGate for DaemonPermissionGateSlot {
+    fn check<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ToolPermissionDecision> + Send + 'a>> {
+        let gate = self.current();
+        let tool_name = tool_name.to_string();
+        let arguments_json = arguments_json.to_string();
+        Box::pin(async move {
+            match gate {
+                Some(inner) => inner.check(&tool_name, &arguments_json).await,
+                None => ToolPermissionDecision::Deny(
+                    "permission gate is not initialized (default deny)".to_string(),
+                ),
+            }
+        })
+    }
+}
+
+/// Read-only status snapshot for one driver kind exposed by `GET /v1/drivers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverStatusSnapshot {
+    pub configured: bool,
+    pub active: bool,
+    pub transport: Option<DriverTransport>,
+    pub quota: Option<DriverQuotaStatus>,
+}
+
+#[derive(Default)]
+struct DriverStateInner {
+    registry: DriverRegistry,
+    quotas: BTreeMap<String, DriverQuotaStatus>,
+    transports: BTreeMap<String, DriverTransport>,
+    active_driver: Option<String>,
+    active_kind: Option<DriverKind>,
+}
+
+/// Shared driver registry and live per-driver quota/transport state.
+#[derive(Clone, Default)]
+pub struct SharedDriverState {
+    inner: Arc<StdMutex<DriverStateInner>>,
+}
+
+impl SharedDriverState {
+    /// Loads a registry from `path`, falling back to an empty registry if the
+    /// file is absent or unreadable.
+    pub fn from_config_path(path: &Path) -> Self {
+        let registry = DriverRegistry::load(path).unwrap_or_default();
+        Self::from_registry(registry)
+    }
+
+    /// Creates shared state backed by an existing [`DriverRegistry`].
+    pub fn from_registry(registry: DriverRegistry) -> Self {
+        Self {
+            inner: Arc::new(StdMutex::new(DriverStateInner {
+                registry,
+                ..DriverStateInner::default()
+            })),
+        }
+    }
+
+    /// Records the active daemon driver name, kind, and resolved transport.
+    pub fn set_active(
+        &self,
+        name: impl Into<String>,
+        kind: DriverKind,
+        transport: DriverTransport,
+    ) {
+        let name = name.into();
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.active_driver = Some(name.clone());
+        inner.active_kind = Some(kind);
+        inner.transports.insert(name, transport);
+    }
+
+    /// Records a driver error, updating quota state only for
+    /// [`DriverError::QuotaExhausted`]. Returns `true` when quota state changed.
+    pub fn record_error(&self, name: &str, kind: DriverKind, error: &DriverError) -> bool {
+        let Some(status) = DriverQuotaStatus::from_driver_error(error) else {
+            return false;
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = inner.registry.record_error(name, error);
+        inner.quotas.insert(name.to_string(), status.clone());
+        inner
+            .quotas
+            .insert(driver_kind_key(kind).to_string(), status);
+        true
+    }
+
+    /// Clears exhausted quota state for `name` (and its `kind` fallback key).
+    pub fn mark_available(&self, name: &str, kind: DriverKind) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.registry.mark_available(name);
+        inner.quotas.remove(name);
+        inner.quotas.remove(driver_kind_key(kind));
+    }
+
+    /// Returns the current status snapshot for one driver `kind`.
+    pub fn status_for_kind(&self, kind: DriverKind) -> DriverStatusSnapshot {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let profiles: Vec<(&String, &tacet_drivers::DriverProfile)> = inner
+            .registry
+            .config()
+            .profiles
+            .iter()
+            .filter(|(_, profile)| profile.kind == kind)
+            .collect();
+        let configured = !profiles.is_empty();
+        let active = inner.active_kind == Some(kind)
+            || inner.active_driver.as_ref().is_some_and(|name| {
+                name == driver_kind_key(kind) || profiles.iter().any(|(p, _)| *p == name)
+            });
+
+        let transport = inner
+            .active_driver
+            .as_ref()
+            .filter(|name| {
+                inner.active_kind == Some(kind)
+                    || *name == driver_kind_key(kind)
+                    || profiles.iter().any(|(p, _)| *p == *name)
+            })
+            .and_then(|name| inner.transports.get(name).copied())
+            .or_else(|| profiles.first().map(|(_, profile)| profile.transport));
+
+        let quota = if kind == DriverKind::Api {
+            None
+        } else {
+            let exhausted = profiles
+                .iter()
+                .find_map(|(name, _)| {
+                    let status = inner.registry.quota_status(name);
+                    if !status.is_available() {
+                        Some(status)
+                    } else {
+                        inner
+                            .quotas
+                            .get(name.as_str())
+                            .filter(|s| !s.is_available())
+                            .cloned()
+                    }
+                })
+                .or_else(|| {
+                    inner
+                        .quotas
+                        .get(driver_kind_key(kind))
+                        .filter(|s| !s.is_available())
+                        .cloned()
+                });
+            if let Some(status) = exhausted {
+                Some(status)
+            } else if configured || active {
+                Some(DriverQuotaStatus::Available)
+            } else {
+                None
+            }
+        };
+
+        DriverStatusSnapshot {
+            configured,
+            active,
+            transport,
+            quota,
+        }
+    }
+}
+
+fn driver_kind_key(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::Claude => "claude",
+        DriverKind::Codex => "codex",
+        DriverKind::Agy => "agy",
+        DriverKind::Opencode => "opencode",
+        DriverKind::Api => "api",
+    }
+}
 
 /// Wraps a [`Driver`] as an [`LlmProvider`] so `tacet-daemon` can stream chat
 /// turns through an authenticated subscription CLI without an API key.
@@ -22,6 +231,8 @@ pub struct DriverLlmProvider {
     driver: Arc<dyn Driver>,
     workdir: PathBuf,
     model: Option<String>,
+    driver_name: Option<String>,
+    driver_state: Option<SharedDriverState>,
 }
 
 impl DriverLlmProvider {
@@ -30,7 +241,17 @@ impl DriverLlmProvider {
             driver,
             workdir,
             model,
+            driver_name: None,
+            driver_state: None,
         }
+    }
+
+    /// Attaches shared driver state so quota exhaustion errors are recorded
+    /// immediately and exposed via `GET /v1/drivers`.
+    pub fn with_driver_state(mut self, name: impl Into<String>, state: SharedDriverState) -> Self {
+        self.driver_name = Some(name.into());
+        self.driver_state = Some(state);
+        self
     }
 
     pub fn driver_kind(&self) -> DriverKind {
@@ -43,7 +264,20 @@ impl DriverLlmProvider {
     }
 }
 
-/// Formats a compact prompt from the conversation history and current user input.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    format!("{}…", truncated.trim_end())
+}
+
+/// Formats a compact prompt from system instructions, conversation history,
+/// and current user input.
+///
+/// System instructions are redacted for secrets and bounded to
+/// [`MAX_DRIVER_SYSTEM_PROMPT_CHARS`] so subscription CLI/ACP drivers receive
+/// assistant instructions cleanly without unbounded payloads or secret leaks.
 pub fn build_driver_prompt(
     history: &SessionHistory,
     current_user_input: &str,
@@ -51,6 +285,20 @@ pub fn build_driver_prompt(
 ) -> String {
     let mut parts = Vec::new();
     let messages = history.messages();
+
+    let system_chunks: Vec<String> = messages
+        .iter()
+        .filter(|m| m.role == ConversationRole::System)
+        .map(|m| m.content.trim())
+        .filter(|s| !s.is_empty())
+        .map(redact_secrets)
+        .collect();
+    if !system_chunks.is_empty() {
+        let joined = system_chunks.join("\n\n");
+        let bounded = truncate_chars(&joined, MAX_DRIVER_SYSTEM_PROMPT_CHARS);
+        parts.push(format!("System instructions:\n{bounded}"));
+    }
+
     let non_system: Vec<_> = messages
         .iter()
         .filter(|m| m.role != ConversationRole::System)
@@ -110,6 +358,11 @@ impl LlmProvider for DriverLlmProvider {
             session_id: None,
         };
         let driver = Arc::clone(&self.driver);
+        let driver_state = self.driver_state.clone();
+        let driver_name = self
+            .driver_name
+            .clone()
+            .unwrap_or_else(|| driver_kind_key(self.driver.kind()).to_string());
 
         Box::pin(async move {
             let (tx, mut rx) = mpsc::channel::<DriverEvent>(64);
@@ -166,10 +419,22 @@ impl LlmProvider for DriverLlmProvider {
                     output: LlmTurnOutput::FinalAnswer(answer),
                     usage,
                 }),
-                Err(DriverError::QuotaExhausted { message, reset_at }) => match reset_at {
-                    Some(ts) => Err(format!("quota_exhausted (reset_at {ts}): {message}")),
-                    None => Err(format!("quota_exhausted: {message}")),
-                },
+                Err(err @ DriverError::QuotaExhausted { .. }) => {
+                    if let Some(state) = driver_state.as_ref() {
+                        state.record_error(&driver_name, driver.kind(), &err);
+                    }
+                    match err {
+                        DriverError::QuotaExhausted {
+                            message,
+                            reset_at: Some(ts),
+                        } => Err(format!("quota_exhausted (reset_at {ts}): {message}")),
+                        DriverError::QuotaExhausted {
+                            message,
+                            reset_at: None,
+                        } => Err(format!("quota_exhausted: {message}")),
+                        _ => unreachable!(),
+                    }
+                }
                 Err(DriverError::Cancelled) => Err("driver run cancelled".to_string()),
                 Err(err) => {
                     if let Some(detail) = failed_message {
@@ -239,23 +504,24 @@ pub fn parse_driver_kind(name: &str) -> Option<DriverKind> {
 /// Resolved subscription driver name and backend instance.
 pub type ResolvedDriver = (String, Arc<dyn Driver>);
 
-/// Resolves one driver configuration from an explicit name, a configured
-/// profile (`.tacet/drivers.toml`), or the first supported CLI on `PATH`.
+/// Resolves one driver configuration and its requested transport policy from an
+/// explicit name, a configured profile (`.tacet/drivers.json`), or the first
+/// supported CLI on `PATH`.
 ///
 /// Subscription profiles are preferred over an `api` profile in automatic
 /// selection; an explicit `api` name/profile always selects the API path.
-pub fn resolve_driver_config(
+pub fn resolve_driver_config_with_transport(
     explicit_driver: Option<&str>,
     drivers_config_path: &Path,
     model_override: Option<String>,
-) -> Result<Option<(String, DriverConfig)>, String> {
+) -> Result<Option<(String, DriverConfig, DriverTransport)>, String> {
     let config_from_profile = |name: &str, profile: &tacet_drivers::DriverProfile| {
         let mut config = profile.driver_config();
         if model_override.is_some() {
             config.model.clone_from(&model_override);
         }
         config.sandbox = sandbox_config_for(config.kind)?;
-        Ok::<_, String>((name.to_string(), config))
+        Ok::<_, String>((name.to_string(), config, profile.transport))
     };
     if let Some(name) = explicit_driver.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
@@ -273,7 +539,7 @@ pub fn resolve_driver_config(
             env: BTreeMap::new(),
             sandbox: sandbox_config_for(kind)?,
         };
-        return Ok(Some((name.to_string(), config)));
+        return Ok(Some((name.to_string(), config, DriverTransport::Auto)));
     }
 
     if drivers_config_path.exists() {
@@ -305,27 +571,56 @@ pub fn resolve_driver_config(
                 env: BTreeMap::new(),
                 sandbox: sandbox_config_for(kind)?,
             };
-            return Ok(Some((name.to_string(), config)));
+            return Ok(Some((name.to_string(), config, DriverTransport::Auto)));
         }
     }
 
     Ok(None)
 }
 
-/// Resolves a driver backend (subscription CLI or optional `api`) from an
+/// Resolves one driver configuration from an explicit name, a configured
+/// profile (`.tacet/drivers.json`), or the first supported CLI on `PATH`.
+pub fn resolve_driver_config(
+    explicit_driver: Option<&str>,
+    drivers_config_path: &Path,
+    model_override: Option<String>,
+) -> Result<Option<(String, DriverConfig)>, String> {
+    resolve_driver_config_with_transport(explicit_driver, drivers_config_path, model_override)
+        .map(|opt| opt.map(|(name, config, _)| (name, config)))
+}
+
+/// Resolves a driver backend (subscription CLI/ACP or optional `api`), using
+/// `DriverTransport::Auto` (or the profile's configured transport) and wiring
+/// `gate` for ACP permission requests.
+pub fn resolve_subscription_driver_with_gate(
+    explicit_driver: Option<&str>,
+    drivers_config_path: &Path,
+    model_override: Option<String>,
+    gate: Option<Arc<dyn ToolPermissionGate>>,
+) -> Result<Option<ResolvedDriver>, String> {
+    let Some((name, config, transport)) =
+        resolve_driver_config_with_transport(explicit_driver, drivers_config_path, model_override)?
+    else {
+        return Ok(None);
+    };
+    let driver = build_driver_with_transport_and_gate(&config, transport, gate)
+        .map_err(|err| err.to_string())?;
+    Ok(Some((name, Arc::from(driver))))
+}
+
+/// Resolves a driver backend (subscription CLI/ACP or optional `api`) from an
 /// explicit name, configured profiles, or the first supported CLI on `PATH`.
 pub fn resolve_subscription_driver(
     explicit_driver: Option<&str>,
     drivers_config_path: &Path,
     model_override: Option<String>,
 ) -> Result<Option<ResolvedDriver>, String> {
-    let Some((name, config)) =
-        resolve_driver_config(explicit_driver, drivers_config_path, model_override)?
-    else {
-        return Ok(None);
-    };
-    let driver = build_driver(&config).map_err(|err| err.to_string())?;
-    Ok(Some((name, Arc::from(driver))))
+    resolve_subscription_driver_with_gate(
+        explicit_driver,
+        drivers_config_path,
+        model_override,
+        None,
+    )
 }
 
 fn default_executable(kind: DriverKind) -> &'static str {
@@ -559,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_prompt_with_history_and_nudge() {
+    fn builds_prompt_with_system_instructions_history_and_nudge() {
         let history = SessionHistory::from_messages(vec![
             ConversationMessage {
                 role: ConversationRole::System,
@@ -577,11 +872,92 @@ mod tests {
         .expect("valid history");
 
         let prompt = build_driver_prompt(&history, "Follow up", Some("Be brief."));
+        let sys_pos = prompt
+            .find("System instructions:\nsystem prompt")
+            .expect("system instructions must be preserved");
+        let hist_pos = prompt
+            .find("Conversation history:")
+            .expect("history must be included");
+        assert!(sys_pos < hist_pos, "system instructions must come first");
         assert!(prompt.contains("User: First question"));
         assert!(prompt.contains("Assistant: First answer"));
         assert!(prompt.contains("Follow up"));
         assert!(prompt.contains("Be brief."));
-        assert!(!prompt.contains("system prompt"));
+    }
+
+    #[test]
+    fn bounds_and_redacts_system_prompt() {
+        let secret = format!("{}-{}", "sk", "abcdefghijklmnopqrstuvwxyz123456");
+        let long_sys = format!(
+            "Be helpful. Token: {secret}. {}",
+            "a".repeat(MAX_DRIVER_SYSTEM_PROMPT_CHARS + 500)
+        );
+        let history = SessionHistory::from_messages(vec![ConversationMessage {
+            role: ConversationRole::System,
+            content: long_sys,
+        }])
+        .expect("valid history");
+
+        let prompt = build_driver_prompt(&history, "Hello", None);
+        assert!(!prompt.contains(&secret), "secrets must be redacted");
+        assert!(prompt.contains("[redacted]"));
+        let sys_section = prompt
+            .strip_prefix("System instructions:\n")
+            .unwrap()
+            .split("\n\nHello")
+            .next()
+            .unwrap();
+        assert!(
+            sys_section.chars().count() <= MAX_DRIVER_SYSTEM_PROMPT_CHARS + 1,
+            "system prompt must be bounded, got {} chars",
+            sys_section.chars().count()
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_gate_slot_denies_by_default_and_delegates_when_bound() {
+        let slot = DaemonPermissionGateSlot::new();
+        let denied = slot.check("write_file", "{}").await;
+        assert!(
+            matches!(denied, ToolPermissionDecision::Deny(_)),
+            "unbound slot must deny by default, got {denied:?}"
+        );
+
+        slot.bind(Arc::new(tacet_core::permissions::AllowAllGate));
+        let allowed = slot.check("write_file", "{}").await;
+        assert_eq!(allowed, ToolPermissionDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn records_quota_exhausted_in_shared_driver_state() {
+        let state = SharedDriverState::default();
+        let driver = Arc::new(MockDriver {
+            kind: DriverKind::Claude,
+            events: vec![],
+            result: Err(DriverError::QuotaExhausted {
+                message: "rate limit exceeded".to_string(),
+                reset_at: Some("2026-12-25T00:00:00Z".to_string()),
+            }),
+        });
+        let provider = DriverLlmProvider::new(driver, PathBuf::from("."), None)
+            .with_driver_state("claude", state.clone());
+        let history = SessionHistory::with_system_prompt("sys");
+        let scratchpad = TurnScratchpad::default();
+
+        let err = provider
+            .complete(&history, "Hi", &scratchpad, &[], None)
+            .await
+            .expect_err("quota exhausted must fail");
+        assert!(err.contains("quota_exhausted"));
+
+        let snap = state.status_for_kind(DriverKind::Claude);
+        assert_eq!(
+            snap.quota,
+            Some(DriverQuotaStatus::Exhausted {
+                reset_at: Some("2026-12-25T00:00:00Z".to_string()),
+                message: "rate limit exceeded".to_string(),
+            })
+        );
     }
 
     #[test]
