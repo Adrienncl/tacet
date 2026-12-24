@@ -4,6 +4,7 @@ import {
   AlertOctagon,
   CheckCircle2,
   Info,
+  Menu,
   PanelRight,
   X,
 } from "lucide-react";
@@ -47,10 +48,9 @@ import { MemoryToolsView } from "./components/MemoryToolsView";
 import { SettingsView } from "./components/SettingsView";
 import { DevModeView } from "./components/DevModeView";
 import { ConfirmModal } from "./components/ConfirmModal";
-import { NavRail, TacetMark } from "./components/NavRail";
+import { NavRail } from "./components/NavRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { DetailsDrawer } from "./components/DetailsDrawer";
-import { MobileTabBar } from "./components/MobileTabBar";
 import { BotsView } from "./components/BotsView";
 import { BotProfileView } from "./components/BotProfileView";
 import { NewBotSheet } from "./components/NewBotSheet";
@@ -141,6 +141,8 @@ export function App() {
     () => readStoredTheme(),
   );
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [browserOpen, setBrowserOpen] = useState(false);
   const [preferredAgent, setPreferredAgent] = useState("");
   const [emergencyStopped, setEmergencyStopped] = useState(false);
 
@@ -820,6 +822,8 @@ export function App() {
         filesCount={filesCount}
         connected={connected}
         emergencyStopped={emergencyStopped}
+        mobileOpen={mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
         onNavigate={handleNavigate}
         onSelectSession={handleSelectSession}
         onSelectAgent={handleSelectAgent}
@@ -830,15 +834,28 @@ export function App() {
       {/* Main content column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Unified top header (mobile + desktop) */}
-        <header className="safe-top safe-x flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-canvas/90 px-4 backdrop-blur-xl md:px-5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex items-center gap-2 md:hidden">
-              <div className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-ink text-canvas">
-                <TacetMark className="h-4 w-4" />
+        <header className="safe-top safe-x flex h-14 shrink-0 items-center justify-between gap-2.5 border-b border-border bg-canvas/90 px-3 backdrop-blur-xl md:gap-3 md:px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Ouvrir le menu"
+              aria-expanded={mobileSidebarOpen}
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-1 text-ink transition-colors hover:bg-surface-2 md:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <div className="min-w-0 flex-1 md:hidden">
+              <div className="truncate text-sm font-semibold tracking-tight text-ink">
+                {section === "chat" && selectedSessionId
+                  ? selectedSessionId
+                  : SECTION_TITLES[section]}
               </div>
-              <span className="text-sm font-semibold tracking-tight text-ink">
-                Tacet
-              </span>
+              {section === "chat" && (
+                <div className="truncate text-[11px] text-ink-secondary">
+                  {preferredAgent ? `@${preferredAgent}` : "Tacet"}
+                </div>
+              )}
             </div>
             <div className="hidden min-w-0 md:block">
               <h2 className="truncate text-sm font-semibold tracking-tight text-ink">
@@ -945,7 +962,6 @@ export function App() {
         <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas">
           {section === "chat" && (
             <ChatView
-              sessions={sessions}
               selectedSessionId={selectedSessionId}
               sessionDetail={sessionDetail}
               loadingSession={loadingSession}
@@ -957,13 +973,12 @@ export function App() {
               handoffs={handoffs}
               authStatus={authStatus}
               preselectedAgent={preferredAgent}
-              onSelectSession={handleSelectSession}
-              onCreateSession={handleCreateSession}
+              browserOpen={browserOpen}
+              onCloseBrowser={() => setBrowserOpen(false)}
               onSendMessage={handleSendMessage}
               onStopTurn={handleStopTurn}
               onDecideApproval={handleDecideApproval}
               onOpenSettings={() => setSection("settings")}
-              onOpenTeammates={() => handleNavigate("agents")}
             />
           )}
 
@@ -1401,18 +1416,14 @@ export function App() {
         connected={connected}
         authStatus={authStatus}
         emergencyStopped={emergencyStopped}
-      />
-
-      <MobileTabBar
-        active={activeTarget}
-        pendingCount={pendingWorkCount}
-        onNavigate={handleNavigate}
+        browserOpen={browserOpen}
+        onToggleBrowser={() => setBrowserOpen((open) => !open)}
       />
 
       {/* Floating toast notifications */}
       {toasts.length > 0 && (
         <div
-          className="fixed right-4 bottom-20 left-4 z-40 flex flex-col gap-2 md:bottom-5 md:left-auto md:w-96"
+          className="fixed right-4 bottom-5 left-4 z-40 flex flex-col gap-2 md:left-auto md:w-96"
           role="status"
           aria-live="polite"
         >

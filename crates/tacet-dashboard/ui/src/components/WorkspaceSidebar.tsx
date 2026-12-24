@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { Brain, CheckCircle2, Files, Plus, Search } from "lucide-react";
+import {
+  Bot,
+  Brain,
+  CheckCircle2,
+  Files,
+  Plus,
+  Search,
+  Settings,
+  X,
+} from "lucide-react";
 import type {
   PrimaryNavTarget,
   SessionListItemView,
@@ -7,8 +16,7 @@ import type {
 } from "../types";
 import { agentRoleLabel } from "../lib/agents";
 import { AgentAvatar } from "./AgentAvatar";
-
-type SidebarTarget = Exclude<PrimaryNavTarget, "agents">;
+import { TacetMark } from "./NavRail";
 
 interface WorkspaceSidebarProps {
   section: PrimaryNavTarget;
@@ -21,7 +29,9 @@ interface WorkspaceSidebarProps {
   filesCount: number;
   connected: boolean;
   emergencyStopped: boolean;
-  onNavigate: (target: SidebarTarget) => void;
+  mobileOpen?: boolean;
+  onCloseMobile?: () => void;
+  onNavigate: (target: PrimaryNavTarget) => void;
   onSelectSession: (id: string) => void;
   onSelectAgent: (name: string) => void;
   onAddAgent: () => void;
@@ -39,6 +49,8 @@ export function WorkspaceSidebar({
   filesCount,
   connected,
   emergencyStopped,
+  mobileOpen = false,
+  onCloseMobile,
   onNavigate,
   onSelectSession,
   onSelectAgent,
@@ -89,11 +101,67 @@ export function WorkspaceSidebar({
       ? "Privé · Sur cet appareil"
       : "Hors ligne · Privé";
 
+  const handleNavigate = (target: PrimaryNavTarget) => {
+    onNavigate(target);
+    onCloseMobile?.();
+  };
+
+  const handleSelectSession = (id: string) => {
+    onSelectSession(id);
+    onCloseMobile?.();
+  };
+
+  const handleSelectAgent = (name: string) => {
+    onSelectAgent(name);
+    onCloseMobile?.();
+  };
+
+  const handleAddAgent = () => {
+    onAddAgent();
+    onCloseMobile?.();
+  };
+
+  const handleCreateSession = () => {
+    onCreateSession();
+    onCloseMobile?.();
+  };
+
   return (
-    <aside
-      aria-label="Espace de travail"
-      className="hidden w-[212px] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 md:flex"
-    >
+    <>
+      {mobileOpen && (
+        <button
+          type="button"
+          aria-label="Fermer le menu"
+          onClick={onCloseMobile}
+          className="fixed inset-0 z-20 bg-black/35 backdrop-blur-[2px] md:hidden"
+        />
+      )}
+      <aside
+        aria-label="Espace de travail"
+        className={
+          mobileOpen
+            ? "safe-top safe-bottom fixed inset-y-0 left-0 z-30 flex w-[272px] max-w-[85vw] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 shadow-2xl md:static md:z-auto md:w-[212px] md:max-w-none md:shadow-none"
+            : "hidden w-[212px] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 md:flex"
+        }
+      >
+        <div className="flex items-center justify-between gap-2 px-1 pb-1 md:hidden">
+          <div className="flex items-center gap-2">
+            <div className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-ink text-canvas">
+              <TacetMark className="h-4 w-4" />
+            </div>
+            <span className="text-sm font-semibold tracking-tight text-ink">
+              Tacet
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Fermer le menu"
+            className="rounded-md p-1 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       <div className="flex items-center gap-1.5 rounded-[9px] border border-border bg-canvas px-2 py-1.5 transition-colors focus-within:border-accent">
         <Search className="h-3 w-3 shrink-0 text-ink-secondary" />
         <input
@@ -116,7 +184,25 @@ export function WorkspaceSidebar({
         </div>
         <button
           type="button"
-          onClick={() => onNavigate("tasks")}
+          onClick={() => handleNavigate("agents")}
+          aria-current={section === "agents" ? "page" : undefined}
+          className={
+            section === "agents"
+              ? "flex w-full items-center justify-between gap-2 rounded-[9px] bg-canvas px-1.5 py-1.5 text-left text-xs font-medium text-ink shadow-xs md:hidden"
+              : "flex w-full items-center justify-between gap-2 rounded-[9px] px-1.5 py-1.5 text-left text-xs font-medium text-ink transition-colors hover:bg-canvas/60 md:hidden"
+          }
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <Bot className="h-[13px] w-[13px] shrink-0 text-accent" />
+            <span className="truncate">Bots</span>
+          </span>
+          <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
+            {agents.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => handleNavigate("tasks")}
           aria-current={section === "tasks" ? "page" : undefined}
           className={
             section === "tasks"
@@ -140,7 +226,7 @@ export function WorkspaceSidebar({
         </button>
         <button
           type="button"
-          onClick={() => onNavigate("files")}
+          onClick={() => handleNavigate("files")}
           aria-current={section === "files" ? "page" : undefined}
           className={
             section === "files"
@@ -158,7 +244,7 @@ export function WorkspaceSidebar({
         </button>
         <button
           type="button"
-          onClick={() => onNavigate("memory")}
+          onClick={() => handleNavigate("memory")}
           aria-current={section === "memory" ? "page" : undefined}
           className={
             section === "memory"
@@ -183,7 +269,7 @@ export function WorkspaceSidebar({
           </span>
           <button
             type="button"
-            onClick={onAddAgent}
+            onClick={handleAddAgent}
             title="Nouveau bot"
             aria-label="Nouveau bot"
             className="rounded-md px-1 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
@@ -204,7 +290,7 @@ export function WorkspaceSidebar({
                 <button
                   key={agent.name}
                   type="button"
-                  onClick={() => onSelectAgent(agent.name)}
+                  onClick={() => handleSelectAgent(agent.name)}
                   title={agent.description || agentRoleLabel(agent.role)}
                   className={
                     active
@@ -239,7 +325,7 @@ export function WorkspaceSidebar({
           </span>
           <button
             type="button"
-            onClick={onCreateSession}
+            onClick={handleCreateSession}
             title="Nouvelle session"
             aria-label="Nouvelle session"
             className="rounded-md px-1 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
@@ -260,7 +346,7 @@ export function WorkspaceSidebar({
                 <button
                   key={session.id}
                   type="button"
-                  onClick={() => onSelectSession(session.id)}
+                  onClick={() => handleSelectSession(session.id)}
                   className={
                     active
                       ? "flex w-full items-center gap-1.5 rounded-[9px] bg-canvas px-1.5 py-1.5 text-left text-xs font-medium text-ink shadow-xs"
@@ -278,13 +364,29 @@ export function WorkspaceSidebar({
         </div>
       </section>
 
-      <div className="mt-auto flex items-center gap-1.5 border-t border-border px-1.5 pt-2 text-[10px] text-ink-secondary">
-        <span
-          aria-hidden="true"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot}`}
-        />
-        <span className="truncate">{statusLabel}</span>
+      <div className="mt-auto flex flex-col gap-1.5 border-t border-border pt-2">
+        <button
+          type="button"
+          onClick={() => handleNavigate("settings")}
+          aria-current={section === "settings" ? "page" : undefined}
+          className={
+            section === "settings"
+              ? "flex w-full items-center gap-2 rounded-[9px] bg-canvas px-1.5 py-1.5 text-left text-xs font-medium text-ink shadow-xs md:hidden"
+              : "flex w-full items-center gap-2 rounded-[9px] px-1.5 py-1.5 text-left text-xs font-medium text-ink transition-colors hover:bg-canvas/60 md:hidden"
+          }
+        >
+          <Settings className="h-[13px] w-[13px] shrink-0 text-ink-secondary" />
+          <span className="truncate">Réglages</span>
+        </button>
+        <div className="flex items-center gap-1.5 px-1.5 text-[10px] text-ink-secondary">
+          <span
+            aria-hidden="true"
+            className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot}`}
+          />
+          <span className="truncate">{statusLabel}</span>
+        </div>
       </div>
     </aside>
+    </>
   );
 }

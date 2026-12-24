@@ -7,12 +7,9 @@ import {
   CalendarDays,
   ChevronDown,
   FilePenLine,
-  Globe,
   Mail,
-  MessageSquarePlus,
   ShieldAlert,
   Square,
-  Users,
 } from "lucide-react";
 import type {
   AuthStatus,
@@ -20,7 +17,6 @@ import type {
   LiveEventView,
   PendingApproval,
   SessionDetailView,
-  SessionListItemView,
   TaskItem,
   TeamAgent,
 } from "../types";
@@ -66,7 +62,6 @@ const QUICK_PROMPTS = [
 ];
 
 interface ChatViewProps {
-  sessions: SessionListItemView[];
   selectedSessionId: string | null;
   sessionDetail: SessionDetailView | null;
   loadingSession: boolean;
@@ -78,17 +73,15 @@ interface ChatViewProps {
   handoffs: HandoffView[];
   authStatus: AuthStatus;
   preselectedAgent?: string;
-  onSelectSession: (id: string) => void;
-  onCreateSession: () => Promise<void>;
+  browserOpen: boolean;
+  onCloseBrowser: () => void;
   onSendMessage: (prompt: string, agent?: string) => Promise<void>;
   onStopTurn: () => Promise<void>;
   onDecideApproval: (id: string, approve: boolean) => Promise<void>;
   onOpenSettings: () => void;
-  onOpenTeammates: () => void;
 }
 
 export function ChatView({
-  sessions,
   selectedSessionId,
   sessionDetail,
   loadingSession,
@@ -100,19 +93,16 @@ export function ChatView({
   handoffs,
   authStatus,
   preselectedAgent,
-  onSelectSession,
-  onCreateSession,
+  browserOpen,
+  onCloseBrowser,
   onSendMessage,
   onStopTurn,
   onDecideApproval,
   onOpenSettings,
-  onOpenTeammates,
 }: ChatViewProps) {
   const [draft, setDraft] = useState("");
   const [selectedAgent, setSelectedAgent] = useState("");
   const [decidingId, setDecidingId] = useState<string | null>(null);
-  const [mobileSessionsOpen, setMobileSessionsOpen] = useState(false);
-  const [browserOpen, setBrowserOpen] = useState(false);
   const [eventsExpanded, setEventsExpanded] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -173,103 +163,6 @@ export function ChatView({
     <div className="flex h-full min-h-0">
       {/* Main chat stage */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* Mobile discussions selector */}
-        <div className="border-b border-border-subtle bg-surface-1/70 px-4 py-2 md:hidden">
-          <div className="flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => setMobileSessionsOpen((prev) => !prev)}
-              aria-expanded={mobileSessionsOpen}
-              className="flex min-h-[38px] min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-border bg-surface-2 px-3 py-1.5 text-left text-xs font-medium text-ink"
-            >
-              <span className="truncate">
-                {selectedSessionId ?? "Discussions"}
-              </span>
-              <ChevronDown
-                className={
-                  mobileSessionsOpen
-                    ? "h-4 w-4 shrink-0 rotate-180 text-ink-muted transition-transform"
-                    : "h-4 w-4 shrink-0 text-ink-muted transition-transform"
-                }
-              />
-            </button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={onOpenTeammates}
-              title="Gérer les coéquipiers"
-              className="min-h-[38px]"
-            >
-              <Users className="h-4 w-4" />
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                setMobileSessionsOpen(false);
-                void onCreateSession();
-              }}
-              title="Nouvelle discussion"
-              className="min-h-[38px]"
-            >
-              <MessageSquarePlus className="h-4 w-4" />
-              <span>Nouveau</span>
-            </Button>
-          </div>
-          {mobileSessionsOpen && (
-            <div className="mt-2 max-h-56 space-y-1 overflow-y-auto rounded-xl border border-border bg-surface-2 p-1.5 shadow-lg">
-              {sessions.length === 0 ? (
-                <p className="px-3 py-4 text-center text-xs text-ink-muted">
-                  Aucune discussion pour le moment.
-                </p>
-              ) : (
-                sessions.map((s) => {
-                  const active = s.id === selectedSessionId;
-                  return (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectSession(s.id);
-                        setMobileSessionsOpen(false);
-                      }}
-                      className={
-                        active
-                          ? "flex min-h-[44px] w-full flex-col justify-center rounded-lg bg-surface-3 px-3 py-2 text-left"
-                          : "flex min-h-[44px] w-full flex-col justify-center rounded-lg px-3 py-2 text-left text-ink-secondary active:bg-surface-3"
-                      }
-                    >
-                      <span className="truncate text-xs font-medium text-ink">
-                        {s.id}
-                      </span>
-                      <span className="tabular-nums text-[11px] text-ink-muted">
-                        {s.message_count} msg · {s.updated_at}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Opt-in isolated browser side panel toggle */}
-        <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-1/50 px-4 py-2 sm:px-6">
-          <span className="truncate text-[11px] text-ink-muted">
-            Navigateur isolé par agent · aperçu en direct et prise de main
-          </span>
-          <Button
-            variant={browserOpen ? "primary" : "secondary"}
-            size="xs"
-            aria-pressed={browserOpen}
-            onClick={() => setBrowserOpen((previous) => !previous)}
-            title="Ouvrir ou fermer le panneau navigateur"
-          >
-            <Globe className="h-3.5 w-3.5" />
-            Navigateur
-          </Button>
-        </div>
-
         {/* Pending tool approvals strip */}
         {approvals.length > 0 && (
           <div className="border-b border-border-subtle bg-surface-1/40 px-4 py-3 sm:px-6">
@@ -580,7 +473,7 @@ export function ChatView({
             className="mx-auto max-w-3xl"
           >
             <div className="rounded-2xl border border-border-strong bg-surface-2 p-2.5 shadow-sm transition-colors focus-within:border-accent-border">
-              {agents.length > 0 && (
+              {agents.length > 1 && (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-border-subtle px-1 pb-2">
                   <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
                     <AtSign className="h-3 w-3" />
@@ -617,7 +510,7 @@ export function ChatView({
               />
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle px-1 pt-2">
                 <div className="flex items-center gap-2">
-                  {agents.length > 0 && (
+                  {agents.length > 1 && (
                     <Select
                       aria-label="Choisir un assistant"
                       value={selectedAgent}
@@ -674,7 +567,7 @@ export function ChatView({
             agents={agents}
             liveEvents={liveEvents}
             authStatus={authStatus}
-            onClose={() => setBrowserOpen(false)}
+            onClose={onCloseBrowser}
           />
         </div>
       )}
