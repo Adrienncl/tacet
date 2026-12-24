@@ -707,7 +707,10 @@ fn main() {
         let status = child.wait().expect("daemon probe should exit");
         assert!(status.success(), "daemon probe failed");
         let outcome = fs::read_to_string(&probe_out).expect("probe should report visibility");
-        assert_eq!(outcome, "no-console", "daemon process allocated a console window");
+        assert_eq!(
+            outcome, "no-console",
+            "daemon process allocated a console window"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

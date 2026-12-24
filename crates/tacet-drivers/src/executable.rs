@@ -732,7 +732,10 @@ fn main() {
         assert!(status.success(), "console probe exited with {status}");
         let outcome =
             fs::read_to_string(probe_out).expect("console probe should report visibility");
-        assert_eq!(outcome, "no-console", "spawned console process allocated a console window");
+        assert_eq!(
+            outcome, "no-console",
+            "spawned console process allocated a console window"
+        );
     }
 
     #[cfg(windows)]
@@ -740,10 +743,17 @@ fn main() {
         let _ = fs::remove_file(probe_out);
         command.env("TACET_CONSOLE_PROBE_OUT", probe_out);
         let output = command.output().expect("console probe should spawn");
-        assert!(output.status.success(), "console probe exited with {}", output.status);
+        assert!(
+            output.status.success(),
+            "console probe exited with {}",
+            output.status
+        );
         let outcome =
             fs::read_to_string(probe_out).expect("console probe should report visibility");
-        assert_eq!(outcome, "no-console", "spawned console process allocated a console window");
+        assert_eq!(
+            outcome, "no-console",
+            "spawned console process allocated a console window"
+        );
     }
 
     #[cfg(windows)]
