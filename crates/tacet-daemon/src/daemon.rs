@@ -174,6 +174,14 @@ pub(crate) struct ActiveTurnSnapshot {
     pub started_at: i64,
 }
 
+/// Result of attempting to delete a session via the HTTP API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteSessionOutcome {
+    Deleted,
+    NotFound,
+    ActiveTurn,
+}
+
 /// Registry of currently active turns keyed by session id, with one
 /// cooperative cancellation token and optional agent attribution per turn.
 struct ActiveTurns {
@@ -218,6 +226,14 @@ impl ActiveTurns {
             session_id: session_id.to_string(),
             token,
         })
+    }
+
+    fn is_active(&self, session_id: &str) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.contains_key(session_id)
     }
 
     fn interrupt(&self, session_id: &str) -> bool {
@@ -1390,6 +1406,86 @@ impl<P: LlmProvider + 'static> State<P> {
             },
         );
         Ok(session)
+    }
+
+    pub(crate) async fn rename_api_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Option<(Session, Option<Vec<String>>)>, StoreError> {
+        let outcome = {
+            let mut store = self.store.lock().await;
+            let Some(session) = store.load_session(session_id)? else {
+                return Ok(None);
+            };
+            store.set_setting(&session_title_setting_key(session_id), title)?;
+            let members = store
+                .get_setting(&session_members_setting_key(session_id))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .filter_map(|value| normalize_agent_name(&value).ok())
+                        .take(32)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|values| !values.is_empty());
+            (session, members)
+        };
+        self.audit(
+            "api",
+            "session_rename",
+            "success",
+            Some(session_id),
+            None,
+            "session renamed",
+        )
+        .await;
+        Ok(Some(outcome))
+    }
+
+    pub(crate) async fn delete_api_session(
+        &self,
+        session_id: &str,
+    ) -> Result<DeleteSessionOutcome, StoreError> {
+        let outcome = {
+            let mut store = self.store.lock().await;
+            if self.active_turns.is_active(session_id) {
+                DeleteSessionOutcome::ActiveTurn
+            } else if store.delete_session(session_id)? {
+                DeleteSessionOutcome::Deleted
+            } else {
+                DeleteSessionOutcome::NotFound
+            }
+        };
+        match outcome {
+            DeleteSessionOutcome::Deleted => {
+                self.audit(
+                    "api",
+                    "session_delete",
+                    "success",
+                    Some(session_id),
+                    None,
+                    "session deleted",
+                )
+                .await;
+            }
+            DeleteSessionOutcome::ActiveTurn => {
+                self.audit(
+                    "api",
+                    "session_delete",
+                    "failure",
+                    Some(session_id),
+                    None,
+                    "cannot delete session while a turn is active",
+                )
+                .await;
+            }
+            DeleteSessionOutcome::NotFound => {}
+        }
+        Ok(outcome)
     }
 
     pub(crate) async fn submit_api_turn(
@@ -2687,6 +2783,10 @@ impl<P: LlmProvider + 'static> State<P> {
         let (answer, metrics) = engine
             .run_turn_with_cancellation(&request.prompt, active.token(), |event| {
                 if matches!(event, tacet_core::events::EngineEvent::AnswerDelta { .. }) {
+                    // Stream partial deltas live over SSE without recording them
+                    // in turn events, SessionHistory, or SQLite.
+                    let record = EventRecord::from(event);
+                    event_hub.publish(&event_session_id, record);
                     return;
                 }
                 let record = EventRecord::from(event);
@@ -3673,6 +3773,25 @@ impl<P: LlmProvider> LlmProvider for SharedProvider<P> {
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         self.0
             .complete(history, current_user_input, scratchpad, tools, nudge)
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+        on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        self.0.complete_streaming(
+            history,
+            current_user_input,
+            scratchpad,
+            tools,
+            nudge,
+            on_delta,
+        )
     }
 }
 
