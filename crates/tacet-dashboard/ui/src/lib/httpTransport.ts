@@ -54,6 +54,7 @@ interface RawHealthSnapshot {
   turns_failed?: number;
   last_turn_at?: number | null;
   scheduler?: RawSchedulerHealth;
+  refresh_hint_seconds?: number;
 }
 
 interface RawSessionSummary {
@@ -408,6 +409,9 @@ export function mapHealthSnapshot(
         ? formatTimestamp(sched.last_run_at)
         : "jamais"),
     scheduler_limits: `${sched?.max_turns_per_day ?? 0} tours / ${sched?.max_tokens_per_day ?? 0} tokens`,
+    ...(typeof raw.refresh_hint_seconds === "number"
+      ? { refresh_hint_seconds: raw.refresh_hint_seconds }
+      : {}),
   };
 }
 

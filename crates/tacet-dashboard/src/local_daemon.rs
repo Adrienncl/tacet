@@ -388,6 +388,18 @@ pub async fn ensure_local_daemon(
     }
 }
 
+/// Serialized variant of [`ensure_local_daemon`] shared by the desktop
+/// startup hook and the `start_local_daemon` command so concurrent recovery
+/// attempts cannot race and spawn duplicate daemon processes.
+pub async fn ensure_local_daemon_serialized(
+    start_lock: &tokio::sync::Mutex<()>,
+    backend: &DashboardBackend,
+    owned_daemon: &Mutex<Option<Child>>,
+) -> LocalDaemonStartResult {
+    let _start_guard = start_lock.lock().await;
+    ensure_local_daemon(backend, owned_daemon).await
+}
+
 async fn maybe_auto_auth(backend: &DashboardBackend) -> bool {
     if backend.auth_status().authenticated {
         return true;
@@ -712,5 +724,21 @@ fn main() {
             "daemon process allocated a console window"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn serialized_recovery_refuses_remote_https_target() {
+        let config = ApiConfig::parse_connection("https://tacet.example.com").unwrap();
+        let backend = DashboardBackend::from_config(config).unwrap();
+        let owned = Mutex::new(None);
+        let start_lock = tokio::sync::Mutex::new(());
+        let (first, second) = tokio::join!(
+            ensure_local_daemon_serialized(&start_lock, &backend, &owned),
+            ensure_local_daemon_serialized(&start_lock, &backend, &owned),
+        );
+        for result in [first, second] {
+            assert_eq!(result.status, "not_loopback");
+            assert!(!result.spawned);
+        }
     }
 }
