@@ -43,7 +43,20 @@ impl DriverLlmProvider {
     }
 }
 
-/// Formats a compact prompt from the conversation history and current user input.
+/// Maximum characters of system instructions forwarded to a subscription CLI driver.
+const MAX_DRIVER_SYSTEM_CHARS: usize = 8_000;
+
+fn truncate_driver_system(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Formats a compact prompt from the system instructions, conversation history
+/// and current user input.
 pub fn build_driver_prompt(
     history: &SessionHistory,
     current_user_input: &str,
@@ -51,6 +64,18 @@ pub fn build_driver_prompt(
 ) -> String {
     let mut parts = Vec::new();
     let messages = history.messages();
+    let system_text = messages
+        .iter()
+        .filter(|m| m.role == ConversationRole::System)
+        .map(|m| m.content.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !system_text.is_empty() {
+        let bounded = truncate_driver_system(&system_text, MAX_DRIVER_SYSTEM_CHARS);
+        parts.push(format!("System instructions:\n{bounded}"));
+    }
+
     let non_system: Vec<_> = messages
         .iter()
         .filter(|m| m.role != ConversationRole::System)
@@ -577,11 +602,78 @@ mod tests {
         .expect("valid history");
 
         let prompt = build_driver_prompt(&history, "Follow up", Some("Be brief."));
+        assert!(prompt.starts_with("System instructions:\nsystem prompt"));
         assert!(prompt.contains("User: First question"));
         assert!(prompt.contains("Assistant: First answer"));
         assert!(prompt.contains("Follow up"));
         assert!(prompt.contains("Be brief."));
-        assert!(!prompt.contains("system prompt"));
+    }
+
+    #[tokio::test]
+    async fn driver_provider_forwards_injected_system_instructions_and_scoped_memory() {
+        struct CaptureDriver {
+            captured_prompt: Arc<std::sync::Mutex<Option<String>>>,
+        }
+
+        impl Driver for CaptureDriver {
+            fn kind(&self) -> DriverKind {
+                DriverKind::Claude
+            }
+
+            fn run<'a>(
+                &'a self,
+                request: DriverRunRequest,
+                events: mpsc::Sender<DriverEvent>,
+            ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>> {
+                *self.captured_prompt.lock().unwrap() = Some(request.prompt);
+                Box::pin(async move {
+                    let _ = events
+                        .send(DriverEvent::Output {
+                            text: "ok".to_string(),
+                        })
+                        .await;
+                    Ok(())
+                })
+            }
+
+            fn cancel<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(None));
+        let provider = DriverLlmProvider::new(
+            Arc::new(CaptureDriver {
+                captured_prompt: Arc::clone(&captured),
+            }),
+            PathBuf::from("."),
+            Some("claude-sonnet-4".to_string()),
+        );
+        let history = SessionHistory::from_messages(vec![ConversationMessage {
+            role: ConversationRole::System,
+            content: "Base prompt.\n\n## Active Agent Profile\n- Instructions: Be concise.\n\n## Scoped Long-Term Memory\n- [fact|alpha] User prefers French.".to_string(),
+        }])
+        .expect("valid history");
+        let scratchpad = TurnScratchpad::new();
+
+        let response = provider
+            .complete(&history, "Hello", &scratchpad, &[], None)
+            .await
+            .expect("driver call should succeed");
+        assert!(matches!(response.output, LlmTurnOutput::FinalAnswer(ref s) if s == "ok"));
+
+        let prompt = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("driver should capture prompt");
+        assert!(prompt.starts_with("System instructions:\nBase prompt."));
+        assert!(prompt.contains("## Active Agent Profile"));
+        assert!(prompt.contains("Instructions: Be concise."));
+        assert!(prompt.contains("[fact|alpha] User prefers French."));
+        assert!(prompt.contains("Hello"));
     }
 
     #[test]

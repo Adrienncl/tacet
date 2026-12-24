@@ -411,13 +411,8 @@ mod tests {
     use tacet_drivers::agents::AgentRole;
     use tacet_drivers::DriverKind;
 
-    fn open_test_store(label: &str) -> Arc<Mutex<Store>> {
-        let path = std::env::temp_dir().join(format!(
-            "tacet-memory-tools-{label}-{}.db",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path).expect("open store");
+    fn open_test_store() -> Arc<Mutex<Store>> {
+        let store = Store::open_in_memory().expect("open in-memory store");
         Arc::new(Mutex::new(store))
     }
 
@@ -471,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_memory_redacts_secrets_and_enforces_scope_isolation() {
-        let store = open_test_store("redact-scope");
+        let store = open_test_store();
         let tool = SaveMemoryTool::new(
             Arc::clone(&store),
             "alpha".to_string(),
