@@ -47,8 +47,8 @@ pub(crate) fn windows_pipe_name_for_identity(identity: &str) -> String {
 
 #[cfg(windows)]
 fn default_windows_pipe_name() -> String {
-    let user = env::var("USERNAME").unwrap_or_default();
-    let domain = env::var("USERDOMAIN").unwrap_or_default();
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
     let identity = if user.is_empty() && domain.is_empty() {
         "default".to_string()
     } else if domain.is_empty() {
