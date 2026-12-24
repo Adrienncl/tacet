@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
-use std::net::ToSocketAddrs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -658,6 +657,9 @@ fn validate_watch_url(raw: &str) -> Result<String, String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("web_watch url must use http or https".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("web_watch url must not contain embedded credentials".into());
+    }
     if parsed.host_str().is_none() {
         return Err("web_watch url must include a host".into());
     }
@@ -815,11 +817,17 @@ pub fn parse_trigger_config(raw: &str) -> Result<TriggerConfigFile, String> {
 }
 
 pub fn load_trigger_config(path: &Path) -> Result<Option<TriggerConfigFile>, String> {
-    let metadata = match fs::metadata(path) {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("read trigger rules: {err}")),
     };
+    if metadata.file_type().is_symlink() {
+        return Err("trigger rules must not be a symlink".to_string());
+    }
+    if !metadata.is_file() {
+        return Err("trigger rules must be a regular file".to_string());
+    }
     if metadata.len() > MAX_SNAPSHOT_BYTES {
         return Err(format!("trigger rules exceed {MAX_SNAPSHOT_BYTES} bytes"));
     }
@@ -952,7 +960,14 @@ fn ingest_events(
 }
 
 fn read_bounded_json(path: &Path, label: &str) -> Result<Value, String> {
-    let metadata = fs::metadata(path).map_err(|err| format!("read {label} snapshot: {err}"))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|err| format!("read {label} snapshot: {err}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("{label} snapshot must not be a symlink"));
+    }
+    if !metadata.is_file() {
+        return Err(format!("{label} snapshot must be a regular file"));
+    }
     if metadata.len() > MAX_SNAPSHOT_BYTES {
         return Err(format!(
             "{label} snapshot exceeds {MAX_SNAPSHOT_BYTES} bytes"
@@ -1279,41 +1294,48 @@ async fn poll_web_watch_events(
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("tacet-daemon/0.1")
         .build()
-        .map_err(|err| format!("build web_watch client: {err}"))?;
+        .map_err(|err| format!("build web_watch client: {}", err.without_url()))?;
     for raw_url in &config.urls {
-        let parsed =
-            reqwest::Url::parse(raw_url).map_err(|err| format!("invalid web_watch url: {err}"))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| "web_watch url missing host".to_string())?;
-        let port = parsed.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|err| format!("resolve web_watch host: {err}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err("web_watch host resolved to no addresses".to_string());
-        }
-        for addr in addrs {
-            policy.authorize_ip(host, addr.ip())?;
-        }
-        let resp = client
-            .get(parsed.clone())
+        let safe_url = validate_watch_url(raw_url)?;
+        let parsed = reqwest::Url::parse(&safe_url)
+            .map_err(|err| format!("invalid web_watch url: {err}"))?;
+        policy.authorize_url(&parsed).await?;
+        let mut resp = client
+            .get(parsed)
             .send()
             .await
-            .map_err(|err| format!("fetch web_watch url: {err}"))?;
+            .map_err(|err| format!("fetch web_watch url: {}", err.without_url()))?;
         if !resp.status().is_success() {
             continue;
         }
-        let bytes = resp
-            .bytes()
+        if let Some(len) = resp.content_length() {
+            if len > config.max_bytes as u64 {
+                return Err(format!(
+                    "web_watch response body exceeds {} bytes",
+                    config.max_bytes
+                ));
+            }
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|err| format!("read web_watch body: {err}"))?;
-        let bounded = &bytes[..bytes.len().min(config.max_bytes)];
-        let digest = format!("{:016x}", fnv1a(bounded));
-        let key = format!("{WEB_OBSERVED_PREFIX}{raw_url}");
+            .map_err(|err| format!("read web_watch body: {}", err.without_url()))?
+        {
+            let remaining = config.max_bytes.saturating_sub(body.len());
+            if chunk.len() > remaining {
+                body.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            body.extend_from_slice(&chunk);
+            if body.len() >= config.max_bytes {
+                break;
+            }
+        }
+        let digest = format!("{:016x}", fnv1a(&body));
+        let key = format!("{WEB_OBSERVED_PREFIX}{safe_url}");
         if previous.get(&key).map(String::as_str) != Some(digest.as_str()) {
-            let resource = sanitize_resource(raw_url)?;
+            let resource = sanitize_resource(&safe_url)?;
             let dedup_key = format!("web_page_changed:{resource}:{digest}");
             events.push(source_event(EventKind::WebPageChanged, resource, dedup_key));
             updates.push((key, Some(digest)));
@@ -1748,4 +1770,95 @@ pub async fn poll_all_once(
     summary.dropped_overflow = state.dropped_overflow;
     summary.observed_count = state.observed.len();
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tacet_triggers_unit_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_watch_url_rejects_embedded_credentials() {
+        for bad in [
+            "https://user:pass@example.com/feed",
+            "https://user@example.com/feed",
+            "http://:secret@example.com/feed",
+        ] {
+            let err = validate_watch_url(bad).unwrap_err();
+            assert!(
+                err.contains("credentials"),
+                "expected credential rejection for {bad}, got: {err}"
+            );
+        }
+        assert!(validate_watch_url("https://example.com/feed").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_trigger_config_and_snapshot_reader_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink");
+        let real_rules = dir.join("real-rules.json");
+        fs::write(&real_rules, r#"{"rules":[]}"#).unwrap();
+        let link_rules = dir.join("triggers.json");
+        symlink(&real_rules, &link_rules).unwrap();
+
+        let err = load_trigger_config(&link_rules).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection for config, got: {err}"
+        );
+
+        let real_snap = dir.join("real-email.json");
+        fs::write(&real_snap, r#"{"messages":[]}"#).unwrap();
+        let link_snap = dir.join("email.json");
+        symlink(&real_snap, &link_snap).unwrap();
+
+        let err = read_bounded_json(&link_snap, "email").unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection for snapshot, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn poll_web_watch_denies_loopback_ip() {
+        let dir = temp_dir("web_watch_loopback");
+        let config = WebWatchSourceConfig {
+            urls: vec!["http://127.0.0.1:1/health".to_string()],
+            snapshot: None,
+            timeout_secs: 5,
+            max_bytes: 1024,
+        };
+        let previous = BTreeMap::new();
+        let policy_path = dir.join("missing-policy.json");
+        let err = poll_web_watch_events(&dir, &config, &previous, &policy_path)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_ascii_lowercase().contains("interdit")
+                || err.to_ascii_lowercase().contains("denied")
+                || err.to_ascii_lowercase().contains("restricted")
+                || err.to_ascii_lowercase().contains("loopback")
+                || err.contains("127.0.0.1"),
+            "expected NetworkPolicy denial for loopback URL, got: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
