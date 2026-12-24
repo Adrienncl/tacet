@@ -41,7 +41,7 @@ describe("onboarding & driver switcher helpers", () => {
     assert.ok(validateConnectionUrl(""));
     assert.ok(validateConnectionUrl("http://tacet.example.com"));
     assert.ok(validateConnectionUrl("ftp://tacet.example.com"));
-    assert.ok(validateConnectionUrl("https://user:pass@tacet.example.com"));
+    assert.ok(validateConnectionUrl("https://user:pass@example.com"));
     assert.ok(validateConnectionUrl("https://tacet.example.com/v1"));
     assert.ok(validateConnectionUrl("https://tacet.example.com/?a=1"));
   });
