@@ -44,6 +44,7 @@ export interface HealthView {
 
 export interface SessionListItemView {
   id: string;
+  title?: string | null;
   updated_at: string;
   created_at: string;
   message_count: number;
@@ -64,8 +65,16 @@ export interface MessageView {
   created_at: string;
 }
 
+export interface TurnAttachment {
+  name: string;
+  mime_type: string;
+  text?: string;
+  size_bytes?: number;
+}
+
 export interface SessionDetailView {
   id: string;
+  title?: string | null;
   created_at: string;
   updated_at: string;
   members?: string[];
@@ -135,6 +144,7 @@ export interface BrowserPreviewFrame {
 
 export interface BrowserSession {
   agent: string;
+  backend_mode?: "cdp" | "simulated" | string;
   control: "agent" | "human" | string;
   active_tab_id?: string | null;
   tabs: BrowserTab[];
@@ -213,6 +223,28 @@ export interface RoutineRunItem {
   updated_at?: number;
 }
 
+export interface TriggerSourceStatus {
+  source: string;
+  label: string;
+  configured: boolean;
+  rules: number;
+  observed: number;
+  detail?: string;
+}
+
+export interface TriggerStatusView {
+  schema_version?: number;
+  generated_at?: number;
+  rules_path?: string;
+  state_path?: string;
+  sources: TriggerSourceStatus[];
+  queue_len: number;
+  seen_count: number;
+  audit_len: number;
+  dropped_overflow: number;
+  observed_count: number;
+}
+
 export interface MemoryEntry {
   id: number;
   category: "fact" | "lesson" | "rule" | string;
@@ -266,6 +298,19 @@ export interface ActivateConnectorPayload {
   agent: string;
   config: Record<string, string>;
   credentials: Record<string, string>;
+}
+
+export interface LocalDaemonStartResult {
+  status: "already_running" | "started" | "not_installed" | "not_loopback" | "failed" | string;
+  spawned: boolean;
+  authenticated: boolean;
+  binary_path?: string | null;
+  message: string;
+}
+
+export interface ActiveDriverConfig {
+  active: string | null;
+  model: string | null;
 }
 
 export interface DriverInfo {

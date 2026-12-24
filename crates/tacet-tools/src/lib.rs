@@ -23,7 +23,7 @@ use serde_json::Value;
 pub use shell::RunShellTool;
 pub use skills::ReadSkillTool;
 pub use tacet_core::tool::{BoundedOutput, Tool, ToolSpec};
-pub use web::{HttpFetchTool, NetworkPolicy};
+pub use web::{HttpFetchTool, NetworkPolicy, WebSearchTool};
 
 /// Returns Tacet's native tool pack (files, search, filtered web, guarded shell).
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
@@ -45,6 +45,7 @@ pub fn default_tools_with_sandbox_masks(masked_paths: Vec<PathBuf>) -> Vec<Box<d
         Box::new(GitTool),
         Box::new(GithubTool::default()),
         Box::new(ReadSkillTool::default()),
+        Box::new(WebSearchTool::default()),
     ]
 }
 

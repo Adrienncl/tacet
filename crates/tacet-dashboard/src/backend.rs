@@ -153,13 +153,28 @@ impl DashboardBackend {
         self.client.create_session(title).await
     }
 
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Value, DashboardError> {
+        self.client.rename_session(session_id, title).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        self.client.delete_session(session_id).await
+    }
+
     pub async fn send_turn(
         &self,
         session_id: &str,
         prompt: &str,
         agent: Option<&str>,
+        attachments: Option<&[Value]>,
     ) -> Result<Value, DashboardError> {
-        self.client.send_turn(session_id, prompt, agent).await
+        self.client
+            .send_turn(session_id, prompt, agent, attachments)
+            .await
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> Result<Value, DashboardError> {
@@ -255,6 +270,14 @@ impl DashboardBackend {
 
     pub async fn list_routine_runs(&self, id: &str, limit: usize) -> Result<Value, DashboardError> {
         self.client.list_routine_runs(id, limit).await
+    }
+
+    pub async fn get_triggers(&self) -> Result<Value, DashboardError> {
+        self.client.get_triggers().await
+    }
+
+    pub async fn poll_triggers(&self) -> Result<Value, DashboardError> {
+        self.client.poll_triggers().await
     }
 
     pub async fn get_task(&self, task_id: &str) -> Result<Value, DashboardError> {
@@ -359,6 +382,14 @@ impl DashboardBackend {
 
     pub async fn settings(&self) -> Result<Value, DashboardError> {
         self.client.settings().await
+    }
+
+    pub async fn save_active_driver(
+        &self,
+        driver: &str,
+        model: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client.save_active_driver(driver, model).await
     }
 
     pub async fn permissions(&self) -> Result<Value, DashboardError> {

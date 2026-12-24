@@ -5,6 +5,7 @@ import type {
   ConnectorTemplate,
   ConnectorsView,
   DashboardConfigView,
+  LocalDaemonStartResult,
   HealthView,
   LiveEventView,
   LiveStatusView,
@@ -55,6 +56,7 @@ interface RawHealthSnapshot {
 
 interface RawSessionSummary {
   id: string;
+  title?: string | null;
   created_at?: number;
   updated_at?: number;
   message_count?: number;
@@ -77,6 +79,7 @@ interface RawMessageDto {
 interface RawSessionDetail {
   session?: {
     id?: string;
+    title?: string | null;
     created_at?: number;
     updated_at?: number;
     members?: string[];
@@ -102,6 +105,7 @@ interface RawStreamEvent {
   timestamp?: number;
   session_id?: string;
   type?: string;
+  delta?: string;
   tool_name?: string;
   duration_ms?: number;
   raw_chars?: number;
@@ -112,6 +116,10 @@ interface RawStreamEvent {
   kept?: number;
   calls_used?: number;
   job_id?: string;
+  routine_id?: string;
+  routine_name?: string;
+  run_id?: string;
+  status?: string;
   outcome?: string;
   tokens?: number;
   error_code?: string;
@@ -214,10 +222,14 @@ export function eventLabelFr(eventType: string): string {
       return "Historique compacté";
     case "tool_budget_exhausted":
       return "Budget d'outils épuisé";
+    case "answer_delta":
+      return "Réponse en cours";
     case "turn_completed":
       return "Tour terminé";
     case "scheduler_run_finished":
       return "Job planifié terminé";
+    case "routine_run_finished":
+      return "Routine terminée";
     case "tool_approval_requested":
       return "Approbation d'outil demandée";
     case "tool_approval_resolved":
@@ -286,6 +298,11 @@ function summarizeEvent(raw: RawStreamEvent, eventType: string): {
             : "",
         metrics: null,
       };
+    case "answer_delta":
+      return {
+        summary: typeof raw.delta === "string" ? raw.delta : "",
+        metrics: null,
+      };
     case "scheduler_run_finished": {
       const job = raw.job_id || "(job inconnu)";
       const outcome = raw.outcome || "inconnu";
@@ -293,6 +310,23 @@ function summarizeEvent(raw: RawStreamEvent, eventType: string): {
       const err = raw.error_code ? ` · erreur ${raw.error_code}` : "";
       return {
         summary: `Job ${job} · ${outcome} · ${tokens} tokens${err}`,
+        metrics: null,
+      };
+    }
+    case "routine_run_finished": {
+      const label = (raw.routine_name || raw.routine_id || "(routine)").slice(0, 80);
+      const status = raw.status || "inconnu";
+      const err = raw.error_code ? ` · ${raw.error_code}` : "";
+      return {
+        summary: `${label} · ${status}${err}`,
+        metrics: null,
+      };
+    }
+    case "tool_approval_requested": {
+      // Never include raw tool arguments or secrets in event summaries.
+      const tool = (raw.tool_name || "(outil)").slice(0, 80);
+      return {
+        summary: `Outil : ${tool} — validation requise`,
         metrics: null,
       };
     }
@@ -361,6 +395,7 @@ export function mapHealthSnapshot(raw: RawHealthSnapshot): HealthView {
 export function mapSessionsPage(raw: RawSessionsPage): SessionsPageView {
   const sessions: SessionListItemView[] = (raw.sessions ?? []).map((s) => ({
     id: s.id,
+    title: typeof s.title === "string" ? s.title : null,
     created_at: formatTimestamp(s.created_at),
     updated_at: formatTimestamp(s.updated_at),
     message_count: s.message_count ?? 0,
@@ -389,6 +424,7 @@ export function mapSessionDetail(
   }));
   return {
     id: raw.session?.id ?? fallbackId,
+    title: typeof raw.session?.title === "string" ? raw.session.title : null,
     created_at: formatTimestamp(raw.session?.created_at),
     updated_at: formatTimestamp(raw.session?.updated_at),
     members: raw.session?.members,
@@ -572,7 +608,7 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
   }
 
   async function requestJson<T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     body?: Record<string, unknown>,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -748,6 +784,15 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         error: null,
       }),
 
+    startLocalDaemon: async (): Promise<LocalDaemonStartResult> => ({
+      status: "not_installed",
+      spawned: false,
+      authenticated: false,
+      binary_path: null,
+      message:
+        "Le démarrage automatique du daemon local est disponible uniquement dans l'application desktop Tacet.",
+    }),
+
     connectDaemon: async (url: string): Promise<DashboardConfigView> => {
       const normalized = normalizeBaseUrl(url, getOrigin());
       baseUrl = normalized;
@@ -853,6 +898,26 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       );
     },
 
+    renameSession: (
+      session: string,
+      title: string,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      return requestJson<Record<string, unknown>>(
+        "PATCH",
+        `/v1/sessions/${segment}`,
+        { title: title.trim() },
+      );
+    },
+
+    deleteSession: (session: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/sessions/${segment}`,
+      );
+    },
+
     fetchSession: async (session: string): Promise<SessionDetailView> => {
       const segment = encodePathSegment(session);
       const raw = await requestJson<RawSessionDetail>(
@@ -866,12 +931,21 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       session: string,
       prompt: string,
       agent?: string,
+      attachments?: Array<{
+        name: string;
+        mime_type: string;
+        text?: string;
+        size_bytes?: number;
+      }>,
     ): Promise<Record<string, unknown>> => {
       const segment = encodePathSegment(session);
       const payload: Record<string, unknown> = { prompt };
       const trimmedAgent = agent?.trim() ?? "";
       if (trimmedAgent) {
         payload.agent = trimmedAgent;
+      }
+      if (attachments && attachments.length > 0) {
+        payload.attachments = attachments;
       }
       return requestJson<Record<string, unknown>>(
         "POST",
@@ -1067,6 +1141,12 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       );
     },
 
+    fetchTriggers: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/triggers"),
+
+    pollTriggers: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/triggers/poll", {}),
+
     launchTask: (
       input: string,
       options?: { push?: boolean; pr?: boolean; agent?: string },
@@ -1212,6 +1292,15 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
 
     fetchSettings: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/settings"),
+
+    saveActiveDriver: (
+      driver: string,
+      model?: string | null,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("PUT", "/v1/settings/driver", {
+        driver: driver.trim(),
+        model: model && model.trim() ? model.trim() : null,
+      }),
 
     fetchPermissions: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/permissions"),

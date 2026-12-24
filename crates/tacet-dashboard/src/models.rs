@@ -54,6 +54,8 @@ pub struct SessionSummary {
     pub updated_at: i64,
     pub message_count: u64,
     pub archived_count: u64,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// `GET /v1/sessions` page.
@@ -70,6 +72,8 @@ pub struct SessionMeta {
     pub id: String,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// One permanent history message.

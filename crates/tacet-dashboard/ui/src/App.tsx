@@ -33,6 +33,7 @@ import type {
   TaskItem,
   TeamAgent,
   ToastMessage,
+  TriggerStatusView,
 } from "./types";
 import { api, listenLiveUpdates } from "./lib/tauri";
 import {
@@ -41,11 +42,17 @@ import {
   storeTheme,
   type ThemePreference,
 } from "./lib/theme";
+import { maybeShowDesktopNotification } from "./lib/notifications";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
 import { FilesView } from "./components/FilesView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
 import { SettingsView } from "./components/SettingsView";
+import { OnboardingView } from "./components/OnboardingView";
+import {
+  extractActiveDriverFromSettings,
+  shouldShowOnboarding,
+} from "./lib/onboarding";
 import { DevModeView } from "./components/DevModeView";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { NavRail } from "./components/NavRail";
@@ -153,6 +160,10 @@ export function App() {
   });
   const [health, setHealth] = useState<HealthView | null>(null);
   const [connected, setConnected] = useState(false);
+  const [initialLoadDone, setInitialLoadDone] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [activeDriver, setActiveDriver] = useState<string | null>(null);
+  const [activeModel, setActiveModel] = useState<string | null>(null);
 
   const [sessions, setSessions] = useState<SessionListItemView[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
@@ -166,6 +177,9 @@ export function App() {
   const [profileAgentName, setProfileAgentName] = useState<string | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
   const [sending, setSending] = useState(false);
+  const [streamingBySession, setStreamingBySession] = useState<
+    Record<string, string>
+  >({});
 
   const [liveEvents, setLiveEvents] = useState<LiveEventView[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
@@ -174,6 +188,7 @@ export function App() {
   const [planning, setPlanning] = useState<Record<string, unknown> | null>(
     null,
   );
+  const [triggers, setTriggers] = useState<TriggerStatusView | null>(null);
   const [memoryEntries, setMemoryEntries] = useState<MemoryEntry[]>([]);
   const [filesCount, setFilesCount] = useState(0);
   const [drivers, setDrivers] = useState<DriverInfo[]>([]);
@@ -280,6 +295,7 @@ export function App() {
         teamRes,
         approvalsRes,
         driversRes,
+        settingsRes,
         tasksRes,
         memoryRes,
       ] = await Promise.allSettled([
@@ -287,6 +303,7 @@ export function App() {
         api.fetchTeam(),
         api.fetchApprovals(),
         api.fetchDrivers(),
+        api.fetchSettings(),
         api.fetchTasks(30),
         api.fetchMemory(),
       ]);
@@ -318,6 +335,11 @@ export function App() {
         const raw = driversRes.value.drivers ?? driversRes.value;
         setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
       }
+      if (settingsRes.status === "fulfilled") {
+        const parsed = extractActiveDriverFromSettings(settingsRes.value);
+        setActiveDriver(parsed.active);
+        setActiveModel(parsed.model);
+      }
       if (tasksRes.status === "fulfilled") {
         const list = Array.isArray(tasksRes.value.tasks)
           ? (tasksRes.value.tasks as TaskItem[])
@@ -332,16 +354,20 @@ export function App() {
       }
     } catch {
       setConnected(false);
+    } finally {
+      setInitialLoadDone(true);
     }
   }, [loadSessionDetail]);
 
   const refreshTasks = useCallback(async () => {
     try {
-      const [tasksRes, planRes, routinesRes] = await Promise.allSettled([
-        api.fetchTasks(30),
-        api.fetchPlanning(),
-        api.fetchRoutines(50),
-      ]);
+      const [tasksRes, planRes, routinesRes, triggersRes] =
+        await Promise.allSettled([
+          api.fetchTasks(30),
+          api.fetchPlanning(),
+          api.fetchRoutines(50),
+          api.fetchTriggers(),
+        ]);
       if (tasksRes.status === "fulfilled") {
         const list = Array.isArray(tasksRes.value.tasks)
           ? (tasksRes.value.tasks as TaskItem[])
@@ -356,6 +382,9 @@ export function App() {
           ? (routinesRes.value.routines as RoutineItem[])
           : [];
         setRoutines(list);
+      }
+      if (triggersRes.status === "fulfilled") {
+        setTriggers(triggersRes.value as unknown as TriggerStatusView);
       }
     } catch (err) {
       pushToast("error", String(err));
@@ -549,9 +578,48 @@ export function App() {
       unlisten = await listenLiveUpdates((update) => {
         if (update.event) {
           const ev = update.event;
+          if (ev.event_type === "answer_delta") {
+            const delta = ev.summary;
+            if (ev.session_id && delta) {
+              setStreamingBySession((prev) => ({
+                ...prev,
+                [ev.session_id]: (prev[ev.session_id] ?? "") + delta,
+              }));
+            }
+            return;
+          }
+          if (
+            ev.event_type === "turn_started" ||
+            ev.event_type === "turn_completed" ||
+            ev.event_type === "turn_interrupted"
+          ) {
+            setStreamingBySession((prev) => {
+              if (!ev.session_id || !(ev.session_id in prev)) return prev;
+              const next = { ...prev };
+              delete next[ev.session_id];
+              return next;
+            });
+          }
           setLiveEvents((prev) => [ev, ...prev].slice(0, MAX_LIVE_EVENTS));
           if (ev.event_type.includes("approval")) {
             void refreshApprovals();
+          }
+          if (ev.event_type === "routine_run_finished") {
+            void api
+              .fetchRoutines(50)
+              .then((res) => {
+                const list = Array.isArray(res.routines)
+                  ? (res.routines as RoutineItem[])
+                  : [];
+                setRoutines(list);
+              })
+              .catch(() => {});
+          }
+          if (
+            ev.event_type === "tool_approval_requested" ||
+            ev.event_type === "routine_run_finished"
+          ) {
+            maybeShowDesktopNotification(ev);
           }
         }
       });
@@ -618,6 +686,51 @@ export function App() {
         setSelectedSessionId(newId);
         await loadSessionDetail(newId);
       }
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleRenameSession = async (id: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      await api.renameSession(id, trimmed);
+      setSessions((prev) =>
+        prev.map((session) =>
+          session.id === id ? { ...session, title: trimmed } : session,
+        ),
+      );
+      setSessionDetail((prev) =>
+        prev && prev.id === id ? { ...prev, title: trimmed } : prev,
+      );
+      pushToast("success", "Session renommée.");
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    try {
+      await api.deleteSession(id);
+      setStreamingBySession((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      const list = await api.fetchSessions(50);
+      setSessions(list.sessions);
+      if (selectedSessionId === id) {
+        const nextId = list.sessions[0]?.id ?? null;
+        setSelectedSessionId(nextId);
+        if (nextId) {
+          await loadSessionDetail(nextId);
+        } else {
+          setSessionDetail(null);
+        }
+      }
+      pushToast("success", "Session supprimée.");
     } catch (err) {
       pushToast("error", String(err));
     }
@@ -714,7 +827,11 @@ export function App() {
     return { ok: true };
   };
 
-  const handleSendMessage = async (prompt: string, agent?: string) => {
+  const handleSendMessage = async (
+    prompt: string,
+    agent?: string,
+    attachments?: import("./types").TurnAttachment[],
+  ) => {
     setSending(true);
     try {
       let targetSession = selectedSessionId;
@@ -727,8 +844,14 @@ export function App() {
         }
         setSelectedSessionId(targetSession);
       }
-      await api.sendTurn(targetSession, prompt, agent);
+      await api.sendTurn(targetSession, prompt, agent, attachments);
       await loadSessionDetail(targetSession);
+      setStreamingBySession((prev) => {
+        if (!targetSession || !(targetSession in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetSession];
+        return next;
+      });
       const list = await api.fetchSessions(50);
       setSessions(list.sessions);
     } catch (err) {
@@ -829,6 +952,8 @@ export function App() {
         onSelectAgent={handleSelectAgent}
         onAddAgent={() => setNewBotOpen(true)}
         onCreateSession={() => void handleCreateSession()}
+        onRenameSession={handleRenameSession}
+        onDeleteSession={handleDeleteSession}
       />
 
       {/* Main content column */}
@@ -966,6 +1091,11 @@ export function App() {
               sessionDetail={sessionDetail}
               loadingSession={loadingSession}
               sending={sending}
+              streamingText={
+                selectedSessionId
+                  ? (streamingBySession[selectedSessionId] ?? "")
+                  : ""
+              }
               liveEvents={liveEvents}
               approvals={approvals}
               agents={agents}
@@ -1011,10 +1141,30 @@ export function App() {
             <TasksView
               tasks={tasks}
               routines={routines}
+              triggers={triggers}
               planning={planning}
               agents={agents}
               devMode={devMode}
               onRefresh={refreshTasks}
+              onPollTriggers={async () => {
+                try {
+                  const res = await api.pollTriggers();
+                  if (res && typeof res === "object" && "triggers" in res) {
+                    setTriggers(
+                      (res as { triggers: TriggerStatusView }).triggers,
+                    );
+                  }
+                  const enqueued = Number(res?.enqueued ?? 0);
+                  pushToast(
+                    "success",
+                    enqueued > 0
+                      ? `Vérification terminée : ${enqueued} événement(s) détecté(s).`
+                      : "Vérification terminée : aucun nouvel événement.",
+                  );
+                } catch (err) {
+                  pushToast("error", String(err));
+                }
+              }}
               onLaunchTask={async (input, options) => {
                 try {
                   await api.launchTask(input, options);
@@ -1196,6 +1346,8 @@ export function App() {
               authStatus={authStatus}
               health={health}
               drivers={drivers}
+              activeDriver={activeDriver}
+              activeModel={activeModel}
               devMode={devMode}
               theme={themePreference}
               pairedSessions={pairedSessions}
@@ -1211,6 +1363,17 @@ export function App() {
               }}
               onThemeChange={handleThemeChange}
               onOpenDevMode={() => setSection("dev")}
+              onSaveActiveDriver={async (driver, model) => {
+                const res = await api.saveActiveDriver(driver, model);
+                const parsed = extractActiveDriverFromSettings(res);
+                setActiveDriver(parsed.active ?? driver);
+                setActiveModel(parsed.model);
+                pushToast(
+                  "success",
+                  `Driver actif mis à jour : ${parsed.active ?? driver}.`,
+                );
+                await refreshCore();
+              }}
               onConnectDaemon={async (url) => {
                 try {
                   const next = await api.connectDaemon(url);
@@ -1460,6 +1623,40 @@ export function App() {
           ))}
         </div>
       )}
+
+      {/* Guided first-run onboarding */}
+      <OnboardingView
+        open={shouldShowOnboarding({
+          initialLoadDone,
+          connected,
+          dismissed: onboardingDismissed,
+        })}
+        defaultUrl={config?.api_url || "http://127.0.0.1:7878"}
+        drivers={drivers}
+        connected={connected}
+        onStartLocal={async () => {
+          const result = await api.startLocalDaemon();
+          if (result.status === "started" || result.status === "already_running") {
+            pushToast("success", result.message);
+            await refreshCore();
+            await refreshPairedSessions();
+            await api.startLive().catch(() => {});
+          }
+          return result;
+        }}
+        onConnectRemote={async (url, pairingCode) => {
+          await api.connectDaemon(url);
+          if (pairingCode) {
+            const status = await api.pairWithCode(pairingCode);
+            setAuthStatus(status);
+          }
+          pushToast("success", "Connexion au serveur établie.");
+          await refreshCore();
+          await refreshPairedSessions();
+          await api.startLive().catch(() => {});
+        }}
+        onDismiss={() => setOnboardingDismissed(true)}
+      />
 
       {/* 1-click bot template sheet */}
       <NewBotSheet

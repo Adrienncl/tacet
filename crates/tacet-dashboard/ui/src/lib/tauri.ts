@@ -8,6 +8,7 @@ import type {
   HealthView,
   LiveStatusView,
   LiveUpdate,
+  LocalDaemonStartResult,
   MintedPairingCode,
   SessionDetailView,
   SessionsPageView,
@@ -79,6 +80,10 @@ export const api = {
     isTauriRuntime()
       ? invoke<DashboardConfigView>("dashboard_config")
       : httpTransport.api.dashboardConfig(),
+  startLocalDaemon: () =>
+    isTauriRuntime()
+      ? invoke<LocalDaemonStartResult>("start_local_daemon")
+      : httpTransport.api.startLocalDaemon(),
   connectDaemon: (url: string) =>
     isTauriRuntime()
       ? invoke<DashboardConfigView>("connect_daemon", { url })
@@ -129,18 +134,37 @@ export const api = {
           title: title || undefined,
         })
       : httpTransport.api.createSession(title),
+  renameSession: (session: string, title: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("rename_session", { session, title })
+      : httpTransport.api.renameSession(session, title),
+  deleteSession: (session: string) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("delete_session", { session })
+      : httpTransport.api.deleteSession(session),
   fetchSession: (session: string) =>
     isTauriRuntime()
       ? invoke<SessionDetailView>("fetch_session", { session })
       : httpTransport.api.fetchSession(session),
-  sendTurn: (session: string, prompt: string, agent?: string) =>
+  sendTurn: (
+    session: string,
+    prompt: string,
+    agent?: string,
+    attachments?: Array<{
+      name: string;
+      mime_type: string;
+      text?: string;
+      size_bytes?: number;
+    }>,
+  ) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("send_turn", {
           session,
           prompt,
           agent: agent || undefined,
+          attachments: attachments?.length ? attachments : undefined,
         })
-      : httpTransport.api.sendTurn(session, prompt, agent),
+      : httpTransport.api.sendTurn(session, prompt, agent, attachments),
   interruptSession: (session: string) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("interrupt_session", { session })
@@ -232,6 +256,14 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_routine_runs", { id, limit })
       : httpTransport.api.fetchRoutineRuns(id, limit),
+  fetchTriggers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_triggers")
+      : httpTransport.api.fetchTriggers(),
+  pollTriggers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("poll_triggers")
+      : httpTransport.api.pollTriggers(),
   launchTask: (
     input: string,
     options?: { push?: boolean; pr?: boolean; agent?: string },
@@ -340,6 +372,13 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_settings")
       : httpTransport.api.fetchSettings(),
+  saveActiveDriver: (driver: string, model?: string | null) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("save_active_driver", {
+          driver,
+          model: model && model.trim() ? model.trim() : null,
+        })
+      : httpTransport.api.saveActiveDriver(driver, model),
   fetchPermissions: () =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_permissions")

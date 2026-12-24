@@ -55,9 +55,10 @@ use crate::config::{
 };
 use crate::daemon::{
     current_shutdown_phase, log_event, session_members_setting_key, session_title_setting_key,
-    Clock, PrValidationError, RoutineLaunchError, ShutdownPhase, State as DaemonState,
-    TaskLaunchError, TurnFailure,
+    Clock, DeleteSessionOutcome, PrValidationError, RoutineLaunchError, ShutdownPhase,
+    State as DaemonState, TaskLaunchError, TurnFailure,
 };
+use crate::driver_provider::parse_driver_kind;
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
 use crate::team::{bound_label, load_team_profiles, normalize_agent_name};
@@ -198,6 +199,21 @@ pub const MAX_ROUTINE_STEP_INSTRUCTION_BYTES: usize = 4096;
 pub const MAX_BROWSER_RESPONSE_BYTES: usize = 512 * 1024;
 /// Maximum serialized response bytes for connector catalog and bindings.
 pub const MAX_CONNECTORS_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum HTTP JSON request body accepted on `POST /v1/sessions/{id}/turns`
+/// to accommodate bounded prompt text plus up to 4 bounded attachments.
+pub const MAX_API_TURN_BODY_BYTES: usize = 128 * 1024;
+/// Maximum number of attachments accepted on one chat turn.
+pub const MAX_API_ATTACHMENTS: usize = 4;
+/// Maximum byte size accepted for a single chat attachment.
+pub const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
+/// Maximum combined byte size accepted across all attachments in one turn.
+pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length accepted for a sanitized attachment filename.
+pub const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
+/// Maximum characters extracted from one text attachment into turn context.
+pub const MAX_ATTACHMENT_TEXT_PREVIEW_CHARS: usize = 4 * 1024;
+/// Maximum total characters added to turn context across all attachments.
+pub const MAX_ATTACHMENT_CONTEXT_CHARS: usize = 12 * 1024;
 const MAX_CONNECTOR_ID_BYTES: usize = 128;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
@@ -672,6 +688,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if matches!(segments.as_slice(), ["", "v1", "permissions"]) {
             return handle_put_permissions(state, request).await;
         }
+        if matches!(segments.as_slice(), ["", "v1", "settings", "driver"]) {
+            return handle_put_settings_driver(state, request).await;
+        }
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
         }
@@ -692,6 +711,7 @@ async fn handle_request<P: LlmProvider + 'static>(
                 | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
                 | ["", "v1", "auth", "sessions", "revoke"]
                 | ["", "v1", "approvals", _, "approve" | "deny"]
+                | ["", "v1", "triggers", "poll"]
         ) {
             return post_only_response();
         }
@@ -709,8 +729,30 @@ async fn handle_request<P: LlmProvider + 'static>(
         return response;
     }
 
+    if request.method() == Method::PATCH {
+        let segments: Vec<&str> = path.split('/').collect();
+        if let ["", "v1", "sessions", raw_id] = segments.as_slice() {
+            return handle_patch_session(state, request, raw_id).await;
+        }
+        if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
+        }
+        let mut response = error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "only GET is allowed on this route",
+        );
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return response;
+    }
+
     if request.method() == Method::DELETE {
         let segments: Vec<&str> = path.split('/').collect();
+        if let ["", "v1", "sessions", raw_id] = segments.as_slice() {
+            return handle_delete_session(state, request, raw_id).await;
+        }
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
         }
@@ -734,6 +776,7 @@ async fn handle_request<P: LlmProvider + 'static>(
                 | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
                 | ["", "v1", "auth", "sessions", "revoke"]
                 | ["", "v1", "approvals", _, "approve" | "deny"]
+                | ["", "v1", "triggers", "poll"]
         ) {
             return post_only_response();
         }
@@ -783,6 +826,9 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "emergency-stop", "reset"] => {
                 return handle_post_emergency_reset(state, request).await;
+            }
+            ["", "v1", "triggers", "poll"] => {
+                return handle_post_triggers_poll(state, request).await;
             }
             ["", "v1", "auth", "pair"] => return handle_post_auth_pair(state, request).await,
             ["", "v1", "auth", "logout"] => return handle_post_auth_logout(state, request).await,
@@ -862,7 +908,7 @@ async fn handle_request<P: LlmProvider + 'static>(
     let result = match segments.as_slice() {
         ["", "v1", "health"] => handle_health(&state),
         ["", "v1", "permissions"] => handle_permissions(&state),
-        ["", "v1", "drivers"] => Ok(handle_drivers()),
+        ["", "v1", "drivers"] => Ok(handle_drivers(&state)),
         ["", "v1", "sessions"] => handle_sessions(&state, &params),
         ["", "v1", "sessions", raw_id] => {
             decode_segment(raw_id).and_then(|id| handle_session_detail(&state, &id))
@@ -896,6 +942,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
+        ["", "v1", "settings", "driver"] => Ok(put_only_response()),
         ["", "v1", "triggers"] => handle_triggers(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
         ["", "v1", "browser", "sessions"] => handle_browser_sessions(&state),
@@ -913,6 +960,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
+        ["", "v1", "triggers", "poll"] => Ok(post_only_response()),
         ["", "v1", "routines", _, "run"] => Ok(post_only_response()),
         ["", "v1", "routines"] => handle_routines(&state, &params),
         ["", "v1", "routines", raw_id] => {
@@ -1132,6 +1180,13 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 async fn read_json_body(request: Request) -> Result<Value, ApiFailure> {
+    read_json_body_with_limit(request, MAX_API_BODY_BYTES).await
+}
+
+async fn read_json_body_with_limit(
+    request: Request,
+    max_bytes: usize,
+) -> Result<Value, ApiFailure> {
     let content_type = {
         let mut values = request.headers().get_all(header::CONTENT_TYPE).iter();
         let Some(value) = values.next() else {
@@ -1195,16 +1250,16 @@ async fn read_json_body(request: Request) -> Result<Value, ApiFailure> {
                     "Content-Length must be a non-negative integer",
                 )
             })?;
-        if length > MAX_API_BODY_BYTES {
+        if length > max_bytes {
             return Err(ApiFailure::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_too_large",
-                format!("request body exceeds {MAX_API_BODY_BYTES} bytes"),
+                format!("request body exceeds {max_bytes} bytes"),
             ));
         }
         length
     };
-    let body = axum::body::to_bytes(request.into_body(), MAX_API_BODY_BYTES)
+    let body = axum::body::to_bytes(request.into_body(), max_bytes)
         .await
         .map_err(|_| ApiFailure::bad_request("invalid_request", "could not read request body"))?;
     if body.len() != content_length {
@@ -1367,7 +1422,7 @@ async fn handle_post_session<P: LlmProvider + 'static>(
     }
 }
 
-async fn handle_post_turn<P: LlmProvider + 'static>(
+async fn handle_patch_session<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
     raw_id: &str,
@@ -1386,12 +1441,106 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
         Ok(body) => body,
         Err(failure) => return failure_response(failure),
     };
+    let parsed: RenameSessionRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected string field 'title'",
+            ))
+        }
+    };
+    let title = parsed.title.trim();
+    if title.is_empty() {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "'title' must not be empty",
+        ));
+    }
+    if title.len() > MAX_API_SESSION_TITLE_BYTES {
+        return failure_response(ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "title_too_long",
+            format!("session title exceeds {MAX_API_SESSION_TITLE_BYTES} bytes"),
+        ));
+    }
+    if title.chars().any(|ch| ch.is_control()) {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "session title must not contain control characters",
+        ));
+    }
+    match state.daemon.rename_api_session(&session_id, title).await {
+        Ok(Some((session, members))) => {
+            let response = SessionCreateResponse {
+                session: session_meta_json(&session, Some(title.to_string()), members),
+            };
+            respond_json(StatusCode::OK, &response, MAX_WRITE_RESPONSE_BYTES)
+        }
+        Ok(None) => failure_response(session_not_found()),
+        Err(_) => failure_response(store_failure("rename_session")),
+    }
+}
+
+async fn handle_delete_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    let session_id = match decode_segment(raw_id).and_then(|id| {
+        validate_session_id(&id)?;
+        Ok(id)
+    }) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.delete_api_session(&session_id).await {
+        Ok(DeleteSessionOutcome::Deleted) => respond_json(
+            StatusCode::OK,
+            &json!({"ok": true, "id": session_id, "deleted": true}),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Ok(DeleteSessionOutcome::NotFound) => failure_response(session_not_found()),
+        Ok(DeleteSessionOutcome::ActiveTurn) => failure_response(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "session_active",
+            "cannot delete session while a turn is active",
+        )),
+        Err(_) => failure_response(store_failure("delete_session")),
+    }
+}
+
+async fn handle_post_turn<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    let session_id = match decode_segment(raw_id).and_then(|id| {
+        validate_session_id(&id)?;
+        Ok(id)
+    }) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body_with_limit(request, MAX_API_TURN_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
     let parsed: TurnSubmitRequest = match serde_json::from_value(body) {
         Ok(parsed) => parsed,
         Err(_) => {
             return failure_response(ApiFailure::bad_request(
                 "invalid_request",
-                "expected string field 'prompt'",
+                "expected string field 'prompt' and optional valid 'attachments'",
             ))
         }
     };
@@ -1409,6 +1558,10 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
             format!("prompt exceeds {MAX_API_PROMPT_BYTES} bytes"),
         ));
     }
+    let attachment_context = match validate_and_format_attachments(&parsed.attachments) {
+        Ok(ctx) => ctx,
+        Err(failure) => return failure_response(failure),
+    };
     let agent = match parsed.agent.as_deref() {
         None => None,
         Some(raw) => match validate_agent_attribution(raw, &state.daemon.config.agents_dir) {
@@ -1430,9 +1583,13 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
                 return failure_response(ApiFailure::bad_request(code, detail.to_string()));
             }
         };
+    let effective_prompt = match attachment_context {
+        Some(context) => format!("{prompt}\n\n{context}"),
+        None => prompt.to_string(),
+    };
     let (outcome, events) = state
         .daemon
-        .submit_api_turn(&session_id, prompt, agent)
+        .submit_api_turn(&session_id, &effective_prompt, agent)
         .await;
     match outcome {
         Ok(success) => {
@@ -3901,7 +4058,7 @@ fn read_trigger_status_json(path: &Path, label: &str) -> Result<Option<Value>, A
     })
 }
 
-fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+fn build_triggers_status_json<P: LlmProvider>(state: &ApiState<P>) -> Result<Value, ApiFailure> {
     let config = &state.daemon.config;
     let rules_value = read_trigger_status_json(&config.triggers_rules_path, "trigger rules")?;
     let state_value = read_trigger_status_json(&config.triggers_state_path, "trigger state")?;
@@ -3970,7 +4127,7 @@ fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             "detail": if configured { "configured" } else { "not configured" },
         }));
     }
-    let response = json!({
+    Ok(json!({
         "schema_version": API_SCHEMA_VERSION,
         "generated_at": (state.daemon.clock)(),
         "rules_path": ".tacet/triggers.json",
@@ -3984,7 +4141,11 @@ fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             .and_then(Value::as_u64)
             .unwrap_or(0),
         "observed_count": observed.map_or(0, |map| map.len()),
-    });
+    }))
+}
+
+fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let response = build_triggers_status_json(state)?;
     Ok(respond_json(
         StatusCode::OK,
         &response,
@@ -3992,17 +4153,68 @@ fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
     ))
 }
 
-fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+async fn handle_post_triggers_poll<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    if state.daemon.emergency_stop_active() {
+        return error_response(
+            StatusCode::CONFLICT,
+            "emergency_stop_active",
+            "emergency stop is active; trigger polling is paused",
+        );
+    }
+    let summary = match state.daemon.poll_triggers_once("api").await {
+        Ok(summary) => summary,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "trigger_poll_failed",
+                err,
+            );
+        }
+    };
+    let triggers = match build_triggers_status_json(&state) {
+        Ok(value) => value,
+        Err(failure) => return failure_response(failure),
+    };
+    let response = json!({
+        "schema_version": API_SCHEMA_VERSION,
+        "generated_at": (state.daemon.clock)(),
+        "status": summary.status,
+        "polled_at": summary.polled_at,
+        "sources_polled": summary.sources_polled,
+        "events": summary.events,
+        "enqueued": summary.enqueued,
+        "duplicate": summary.duplicate,
+        "queue_len": summary.queue_len,
+        "seen_count": summary.seen_count,
+        "audit_len": summary.audit_len,
+        "dropped_overflow": summary.dropped_overflow,
+        "observed_count": summary.observed_count,
+        "dispatched": summary.dispatched,
+        "succeeded": summary.succeeded,
+        "failed": summary.failed,
+        "triggers": triggers,
+    });
+    respond_json(StatusCode::OK, &response, MAX_TRIGGERS_RESPONSE_BYTES)
+}
+
+fn handle_settings<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
     let config = &state.daemon.config;
     let engine = &config.engine_config;
     let retention = &config.retention_policy;
     let notifications = &config.notifications;
+    let (active_driver, active_model) = state.daemon.active_driver_snapshot();
     let response = SettingsResponse {
         schema_version: API_SCHEMA_VERSION,
         generated_at: (state.daemon.clock)(),
         driver: SettingsDriverJson {
-            active: safe_setting_label(config.active_driver.as_deref(), MAX_PLANNING_LABEL_BYTES),
-            model: safe_setting_label(config.active_model.as_deref(), MAX_PLANNING_LABEL_BYTES),
+            active: safe_setting_label(active_driver.as_deref(), MAX_PLANNING_LABEL_BYTES),
+            model: safe_setting_label(active_model.as_deref(), MAX_PLANNING_LABEL_BYTES),
         },
         engine: SettingsEngineJson {
             context_token_budget: engine.context_token_budget,
@@ -4218,9 +4430,10 @@ fn browser_failure(error: BrowserError) -> ApiFailure {
         | "browser_tab_limit_reached" => StatusCode::CONFLICT,
         "browser_tab_permission_required" | "browser_network_denied" => StatusCode::FORBIDDEN,
         "too_many_browser_sessions" => StatusCode::TOO_MANY_REQUESTS,
-        "browser_profile_error" | "internal_error" | "browser_internal_error" => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        "browser_profile_error"
+        | "browser_backend_unavailable"
+        | "internal_error"
+        | "browser_internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     };
     ApiFailure::new(status, error.code(), error.message())
@@ -4635,22 +4848,171 @@ fn executable_on_path(name: &str) -> bool {
     })
 }
 
-fn handle_drivers() -> Response {
-    let quota =
-        |status: &str| json!({"status": status, "remaining_percent": null, "resets_at": null});
+const MAX_MODEL_NAME_BYTES: usize = 128;
+
+fn put_only_response() -> Response {
+    let mut response = error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "only PUT is allowed on this route",
+    );
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("PUT"));
+    response
+}
+
+fn validate_model_override(raw: Option<&Value>) -> Result<Option<String>, ApiFailure> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(ApiFailure::bad_request(
+            "invalid_model",
+            "model must be a string or null",
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_MODEL_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_model",
+            format!("model must not exceed {MAX_MODEL_NAME_BYTES} bytes"),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@'))
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_model",
+            "model contains unsupported characters",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+async fn handle_put_settings_driver<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(object) = body.as_object() else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "expected a JSON object with a driver field",
+        ));
+    };
+    let Some(raw_driver) = object.get("driver").and_then(Value::as_str) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "driver is required and must be a string",
+        ));
+    };
+    let normalized = raw_driver.trim().to_ascii_lowercase();
+    if parse_driver_kind(&normalized).is_none() {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "unsupported driver; expected one of: claude, codex, agy, opencode, api",
+        ));
+    }
+    let model = match validate_model_override(object.get("model")) {
+        Ok(model) => model,
+        Err(failure) => return failure_response(failure),
+    };
+    state
+        .daemon
+        .set_active_driver(normalized.clone(), model.clone());
+    let summary = match model.as_deref() {
+        Some(model) => format!("active driver updated to {normalized} (model: {model})"),
+        None => format!("active driver updated to {normalized}"),
+    };
+    state
+        .daemon
+        .audit("api", "settings.driver.updated", "ok", None, None, &summary)
+        .await;
+    respond_json(
+        StatusCode::OK,
+        &json!({
+            "schema_version": API_SCHEMA_VERSION,
+            "driver": {
+                "active": normalized,
+                "model": model,
+            },
+            "restart_required": false,
+        }),
+        MAX_SETTINGS_RESPONSE_BYTES,
+    )
+}
+
+fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
+    match transport {
+        tacet_drivers::DriverTransport::Auto => "auto",
+        tacet_drivers::DriverTransport::Acp => "acp",
+        tacet_drivers::DriverTransport::Cli => "cli",
+    }
+}
+
+fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
+    let (active_driver, _) = state.daemon.active_driver_snapshot();
+    let quota_json = |status: &str, resets_at: Option<&str>, message: Option<&str>| {
+        json!({
+            "status": status,
+            "remaining_percent": null,
+            "resets_at": resets_at,
+            "message": message,
+        })
+    };
     let mut drivers: Vec<Value> = DRIVER_CATALOG
         .iter()
         .map(|(kind, label, binary)| {
+            let driver_kind = crate::driver_provider::parse_driver_kind(kind)
+                .unwrap_or(tacet_drivers::DriverKind::Api);
+            let snap = state.daemon.driver_state.status_for_kind(driver_kind);
+            let quota = match snap.quota {
+                Some(tacet_drivers::DriverQuotaStatus::Available) => {
+                    quota_json("available", None, None)
+                }
+                Some(tacet_drivers::DriverQuotaStatus::Exhausted { reset_at, message }) => {
+                    quota_json("exhausted", reset_at.as_deref(), Some(message.as_str()))
+                }
+                None => quota_json("unknown", None, None),
+            };
             json!({
-                "kind": kind, "label": label, "binary": binary,
-                "detected": executable_on_path(binary), "configured": false,
-                "quota": quota("unknown"),
+                "kind": kind,
+                "label": label,
+                "binary": binary,
+                "detected": executable_on_path(binary),
+                "configured": snap.configured || active_driver.as_deref() == Some(*kind),
+                "active": snap.active || active_driver.as_deref() == Some(*kind),
+                "transport": snap.transport.map(transport_label),
+                "quota": quota,
             })
         })
         .collect();
+    let api_snap = state
+        .daemon
+        .driver_state
+        .status_for_kind(tacet_drivers::DriverKind::Api);
     drivers.push(json!({
-        "kind": "api", "label": "API key (optional)", "detected": false,
-        "configured": false, "quota": quota("not_applicable"),
+        "kind": "api",
+        "label": "API key (optional)",
+        "detected": false,
+        "configured": api_snap.configured || active_driver.as_deref() == Some("api"),
+        "active": api_snap.active || active_driver.as_deref() == Some("api"),
+        "transport": null,
+        "quota": quota_json("not_applicable", None, None),
     }));
     respond_json(
         StatusCode::OK,
@@ -5863,9 +6225,26 @@ struct CreateSessionRequest {
     members: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameSessionRequest {
+    title: String,
+}
+
 #[derive(Serialize)]
 struct SessionCreateResponse {
     session: SessionMetaJson,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnAttachmentInput {
+    name: String,
+    mime_type: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -5875,6 +6254,151 @@ struct TurnSubmitRequest {
     prompt: String,
     #[serde(default)]
     agent: Option<String>,
+    #[serde(default)]
+    attachments: Vec<TurnAttachmentInput>,
+}
+
+enum AttachmentKind {
+    Text,
+    Document,
+    Image,
+}
+
+fn classify_attachment_mime(raw_mime: &str) -> Option<(String, AttachmentKind)> {
+    let base = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let kind = match base.as_str() {
+        "text/plain"
+        | "text/markdown"
+        | "text/csv"
+        | "application/json"
+        | "application/x-ndjson"
+        | "text/xml"
+        | "application/xml"
+        | "application/yaml"
+        | "text/yaml"
+        | "application/toml" => AttachmentKind::Text,
+        "application/pdf"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/msword"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.ms-excel" => AttachmentKind::Document,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" => AttachmentKind::Image,
+        _ => return None,
+    };
+    Some((base, kind))
+}
+
+fn validate_attachment_filename(raw_name: &str) -> Result<String, ApiFailure> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ATTACHMENT_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_attachment_name",
+            format!("attachment filename must be 1..={MAX_ATTACHMENT_NAME_BYTES} bytes"),
+        ));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_attachment_name",
+            "attachment filename must be a single sanitized path segment",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clamp_attachment_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return (text.to_string(), false);
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    (truncated, true)
+}
+
+fn validate_and_format_attachments(
+    attachments: &[TurnAttachmentInput],
+) -> Result<Option<String>, ApiFailure> {
+    if attachments.is_empty() {
+        return Ok(None);
+    }
+    if attachments.len() > MAX_API_ATTACHMENTS {
+        return Err(ApiFailure::bad_request(
+            "too_many_attachments",
+            format!("at most {MAX_API_ATTACHMENTS} attachments are allowed per turn"),
+        ));
+    }
+
+    let mut total_bytes = 0usize;
+    let mut blocks = Vec::with_capacity(attachments.len());
+    let mut remaining_chars = MAX_ATTACHMENT_CONTEXT_CHARS;
+
+    for item in attachments {
+        let name = validate_attachment_filename(&item.name)?;
+        let (mime, kind) = classify_attachment_mime(&item.mime_type).ok_or_else(|| {
+            ApiFailure::bad_request(
+                "unsupported_attachment_type",
+                "attachment MIME type is not in the allowlist",
+            )
+        })?;
+        let text_len = item.text.as_deref().map(str::len).unwrap_or(0);
+        let effective_bytes = item.size_bytes.unwrap_or(text_len).max(text_len);
+        if effective_bytes > MAX_ATTACHMENT_BYTES {
+            return Err(ApiFailure::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attachment_too_large",
+                format!("attachment '{name}' exceeds {MAX_ATTACHMENT_BYTES} bytes"),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(effective_bytes);
+        if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err(ApiFailure::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attachments_too_large",
+                format!("total attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} bytes"),
+            ));
+        }
+
+        let block = match (&kind, item.text.as_deref()) {
+            (AttachmentKind::Text, Some(raw_text)) if !raw_text.trim().is_empty() => {
+                let redacted = tacet_core::redact::redact_secrets(raw_text);
+                let budget = remaining_chars.min(MAX_ATTACHMENT_TEXT_PREVIEW_CHARS);
+                if budget == 0 {
+                    format!(
+                        "[Attached file: {name} ({mime}, {effective_bytes} bytes) — content truncated to stay within turn budget]"
+                    )
+                } else {
+                    let (excerpt, truncated) = clamp_attachment_chars(&redacted, budget);
+                    remaining_chars = remaining_chars.saturating_sub(excerpt.chars().count());
+                    let suffix = if truncated { "\n[truncated]" } else { "" };
+                    format!(
+                        "[Attached file: {name} ({mime}, {effective_bytes} bytes)]\n{excerpt}{suffix}\n[/Attached file]"
+                    )
+                }
+            }
+            (AttachmentKind::Image, _) => format!(
+                "[Attached image: {name} ({mime}, {effective_bytes} bytes) — binary content omitted from context]"
+            ),
+            (AttachmentKind::Document, _) => format!(
+                "[Attached document: {name} ({mime}, {effective_bytes} bytes) — binary content omitted from context]"
+            ),
+            (AttachmentKind::Text, _) => {
+                format!("[Attached file: {name} ({mime}, {effective_bytes} bytes) — empty]")
+            }
+        };
+        blocks.push(block);
+    }
+
+    Ok(Some(blocks.join("\n\n")))
 }
 
 #[derive(Serialize)]

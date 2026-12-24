@@ -1022,11 +1022,22 @@ async fn http_api_serves_read_only_endpoints_and_pins_json_contract() {
     );
     assert_eq!(unknown_body["error"]["code"], "not_found");
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let response = http_method(addr, method, "/v1/sessions/alpha/metrics").await;
+        assert_eq!(response.status, 405, "method {method}");
+        assert_eq!(response.header("allow"), Some("GET"));
+        let body = response.json();
+        assert_eq!(body["error"]["code"], "method_not_allowed");
+    }
+    for method in ["POST", "PUT"] {
         let response = http_method(addr, method, "/v1/sessions/alpha").await;
         assert_eq!(response.status, 405, "method {method}");
         assert_eq!(response.header("allow"), Some("GET"));
         let body = response.json();
         assert_eq!(body["error"]["code"], "method_not_allowed");
+    }
+    for method in ["PATCH", "DELETE"] {
+        let response = http_method(addr, method, "/v1/sessions/alpha").await;
+        assert_eq!(response.status, 401, "method {method}");
     }
 
     // All GETs and refused methods leave the SQLite file byte-identical.
@@ -2374,6 +2385,26 @@ async fn http_put_json(
     let body = serde_json::to_vec(body).unwrap();
     let mut raw = format!(
         "PUT {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        raw.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    raw.push_str("\r\n");
+    let mut bytes = raw.into_bytes();
+    bytes.extend_from_slice(&body);
+    send_raw_http(addr, &bytes).await.unwrap()
+}
+
+async fn http_patch_json(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> HttpResponse {
+    let body = serde_json::to_vec(body).unwrap();
+    let mut raw = format!(
+        "PATCH {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
         body.len()
     );
     if let Some(token) = token {
@@ -7898,10 +7929,15 @@ async fn http_connectors_guided_activation_isolation_status_redaction_and_one_cl
     assert!(catalog_json["bindings"].as_array().unwrap().is_empty());
 
     let secret = "synthetic-email-app-password-value";
+    let real_bin = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let payload = json!({
         "template": "email",
         "agent": "inbox-agent",
         "config": {
+            "command": real_bin,
             "imap_host": "imap.example.com",
             "smtp_host": "smtp.example.com",
             "account": "assistant@example.com"
@@ -8043,6 +8079,7 @@ async fn http_connectors_guided_activation_isolation_status_redaction_and_one_cl
         custom.json()["binding"]["credential_fields"],
         json!(["NOTES_MCP_TOKEN"])
     );
+    assert_eq!(custom.json()["binding"]["status"], "missing_binary");
     let custom_path = connectors_dir
         .join("agents")
         .join("notes-agent")
@@ -8572,6 +8609,7 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
     let mut config = auth_config(&tmp, EngineConfig::default());
     config.browser_profiles_dir = tmp.path().join("browser-profiles");
     config.browser_network_policy_path = tmp.path().join("browser-network.json");
+    config.browser_backend_preference = tacet_daemon::BrowserBackendPreference::Simulated;
     let daemon = Daemon::new(
         config.clone(),
         StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
@@ -8911,6 +8949,681 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
         missing_stream.json()["error"]["code"],
         "browser_session_not_found"
     );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
+    let tmp = TempDir::new("settings_driver");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    // Non-PUT method is refused with 405.
+    let get_resp = http_get(addr, "/v1/settings/driver").await;
+    assert_eq!(get_resp.status, 405);
+
+    // Unauthenticated PUT is refused.
+    let unauth = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        None,
+        &json!({"driver": "claude"}),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+
+    // Unknown driver is refused.
+    let unknown = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "unknown-cli"}),
+    )
+    .await;
+    assert_eq!(unknown.status, 400);
+    assert_eq!(unknown.json()["error"]["code"], "invalid_driver");
+
+    // Unsafe or oversized model override is refused.
+    let bad_model = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "claude", "model": "bad; rm -rf /"}),
+    )
+    .await;
+    assert_eq!(bad_model.status, 400);
+    assert_eq!(bad_model.json()["error"]["code"], "invalid_model");
+
+    let long_model = "a".repeat(129);
+    let too_long = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "claude", "model": long_model}),
+    )
+    .await;
+    assert_eq!(too_long.status, 400);
+    assert_eq!(too_long.json()["error"]["code"], "invalid_model");
+
+    // Valid Bearer update succeeds and reflects in GET /v1/settings & GET /v1/drivers.
+    let updated = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "CLAUDE", "model": "claude-sonnet-4-5"}),
+    )
+    .await;
+    assert_eq!(updated.status, 200, "{}", updated.text());
+    assert_eq!(updated.json()["driver"]["active"], "claude");
+    assert_eq!(updated.json()["driver"]["model"], "claude-sonnet-4-5");
+    assert_eq!(updated.json()["restart_required"], false);
+
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert_eq!(settings.json()["driver"]["active"], "claude");
+    assert_eq!(settings.json()["driver"]["model"], "claude-sonnet-4-5");
+
+    let drivers = http_get(addr, "/v1/drivers").await;
+    assert_eq!(drivers.status, 200);
+    let list = drivers.json()["drivers"].as_array().unwrap().clone();
+    assert_eq!(
+        list.iter().find(|d| d["kind"] == "claude").unwrap()["configured"],
+        true
+    );
+    assert_eq!(
+        list.iter().find(|d| d["kind"] == "codex").unwrap()["configured"],
+        false
+    );
+
+    // Paired session cookie can also update the driver and clear model override.
+    let cookie = paired_panel_cookie(addr).await;
+    let body = r#"{"driver":"agy","model":null}"#;
+    let raw = format!(
+        "PUT /v1/settings/driver HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let paired_update = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+    assert_eq!(paired_update.status, 200, "{}", paired_update.text());
+    assert_eq!(paired_update.json()["driver"]["active"], "agy");
+    assert!(paired_update.json()["driver"]["model"].is_null());
+
+    // Audit trail records the updates without secrets.
+    let audit = http_get(addr, "/v1/audit?limit=10").await;
+    assert_eq!(audit.status, 200);
+    let events = audit.json()["events"].as_array().unwrap().clone();
+    assert!(events
+        .iter()
+        .any(|ev| ev["action"] == "settings.driver.updated"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn http_turn_attachments_validate_bounds_types_filenames_and_redact_secrets() {
+    let tmp = TempDir::new("turn_attachments");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&prompts)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let session_id = "attach-session";
+
+    // 1. Valid text attachment + image metadata summary (with secret redaction).
+    let synthetic_secret = ["sk", "1234567890abcdef1234567890abcdef"].join("-");
+    let ok_resp = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({
+            "prompt": "Summarize these files",
+            "attachments": [
+                {
+                    "name": "notes.md",
+                    "mime_type": "text/markdown; charset=utf-8",
+                    "text": format!("# Summary\nAPI_KEY={synthetic_secret}\nAll clear.")
+                },
+                {
+                    "name": "diagram.png",
+                    "mime_type": "image/png",
+                    "size_bytes": 4096
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ok_resp.status, 200, "{}", ok_resp.text());
+    let recorded = prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(prompt, _)| prompt.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        recorded.contains("[Attached file: notes.md (text/markdown"),
+        "{recorded}"
+    );
+    assert!(recorded.contains("All clear."), "{recorded}");
+    assert!(
+        !recorded.contains(&synthetic_secret),
+        "secret leaked: {recorded}"
+    );
+    assert!(
+        recorded.contains("[Attached image: diagram.png (image/png, 4096 bytes)"),
+        "{recorded}"
+    );
+
+    // 2. Oversized single attachment rejected with 413.
+    let huge_text = "x".repeat(16 * 1024 + 1);
+    let oversized = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({
+            "prompt": "Read this",
+            "attachments": [{
+                "name": "big.txt",
+                "mime_type": "text/plain",
+                "text": huge_text
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(oversized.status, 413, "{}", oversized.text());
+    assert_eq!(oversized.json()["error"]["code"], "attachment_too_large");
+
+    // 3. Traversal filename rejected with 400.
+    for bad_name in ["../etc/passwd", "sub/file.txt", "a\\b.txt", "..", ""] {
+        let bad = http_post_json(
+            addr,
+            &format!("/v1/sessions/{session_id}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({
+                "prompt": "Read this",
+                "attachments": [{
+                    "name": bad_name,
+                    "mime_type": "text/plain",
+                    "text": "hello"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(bad.status, 400, "bad_name={bad_name}: {}", bad.text());
+        assert_eq!(bad.json()["error"]["code"], "invalid_attachment_name");
+    }
+
+    // 4. Too many attachments rejected with 400.
+    let five: Vec<_> = (0..5)
+        .map(|i| json!({ "name": format!("f{i}.txt"), "mime_type": "text/plain", "text": "ok" }))
+        .collect();
+    let too_many = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({ "prompt": "Too many", "attachments": five }),
+    )
+    .await;
+    assert_eq!(too_many.status, 400, "{}", too_many.text());
+    assert_eq!(too_many.json()["error"]["code"], "too_many_attachments");
+
+    // 5. Disallowed MIME type rejected with 400.
+    let bad_mime = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({
+            "prompt": "Run this",
+            "attachments": [{
+                "name": "payload.exe",
+                "mime_type": "application/x-msdownload",
+                "size_bytes": 128
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(bad_mime.status, 400, "{}", bad_mime.text());
+    assert_eq!(
+        bad_mime.json()["error"]["code"],
+        "unsupported_attachment_type"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+struct StreamingProvider {
+    chunks: Vec<&'static str>,
+}
+
+impl LlmProvider for StreamingProvider {
+    fn complete<'a>(
+        &'a self,
+        _history: &'a SessionHistory,
+        _current_user_input: &'a str,
+        _scratchpad: &'a TurnScratchpad,
+        _tools: &'a [ToolSpec],
+        _nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        let answer = self.chunks.concat();
+        Box::pin(async move {
+            Ok(final_response(
+                &answer,
+                TokenUsage {
+                    prompt_tokens: 4,
+                    completion_tokens: 3,
+                    cached_tokens: 0,
+                },
+            ))
+        })
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        _history: &'a SessionHistory,
+        _current_user_input: &'a str,
+        _scratchpad: &'a TurnScratchpad,
+        _tools: &'a [ToolSpec],
+        _nudge: Option<&'a str>,
+        on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        let chunks = self.chunks.clone();
+        Box::pin(async move {
+            let mut answer = String::new();
+            let mut cb = on_delta;
+            for chunk in chunks {
+                if let Some(f) = cb.as_deref_mut() {
+                    f(chunk);
+                }
+                answer.push_str(chunk);
+            }
+            Ok(final_response(
+                &answer,
+                TokenUsage {
+                    prompt_tokens: 4,
+                    completion_tokens: 3,
+                    cached_tokens: 0,
+                },
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn http_sse_streams_answer_delta_without_persisting_partials() {
+    let dir = TempDir::new("sse-answer-delta");
+    let mut config = base_config(&dir, EngineConfig::default(), Duration::from_secs(2));
+    config.api_token = Some(ApiToken::new(TEST_API_TOKEN).unwrap());
+    let provider = StreamingProvider {
+        chunks: vec!["Hel", "lo ", "world"],
+    };
+    let daemon = Daemon::new(config.clone(), provider);
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let mut sse = SseConnection::open(addr, "/v1/events").await;
+    assert_eq!(sse.status, 200);
+    sse.read_handshake().await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Stream test"}),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let turn_res = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({"prompt": "Say hello"}),
+    )
+    .await;
+    assert_eq!(turn_res.status, 200, "{}", turn_res.text());
+    let turn_json = turn_res.json();
+    assert_eq!(turn_json["answer"], "Hello world");
+    let returned_events = turn_json["events"].as_array().unwrap();
+    assert!(
+        !returned_events
+            .iter()
+            .any(|event| event["type"] == "answer_delta"),
+        "answer_delta must not be recorded in returned turn events"
+    );
+
+    let events = collect_sse_until(&mut sse, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "turn_completed" && event["session_id"] == session_id)
+    })
+    .await;
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter(|event| event["session_id"] == session_id && event["type"] == "answer_delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, vec!["Hel", "lo ", "world"]);
+    assert!(events.iter().any(|event| {
+        event["session_id"] == session_id
+            && event["type"] == "turn_completed"
+            && event["final_answer"] == "Hello world"
+    }));
+
+    let detail = http_get(addr, &format!("/v1/sessions/{session_id}")).await;
+    assert_eq!(detail.status, 200, "{}", detail.text());
+    let messages = detail.json()["messages"].as_array().unwrap().clone();
+    let assistant_msgs: Vec<&Value> = messages
+        .iter()
+        .filter(|msg| msg["role"] == "assistant")
+        .collect();
+    assert_eq!(assistant_msgs.len(), 1);
+    assert_eq!(assistant_msgs[0]["content"], "Hello world");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_drivers_reports_configured_active_transport_and_exhausted_quota() {
+    let tmp = TempDir::new("drivers_real_status");
+    let drivers_path = tmp.path().join("drivers.json");
+    fs::write(
+        &drivers_path,
+        r#"{
+            "profiles": {
+                "claude-main": { "kind": "claude", "transport": "acp" },
+                "codex-backup": { "kind": "codex", "transport": "cli" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let driver_state = tacet_daemon::SharedDriverState::from_config_path(&drivers_path);
+    driver_state.set_active(
+        "claude-main",
+        tacet_drivers::DriverKind::Claude,
+        tacet_drivers::DriverTransport::Acp,
+    );
+    driver_state.record_error(
+        "claude-main",
+        tacet_drivers::DriverKind::Claude,
+        &tacet_drivers::DriverError::QuotaExhausted {
+            reset_at: Some("2026-12-25T12:00:00Z".to_string()),
+            message: "usage limit reached".to_string(),
+        },
+    );
+
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_driver_state(driver_state);
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let drivers = http_get(addr, "/v1/drivers").await;
+    assert_eq!(drivers.status, 200);
+    let body = drivers.json();
+    let list = body["drivers"].as_array().unwrap();
+
+    let claude = list.iter().find(|entry| entry["kind"] == "claude").unwrap();
+    assert_eq!(claude["configured"], true);
+    assert_eq!(claude["active"], true);
+    assert_eq!(claude["transport"], "acp");
+    assert_eq!(claude["quota"]["status"], "exhausted");
+    assert_eq!(claude["quota"]["resets_at"], "2026-12-25T12:00:00Z");
+    assert_eq!(claude["quota"]["message"], "usage limit reached");
+
+    let codex = list.iter().find(|entry| entry["kind"] == "codex").unwrap();
+    assert_eq!(codex["configured"], true);
+    assert_eq!(codex["active"], false);
+    assert_eq!(codex["transport"], "cli");
+    assert_eq!(codex["quota"]["status"], "available");
+
+    let agy = list.iter().find(|entry| entry["kind"] == "agy").unwrap();
+    assert_eq!(agy["configured"], false);
+    assert_eq!(agy["active"], false);
+    assert_eq!(agy["quota"]["status"], "unknown");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn http_sessions_rename_delete_auth_audit_and_active_turn_refusal() {
+    let dir = TempDir::new("session-rename-delete");
+    let mut config = base_config(&dir, EngineConfig::default(), Duration::from_secs(2));
+    config.api_token = Some(ApiToken::new(TEST_API_TOKEN).unwrap());
+    let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let provider = StubProvider::slow(started_tx, Arc::clone(&release));
+    let daemon = Daemon::new(config.clone(), provider);
+    let (addr, shutdown_tx, handle) = start_api_daemon(config.clone(), daemon).await;
+
+    let created = http_post_json(
+        addr,
+        "/v1/sessions",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Initial"}),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let session_id = created.json()["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Unauthenticated PATCH and DELETE must be rejected.
+    let unauth_patch = http_patch_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+        &json!({"title": "Nope"}),
+    )
+    .await;
+    assert_eq!(unauth_patch.status, 401);
+    let unauth_delete = http_delete_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        None,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(unauth_delete.status, 401);
+
+    // Validation errors on PATCH.
+    let empty_title = http_patch_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({"title": "   "}),
+    )
+    .await;
+    assert_eq!(empty_title.status, 400);
+    let ctrl_title = http_patch_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({"title": "bad\ntitle"}),
+    )
+    .await;
+    assert_eq!(ctrl_title.status, 400);
+    let long_title = http_patch_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({"title": "x".repeat(300)}),
+    )
+    .await;
+    assert_eq!(long_title.status, 413);
+    let missing_patch = http_patch_json(
+        addr,
+        "/v1/sessions/does-not-exist",
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Valid"}),
+    )
+    .await;
+    assert_eq!(missing_patch.status, 404);
+
+    // Valid rename updates both list and detail responses.
+    let renamed = http_patch_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({"title": "Renamed session"}),
+    )
+    .await;
+    assert_eq!(renamed.status, 200, "{}", renamed.text());
+    assert_eq!(renamed.json()["session"]["title"], "Renamed session");
+    let detail = http_get(addr, &format!("/v1/sessions/{session_id}")).await;
+    assert_eq!(detail.status, 200);
+    assert_eq!(detail.json()["session"]["title"], "Renamed session");
+    let list = http_get(addr, "/v1/sessions").await;
+    assert_eq!(list.status, 200);
+    assert!(list.json()["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == session_id && s["title"] == "Renamed session"));
+
+    // Start a slow turn and verify DELETE refuses with 409 while active.
+    let turn_session = session_id.clone();
+    let turn_task = tokio::spawn(async move {
+        http_post_json(
+            addr,
+            &format!("/v1/sessions/{turn_session}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({"prompt": "slow work"}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), started_rx.recv())
+        .await
+        .expect("slow turn started")
+        .unwrap();
+
+    let conflict_delete = http_delete_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(conflict_delete.status, 409, "{}", conflict_delete.text());
+    assert_eq!(conflict_delete.json()["error"]["code"], "session_active");
+
+    release.notify_waiters();
+    let turn_done = turn_task.await.unwrap();
+    assert_eq!(turn_done.status, 200, "{}", turn_done.text());
+
+    // Once idle, DELETE removes the session and cascades cleanly.
+    let deleted = http_delete_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(deleted.status, 200, "{}", deleted.text());
+    assert_eq!(deleted.json()["deleted"], true);
+    assert_eq!(
+        http_get(addr, &format!("/v1/sessions/{session_id}"))
+            .await
+            .status,
+        404
+    );
+    let delete_again = http_delete_json(
+        addr,
+        &format!("/v1/sessions/{session_id}"),
+        Some(TEST_API_TOKEN),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(delete_again.status, 404);
+
+    // Audit trail captures rename and delete actions.
+    let audit = http_get(addr, "/v1/audit?limit=20").await;
+    assert_eq!(audit.status, 200);
+    let audit_json = audit.json();
+    let actions: Vec<&str> = audit_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"session_rename"), "actions: {actions:?}");
+    assert!(actions.contains(&"session_delete"), "actions: {actions:?}");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_acp_permission_gate_slot_bridges_approvals_with_default_deny() {
+    use tacet_core::permissions::{ToolPermissionDecision, ToolPermissionGate};
+
+    let tmp = TempDir::new("acp_permission_gate");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.approval_timeout = Some(Duration::from_secs(5));
+    let slot = tacet_daemon::DaemonPermissionGateSlot::new();
+
+    // Before the daemon binds the slot, calls must be denied by default.
+    let before_bind = slot.check("write_file", r#"{"path":"README.md"}"#).await;
+    assert!(matches!(before_bind, ToolPermissionDecision::Deny(_)));
+
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_permission_gate_slot(slot.clone());
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let slot_for_check = slot.clone();
+    let check_task = tokio::spawn(async move {
+        slot_for_check
+            .check("write_file", r#"{"path":"notes.txt"}"#)
+            .await
+    });
+
+    // Wait for the approval request to appear in GET /v1/approvals.
+    let approval_id = {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let resp = http_get(addr, "/v1/approvals").await;
+            if let Some(id) = resp.json()["approvals"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_string)
+            {
+                break id;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for approval");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+
+    let cookie = paired_panel_cookie(addr).await;
+    let approve = http_post_cookie_json(
+        addr,
+        &format!("/v1/approvals/{approval_id}/approve"),
+        &cookie,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(approve.status, 200, "{}", approve.text());
+
+    let decision = check_task.await.unwrap();
+    assert_eq!(decision, ToolPermissionDecision::Allow);
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();

@@ -11,6 +11,9 @@ use tacet_dashboard::client::{
     AuthStatus, DEFAULT_ARCHIVE_LIMIT, DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_AUDIT_EXPORT_LIMIT,
     DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
 };
+use tacet_dashboard::local_daemon::{
+    ensure_local_daemon, stop_owned_daemon, LocalDaemonStartResult,
+};
 use tacet_dashboard::sse::{LiveControl, LiveOptions, LiveSink};
 use tacet_dashboard::view::{
     config_view, ArchivePageView, DashboardConfigView, HealthView, LiveStatusView, MetricsPageView,
@@ -85,6 +88,7 @@ struct AppState {
     backend: Mutex<Result<Arc<DashboardBackend>, DashboardError>>,
     live: Mutex<Option<LiveControl>>,
     live_generation: AtomicU64,
+    owned_daemon: Mutex<Option<std::process::Child>>,
 }
 
 impl AppState {
@@ -93,6 +97,7 @@ impl AppState {
             backend: Mutex::new(DashboardBackend::from_env().map(Arc::new)),
             live: Mutex::new(None),
             live_generation: AtomicU64::new(0),
+            owned_daemon: Mutex::new(None),
         }
     }
 
@@ -125,6 +130,12 @@ fn dashboard_config(state: State<'_, AppState>) -> DashboardConfigView {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     config_view(guard.as_ref().map(|backend| backend.config()))
+}
+
+#[tauri::command]
+async fn start_local_daemon(state: State<'_, AppState>) -> Result<LocalDaemonStartResult, String> {
+    let backend = state.backend()?;
+    Ok(ensure_local_daemon(&backend, &state.owned_daemon).await)
 }
 
 #[tauri::command]
@@ -252,6 +263,28 @@ async fn create_session(
 }
 
 #[tauri::command]
+async fn rename_session(
+    state: State<'_, AppState>,
+    session: String,
+    title: String,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .rename_session(&session, &title)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn delete_session(state: State<'_, AppState>, session: String) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .delete_session(&session)
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_session(
     state: State<'_, AppState>,
     session: String,
@@ -269,10 +302,11 @@ async fn send_turn(
     session: String,
     prompt: String,
     agent: Option<String>,
+    attachments: Option<Vec<Value>>,
 ) -> Result<Value, String> {
     let backend = state.backend()?;
     backend
-        .send_turn(&session, &prompt, agent.as_deref())
+        .send_turn(&session, &prompt, agent.as_deref(), attachments.as_deref())
         .await
         .map_err(|error| error.message)
 }
@@ -515,6 +549,18 @@ async fn fetch_routine_runs(
 }
 
 #[tauri::command]
+async fn fetch_triggers(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.get_triggers().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn poll_triggers(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.poll_triggers().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_task(state: State<'_, AppState>, id: String) -> Result<Value, String> {
     let backend = state.backend()?;
     backend.get_task(&id).await.map_err(|error| error.message)
@@ -666,6 +712,19 @@ async fn fetch_planning(state: State<'_, AppState>) -> Result<Value, String> {
 async fn fetch_settings(state: State<'_, AppState>) -> Result<Value, String> {
     let backend = state.backend()?;
     backend.settings().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn save_active_driver(
+    state: State<'_, AppState>,
+    driver: String,
+    model: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .save_active_driver(&driver, model.as_deref())
+        .await
+        .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -927,6 +986,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             dashboard_config,
+            start_local_daemon,
             connect_daemon,
             auth_status,
             set_bearer_token,
@@ -938,6 +998,8 @@ fn main() {
             fetch_health,
             fetch_sessions,
             create_session,
+            rename_session,
+            delete_session,
             fetch_session,
             send_turn,
             interrupt_session,
@@ -962,6 +1024,8 @@ fn main() {
             update_routine,
             delete_routine,
             run_routine,
+            fetch_triggers,
+            poll_triggers,
             fetch_routine_runs,
             launch_task,
             validate_pr,
@@ -977,6 +1041,7 @@ fn main() {
             fetch_drivers,
             fetch_planning,
             fetch_settings,
+            save_active_driver,
             fetch_permissions,
             save_permissions,
             fetch_team,
@@ -1013,9 +1078,22 @@ fn main() {
                 if let Some(state) = window.try_state::<AppState>() {
                     state.live_generation.fetch_add(1, Ordering::SeqCst);
                     state.stop_live();
+                    stop_owned_daemon(&state.owned_daemon);
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tacet app");
+        .build(tauri::generate_context!())
+        .expect("error while building tacet app")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
+            ) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.live_generation.fetch_add(1, Ordering::SeqCst);
+                    state.stop_live();
+                    stop_owned_daemon(&state.owned_daemon);
+                }
+            }
+        });
 }

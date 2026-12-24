@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, Transaction};
 use crate::error::StoreError;
 
 /// Current production schema version stored in `PRAGMA user_version`.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE sessions (
@@ -261,6 +261,20 @@ CREATE INDEX idx_auth_sessions_expires_at
     ON auth_sessions(expires_at);
 "#;
 
+const SCHEMA_V13: &str = r#"
+CREATE TABLE routine_schedules (
+    routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,
+    expression TEXT NOT NULL,
+    next_run_at INTEGER NOT NULL,
+    last_due_at INTEGER,
+    last_run_at INTEGER,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_routine_schedules_next_run
+    ON routine_schedules(next_run_at);
+"#;
+
 fn migrate_v7_audit_chain(tx: &Transaction<'_>) -> Result<(), StoreError> {
     tx.execute_batch(
         "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT NOT NULL DEFAULT '';
@@ -335,6 +349,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(10, SCHEMA_V10),
     Migration::sql(11, SCHEMA_V11),
     Migration::sql(12, SCHEMA_V12),
+    Migration::sql(13, SCHEMA_V13),
 ];
 
 /// Enables foreign keys on this connection and applies pending production
@@ -551,6 +566,7 @@ mod tests {
         assert!(table_exists(&conn, "routines"));
         assert!(table_exists(&conn, "routine_runs"));
         assert!(table_exists(&conn, "auth_sessions"));
+        assert!(table_exists(&conn, "routine_schedules"));
         let sessions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE id = 'old'",
@@ -570,8 +586,8 @@ mod tests {
 
     #[test]
     fn production_migrations_are_contiguous_and_match_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 12);
-        assert_eq!(MIGRATIONS.len(), 12);
+        assert_eq!(SCHEMA_VERSION, 13);
+        assert_eq!(MIGRATIONS.len(), 13);
         assert_eq!(MIGRATIONS[0].target_version, 1);
         assert_eq!(MIGRATIONS[1].target_version, 2);
         assert_eq!(MIGRATIONS[2].target_version, 3);
@@ -583,6 +599,8 @@ mod tests {
         assert_eq!(MIGRATIONS[8].target_version, 9);
         assert_eq!(MIGRATIONS[9].target_version, 10);
         assert_eq!(MIGRATIONS[10].target_version, 11);
+        assert_eq!(MIGRATIONS[11].target_version, 12);
+        assert_eq!(MIGRATIONS[12].target_version, 13);
         validate_migration_plan(MIGRATIONS, SCHEMA_VERSION).unwrap();
         let conn = fresh_connection();
         assert!(table_exists(&conn, "audit_events"));
@@ -590,6 +608,7 @@ mod tests {
         assert!(table_exists(&conn, "daily_agent_usage"));
         assert!(table_exists(&conn, "routines"));
         assert!(table_exists(&conn, "routine_runs"));
+        assert!(table_exists(&conn, "routine_schedules"));
         assert!(table_exists(&conn, "auth_sessions"));
         assert!(table_exists(&conn, "connector_bindings"));
         assert!(table_exists(&conn, "handoffs"));
@@ -697,6 +716,7 @@ mod tests {
             "mission_checkpoints",
             "routines",
             "routine_runs",
+            "routine_schedules",
             "handoffs",
             "connector_bindings",
         ] {

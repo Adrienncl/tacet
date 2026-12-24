@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import {
   Activity,
+  Bell,
   Check,
   CheckCircle2,
   Code2,
@@ -31,7 +32,18 @@ import type {
   PairedSessionInfo,
 } from "../types";
 import type { ThemePreference } from "../lib/theme";
+import {
+  getNotificationPermission,
+  getNotificationsEnabled,
+  requestNotificationPermission,
+  setNotificationsEnabled,
+  type NotificationPermissionState,
+} from "../lib/notifications";
 import { formatTimestamp } from "../lib/httpTransport";
+import {
+  DEFAULT_DRIVER_OPTIONS,
+  validateDriverSelection,
+} from "../lib/onboarding";
 import { api, isTauriRuntime } from "../lib/tauri";
 import {
   Badge,
@@ -49,6 +61,8 @@ interface SettingsViewProps {
   authStatus: AuthStatus;
   health: HealthView | null;
   drivers: DriverInfo[];
+  activeDriver: string | null;
+  activeModel: string | null;
   devMode: boolean;
   theme: ThemePreference;
   pairedSessions: PairedSessionInfo[];
@@ -57,6 +71,7 @@ interface SettingsViewProps {
   onThemeChange: (theme: ThemePreference) => void;
   onOpenDevMode: () => void;
   onConnectDaemon: (url: string) => Promise<void>;
+  onSaveActiveDriver: (driver: string, model: string | null) => Promise<void>;
   onPairWithCode: (code: string) => Promise<void>;
   onMintPairingCode: () => Promise<MintedPairingCode | null>;
   onSetBearerToken: (token: string) => Promise<void>;
@@ -70,6 +85,8 @@ export function SettingsView({
   authStatus,
   health,
   drivers,
+  activeDriver,
+  activeModel,
   devMode,
   theme,
   pairedSessions,
@@ -78,6 +95,7 @@ export function SettingsView({
   onThemeChange,
   onOpenDevMode,
   onConnectDaemon,
+  onSaveActiveDriver,
   onPairWithCode,
   onMintPairingCode,
   onSetBearerToken,
@@ -88,6 +106,38 @@ export function SettingsView({
   const [serverUrl, setServerUrl] = useState(
     config?.api_url || "http://127.0.0.1:7878",
   );
+  const [selectedDriver, setSelectedDriver] = useState(
+    activeDriver || "claude",
+  );
+  const [modelOverride, setModelOverride] = useState(activeModel || "");
+  const [driverBusy, setDriverBusy] = useState(false);
+  const [driverError, setDriverError] = useState<string | null>(null);
+  const [driverSaved, setDriverSaved] = useState(false);
+  const [notifEnabled, setNotifEnabled] = useState(() =>
+    getNotificationsEnabled(),
+  );
+  const [notifPermission, setNotifPermission] =
+    useState<NotificationPermissionState>(() => getNotificationPermission());
+
+  const handleToggleNotifications = async (checked: boolean) => {
+    if (!checked) {
+      setNotificationsEnabled(false);
+      setNotifEnabled(false);
+      return;
+    }
+    let perm = getNotificationPermission();
+    if (perm === "default") {
+      perm = await requestNotificationPermission();
+    }
+    setNotifPermission(perm);
+    if (perm === "granted") {
+      setNotificationsEnabled(true);
+      setNotifEnabled(true);
+    } else {
+      setNotificationsEnabled(false);
+      setNotifEnabled(false);
+    }
+  };
   const [pairingCode, setPairingCode] = useState("");
   const [bearerToken, setBearerToken] = useState("");
   const [showManualAuth, setShowManualAuth] = useState(false);
@@ -202,6 +252,45 @@ export function SettingsView({
     } catch (err) {
       setUpdateInstalling(false);
       setUpdateError(String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (activeDriver) {
+      setSelectedDriver(activeDriver);
+    }
+  }, [activeDriver]);
+
+  useEffect(() => {
+    setModelOverride(activeModel || "");
+  }, [activeModel]);
+
+  const handleSaveDriver = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (driverBusy) return;
+    const validationError = validateDriverSelection(
+      selectedDriver,
+      modelOverride,
+    );
+    if (validationError) {
+      setDriverError(validationError);
+      setDriverSaved(false);
+      return;
+    }
+    setDriverBusy(true);
+    setDriverError(null);
+    setDriverSaved(false);
+    try {
+      await onSaveActiveDriver(
+        selectedDriver,
+        modelOverride.trim() ? modelOverride.trim() : null,
+      );
+      setDriverSaved(true);
+      window.setTimeout(() => setDriverSaved(false), 2500);
+    } catch (err) {
+      setDriverError(String(err));
+    } finally {
+      setDriverBusy(false);
     }
   };
 
@@ -364,6 +453,46 @@ export function SettingsView({
           </div>
         </Card>
 
+        {/* Desktop notifications */}
+        <Card>
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-soft text-accent">
+                <Bell className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-ink">
+                  Notifications bureau
+                </h2>
+                <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
+                  Alerte lorsque l'application est en arrière-plan pour les
+                  approbations en attente et les routines terminées (sans
+                  arguments ni secrets).
+                </p>
+                {notifPermission === "denied" && (
+                  <p className="mt-1 text-[11px] text-warning">
+                    Permission refusée par le navigateur ou le système.
+                  </p>
+                )}
+                {notifPermission === "unsupported" && (
+                  <p className="mt-1 text-[11px] text-ink-muted">
+                    Les notifications natives ne sont pas disponibles ici.
+                  </p>
+                )}
+              </div>
+            </div>
+            {notifPermission !== "unsupported" && (
+              <Switch
+                checked={notifEnabled && notifPermission === "granted"}
+                onChange={(checked) => {
+                  void handleToggleNotifications(checked);
+                }}
+                ariaLabel="Activer les notifications bureau"
+              />
+            )}
+          </div>
+        </Card>
+
         {/* Developer Mode toggle */}
         <Card>
           <div className="flex items-center justify-between gap-4">
@@ -453,8 +582,82 @@ export function SettingsView({
           <SectionHeading
             icon={<Cpu className="h-4 w-4" />}
             title="Abonnements & Quotas"
-            description="État des abonnements IA détectés sur le serveur, sans clé API obligatoire."
+            description="Choisissez votre abonnement IA par défaut et suivez l'état des CLI détectés, sans clé API obligatoire."
           />
+
+          <form
+            onSubmit={(e) => void handleSaveDriver(e)}
+            className="grid grid-cols-1 gap-3 rounded-xl border border-border-subtle bg-canvas/70 p-3.5 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+          >
+            <div className="space-y-1">
+              <label
+                htmlFor="active-driver-select"
+                className="block text-[11.5px] font-medium text-ink"
+              >
+                Driver actif
+              </label>
+              <select
+                id="active-driver-select"
+                value={selectedDriver}
+                onChange={(e) => setSelectedDriver(e.target.value)}
+                className="h-9 w-full rounded-lg border border-border bg-canvas px-2.5 text-xs text-ink outline-none focus:border-accent"
+              >
+                {DEFAULT_DRIVER_OPTIONS.map((opt) => {
+                  const found = drivers.find(
+                    (d) => (d.kind || d.id || "").toLowerCase() === opt.kind,
+                  );
+                  const detected = Boolean(
+                    found?.detected ?? found?.authenticated ?? found?.available,
+                  );
+                  const suffix = opt.subscription
+                    ? detected
+                      ? " (détecté)"
+                      : " (non détecté)"
+                    : "";
+                  return (
+                    <option key={opt.kind} value={opt.kind}>
+                      {opt.label}
+                      {suffix}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label
+                htmlFor="active-model-input"
+                className="block text-[11.5px] font-medium text-ink"
+              >
+                Modèle (optionnel)
+              </label>
+              <Input
+                id="active-model-input"
+                type="text"
+                value={modelOverride}
+                onChange={(e) => setModelOverride(e.target.value)}
+                placeholder="Défaut du driver"
+                className="h-9 font-mono text-xs"
+              />
+            </div>
+            <Button
+              type="submit"
+              variant="primary"
+              size="md"
+              loading={driverBusy}
+            >
+              {driverSaved ? (
+                <>
+                  <Check className="h-3.5 w-3.5" />
+                  Enregistré
+                </>
+              ) : (
+                "Enregistrer"
+              )}
+            </Button>
+          </form>
+          {driverError && (
+            <p className="text-xs text-danger">{driverError}</p>
+          )}
 
           {drivers.length === 0 ? (
             <EmptyState

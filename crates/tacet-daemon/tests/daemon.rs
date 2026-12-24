@@ -1074,3 +1074,255 @@ fn sigterm_shuts_down_cleanly_and_never_leaks_secrets() {
         "API key must never reach the database"
     );
 }
+
+#[tokio::test]
+async fn bot_profile_description_and_scoped_memory_are_injected_without_mutating_sqlite() {
+    let tmp = TempDir::new("scoped-memory-injection");
+    let agents_dir = tmp.path().join("agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("alpha.json"),
+        serde_json::json!({
+            "name": "alpha",
+            "role": "reviewer",
+            "driver": "opencode",
+            "description": "Always answer like a meticulous research analyst.",
+            "memory_scope": "alpha-private"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agents_dir.join("beta.json"),
+        serde_json::json!({
+            "name": "beta",
+            "role": "dev",
+            "driver": "opencode",
+            "description": "Pragmatic builder focused on shipping.",
+            "memory_scope": "beta-private"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    config.agents_dir = agents_dir;
+
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .insert_memory_scoped(
+                tacet_store::MemoryCategory::Fact,
+                "alpha-secret-note-123",
+                "user",
+                "alpha-private",
+            )
+            .unwrap();
+        store
+            .insert_memory_scoped(
+                tacet_store::MemoryCategory::Fact,
+                "beta-secret-note-456",
+                "user",
+                "beta-private",
+            )
+            .unwrap();
+        store
+            .insert_memory_scoped(
+                tacet_store::MemoryCategory::Rule,
+                "shared-general-rule-789",
+                "user",
+                tacet_store::DEFAULT_MEMORY_SCOPE,
+            )
+            .unwrap();
+    }
+
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&seen)));
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+
+    let alpha_reply = request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "sess-alpha", "agent": "alpha", "prompt": "Hello"}),
+    )
+    .await;
+    assert_eq!(alpha_reply["ok"], true, "alpha reply: {alpha_reply}");
+
+    let beta_reply = request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "sess-beta", "agent": "beta", "prompt": "Hello"}),
+    )
+    .await;
+    assert_eq!(beta_reply["ok"], true, "beta reply: {beta_reply}");
+
+    let mention_reply = request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "sess-mention", "prompt": "@alpha check this"}),
+    )
+    .await;
+    assert_eq!(mention_reply["ok"], true, "mention reply: {mention_reply}");
+
+    {
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+
+        let alpha_sys = calls[0]
+            .1
+            .iter()
+            .find(|m| m.role == ConversationRole::System)
+            .expect("alpha system message")
+            .content
+            .clone();
+        assert!(alpha_sys.contains("Always answer like a meticulous research analyst."));
+        assert!(alpha_sys.contains("alpha-secret-note-123"));
+        assert!(alpha_sys.contains("shared-general-rule-789"));
+        assert!(
+            !alpha_sys.contains("beta-secret-note-456"),
+            "alpha must never see beta private memory"
+        );
+
+        let beta_sys = calls[1]
+            .1
+            .iter()
+            .find(|m| m.role == ConversationRole::System)
+            .expect("beta system message")
+            .content
+            .clone();
+        assert!(beta_sys.contains("Pragmatic builder focused on shipping."));
+        assert!(beta_sys.contains("beta-secret-note-456"));
+        assert!(beta_sys.contains("shared-general-rule-789"));
+        assert!(
+            !beta_sys.contains("alpha-secret-note-123"),
+            "beta must never see alpha private memory"
+        );
+
+        let mention_sys = calls[2]
+            .1
+            .iter()
+            .find(|m| m.role == ConversationRole::System)
+            .expect("mention system message")
+            .content
+            .clone();
+        assert!(mention_sys.contains("alpha-secret-note-123"));
+        assert!(!mention_sys.contains("beta-secret-note-456"));
+    }
+
+    // Persisted SQLite history must remain clean (no injected profile/memory snapshot).
+    let store = Store::open(&config.database_path).unwrap();
+    let stored = store.load_messages("sess-alpha").unwrap();
+    assert_eq!(stored.len(), 3);
+    let stored_sys = stored
+        .iter()
+        .find(|m| m.role == MessageRole::System)
+        .expect("stored system message");
+    assert!(!stored_sys.content.contains("alpha-secret-note-123"));
+    assert!(!stored_sys
+        .content
+        .contains("Always answer like a meticulous research analyst."));
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().unwrap();
+}
+
+struct SaveMemoryCallingProvider {
+    called: AtomicU64,
+}
+
+impl LlmProvider for SaveMemoryCallingProvider {
+    fn complete<'a>(
+        &'a self,
+        _history: &'a SessionHistory,
+        _current_user_input: &'a str,
+        _scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        _nudge: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        let step = self.called.fetch_add(1, Ordering::SeqCst);
+        let has_save = tools.iter().any(|t| t.name == "save_memory");
+        let has_recall = tools.iter().any(|t| t.name == "recall_memory");
+        Box::pin(async move {
+            assert!(has_save, "save_memory tool must be registered");
+            assert!(has_recall, "recall_memory tool must be registered");
+            if step == 0 {
+                let fake_token = ["sk-", "1234567890", "abcdefghijklmnop"].concat();
+                let args = json!({
+                    "content": format!("Remember token {fake_token} for staging"),
+                    "category": "rule"
+                })
+                .to_string();
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::ToolCalls(vec![ToolCall {
+                        id: "call-save-1".to_string(),
+                        name: "save_memory".to_string(),
+                        arguments_json: args,
+                    }]),
+                    usage: TokenUsage::default(),
+                })
+            } else {
+                Ok(LlmResponse {
+                    output: LlmTurnOutput::FinalAnswer("Saved safely.".to_string()),
+                    usage: TokenUsage::default(),
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn save_memory_tool_redacts_secrets_and_writes_to_active_agent_scope() {
+    let tmp = TempDir::new("save-memory-tool");
+    let agents_dir = tmp.path().join("agents");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::write(
+        agents_dir.join("atlas.json"),
+        serde_json::json!({
+            "name": "atlas",
+            "role": "dev",
+            "driver": "opencode",
+            "memory_scope": "atlas-scope",
+            "permissions": {
+                "allow": [
+                    {"tool": "save_memory"},
+                    {"tool": "recall_memory"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut config = base_config(&tmp, EngineConfig::default(), Duration::from_secs(2));
+    config.agents_dir = agents_dir;
+
+    let daemon = Daemon::new(
+        config.clone(),
+        SaveMemoryCallingProvider {
+            called: AtomicU64::new(0),
+        },
+    );
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+
+    let reply = request(
+        &config.socket_path,
+        &json!({"op": "turn", "session_id": "sess-save", "agent": "atlas", "prompt": "remember this"}),
+    )
+    .await;
+    assert_eq!(reply["ok"], true, "reply: {reply}");
+
+    let store = Store::open(&config.database_path).unwrap();
+    let atlas_entries = store
+        .search_memory_scoped("", None, Some("atlas-scope"), 10)
+        .unwrap();
+    assert_eq!(atlas_entries.len(), 1);
+    assert_eq!(atlas_entries[0].category, tacet_store::MemoryCategory::Rule);
+    let fake_token = ["sk-", "1234567890", "abcdefghijklmnop"].concat();
+    assert!(!atlas_entries[0].content.contains(&fake_token));
+    assert!(atlas_entries[0].content.contains("for staging"));
+
+    let other_entries = store
+        .search_memory_scoped("", None, Some("other-scope"), 10)
+        .unwrap();
+    assert!(other_entries.is_empty());
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().unwrap();
+}

@@ -21,6 +21,22 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_URL_BYTES: usize = 2048;
 /// Per-call timeout for `http_fetch` (including redirects and body download).
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default zero-API-key public search endpoint for `web_search`.
+pub const DEFAULT_WEB_SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
+/// Environment variable overriding the `web_search` endpoint URL.
+pub const ENV_WEB_SEARCH_URL: &str = "TACET_WEB_SEARCH_URL";
+/// Default number of results returned by `web_search`.
+pub const DEFAULT_SEARCH_RESULTS: usize = 5;
+/// Maximum number of results returned by `web_search`.
+pub const MAX_SEARCH_RESULTS: usize = 10;
+/// Maximum UTF-8 byte length accepted for a `web_search` query.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 512;
+/// Maximum characters in one extracted result title.
+const MAX_SEARCH_TITLE_CHARS: usize = 200;
+/// Maximum characters in one extracted result snippet.
+const MAX_SEARCH_SNIPPET_CHARS: usize = 320;
+/// Maximum characters emitted by `web_search` before `OutputVault` budgeting.
+pub const MAX_SEARCH_OUTPUT_CHARS: usize = 8 * 1024;
 const MAX_POLICY_ENTRIES: usize = 128;
 
 /// Allow/deny policy loaded from a bounded JSON file (default path
@@ -205,11 +221,11 @@ impl Tool for HttpFetchTool {
     }
 }
 
-async fn fetch_inner(
+async fn fetch_body_with_policy(
     client: &reqwest::Client,
     policy: &NetworkPolicy,
     raw_url: &str,
-) -> Result<String, String> {
+) -> Result<(reqwest::StatusCode, String, String), String> {
     let mut current = parse_http_url(raw_url)?;
     let mut redirects = 0usize;
     loop {
@@ -276,16 +292,386 @@ async fn fetch_inner(
             }
             body_bytes.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&body_bytes);
+        let body = String::from_utf8_lossy(&body_bytes).into_owned();
+        return Ok((status, content_type, body));
+    }
+}
 
-        let cleaned = if content_type.contains("html") || body.trim_start().starts_with('<') {
-            strip_html_to_text(&body)
-        } else {
-            body.into_owned()
+async fn fetch_inner(
+    client: &reqwest::Client,
+    policy: &NetworkPolicy,
+    raw_url: &str,
+) -> Result<String, String> {
+    let (status, content_type, body) = fetch_body_with_policy(client, policy, raw_url).await?;
+    let cleaned = if content_type.contains("html") || body.trim_start().starts_with('<') {
+        strip_html_to_text(&body)
+    } else {
+        body
+    };
+    Ok(format!("[HTTP {status}]\n{cleaned}"))
+}
+
+/// One structured search hit extracted from HTML search results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Native Rust web search tool enforcing [`NetworkPolicy`], timeouts, response
+/// size caps, and compact structured output extraction.
+pub struct WebSearchTool {
+    client: Result<reqwest::Client, String>,
+    policy: Result<NetworkPolicy, String>,
+    endpoint: String,
+}
+
+impl WebSearchTool {
+    /// Builds the tool with an explicit in-memory policy and default endpoint.
+    pub fn new(policy: NetworkPolicy) -> Self {
+        Self::with_endpoint(policy, default_web_search_url())
+    }
+
+    /// Builds the tool with an explicit policy and custom search endpoint URL.
+    pub fn with_endpoint(policy: NetworkPolicy, endpoint: String) -> Self {
+        Self {
+            client: build_http_client(),
+            policy: Ok(policy),
+            endpoint,
+        }
+    }
+
+    /// Builds the tool from a policy file path (missing file means default deny).
+    pub fn with_policy_path(path: &Path) -> Result<Self, String> {
+        let policy = NetworkPolicy::from_file(path)?.unwrap_or_default();
+        Ok(Self::new(policy))
+    }
+
+    /// Executes a bounded web search under the configured policy and limits.
+    pub async fn search(&self, query: &str, max_results: usize) -> Result<String, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("Paramètre 'query' vide interdit".to_string());
+        }
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(format!(
+                "Requête trop longue (max {MAX_SEARCH_QUERY_BYTES} octets)"
+            ));
+        }
+        let client = self.client.as_ref().map_err(|e| e.clone())?;
+        let policy = self.policy.as_ref().map_err(|e| e.clone())?;
+        let limit = max_results.clamp(1, MAX_SEARCH_RESULTS);
+
+        let mut url = parse_http_url(&self.endpoint)?;
+        url.query_pairs_mut().append_pair("q", query);
+        let target = url.as_str().to_string();
+
+        let (_status, _content_type, body) = tokio::time::timeout(
+            FETCH_TIMEOUT,
+            fetch_body_with_policy(client, policy, &target),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Timeout HTTP dépassé ({}s) pour la recherche web",
+                FETCH_TIMEOUT.as_secs()
+            )
+        })??;
+
+        let results = parse_search_results(&body, limit);
+        Ok(format_search_results(query, &results))
+    }
+}
+
+impl Default for WebSearchTool {
+    fn default() -> Self {
+        Self {
+            client: build_http_client(),
+            policy: NetworkPolicy::load_default(),
+            endpoint: default_web_search_url(),
+        }
+    }
+}
+
+fn default_web_search_url() -> String {
+    std::env::var(ENV_WEB_SEARCH_URL)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_WEB_SEARCH_URL.to_string())
+}
+
+impl Tool for WebSearchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_search",
+            short_description: "Search the public web (returns bounded title/url/snippet list).",
+            parameters_json_schema: r#"{"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":10}},"required":["query"]}"#,
+        }
+    }
+
+    fn is_network_tool(&self) -> bool {
+        true
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let args: Value =
+                serde_json::from_str(arguments_json).map_err(|e| format!("JSON invalide: {e}"))?;
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Paramètre 'query' manquant".to_string())?;
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(DEFAULT_SEARCH_RESULTS);
+            self.search(query, max_results).await
+        })
+    }
+}
+
+/// Extracts bounded structured search results (`title`, `url`, `snippet`) from
+/// DuckDuckGo HTML search pages in pure Rust.
+pub fn parse_search_results(html: &str, max_results: usize) -> Vec<SearchResult> {
+    let limit = max_results.clamp(1, MAX_SEARCH_RESULTS);
+    let mut results = Vec::new();
+    let mut cursor = 0usize;
+
+    while results.len() < limit && cursor < html.len() {
+        let Some(rel_anchor) = find_ascii_case_insensitive(&html.as_bytes()[cursor..], b"<a ")
+        else {
+            break;
+        };
+        let anchor_start = cursor + rel_anchor;
+        let Some(gt_rel) = html[anchor_start..].find('>') else {
+            break;
+        };
+        let open_tag = &html[anchor_start..anchor_start + gt_rel + 1];
+        let after_open = anchor_start + gt_rel + 1;
+
+        if !tag_has_class(open_tag, "result__a") {
+            cursor = after_open;
+            continue;
+        }
+
+        let Some(close_rel) = find_ascii_case_insensitive(&html.as_bytes()[after_open..], b"</a>")
+        else {
+            break;
+        };
+        let raw_title = &html[after_open..after_open + close_rel];
+        let title = clamp_chars(
+            &decode_html_entities(&strip_html_to_text(raw_title)).replace('\n', " "),
+            MAX_SEARCH_TITLE_CHARS,
+        );
+        let raw_href = extract_html_attr(open_tag, "href").unwrap_or_default();
+        let Some(url) = normalize_search_result_url(&raw_href) else {
+            cursor = after_open + close_rel + 4;
+            continue;
         };
 
-        return Ok(format!("[HTTP {status}]\n{cleaned}"));
+        let after_anchor = after_open + close_rel + 4;
+        let next_anchor =
+            find_ascii_case_insensitive(&html.as_bytes()[after_anchor..], b"result__a")
+                .map(|offset| after_anchor + offset)
+                .unwrap_or(html.len());
+        let snippet = extract_result_snippet(&html[after_anchor..next_anchor]);
+
+        if !title.is_empty() {
+            results.push(SearchResult {
+                title,
+                url,
+                snippet,
+            });
+        }
+        cursor = after_anchor;
     }
+
+    results
+}
+
+fn tag_has_class(tag: &str, class_name: &str) -> bool {
+    extract_html_attr(tag, "class")
+        .map(|val| val.split_whitespace().any(|c| c == class_name))
+        .unwrap_or(false)
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if bytes[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+            let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prev_ok && j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let quote = bytes[j];
+                if quote == b'"' || quote == b'\'' {
+                    let start = j + 1;
+                    let end = tag[start..].find(quote as char)? + start;
+                    return Some(decode_html_entities(&tag[start..end]));
+                }
+                let start = j;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
+                    j += 1;
+                }
+                return Some(decode_html_entities(&tag[start..j]));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_result_snippet(segment: &str) -> String {
+    let Some(rel_class) = find_ascii_case_insensitive(segment.as_bytes(), b"result__snippet")
+    else {
+        return String::new();
+    };
+    let class_pos = rel_class;
+    let Some(tag_start) = segment[..class_pos].rfind('<') else {
+        return String::new();
+    };
+    let Some(gt_rel) = segment[tag_start..].find('>') else {
+        return String::new();
+    };
+    let open_tag = &segment[tag_start..tag_start + gt_rel + 1];
+    let tag_name = open_tag[1..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('>')
+        .to_ascii_lowercase();
+    if tag_name.is_empty() {
+        return String::new();
+    }
+    let body_start = tag_start + gt_rel + 1;
+    let close_pat = format!("</{tag_name}>");
+    let body_end =
+        find_ascii_case_insensitive(&segment.as_bytes()[body_start..], close_pat.as_bytes())
+            .map(|offset| body_start + offset)
+            .unwrap_or(segment.len());
+    let cleaned = decode_html_entities(&strip_html_to_text(&segment[body_start..body_end]))
+        .replace('\n', " ");
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    clamp_chars(&collapsed, MAX_SEARCH_SNIPPET_CHARS)
+}
+
+fn normalize_search_result_url(raw_href: &str) -> Option<String> {
+    let trimmed = raw_href.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if trimmed.starts_with('/') {
+        format!("https://duckduckgo.com{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = Url::parse(&candidate).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if let Some((_, target)) = parsed.query_pairs().find(|(k, _)| k == "uddg") {
+        if let Ok(decoded) = Url::parse(target.trim()) {
+            if matches!(decoded.scheme(), "http" | "https") {
+                return Some(decoded.to_string());
+            }
+        }
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let decoded = input
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'");
+    if !decoded.contains("&#") {
+        return decoded;
+    }
+    let mut out = String::with_capacity(decoded.len());
+    let mut rest = decoded.as_str();
+    while let Some(idx) = rest.find("&#") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(semi) = after.find(';') {
+            let num = &after[..semi];
+            let parsed = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num.parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clamp_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Formats structured search results into a compact, bounded plain-text block.
+pub fn format_search_results(query: &str, results: &[SearchResult]) -> String {
+    if results.is_empty() {
+        return format!("No search results found for '{query}'.");
+    }
+    let mut out = format!("Search results for '{query}' ({}):\n", results.len());
+    for (idx, item) in results.iter().enumerate() {
+        let entry = if item.snippet.is_empty() {
+            format!("{}. {}\n   URL: {}\n", idx + 1, item.title, item.url)
+        } else {
+            format!(
+                "{}. {}\n   URL: {}\n   {}\n",
+                idx + 1,
+                item.title,
+                item.url,
+                item.snippet
+            )
+        };
+        if out.chars().count() + entry.chars().count() > MAX_SEARCH_OUTPUT_CHARS {
+            out.push_str("... [results truncated]\n");
+            break;
+        }
+        out.push_str(&entry);
+    }
+    out.trim_end().to_string()
 }
 
 /// Parses an `http(s)` URL and rejects embedded credentials and oversized URLs.

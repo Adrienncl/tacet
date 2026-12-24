@@ -24,6 +24,7 @@ import type {
   RoutineTriggerMode,
   TaskItem,
   TeamAgent,
+  TriggerStatusView,
 } from "../types";
 import {
   Badge,
@@ -40,10 +41,12 @@ import {
 interface TasksViewProps {
   tasks: TaskItem[];
   routines: RoutineItem[];
+  triggers: TriggerStatusView | null;
   planning: Record<string, unknown> | null;
   agents: TeamAgent[];
   devMode: boolean;
   onRefresh: () => Promise<void>;
+  onPollTriggers: () => Promise<void>;
   onLaunchTask: (
     input: string,
     options: { push: boolean; pr: boolean },
@@ -132,10 +135,12 @@ function StatusBadge({ status }: { status?: string }) {
 export function TasksView({
   tasks,
   routines,
+  triggers,
   planning,
   agents,
   devMode,
   onRefresh,
+  onPollTriggers,
   onLaunchTask,
   onSelectTask,
   onCreateRoutine,
@@ -172,6 +177,7 @@ export function TasksView({
   >({});
   const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [pollingTriggers, setPollingTriggers] = useState(false);
 
   const schedulesObj = (planning?.schedules as Record<string, unknown>) ?? null;
   const jobs = Array.isArray(schedulesObj?.jobs)
@@ -980,6 +986,79 @@ export function TasksView({
                 );
               })}
             </div>
+          )}
+        </section>
+
+        {/* Multi-source triggers status */}
+        <section className="space-y-3.5">
+          <SectionHeading
+            icon={<Clock className="h-4 w-4" />}
+            title="Déclencheurs multi-sources"
+            description="Surveillance locale et polling borné (fichiers locaux, web, GitHub, e-mail, calendrier)."
+            action={
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={pollingTriggers}
+                onClick={async () => {
+                  setPollingTriggers(true);
+                  try {
+                    await onPollTriggers();
+                  } finally {
+                    setPollingTriggers(false);
+                  }
+                }}
+              >
+                {pollingTriggers ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                Vérifier maintenant
+              </Button>
+            }
+          />
+          {triggers ? (
+            <Card tone="subtle" className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+                <Badge tone="neutral">File : {triggers.queue_len}</Badge>
+                <Badge tone="neutral">Vus : {triggers.seen_count}</Badge>
+                <Badge tone="neutral">Observés : {triggers.observed_count}</Badge>
+                {triggers.dropped_overflow > 0 && (
+                  <Badge tone="warning">
+                    Débordements : {triggers.dropped_overflow}
+                  </Badge>
+                )}
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                {(triggers.sources ?? []).map((src) => (
+                  <div
+                    key={src.source}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-border-subtle bg-surface-2/70 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-ink">
+                        {src.label}
+                      </div>
+                      <div className="text-[11px] text-ink-muted">
+                        {src.rules} règle(s)
+                        {src.observed > 0 ? ` · ${src.observed} observé(s)` : ""}
+                      </div>
+                    </div>
+                    <Badge tone={src.configured ? "success" : "neutral"} dot>
+                      {src.configured ? "Actif" : "Inactif"}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          ) : (
+            <EmptyState
+              compact
+              icon={<Clock className="h-5 w-5" />}
+              title="Aucun statut de déclencheur"
+              description="Cliquez sur « Vérifier maintenant » pour interroger les sources configurées."
+            />
           )}
         </section>
 

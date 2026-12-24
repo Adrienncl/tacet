@@ -33,11 +33,13 @@ use tacet_core::permissions::{
 };
 use tacet_core::skills::discover_skills;
 use tacet_core::tool::{Tool, ToolSpec};
-use tacet_drivers::agents::{AgentHandoff, HandoffArtifact};
+use tacet_drivers::agents::{AgentHandoff, AgentProfile, HandoffArtifact};
+use tacet_drivers::{build_driver, ApiDriver, DriverKind};
 use tacet_store::{
     AuditEventInput, CompletedTurn, ConnectorBinding, MemoryCategory, MemoryEntry, MessageRole,
     Routine, RoutineRun, RoutineStep, RoutineTriggerMode, SchedulerRunUpdate, Session, Store,
     StoreError, TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord,
+    DEFAULT_MEMORY_SCOPE,
 };
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
@@ -46,20 +48,27 @@ use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, S
 use crate::approval::{
     ApprovalManager, ApprovalWaitOutcome, DaemonApprovalGate, MAX_PENDING_APPROVALS,
 };
-use crate::browser::BrowserManager;
+use crate::browser::{build_browser_tools, BrowserManager};
 use crate::config::{
     resolve_api_token, validate_api_bind, DaemonConfig, SessionLimitKind,
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
 };
 use crate::connectors::{ActivateConnectorRequest, ConnectorFailure};
+use crate::driver_provider::{
+    resolve_driver_config, DaemonPermissionGateSlot, DriverLlmProvider, SharedDriverState,
+};
 use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
 };
+use crate::memory_tools::{
+    apply_system_context_addendum, format_agent_context_block, load_scoped_memory_for_turn,
+    RecallMemoryTool, SaveMemoryTool,
+};
 use crate::notifications::NotificationDispatcher;
 use crate::protocol::{DaemonResponse, EventRecord, MetricsSummary, TurnRequest};
 use crate::scheduler::{self, utc_day_string, CronSchedule, ScheduleJob};
-use crate::team::{load_agent_profile, load_agent_role, normalize_agent_name};
+use crate::team::{driver_label, load_agent_profile, normalize_agent_name};
 
 /// Maximum accepted request line size in bytes (excluding the trailing newline).
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -174,6 +183,14 @@ pub(crate) struct ActiveTurnSnapshot {
     pub started_at: i64,
 }
 
+/// Result of attempting to delete a session via the HTTP API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteSessionOutcome {
+    Deleted,
+    NotFound,
+    ActiveTurn,
+}
+
 /// Registry of currently active turns keyed by session id, with one
 /// cooperative cancellation token and optional agent attribution per turn.
 struct ActiveTurns {
@@ -218,6 +235,14 @@ impl ActiveTurns {
             session_id: session_id.to_string(),
             token,
         })
+    }
+
+    fn is_active(&self, session_id: &str) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.contains_key(session_id)
     }
 
     fn interrupt(&self, session_id: &str) -> bool {
@@ -410,6 +435,8 @@ pub struct Daemon<P: LlmProvider> {
     provider: Arc<P>,
     clock: Clock,
     api_addr_slot: Option<Arc<OnceLock<SocketAddr>>>,
+    permission_gate_slot: Option<DaemonPermissionGateSlot>,
+    driver_state: SharedDriverState,
 }
 
 impl<P: LlmProvider + 'static> Daemon<P> {
@@ -420,7 +447,24 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             provider: Arc::new(provider),
             clock: Arc::new(now_unix),
             api_addr_slot: None,
+            permission_gate_slot: None,
+            driver_state: SharedDriverState::default(),
         }
+    }
+
+    /// Attaches a late-bound permission gate slot for ACP drivers so
+    /// `session/request_permission` requests are routed through the daemon's
+    /// [`ApprovalManager`] once initialized.
+    pub fn with_permission_gate_slot(mut self, slot: DaemonPermissionGateSlot) -> Self {
+        self.permission_gate_slot = Some(slot);
+        self
+    }
+
+    /// Attaches shared driver registry and quota status exposed by
+    /// `GET /v1/drivers`.
+    pub fn with_driver_state(mut self, state: SharedDriverState) -> Self {
+        self.driver_state = state;
+        self
     }
 
     /// Overrides the UTC wall clock used for schedules and daily limits.
@@ -491,6 +535,8 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             provider,
             clock,
             api_addr_slot,
+            permission_gate_slot,
+            driver_state,
         } = self;
         validate_api_bind(config.api_bind)?;
         if config.api_event_queue_capacity == 0 {
@@ -671,31 +717,56 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.approval_timeout,
             MAX_PENDING_APPROVALS,
         ));
-        let browsers = Arc::new(BrowserManager::new(
+        let browsers = Arc::new(BrowserManager::new_with_preference(
             Arc::clone(&events),
             Arc::clone(&store),
             Arc::clone(&clock),
             config.browser_profiles_dir.clone(),
             config.browser_network_policy_path.clone(),
+            config.browser_backend_preference,
         ));
+        let shutdown_token = CancellationToken::new();
+        if let Some(slot) = permission_gate_slot.as_ref() {
+            if let Some(timeout) = config.approval_timeout {
+                let rules = load_permission_rules(&config.permissions_path)
+                    .ok()
+                    .flatten();
+                let inner: Arc<dyn ToolPermissionGate> = Arc::new(DaemonApprovalGate::new(
+                    Arc::clone(&approvals),
+                    "acp-driver".to_string(),
+                    timeout,
+                    CancellationToken::new(),
+                    shutdown_token.clone(),
+                    "acp".to_string(),
+                ));
+                let gate = build_daemon_permission_gate_with_inner(rules, None, inner);
+                slot.bind(gate);
+            }
+        }
         let state = Arc::new(State {
             config: config.clone(),
+            active_driver_config: StdMutex::new(ActiveDriverConfig {
+                active_driver: config.active_driver.clone(),
+                active_model: config.active_model.clone(),
+            }),
             provider,
             store,
             health: Arc::clone(&health),
             shutting_down: AtomicBool::new(false),
-            shutdown_token: CancellationToken::new(),
+            shutdown_token,
             emergency_stopped: AtomicBool::new(emergency_stopped_at.is_some()),
             emergency_stopped_at: AtomicI64::new(emergency_stopped_at.unwrap_or(0)),
             clock: Arc::clone(&clock),
             events: Arc::clone(&events),
             approvals,
             browsers,
+            driver_state,
             active_turns: Arc::new(ActiveTurns::new()),
             task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
             task_handles: StdMutex::new(Vec::new()),
             active_tasks,
             launch_gate: AsyncMutex::new(()),
+            trigger_poll_lock: AsyncMutex::new(()),
         });
         let api_state = ApiState::new(
             Arc::new(StdMutex::new(api_store)),
@@ -752,6 +823,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             let mut scheduler_shutdown = shutdown_rx.clone();
             tasks.spawn(async move {
                 run_scheduler(scheduler_state, scheduler_jobs, &mut scheduler_shutdown).await;
+            });
+        }
+        if let Some(poll_interval) = state.config.triggers_poll_interval {
+            let poller_state = Arc::clone(&state);
+            let mut poller_shutdown = shutdown_rx.clone();
+            tasks.spawn(async move {
+                run_trigger_poller(poller_state, poll_interval, &mut poller_shutdown).await;
             });
         }
         {
@@ -895,8 +973,15 @@ impl<P: LlmProvider + 'static> Daemon<P> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveDriverConfig {
+    pub(crate) active_driver: Option<String>,
+    pub(crate) active_model: Option<String>,
+}
+
 pub(crate) struct State<P: LlmProvider> {
     pub(crate) config: DaemonConfig,
+    pub(crate) active_driver_config: StdMutex<ActiveDriverConfig>,
     pub(crate) provider: Arc<P>,
     pub(crate) store: Arc<AsyncMutex<Store>>,
     pub(crate) health: Arc<StdMutex<HealthManager>>,
@@ -908,11 +993,13 @@ pub(crate) struct State<P: LlmProvider> {
     pub(crate) events: Arc<EventHub>,
     pub(crate) approvals: Arc<ApprovalManager>,
     pub(crate) browsers: Arc<BrowserManager>,
+    pub(crate) driver_state: SharedDriverState,
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
     active_tasks: Arc<StdMutex<HashMap<String, ActiveTaskEntry>>>,
     launch_gate: AsyncMutex<()>,
+    trigger_poll_lock: AsyncMutex<()>,
 }
 
 pub(crate) struct EmergencyStopOutcome {
@@ -934,8 +1021,70 @@ enum StopScope<'a> {
 }
 
 impl<P: LlmProvider + 'static> State<P> {
+    /// Returns the active driver name and optional model override atomically.
+    pub(crate) fn active_driver_snapshot(&self) -> (Option<String>, Option<String>) {
+        let guard = self
+            .active_driver_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.active_driver.clone(), guard.active_model.clone())
+    }
+
+    /// Atomically updates the active driver name and optional model override.
+    pub(crate) fn set_active_driver(&self, driver: String, model: Option<String>) {
+        let mut guard = self
+            .active_driver_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_driver = Some(driver);
+        guard.active_model = model;
+    }
+
     pub(crate) fn emergency_stop_active(&self) -> bool {
         self.emergency_stopped.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn poll_triggers_once(
+        &self,
+        actor: &str,
+    ) -> Result<crate::triggers::TriggerPollSummary, String> {
+        let _guard = self.trigger_poll_lock.lock().await;
+        let now = (self.clock)();
+        if self.emergency_stop_active() || self.shutting_down.load(Ordering::SeqCst) {
+            return Ok(crate::triggers::TriggerPollSummary::skipped(
+                now,
+                if self.emergency_stop_active() {
+                    "emergency_stop_active"
+                } else {
+                    "shutting_down"
+                },
+            ));
+        }
+        let summary = crate::triggers::poll_all_once(
+            &self.config.triggers_rules_path,
+            &self.config.triggers_state_path,
+            &self.config.agents_dir,
+            &self.config.browser_network_policy_path,
+            self.config.task_cli_path.as_deref(),
+            self.config.api_task_timeout,
+            now,
+        )
+        .await?;
+        if !summary.audit_events.is_empty() {
+            let mut store = self.store.lock().await;
+            for event in &summary.audit_events {
+                let _ = store.append_audit_event(&AuditEventInput {
+                    timestamp: now,
+                    actor,
+                    action: event.action,
+                    session_id: event.session_id.as_deref(),
+                    task_id: None,
+                    outcome: &event.outcome,
+                    summary: &event.summary,
+                });
+            }
+        }
+        Ok(summary)
     }
 
     pub(crate) fn emergency_stop_timestamp(&self) -> Option<i64> {
@@ -1390,6 +1539,86 @@ impl<P: LlmProvider + 'static> State<P> {
             },
         );
         Ok(session)
+    }
+
+    pub(crate) async fn rename_api_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Option<(Session, Option<Vec<String>>)>, StoreError> {
+        let outcome = {
+            let mut store = self.store.lock().await;
+            let Some(session) = store.load_session(session_id)? else {
+                return Ok(None);
+            };
+            store.set_setting(&session_title_setting_key(session_id), title)?;
+            let members = store
+                .get_setting(&session_members_setting_key(session_id))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .map(|values| {
+                    values
+                        .into_iter()
+                        .filter_map(|value| normalize_agent_name(&value).ok())
+                        .take(32)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|values| !values.is_empty());
+            (session, members)
+        };
+        self.audit(
+            "api",
+            "session_rename",
+            "success",
+            Some(session_id),
+            None,
+            "session renamed",
+        )
+        .await;
+        Ok(Some(outcome))
+    }
+
+    pub(crate) async fn delete_api_session(
+        &self,
+        session_id: &str,
+    ) -> Result<DeleteSessionOutcome, StoreError> {
+        let outcome = {
+            let mut store = self.store.lock().await;
+            if self.active_turns.is_active(session_id) {
+                DeleteSessionOutcome::ActiveTurn
+            } else if store.delete_session(session_id)? {
+                DeleteSessionOutcome::Deleted
+            } else {
+                DeleteSessionOutcome::NotFound
+            }
+        };
+        match outcome {
+            DeleteSessionOutcome::Deleted => {
+                self.audit(
+                    "api",
+                    "session_delete",
+                    "success",
+                    Some(session_id),
+                    None,
+                    "session deleted",
+                )
+                .await;
+            }
+            DeleteSessionOutcome::ActiveTurn => {
+                self.audit(
+                    "api",
+                    "session_delete",
+                    "failure",
+                    Some(session_id),
+                    None,
+                    "cannot delete session while a turn is active",
+                )
+                .await;
+            }
+            DeleteSessionOutcome::NotFound => {}
+        }
+        Ok(outcome)
     }
 
     pub(crate) async fn submit_api_turn(
@@ -2621,24 +2850,69 @@ impl<P: LlmProvider + 'static> State<P> {
             return Err(TurnFailure::new("interrupted", "turn interrupted"));
         }
 
-        let mut permission_rules = load_permission_rules(&self.config.permissions_path)
-            .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
         let normalized_agent = request
             .agent
             .as_deref()
             .and_then(|raw| normalize_agent_name(raw).ok());
+        let agent_profile = normalized_agent
+            .as_deref()
+            .and_then(|name| load_agent_profile(&self.config.agents_dir, name));
+        let active_memory_scope = agent_profile
+            .as_ref()
+            .map(AgentProfile::effective_memory_scope)
+            .or_else(|| normalized_agent.clone())
+            .unwrap_or_else(|| DEFAULT_MEMORY_SCOPE.to_string());
+        let memory_source = match normalized_agent.as_deref() {
+            Some(name) => format!("agent:{name}"),
+            None => "assistant".to_string(),
+        };
+
+        let context_addendum = {
+            let store = self.store.lock().await;
+            let (scoped_entries, general_entries) =
+                load_scoped_memory_for_turn(&store, &active_memory_scope);
+            format_agent_context_block(agent_profile.as_ref(), &scoped_entries, &general_entries)
+        };
+        let effective_history = match context_addendum.as_deref() {
+            Some(addendum) => {
+                let mut messages = history.messages().to_vec();
+                if let Some(first_sys) = messages
+                    .iter_mut()
+                    .find(|msg| msg.role == ConversationRole::System)
+                {
+                    first_sys.content =
+                        apply_system_context_addendum(&first_sys.content, Some(addendum));
+                } else {
+                    messages.insert(
+                        0,
+                        ConversationMessage {
+                            role: ConversationRole::System,
+                            content: apply_system_context_addendum("", Some(addendum)),
+                        },
+                    );
+                }
+                SessionHistory::from_messages(messages).map_err(|err| {
+                    TurnFailure::new(
+                        "history_invalid",
+                        format!("could not apply agent context to history: {err}"),
+                    )
+                })?
+            }
+            None => history,
+        };
+
+        let mut permission_rules = load_permission_rules(&self.config.permissions_path)
+            .map_err(|err| TurnFailure::new("permissions_invalid", err))?;
         let permission_gate = {
             let agent = normalized_agent.clone();
-            if let Some(name) = agent.as_deref() {
-                if let Some(profile) = load_agent_profile(&self.config.agents_dir, name) {
-                    if profile.permissions.is_some() {
-                        permission_rules = Some(profile.scoped_permission_rules(permission_rules));
-                    }
+            if let Some(profile) = agent_profile.as_ref() {
+                if profile.permissions.is_some() {
+                    permission_rules = Some(profile.scoped_permission_rules(permission_rules));
                 }
             }
-            let role = agent
-                .as_deref()
-                .and_then(|name| load_agent_role(&self.config.agents_dir, name));
+            let role = agent_profile
+                .as_ref()
+                .map(|profile| profile.role.as_str().to_string());
             let inner: Arc<dyn ToolPermissionGate> = match self.config.approval_timeout {
                 Some(timeout) => Arc::new(DaemonApprovalGate::new(
                     Arc::clone(&self.approvals),
@@ -2661,15 +2935,39 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         };
 
-        let tools = build_daemon_tools_for_agent(
+        let turn_provider: Arc<dyn LlmProvider> = match agent_profile.as_ref() {
+            Some(profile) => match resolve_profile_provider_override(
+                profile,
+                self.config.active_driver.as_deref(),
+                self.config.active_model.as_deref(),
+                &self.config.drivers_config_path,
+            ) {
+                Ok(Some(provider)) => provider,
+                Ok(None) => Arc::clone(&self.provider) as Arc<dyn LlmProvider>,
+                Err(err) => return Err(TurnFailure::new("driver_override_failed", err)),
+            },
+            None => Arc::clone(&self.provider) as Arc<dyn LlmProvider>,
+        };
+
+        let mut tools = build_daemon_tools_for_agent(
             &self.config.mcp_config_path,
             &self.config.connectors_dir,
             normalized_agent.as_deref(),
+            Some((
+                Arc::clone(&self.store),
+                active_memory_scope.clone(),
+                memory_source,
+            )),
         )
         .await;
+        let browser_agent = normalized_agent.as_deref().unwrap_or("assistant");
+        tools.extend(build_browser_tools(
+            Arc::clone(&self.browsers),
+            browser_agent,
+        ));
         let mut engine = TacetEngine::with_history(
-            SharedProvider(Arc::clone(&self.provider)),
-            history,
+            DynProvider(turn_provider),
+            effective_history,
             tools,
             self.config.engine_config.clone(),
         )
@@ -2687,6 +2985,10 @@ impl<P: LlmProvider + 'static> State<P> {
         let (answer, metrics) = engine
             .run_turn_with_cancellation(&request.prompt, active.token(), |event| {
                 if matches!(event, tacet_core::events::EngineEvent::AnswerDelta { .. }) {
+                    // Stream partial deltas live over SSE without recording them
+                    // in turn events, SessionHistory, or SQLite.
+                    let record = EventRecord::from(event);
+                    event_hub.publish(&event_session_id, record);
                     return;
                 }
                 let record = EventRecord::from(event);
@@ -2999,9 +3301,12 @@ async fn persist_routine_run<P: LlmProvider>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_routine_run<P: LlmProvider + 'static>(
     state: &State<P>,
     routine_id: &str,
+    routine_name: &str,
+    session_id: &str,
     run_id: &str,
     payload: &mut Value,
     status: &str,
@@ -3063,6 +3368,16 @@ async fn finalize_routine_run<P: LlmProvider + 'static>(
             ),
         )
         .await;
+    state.events.publish(
+        session_id,
+        EventRecord::RoutineRunFinished {
+            routine_id: routine_id.to_string(),
+            routine_name: routine_name.to_string(),
+            run_id: run_id.to_string(),
+            status: status.to_string(),
+            error_code: error_code.map(str::to_string),
+        },
+    );
     log_event(
         if outcome == "success" { "info" } else { "warn" },
         "routine_run_finished",
@@ -3097,6 +3412,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3117,6 +3434,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3175,6 +3494,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
                     finalize_routine_run(
                         &state,
                         &routine.id,
+                        &routine.name,
+                        &session_id,
                         &run_id,
                         &mut payload,
                         "denied",
@@ -3200,6 +3521,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3220,6 +3543,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
             finalize_routine_run(
                 &state,
                 &routine.id,
+                &routine.name,
+                &session_id,
                 &run_id,
                 &mut payload,
                 "failed",
@@ -3247,6 +3572,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
                 finalize_routine_run(
                     &state,
                     &routine.id,
+                    &routine.name,
+                    &session_id,
                     &run_id,
                     &mut payload,
                     "failed",
@@ -3261,6 +3588,8 @@ async fn execute_routine_run<P: LlmProvider + 'static>(
     finalize_routine_run(
         &state,
         &routine.id,
+        &routine.name,
+        &session_id,
         &run_id,
         &mut payload,
         "success",
@@ -3660,9 +3989,58 @@ fn persistence_failure(err: StoreError, action: &str) -> TurnFailure {
     TurnFailure::new(code, format!("could not persist {action}: {err}"))
 }
 
-struct SharedProvider<P>(Arc<P>);
+/// Resolves a per-turn provider when an agent profile requests a `driver` or
+/// `model` that differs from the daemon's configured global default. Returns
+/// `Ok(None)` when the daemon runs without a configured driver (e.g. mock test
+/// providers) or when the profile matches the global default.
+pub(crate) fn resolve_profile_provider_override(
+    profile: &AgentProfile,
+    active_driver: Option<&str>,
+    active_model: Option<&str>,
+    drivers_config_path: &Path,
+) -> Result<Option<Arc<dyn LlmProvider>>, String> {
+    let Some(global_driver) = active_driver.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let profile_driver = driver_label(profile.driver);
+    let profile_model = profile
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let global_model = active_model.map(str::trim).filter(|s| !s.is_empty());
+    let driver_differs = global_driver != profile_driver;
+    let model_differs = profile_model.is_some() && profile_model != global_model;
+    if !driver_differs && !model_differs {
+        return Ok(None);
+    }
 
-impl<P: LlmProvider> LlmProvider for SharedProvider<P> {
+    let Some((_name, config)) = resolve_driver_config(
+        Some(profile_driver),
+        drivers_config_path,
+        profile_model.map(str::to_string),
+    )?
+    else {
+        return Ok(None);
+    };
+
+    if config.kind == DriverKind::Api {
+        let driver = ApiDriver::from_config(&config).map_err(|err| err.to_string())?;
+        return Ok(Some(Arc::new(driver)));
+    }
+    let workdir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let model = config.model.clone();
+    let driver = build_driver(&config).map_err(|err| err.to_string())?;
+    Ok(Some(Arc::new(DriverLlmProvider::new(
+        Arc::from(driver),
+        workdir,
+        model,
+    ))))
+}
+
+struct DynProvider(Arc<dyn LlmProvider>);
+
+impl LlmProvider for DynProvider {
     fn complete<'a>(
         &'a self,
         history: &'a SessionHistory,
@@ -3673,6 +4051,25 @@ impl<P: LlmProvider> LlmProvider for SharedProvider<P> {
     ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
         self.0
             .complete(history, current_user_input, scratchpad, tools, nudge)
+    }
+
+    fn complete_streaming<'a>(
+        &'a self,
+        history: &'a SessionHistory,
+        current_user_input: &'a str,
+        scratchpad: &'a TurnScratchpad,
+        tools: &'a [ToolSpec],
+        nudge: Option<&'a str>,
+        on_delta: Option<&'a mut (dyn FnMut(&str) + Send)>,
+    ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, String>> + Send + 'a>> {
+        self.0.complete_streaming(
+            history,
+            current_user_input,
+            scratchpad,
+            tools,
+            nudge,
+            on_delta,
+        )
     }
 }
 
@@ -3740,6 +4137,83 @@ async fn observe_notifications<P: LlmProvider + 'static>(
     }
 }
 
+async fn run_trigger_poller<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    interval_duration: Duration,
+    shutdown_rx: &mut watch::Receiver<ShutdownPhase>,
+) {
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + interval_duration,
+        interval_duration,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if current_shutdown_phase(shutdown_rx).is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || current_shutdown_phase(shutdown_rx).is_some() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if current_shutdown_phase(shutdown_rx).is_some() {
+                    break;
+                }
+                if state.emergency_stop_active() {
+                    continue;
+                }
+                if !state.config.triggers_rules_path.exists() {
+                    continue;
+                }
+                match state.poll_triggers_once("daemon").await {
+                    Ok(summary) => {
+                        if summary.enqueued > 0 || summary.dispatched > 0 {
+                            log_event(
+                                "info",
+                                "triggers_polled",
+                                json!({
+                                    "events": summary.events,
+                                    "enqueued": summary.enqueued,
+                                    "duplicate": summary.duplicate,
+                                    "dispatched": summary.dispatched,
+                                    "succeeded": summary.succeeded,
+                                    "failed": summary.failed,
+                                }),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        log_event(
+                            "warn",
+                            "triggers_poll_failed",
+                            json!({ "error": err }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+const ROUTINE_SCHEDULE_POLL_SECS: u64 = 15;
+const MAX_SCHEDULED_ROUTINES_SCAN: usize = 256;
+
+struct DueRoutine {
+    due_at: i64,
+    routine_id: String,
+    expression: String,
+    schedule: CronSchedule,
+}
+
+enum SchedulerTick {
+    Job { due_at: i64, job: ScheduleJob },
+    Routine(DueRoutine),
+    Idle { earliest: Option<i64> },
+}
+
 async fn run_scheduler<P: LlmProvider + 'static>(
     state: Arc<State<P>>,
     jobs: Vec<ScheduleJob>,
@@ -3758,9 +4232,11 @@ async fn run_scheduler<P: LlmProvider + 'static>(
             break;
         }
         let now = (state.clock)();
+        let emergency_stopped = state.emergency_stop_active();
         let selection = {
             let mut store = state.store.lock().await;
-            let mut due: Option<(i64, ScheduleJob)> = None;
+            let mut due_job: Option<(i64, ScheduleJob)> = None;
+            let mut due_routine: Option<DueRoutine> = None;
             let mut earliest: Option<i64> = None;
             let mut store_failed = false;
             for job in jobs.iter().filter(|job| job.enabled) {
@@ -3792,12 +4268,12 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                     }
                 };
                 if state_row.next_run_at <= now {
-                    let replace = due.as_ref().is_none_or(|(time, selected)| {
+                    let replace = due_job.as_ref().is_none_or(|(time, selected)| {
                         state_row.next_run_at < *time
                             || (state_row.next_run_at == *time && job.id < selected.id)
                     });
                     if replace {
-                        due = Some((state_row.next_run_at, job.clone()));
+                        due_job = Some((state_row.next_run_at, job.clone()));
                     }
                 } else {
                     earliest = Some(match earliest {
@@ -3806,10 +4282,102 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                     });
                 }
             }
+            if !store_failed {
+                let routines = match store.list_routines(MAX_SCHEDULED_ROUTINES_SCAN) {
+                    Ok(rows) => rows,
+                    Err(_) => {
+                        store_failed = true;
+                        Vec::new()
+                    }
+                };
+                for routine in routines {
+                    if routine.trigger_mode != RoutineTriggerMode::Schedule {
+                        continue;
+                    }
+                    let expression = routine.trigger_config.trim();
+                    let Ok(schedule) = CronSchedule::parse(expression) else {
+                        continue;
+                    };
+                    let state_row = match store.load_routine_schedule(&routine.id) {
+                        Ok(Some(row)) if row.expression == expression => row,
+                        Ok(_) => {
+                            let next = schedule
+                                .next_after(now)
+                                .unwrap_or_else(|| now.saturating_add(60));
+                            if store
+                                .set_routine_schedule_next(&routine.id, expression, next, now)
+                                .is_err()
+                            {
+                                store_failed = true;
+                                break;
+                            }
+                            earliest = Some(match earliest {
+                                Some(current) => current.min(next),
+                                None => next,
+                            });
+                            continue;
+                        }
+                        Err(_) => {
+                            store_failed = true;
+                            break;
+                        }
+                    };
+                    if state_row.next_run_at <= now {
+                        if emergency_stopped {
+                            let next = schedule
+                                .next_after(now)
+                                .unwrap_or_else(|| now.saturating_add(60));
+                            if store
+                                .set_routine_schedule_next(&routine.id, expression, next, now)
+                                .is_err()
+                            {
+                                store_failed = true;
+                                break;
+                            }
+                            log_event(
+                                "info",
+                                "scheduled_routine_skipped_emergency_stop",
+                                json!({
+                                    "routine_id": routine.id.as_str(),
+                                    "due_at": state_row.next_run_at,
+                                    "next_run_at": next,
+                                }),
+                            );
+                            earliest = Some(match earliest {
+                                Some(current) => current.min(next),
+                                None => next,
+                            });
+                        } else {
+                            let replace = due_routine.as_ref().is_none_or(|selected| {
+                                state_row.next_run_at < selected.due_at
+                                    || (state_row.next_run_at == selected.due_at
+                                        && routine.id < selected.routine_id)
+                            });
+                            if replace {
+                                due_routine = Some(DueRoutine {
+                                    due_at: state_row.next_run_at,
+                                    routine_id: routine.id,
+                                    expression: expression.to_string(),
+                                    schedule,
+                                });
+                            }
+                        }
+                    } else {
+                        earliest = Some(match earliest {
+                            Some(current) => current.min(state_row.next_run_at),
+                            None => state_row.next_run_at,
+                        });
+                    }
+                }
+            }
             if store_failed {
                 Err(())
+            } else if let Some((due_at, job)) = due_job {
+                Ok(SchedulerTick::Job { due_at, job })
+            } else if let Some(routine) = due_routine {
+                Ok(SchedulerTick::Routine(routine))
             } else {
-                Ok((due, earliest))
+                Ok(SchedulerTick::Idle { earliest })
             }
         };
 
@@ -3824,7 +4392,7 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                     break;
                 }
             }
-            Ok((Some((due_at, job)), _)) => {
+            Ok(SchedulerTick::Job { due_at, job }) => {
                 let request = TurnRequest {
                     session_id: job.session_id.clone(),
                     prompt: job.prompt.clone(),
@@ -3919,9 +4487,75 @@ async fn run_scheduler<P: LlmProvider + 'static>(
                 }
                 refresh_scheduler_health(&state, &jobs).await;
             }
-            Ok((None, earliest)) => {
-                let sleep_secs = earliest.map(|time| (time - now).max(1) as u64);
-                if !wait_scheduler_sleep(shutdown_rx, &mut watch_open, sleep_secs).await {
+            Ok(SchedulerTick::Routine(due)) => {
+                let now_after = (state.clock)();
+                let next_run_at = due
+                    .schedule
+                    .next_after(now_after)
+                    .unwrap_or_else(|| now_after.saturating_add(60));
+                let recorded = {
+                    let mut store = state.store.lock().await;
+                    store.record_routine_schedule_fire(
+                        &due.routine_id,
+                        &due.expression,
+                        due.due_at,
+                        next_run_at,
+                        now_after,
+                    )
+                };
+                if recorded.is_err() {
+                    log_event(
+                        "error",
+                        "routine_schedule_record_failed",
+                        json!({"routine_id": due.routine_id.as_str(), "kind": "store_error"}),
+                    );
+                    if !wait_scheduler_sleep(shutdown_rx, &mut watch_open, Some(1)).await {
+                        break;
+                    }
+                    continue;
+                }
+                match state.start_routine_run(&due.routine_id, "schedule").await {
+                    Ok(Some(run)) => {
+                        log_event(
+                            "info",
+                            "scheduled_routine_started",
+                            json!({
+                                "routine_id": due.routine_id.as_str(),
+                                "run_id": run.id.as_str(),
+                                "due_at": due.due_at,
+                                "next_run_at": next_run_at,
+                            }),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(RoutineLaunchError::ShuttingDown) => break,
+                    Err(RoutineLaunchError::EmergencyStopped) => {
+                        log_event(
+                            "info",
+                            "scheduled_routine_skipped_emergency_stop",
+                            json!({
+                                "routine_id": due.routine_id.as_str(),
+                                "due_at": due.due_at,
+                                "next_run_at": next_run_at,
+                            }),
+                        );
+                    }
+                    Err(RoutineLaunchError::Store) => {
+                        log_event(
+                            "error",
+                            "scheduled_routine_launch_failed",
+                            json!({"routine_id": due.routine_id.as_str(), "kind": "store_error"}),
+                        );
+                    }
+                }
+            }
+            Ok(SchedulerTick::Idle { earliest }) => {
+                // Poll periodically so SQLite routines created, edited, or deleted
+                // through the API/UI take effect without restarting the daemon.
+                let sleep_secs = earliest
+                    .map(|time| ((time - now).max(1) as u64).min(ROUTINE_SCHEDULE_POLL_SECS))
+                    .unwrap_or(ROUTINE_SCHEDULE_POLL_SECS);
+                if !wait_scheduler_sleep(shutdown_rx, &mut watch_open, Some(sleep_secs)).await {
                     break;
                 }
             }
@@ -4261,6 +4895,7 @@ async fn build_daemon_tools(mcp_config_path: &Path) -> Vec<Box<dyn Tool>> {
         mcp_config_path,
         Path::new(crate::config::DEFAULT_CONNECTORS_DIR),
         None,
+        None,
     )
     .await
 }
@@ -4269,9 +4904,18 @@ async fn build_daemon_tools_for_agent(
     mcp_config_path: &Path,
     connectors_dir: &Path,
     agent: Option<&str>,
+    memory_context: Option<(Arc<AsyncMutex<Store>>, String, String)>,
 ) -> Vec<Box<dyn Tool>> {
     let mut tools =
         tacet_tools::default_tools_with_sandbox_masks(vec![connectors_dir.to_path_buf()]);
+    if let Some((store, active_scope, source)) = memory_context {
+        tools.push(Box::new(SaveMemoryTool::new(
+            Arc::clone(&store),
+            active_scope.clone(),
+            source,
+        )));
+        tools.push(Box::new(RecallMemoryTool::new(store, active_scope)));
+    }
     let mut config = match tacet_tools::load_mcp_config(mcp_config_path) {
         Ok(Some(config)) => config,
         Ok(None) => tacet_tools::McpConfig::default(),
@@ -4583,5 +5227,56 @@ done
         assert!(tools.iter().any(|t| t.spec().name == "mcp__mock__echo"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_profile_provider_override_honors_driver_model_and_falls_back() {
+        let profile = AgentProfile {
+            name: "writer".to_string(),
+            role: tacet_drivers::agents::AgentRole::Dev,
+            driver: DriverKind::Claude,
+            model: Some("claude-sonnet-4".to_string()),
+            allowed_tools: Vec::new(),
+            quota_budget: None,
+            description: Some("Clear prose writer".to_string()),
+            memory_scope: Some("writing".to_string()),
+            permissions: None,
+        };
+        let missing_cfg = PathBuf::from("/nonexistent/drivers.toml");
+
+        // No configured daemon driver (mock/test provider): always falls back to self.provider.
+        let none_when_mock = resolve_profile_provider_override(&profile, None, None, &missing_cfg)
+            .expect("mock fallback must succeed");
+        assert!(none_when_mock.is_none());
+
+        // Matching driver and model: reuses self.provider.
+        let none_when_same = resolve_profile_provider_override(
+            &profile,
+            Some("claude"),
+            Some("claude-sonnet-4"),
+            &missing_cfg,
+        )
+        .expect("matching profile must succeed");
+        assert!(none_when_same.is_none());
+
+        // Different driver: resolves a dedicated DriverLlmProvider.
+        let override_driver = resolve_profile_provider_override(
+            &profile,
+            Some("opencode"),
+            Some("deepseek-v4.1-flash"),
+            &missing_cfg,
+        )
+        .expect("driver override should resolve");
+        assert!(override_driver.is_some());
+
+        // Same driver, different model: resolves a dedicated DriverLlmProvider.
+        let override_model = resolve_profile_provider_override(
+            &profile,
+            Some("claude"),
+            Some("claude-haiku"),
+            &missing_cfg,
+        )
+        .expect("model override should resolve");
+        assert!(override_model.is_some());
     }
 }

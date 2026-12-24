@@ -365,6 +365,23 @@ impl ApiClient {
         serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
     }
 
+    pub async fn patch_json_value(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, DashboardError> {
+        let (bytes, _) = self
+            .send_json_request(
+                &self.http,
+                reqwest::Method::PATCH,
+                path,
+                Some(body),
+                DEFAULT_JSON_MAX_BYTES,
+            )
+            .await?;
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
+    }
+
     /// Performs a bounded `DELETE` returning a JSON value.
     pub async fn delete_json_value(&self, path: &str) -> Result<Value, DashboardError> {
         let (bytes, _) = self
@@ -598,18 +615,41 @@ impl ApiClient {
         self.post_json_value("/v1/sessions", Some(&payload)).await
     }
 
+    /// Renames a chat session via `PATCH /v1/sessions/{id}`.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(session_id)?;
+        let path = format!("/v1/sessions/{segment}");
+        let payload = json!({ "title": title.trim() });
+        self.patch_json_value(&path, &payload).await
+    }
+
+    /// Deletes a chat session via `DELETE /v1/sessions/{id}`.
+    pub async fn delete_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        let segment = encode_session_id(session_id)?;
+        let path = format!("/v1/sessions/{segment}");
+        self.delete_json_value(&path).await
+    }
+
     /// Sends a user prompt to a session via `POST /v1/sessions/{id}/turns`.
     pub async fn send_turn(
         &self,
         session_id: &str,
         prompt: &str,
         agent: Option<&str>,
+        attachments: Option<&[Value]>,
     ) -> Result<Value, DashboardError> {
         let segment = encode_session_id(session_id)?;
         let path = format!("/v1/sessions/{segment}/turns");
         let mut payload = json!({ "prompt": prompt });
         if let Some(agent) = agent.map(str::trim).filter(|value| !value.is_empty()) {
             payload["agent"] = json!(agent);
+        }
+        if let Some(attachments) = attachments.filter(|items| !items.is_empty()) {
+            payload["attachments"] = json!(attachments);
         }
         self.post_long_json_value(&path, Some(&payload)).await
     }
@@ -683,6 +723,18 @@ impl ApiClient {
         let path = format!("/v1/approvals/{segment}/{action}");
         let payload = json!({});
         self.post_json_value(&path, Some(&payload)).await
+    }
+
+    /// Fetches `GET /v1/triggers`.
+    pub async fn get_triggers(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/triggers").await
+    }
+
+    /// Triggers an immediate bounded multi-source poll via `POST /v1/triggers/poll`.
+    pub async fn poll_triggers(&self) -> Result<Value, DashboardError> {
+        let payload = json!({});
+        self.post_json_value("/v1/triggers/poll", Some(&payload))
+            .await
     }
 
     /// Lists isolated per-agent browser sessions via `GET /v1/browser/sessions`.
@@ -962,6 +1014,21 @@ impl ApiClient {
     /// Fetches `GET /v1/settings`.
     pub async fn settings(&self) -> Result<Value, DashboardError> {
         self.get_json_value("/v1/settings").await
+    }
+
+    /// Updates the active default driver and optional model via `PUT /v1/settings/driver`.
+    pub async fn save_active_driver(
+        &self,
+        driver: &str,
+        model: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let mut payload = json!({ "driver": driver.trim() });
+        if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            payload["model"] = json!(model);
+        } else {
+            payload["model"] = Value::Null;
+        }
+        self.put_json_value("/v1/settings/driver", &payload).await
     }
 
     /// Fetches `GET /v1/permissions`.

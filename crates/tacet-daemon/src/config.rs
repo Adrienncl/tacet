@@ -24,6 +24,7 @@ pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default directory holding optional per-agent JSON profiles.
 pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
+pub const DEFAULT_DRIVERS_CONFIG_PATH: &str = ".tacet/drivers.toml";
 /// Default root directory holding isolated browser profiles per agent.
 pub const DEFAULT_BROWSER_PROFILES_DIR: &str = ".tacet/browser-profiles";
 /// Default browser sandbox network policy file.
@@ -90,6 +91,20 @@ pub const MAX_APPROVAL_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_API_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Upper bound applied to an env-configured panel session TTL (1 year).
 pub const MAX_API_SESSION_TTL_SECS: u64 = 365 * 24 * 60 * 60;
+/// Upper bound applied to `TACET_TRIGGERS_POLL_INTERVAL_SECS` (24 hours).
+pub const MAX_TRIGGERS_POLL_INTERVAL_SECS: u64 = 24 * 60 * 60;
+
+/// Parses `TACET_TRIGGERS_POLL_INTERVAL_SECS`: absent/empty/invalid/`0`
+/// disables background trigger polling; positive values are capped at 24h.
+pub fn parse_triggers_poll_interval(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw.map(str::trim).filter(|value| !value.is_empty())?;
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 0 => Some(Duration::from_secs(
+            secs.min(MAX_TRIGGERS_POLL_INTERVAL_SECS),
+        )),
+        _ => None,
+    }
+}
 
 /// Parses `TACET_DAEMON_SESSION_TTL_SECS`: absent/empty/invalid/zero falls back
 /// to the default 30-day TTL, and positive values are capped at 1 year.
@@ -409,10 +424,14 @@ pub struct DaemonConfig {
     pub permissions_path: PathBuf,
     /// Optional directory of `*.json` agent profiles shown by the team view.
     pub agents_dir: PathBuf,
+    /// Optional driver registry config used when resolving per-agent driver/model overrides.
+    pub drivers_config_path: PathBuf,
     /// Root directory holding isolated per-agent browser profiles.
     pub browser_profiles_dir: PathBuf,
     /// Allow/deny network policy applied to browser navigation and downloads.
     pub browser_network_policy_path: PathBuf,
+    /// Preferred browser engine backend (`auto`, `cdp`, or `simulated`).
+    pub browser_backend_preference: crate::browser_cdp::BrowserBackendPreference,
     /// Shared workspace MCP config loaded for every turn.
     pub mcp_config_path: PathBuf,
     /// Isolated per-agent connector config directory managed by the daemon API.
@@ -421,6 +440,8 @@ pub struct DaemonConfig {
     pub triggers_rules_path: PathBuf,
     /// Persisted trigger queue/audit state exposed read-only by `/v1/triggers`.
     pub triggers_state_path: PathBuf,
+    /// Optional background trigger polling interval (`None` disables polling).
+    pub triggers_poll_interval: Option<Duration>,
     pub engine_config: EngineConfig,
     pub retention_policy: RetentionPolicy,
     pub session_limits: SessionLimits,
@@ -483,12 +504,15 @@ impl DaemonConfig {
             schedules_path: PathBuf::from(DEFAULT_SCHEDULES_PATH),
             permissions_path: PathBuf::from(DEFAULT_PERMISSIONS_PATH),
             agents_dir: PathBuf::from(DEFAULT_AGENTS_DIR),
+            drivers_config_path: PathBuf::from(DEFAULT_DRIVERS_CONFIG_PATH),
             browser_profiles_dir: PathBuf::from(DEFAULT_BROWSER_PROFILES_DIR),
             browser_network_policy_path: PathBuf::from(DEFAULT_BROWSER_NETWORK_POLICY_PATH),
+            browser_backend_preference: crate::browser_cdp::BrowserBackendPreference::Auto,
             mcp_config_path: PathBuf::from(DEFAULT_MCP_CONFIG_PATH),
             connectors_dir: PathBuf::from(DEFAULT_CONNECTORS_DIR),
             triggers_rules_path: PathBuf::from(DEFAULT_TRIGGERS_RULES_PATH),
             triggers_state_path: PathBuf::from(DEFAULT_TRIGGERS_STATE_PATH),
+            triggers_poll_interval: None,
             engine_config: EngineConfig::default(),
             retention_policy: RetentionPolicy::default(),
             session_limits: SessionLimits::default(),
