@@ -388,7 +388,10 @@ fn emit_notice(shared: &LiveShared, level: &str, message: String) {
 fn publish_event(shared: &LiveShared, event: LiveEventView) {
     let mut state = shared.lock();
     if state.paused {
-        state.buffered.push(event);
+        // Never buffer ephemeral streaming token chunks so durable events are not evicted.
+        if event.event_type != "answer_delta" {
+            state.buffered.push(event);
+        }
         return;
     }
     let buffered = state.buffered.len();
@@ -844,5 +847,29 @@ mod tests {
         assert_eq!(defaults.delay_for(2), Duration::from_millis(500));
         assert_eq!(defaults.delay_for(5), Duration::from_secs(4));
         assert_eq!(defaults.delay_for(20), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn answer_delta_maps_verbatim_and_is_not_buffered_while_paused() {
+        let raw = r#"{"schema_version":1,"cursor":42,"timestamp":1000,"session_id":"s1","type":"answer_delta","delta":"hello "}"#;
+        let envelope = parse_stream_envelope(raw).unwrap();
+        let view = live_event_view(&envelope);
+        assert_eq!(view.event_type, "answer_delta");
+        assert_eq!(view.detail.as_deref(), Some("hello "));
+        assert_eq!(view.summary, "hello ");
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen);
+        let shared = LiveShared::new(
+            &LiveOptions {
+                buffer_capacity: 4,
+                ..LiveOptions::default()
+            },
+            Arc::new(move |update| seen_clone.lock().unwrap().push(update)),
+        );
+        shared.lock().paused = true;
+        publish_event(&shared, view);
+        assert!(shared.lock().buffered.is_empty());
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

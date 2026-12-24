@@ -281,6 +281,7 @@ pub fn health_view(snapshot: &HealthSnapshot) -> HealthView {
 pub struct SessionRowView {
     pub id: String,
     pub id_label: String,
+    pub title: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub created_at_label: String,
@@ -319,6 +320,7 @@ pub fn sessions_page_view(page: &SessionsPage) -> SessionsPageView {
             SessionRowView {
                 id: session.id.clone(),
                 id_label: truncate_label(&session.id, 200),
+                title: session.title.clone(),
                 created_at: session.created_at,
                 updated_at: session.updated_at,
                 created_at_label: format_timestamp(session.created_at),
@@ -363,6 +365,7 @@ pub struct MessageView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionDetailView {
     pub session_id: String,
+    pub title: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub created_at_label: String,
@@ -399,6 +402,7 @@ pub fn session_detail_view(detail: &SessionDetail) -> SessionDetailView {
     let count = rendered.len();
     SessionDetailView {
         session_id: truncate_label(&detail.session.id, 200),
+        title: detail.session.title.clone(),
         created_at: detail.session.created_at,
         updated_at: detail.session.updated_at,
         created_at_label: format_timestamp(detail.session.created_at),
@@ -816,6 +820,7 @@ pub fn event_label_fr(event_type: &str) -> String {
         "scratchpad_purged" => "Brouillon purgé".to_string(),
         "history_compacted" => "Historique compacté".to_string(),
         "tool_budget_exhausted" => "Budget d'outils épuisé".to_string(),
+        "answer_delta" => "Réponse en cours".to_string(),
         "turn_completed" => "Tour terminé".to_string(),
         "scheduler_run_finished" => "Job planifié terminé".to_string(),
         "browser_state_changed" => "Navigateur : état".to_string(),
@@ -868,6 +873,7 @@ fn event_detail(payload: &Value, event_type: &str) -> Option<String> {
         }
         "tool_budget_exhausted" => payload_u64(payload, "calls_used")
             .map(|calls| format!("{} appel(s) utilisé(s)", format_number(calls))),
+        "answer_delta" => payload_str(payload, "delta").map(str::to_string),
         "scheduler_run_finished" => {
             let job = payload_str(payload, "job_id")
                 .map(|job| truncate_label(job, 80))
