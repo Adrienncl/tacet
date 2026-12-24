@@ -1,5 +1,12 @@
 import type { DriverInfo, TeamAgent } from "../types";
 import { agentGradient, agentRoleLabel } from "./agents.ts";
+import {
+  DRIVER_LABELS,
+  driverIsUsable,
+  driverKind,
+  driverLabel,
+  driverQuotaSummary,
+} from "./drivers.ts";
 
 export type BotTemplateId = "notes" | "travel" | "research" | "code";
 export type BotAppId = "mail" | "calendar" | "web" | "notes" | "files";
@@ -119,14 +126,6 @@ const KNOWN_TOKENS = new Set<string>([
   "run_shell",
 ]);
 
-const DRIVER_LABELS: Record<string, string> = {
-  claude: "Claude Max",
-  codex: "ChatGPT (Codex)",
-  agy: "Gemini",
-  opencode: "opencode Go",
-  api: "API (optionnel)",
-};
-
 export function getBotTemplate(id: string): BotTemplate | undefined {
   return BOT_TEMPLATES.find((template) => template.id === id);
 }
@@ -236,24 +235,6 @@ export function allowedToolsForApps(
   return Array.from(output).slice(0, 32);
 }
 
-function driverKind(driver: DriverInfo, index: number): string {
-  const raw = driver.kind || driver.id || driver.name || "";
-  const cleaned = raw.trim().toLowerCase();
-  return cleaned || `driver-${index + 1}`;
-}
-
-function driverInfoIsActive(driver: DriverInfo): boolean {
-  if (typeof driver.authenticated === "boolean") return driver.authenticated;
-  if (typeof driver.available === "boolean") return driver.available;
-  return Boolean(driver.detected || driver.configured);
-}
-
-function driverDisplayLabel(driver: DriverInfo, kind: string): string {
-  const explicit = (driver.label || driver.name || "").trim();
-  if (explicit) return explicit;
-  return DRIVER_LABELS[kind] ?? kind.charAt(0).toUpperCase() + kind.slice(1);
-}
-
 export function normalizeDrivers(drivers: DriverInfo[]): DriverSubscription[] {
   const seen = new Set<string>();
   const subscriptions: DriverSubscription[] = [];
@@ -261,24 +242,12 @@ export function normalizeDrivers(drivers: DriverInfo[]): DriverSubscription[] {
     const kind = driverKind(driver, index);
     if (seen.has(kind)) return;
     seen.add(kind);
-    const quota = driver.quota;
-    const remainingPercent =
-      quota && typeof quota.remaining_percent === "number"
-        ? quota.remaining_percent
-        : null;
-    const statusText =
-      driver.quota_summary ||
-      driver.status ||
-      driver.detail ||
-      (remainingPercent != null
-        ? `${Math.round(remainingPercent)} % restants`
-        : undefined);
     subscriptions.push({
       kind,
-      label: driverDisplayLabel(driver, kind),
-      active: driverInfoIsActive(driver),
-      statusText,
-      resetAt: driver.reset_at,
+      label: driverLabel(driver, index),
+      active: driverIsUsable(driver),
+      statusText: driverQuotaSummary(driver),
+      resetAt: driver.quota?.resets_at ?? undefined,
     });
   });
   return subscriptions;

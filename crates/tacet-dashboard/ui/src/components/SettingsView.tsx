@@ -44,6 +44,12 @@ import {
   DEFAULT_DRIVER_OPTIONS,
   validateDriverSelection,
 } from "../lib/onboarding";
+import {
+  driverIsAvailable,
+  driverKind,
+  driverLabel,
+  driverQuotaSummary,
+} from "../lib/drivers";
 import { getAuthBadgeText, isLocalAuthMode } from "../lib/auth";
 import { api, isTauriRuntime } from "../lib/tauri";
 import {
@@ -605,11 +611,9 @@ export function SettingsView({
               >
                 {DEFAULT_DRIVER_OPTIONS.map((opt) => {
                   const found = drivers.find(
-                    (d) => (d.kind || d.id || "").toLowerCase() === opt.kind,
+                    (d) => driverKind(d).toLowerCase() === opt.kind,
                   );
-                  const detected = Boolean(
-                    found?.detected ?? found?.authenticated ?? found?.available,
-                  );
+                  const detected = found ? driverIsAvailable(found) : false;
                   const suffix = opt.subscription
                     ? detected
                       ? " (détecté)"
@@ -670,29 +674,46 @@ export function SettingsView({
           ) : (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {drivers.map((drv, idx) => {
-                const name = drv.name || drv.id || `Driver ${idx + 1}`;
-                const active = Boolean(drv.authenticated ?? drv.available);
+                const name = driverLabel(drv, idx);
+                const available = driverIsAvailable(drv);
+                const exhausted = drv.quota?.status === "exhausted";
+                const badgeTone = exhausted
+                  ? "warning"
+                  : available
+                    ? "success"
+                    : "neutral";
+                const badgeLabel = exhausted
+                  ? "Quota épuisé"
+                  : drv.active
+                    ? "Actif"
+                    : drv.detected
+                      ? "Détecté"
+                      : available
+                        ? "Configuré"
+                        : "Inactif";
+                const quotaSummary = driverQuotaSummary(drv);
+                const resetsAt = drv.quota?.resets_at;
                 return (
                   <div
-                    key={name}
+                    key={driverKind(drv, idx)}
                     className="rounded-xl border border-border-subtle bg-canvas/75 p-3.5"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold capitalize text-ink">
+                      <span className="text-xs font-semibold text-ink">
                         {name}
                       </span>
-                      <Badge tone={active ? "success" : "neutral"} dot>
-                        {active ? "Connecté" : "Inactif"}
+                      <Badge tone={badgeTone} dot>
+                        {badgeLabel}
                       </Badge>
                     </div>
-                    {(drv.quota_summary || drv.status || drv.detail) && (
+                    {quotaSummary && (
                       <p className="mt-1.5 text-xs text-ink-secondary">
-                        {drv.quota_summary || drv.status || drv.detail}
+                        {quotaSummary}
                       </p>
                     )}
-                    {drv.reset_at && (
+                    {resetsAt && (
                       <p className="tabular-nums mt-1 text-[11px] text-ink-muted">
-                        Reset : {drv.reset_at}
+                        Reset : {resetsAt}
                       </p>
                     )}
                   </div>

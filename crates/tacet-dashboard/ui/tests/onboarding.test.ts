@@ -22,11 +22,49 @@ describe("onboarding & driver switcher helpers", () => {
   });
 
   it("sorts detected subscription CLIs ahead of undetected ones and API key last", () => {
+    const quota = {
+      status: "unknown" as const,
+      remaining_percent: null,
+      resets_at: null,
+      message: null,
+    };
     const sorted = sortDriversSubscriptionsFirst([
-      { kind: "api", label: "API", detected: true },
-      { kind: "codex", label: "Codex", detected: false },
-      { kind: "claude", label: "Claude", detected: true },
-      { kind: "agy", label: "Gemini", detected: true },
+      {
+        kind: "api",
+        label: "API",
+        detected: true,
+        configured: false,
+        active: false,
+        transport: null,
+        quota,
+      },
+      {
+        kind: "codex",
+        label: "Codex",
+        detected: false,
+        configured: false,
+        active: false,
+        transport: null,
+        quota,
+      },
+      {
+        kind: "claude",
+        label: "Claude",
+        detected: true,
+        configured: false,
+        active: false,
+        transport: null,
+        quota,
+      },
+      {
+        kind: "agy",
+        label: "Gemini",
+        detected: true,
+        configured: false,
+        active: false,
+        transport: null,
+        quota,
+      },
     ]);
     assert.deepEqual(
       sorted.map((d) => d.kind),

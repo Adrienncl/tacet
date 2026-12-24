@@ -51,23 +51,67 @@ describe("bot templates", () => {
     assert.deepEqual(appsFromAllowedTools([]), []);
   });
 
-  it("normalizes detected CLI subscriptions and keeps API keys out of the lead list", () => {
+  it("normalizes detected CLI subscriptions from real /v1/drivers fields and keeps API keys out of the lead list", () => {
     const backendDrivers: DriverInfo[] = [
       {
         kind: "claude",
         label: "Claude Max",
+        binary: "claude",
         detected: true,
         configured: false,
-        quota: { remaining_percent: 74 },
+        active: false,
+        transport: null,
+        quota: {
+          status: "available",
+          remaining_percent: 74,
+          resets_at: null,
+          message: null,
+        },
       },
       {
         kind: "agy",
         label: "Gemini (agy)",
+        binary: "agy",
         detected: false,
         configured: false,
-        quota: { remaining_percent: null },
+        active: false,
+        transport: null,
+        quota: {
+          status: "unknown",
+          remaining_percent: null,
+          resets_at: null,
+          message: null,
+        },
       },
-      { kind: "api", label: "API key (optional)", detected: false },
+      {
+        kind: "opencode",
+        label: "opencode Go",
+        binary: "opencode",
+        detected: true,
+        configured: true,
+        active: true,
+        transport: "acp",
+        quota: {
+          status: "exhausted",
+          remaining_percent: null,
+          resets_at: "2026-12-25T00:00:00Z",
+          message: "Quota mensuel épuisé",
+        },
+      },
+      {
+        kind: "api",
+        label: "API key (optional)",
+        detected: false,
+        configured: false,
+        active: false,
+        transport: null,
+        quota: {
+          status: "not_applicable",
+          remaining_percent: null,
+          resets_at: null,
+          message: null,
+        },
+      },
     ];
     const normalized = normalizeDrivers(backendDrivers);
     assert.equal(normalized[0]?.kind, "claude");
@@ -75,20 +119,37 @@ describe("bot templates", () => {
     assert.equal(normalized[0]?.active, true);
     assert.equal(normalized[0]?.statusText, "74 % restants");
 
+    assert.equal(normalized[1]?.active, false);
+    assert.equal(normalized[1]?.statusText, "Quota inconnu");
+
+    assert.equal(normalized[2]?.active, false);
+    assert.equal(normalized[2]?.statusText, "Quota mensuel épuisé");
+    assert.equal(normalized[2]?.resetAt, "2026-12-25T00:00:00Z");
+
     const cli = cliSubscriptions(backendDrivers);
     assert.deepEqual(
       cli.map((driver) => driver.kind),
-      ["claude", "agy"],
+      ["claude", "agy", "opencode"],
     );
     assert.equal(driverLabelForKind("codex", backendDrivers), "ChatGPT (Codex)");
 
-    const legacy: DriverInfo[] = [
-      { name: "Claude Max", authenticated: true },
-      { name: "Gemini", available: false },
-    ];
-    const legacyNormalized = normalizeDrivers(legacy);
-    assert.equal(legacyNormalized[0]?.active, true);
-    assert.equal(legacyNormalized[1]?.active, false);
+    const fallback = normalizeDrivers([
+      {
+        kind: "custom-cli",
+        label: "",
+        detected: false,
+        configured: false,
+        active: false,
+        transport: null,
+        quota: {
+          status: "unknown",
+          remaining_percent: null,
+          resets_at: null,
+          message: null,
+        },
+      },
+    ]);
+    assert.equal(fallback[0]?.label, "custom-cli");
   });
 
   it("generates unique, safe bot names and keeps everyday roles for created bots", () => {
