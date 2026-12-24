@@ -7898,10 +7898,15 @@ async fn http_connectors_guided_activation_isolation_status_redaction_and_one_cl
     assert!(catalog_json["bindings"].as_array().unwrap().is_empty());
 
     let secret = "synthetic-email-app-password-value";
+    let real_bin = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let payload = json!({
         "template": "email",
         "agent": "inbox-agent",
         "config": {
+            "command": real_bin,
             "imap_host": "imap.example.com",
             "smtp_host": "smtp.example.com",
             "account": "assistant@example.com"
@@ -8043,6 +8048,7 @@ async fn http_connectors_guided_activation_isolation_status_redaction_and_one_cl
         custom.json()["binding"]["credential_fields"],
         json!(["NOTES_MCP_TOKEN"])
     );
+    assert_eq!(custom.json()["binding"]["status"], "missing_binary");
     let custom_path = connectors_dir
         .join("agents")
         .join("notes-agent")

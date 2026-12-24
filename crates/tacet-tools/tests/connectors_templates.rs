@@ -112,9 +112,18 @@ fn starter_mcp_templates_parse_validate_and_enforce_bounds() {
                     mcp_path.display()
                 )
             });
+            assert_eq!(
+                server.command, "tacet",
+                "server '{server_name}' in pack '{pack}' must use the built-in tacet binary"
+            );
             assert!(
-                !server.command.trim().is_empty(),
-                "server '{server_name}' must have a non-empty command"
+                server.args.len() >= 2 && server.args[0] == "mcp" && server.args[1] == *pack,
+                "server '{server_name}' in pack '{pack}' must invoke `tacet mcp {pack}`: {:?}",
+                server.args
+            );
+            assert!(
+                !server.args.iter().any(|arg| arg == "--token"),
+                "server '{server_name}' in pack '{pack}' must never pass --token on argv"
             );
             assert!(
                 (1..=MAX_TIMEOUT_MS).contains(&server.timeout_ms),
