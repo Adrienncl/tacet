@@ -613,13 +613,16 @@ fn main() {
             "dump.cmd",
             b"@echo off\r\n\"%TACET_ARGS_HELPER%\" %*\r\nexit /b %ERRORLEVEL%\r\n",
         );
-        let expected = [
+        let expected: Vec<String> = [
             "hello world",
             "quote\"inside",
             "a & b",
             "percent%PATH%value",
-        ];
-        let args: Vec<String> = expected.iter().map(|arg| (*arg).to_string()).collect();
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let args = expected.clone();
         let args_out = dir.0.join("args.bin");
         let config = DriverConfig {
             kind: DriverKind::Opencode,
