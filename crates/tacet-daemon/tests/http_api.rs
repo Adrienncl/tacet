@@ -1022,11 +1022,22 @@ async fn http_api_serves_read_only_endpoints_and_pins_json_contract() {
     );
     assert_eq!(unknown_body["error"]["code"], "not_found");
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let response = http_method(addr, method, "/v1/sessions/alpha/metrics").await;
+        assert_eq!(response.status, 405, "method {method}");
+        assert_eq!(response.header("allow"), Some("GET"));
+        let body = response.json();
+        assert_eq!(body["error"]["code"], "method_not_allowed");
+    }
+    for method in ["POST", "PUT"] {
         let response = http_method(addr, method, "/v1/sessions/alpha").await;
         assert_eq!(response.status, 405, "method {method}");
         assert_eq!(response.header("allow"), Some("GET"));
         let body = response.json();
         assert_eq!(body["error"]["code"], "method_not_allowed");
+    }
+    for method in ["PATCH", "DELETE"] {
+        let response = http_method(addr, method, "/v1/sessions/alpha").await;
+        assert_eq!(response.status, 401, "method {method}");
     }
 
     // All GETs and refused methods leave the SQLite file byte-identical.
