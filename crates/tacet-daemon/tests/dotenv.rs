@@ -148,6 +148,7 @@ async fn daemon_loads_home_dotenv_and_honors_tacet_driver_api() {
     let settings: Value = serde_json::from_str(&settings_text).unwrap();
     assert_eq!(settings["driver"]["active"], "api");
     assert_eq!(settings["driver"]["model"], "home-dotenv-model");
+    assert_eq!(settings["driver"]["reason"], "env_override");
 
     if let Some(mut child) = guard.0.take() {
         let _ = child.kill();

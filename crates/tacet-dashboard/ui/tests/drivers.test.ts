@@ -7,6 +7,7 @@ import {
   driverKind,
   driverLabel,
   driverQuotaSummary,
+  driverSelectionReasonLabel,
 } from "../src/lib/drivers.ts";
 
 function driver(overrides: Partial<DriverInfo> = {}): DriverInfo {
@@ -81,6 +82,35 @@ describe("driver presentation helpers", () => {
       ),
       false,
     );
+  });
+
+  it("formats why the active driver was selected", () => {
+    assert.equal(
+      driverSelectionReasonLabel("opencode", "detected_cli"),
+      "CLI détecté",
+    );
+    assert.equal(
+      driverSelectionReasonLabel("api", "env_override"),
+      "Forcé par TACET_DRIVER=api",
+    );
+    assert.equal(
+      driverSelectionReasonLabel("claude", "profile"),
+      "Profil configuré",
+    );
+    assert.equal(
+      driverSelectionReasonLabel("api", "saved_selection"),
+      "Sélectionné dans Réglages",
+    );
+    assert.equal(
+      driverSelectionReasonLabel("opencode", "settings_selection"),
+      "Sélectionné dans Réglages",
+    );
+    assert.equal(
+      driverSelectionReasonLabel("api", "api_key_fallback"),
+      "Repli clé API",
+    );
+    assert.equal(driverSelectionReasonLabel("claude", null), null);
+    assert.equal(driverSelectionReasonLabel("claude", "other"), null);
   });
 
   it("formats quota status, remaining percent, messages and reset time", () => {

@@ -72,11 +72,19 @@ impl DriverProfile {
     }
 }
 
+/// Reserved profile name written by `PUT /v1/settings/driver` so a Settings
+/// selection persists across daemon restarts.
+pub const SETTINGS_SELECTED_PROFILE_NAME: &str = "tacet-settings-selected";
+
 /// Named subscription profiles loaded from `.tacet/drivers.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriversConfig {
     #[serde(default)]
     pub profiles: BTreeMap<String, DriverProfile>,
+    /// Optional profile name selected explicitly (for example the reserved
+    /// Settings selection profile). Must reference one of `profiles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
 }
 
 impl DriversConfig {
@@ -92,6 +100,72 @@ impl DriversConfig {
             DriverError::Io(format!("failed to read {}: {error}", path.display()))
         })?;
         Self::from_json(&content)
+    }
+
+    /// Atomically persists this config as owner-only JSON (mode `0600` on Unix).
+    pub fn save(&self, path: &Path) -> Result<(), DriverError> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                DriverError::Io(format!(
+                    "failed to create drivers config directory: {error}"
+                ))
+            })?;
+        }
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|error| DriverError::Io(format!("invalid drivers config: {error}")))?;
+        let file_name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| DriverError::Io("drivers config path has no file name".to_string()))?;
+        let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&tmp)?;
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_result
+            .map_err(|error| DriverError::Io(format!("failed to save drivers config: {error}")))
+    }
+
+    /// Creates or replaces the reserved Settings selection profile and points
+    /// `active` at it, preserving other profiles in the document.
+    pub fn select_driver(&mut self, kind: DriverKind, model: Option<String>) -> String {
+        self.profiles.insert(
+            SETTINGS_SELECTED_PROFILE_NAME.to_string(),
+            DriverProfile {
+                kind,
+                executable: None,
+                model,
+                extra_args: Vec::new(),
+                env: BTreeMap::new(),
+                transport: DriverTransport::Auto,
+            },
+        );
+        self.active = Some(SETTINGS_SELECTED_PROFILE_NAME.to_string());
+        SETTINGS_SELECTED_PROFILE_NAME.to_string()
     }
 
     /// Builds the driver for the named profile, if present.
@@ -390,6 +464,46 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(registry.config().profiles.len(), 4);
         assert!(registry.is_available("claude-max"));
+    }
+
+    #[test]
+    fn saves_and_selects_active_settings_profile_without_losing_other_profiles() {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-drivers-select-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drivers.json");
+        std::fs::write(&path, MULTI_PROFILE_JSON).unwrap();
+
+        let mut config = DriversConfig::load(&path).unwrap();
+        let selected = config.select_driver(DriverKind::Api, Some("stub-model".to_string()));
+        assert_eq!(selected, SETTINGS_SELECTED_PROFILE_NAME);
+        assert_eq!(config.active.as_deref(), Some(selected.as_str()));
+        config.save(&path).unwrap();
+
+        let reloaded = DriversConfig::load(&path).unwrap();
+        assert_eq!(reloaded.profiles.len(), 5);
+        assert_eq!(
+            reloaded.active.as_deref(),
+            Some(SETTINGS_SELECTED_PROFILE_NAME)
+        );
+        let selected_profile = &reloaded.profiles[SETTINGS_SELECTED_PROFILE_NAME];
+        assert_eq!(selected_profile.kind, DriverKind::Api);
+        assert_eq!(selected_profile.model.as_deref(), Some("stub-model"));
+        assert!(reloaded.profiles.contains_key("claude-max"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

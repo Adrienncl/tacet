@@ -76,10 +76,11 @@ pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
 pub use dotenv::load_dotenv_from_env;
 pub use driver_provider::{
-    build_driver_prompt, parse_driver_kind, resolve_driver_config,
-    resolve_driver_config_with_transport, resolve_subscription_driver,
-    resolve_subscription_driver_with_gate, DaemonPermissionGateSlot, DriverLlmProvider,
-    DriverStatusSnapshot, SharedDriverState, MAX_DRIVER_SYSTEM_PROMPT_CHARS,
+    build_driver_prompt, build_driver_provider, parse_driver_kind, resolve_driver_config,
+    resolve_driver_config_with_transport, resolve_driver_selection_with_transport,
+    resolve_subscription_driver, resolve_subscription_driver_with_gate, BuiltDriverProvider,
+    DaemonPermissionGateSlot, DriverLlmProvider, DriverSelectionReason, DriverStatusSnapshot,
+    ResolvedDriverSelection, SharedDriverState, MAX_DRIVER_SYSTEM_PROMPT_CHARS,
 };
 pub use error::DaemonError;
 pub use health::{

@@ -444,6 +444,7 @@ pub struct Daemon<P: LlmProvider> {
     api_addr_slot: Option<Arc<OnceLock<SocketAddr>>>,
     permission_gate_slot: Option<DaemonPermissionGateSlot>,
     driver_state: SharedDriverState,
+    dynamic_driver_switching: bool,
 }
 
 impl<P: LlmProvider + 'static> Daemon<P> {
@@ -456,7 +457,14 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             api_addr_slot: None,
             permission_gate_slot: None,
             driver_state: SharedDriverState::default(),
+            dynamic_driver_switching: false,
         }
+    }
+
+    /// Enables rebuilding the active provider when `PUT /v1/settings/driver` runs.
+    pub fn with_dynamic_driver_switching(mut self) -> Self {
+        self.dynamic_driver_switching = true;
+        self
     }
 
     /// Attaches a late-bound permission gate slot for ACP drivers so
@@ -555,6 +563,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             api_addr_slot,
             permission_gate_slot,
             driver_state,
+            dynamic_driver_switching,
         } = self;
         validate_api_bind(config.api_bind)?;
         if config.api_event_queue_capacity == 0 {
@@ -782,11 +791,15 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 slot.bind(gate);
             }
         }
+        let driver_permission_gate = permission_gate_slot
+            .as_ref()
+            .map(|slot| Arc::new(slot.clone()) as Arc<dyn ToolPermissionGate>);
         let state = Arc::new(State {
             config: config.clone(),
             active_driver_config: StdMutex::new(ActiveDriverConfig {
                 active_driver: config.active_driver.clone(),
                 active_model: config.active_model.clone(),
+                active_reason: config.active_driver_reason.clone(),
             }),
             provider,
             store,
@@ -800,6 +813,9 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             approvals,
             browsers,
             driver_state,
+            dynamic_provider: StdMutex::new(None),
+            driver_switching_enabled: dynamic_driver_switching,
+            driver_permission_gate,
             active_turns: Arc::new(ActiveTurns::new()),
             task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
             task_handles: StdMutex::new(Vec::new()),
@@ -1039,6 +1055,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
 pub(crate) struct ActiveDriverConfig {
     pub(crate) active_driver: Option<String>,
     pub(crate) active_model: Option<String>,
+    pub(crate) active_reason: Option<String>,
 }
 
 pub(crate) struct State<P: LlmProvider> {
@@ -1056,6 +1073,9 @@ pub(crate) struct State<P: LlmProvider> {
     pub(crate) approvals: Arc<ApprovalManager>,
     pub(crate) browsers: Arc<BrowserManager>,
     pub(crate) driver_state: SharedDriverState,
+    pub(crate) dynamic_provider: StdMutex<Option<Arc<dyn LlmProvider>>>,
+    pub(crate) driver_switching_enabled: bool,
+    pub(crate) driver_permission_gate: Option<Arc<dyn ToolPermissionGate>>,
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
@@ -1083,23 +1103,37 @@ enum StopScope<'a> {
 }
 
 impl<P: LlmProvider + 'static> State<P> {
-    /// Returns the active driver name and optional model override atomically.
-    pub(crate) fn active_driver_snapshot(&self) -> (Option<String>, Option<String>) {
+    /// Returns the active driver name, optional model override and selection
+    /// reason atomically.
+    pub(crate) fn active_driver_snapshot(
+        &self,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         let guard = self
             .active_driver_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.active_driver.clone(), guard.active_model.clone())
+        (
+            guard.active_driver.clone(),
+            guard.active_model.clone(),
+            guard.active_reason.clone(),
+        )
     }
 
-    /// Atomically updates the active driver name and optional model override.
-    pub(crate) fn set_active_driver(&self, driver: String, model: Option<String>) {
+    /// Atomically updates the active driver name, optional model override and
+    /// selection reason.
+    pub(crate) fn set_active_driver(
+        &self,
+        driver: String,
+        model: Option<String>,
+        reason: Option<String>,
+    ) {
         let mut guard = self
             .active_driver_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.active_driver = Some(driver);
         guard.active_model = model;
+        guard.active_reason = reason;
     }
 
     pub(crate) fn emergency_stop_active(&self) -> bool {
@@ -2997,18 +3031,26 @@ impl<P: LlmProvider + 'static> State<P> {
             )
         };
 
+        let default_turn_provider = || {
+            self.dynamic_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&self.provider) as Arc<dyn LlmProvider>)
+        };
+        let (active_driver, active_model, _) = self.active_driver_snapshot();
         let turn_provider: Arc<dyn LlmProvider> = match agent_profile.as_ref() {
             Some(profile) => match resolve_profile_provider_override(
                 profile,
-                self.config.active_driver.as_deref(),
-                self.config.active_model.as_deref(),
+                active_driver.as_deref(),
+                active_model.as_deref(),
                 &self.config.drivers_config_path,
             ) {
                 Ok(Some(provider)) => provider,
-                Ok(None) => Arc::clone(&self.provider) as Arc<dyn LlmProvider>,
+                Ok(None) => default_turn_provider(),
                 Err(err) => return Err(TurnFailure::new("driver_override_failed", err)),
             },
-            None => Arc::clone(&self.provider) as Arc<dyn LlmProvider>,
+            None => default_turn_provider(),
         };
 
         let mut tools = build_daemon_tools_for_agent(
