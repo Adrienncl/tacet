@@ -26,6 +26,12 @@ import type {
 } from "../types";
 import { formatTimestamp } from "../lib/httpTransport";
 import {
+  driverIsAvailable,
+  driverKind,
+  driverLabel,
+  driverQuotaSummary,
+} from "../lib/drivers";
+import {
   Badge,
   Button,
   Card,
@@ -405,34 +411,47 @@ export function MemoryToolsView({
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {drivers.map((drv, idx) => {
-                    const name = drv.name || drv.id || `Driver ${idx + 1}`;
-                    const active = Boolean(drv.authenticated ?? drv.available);
+                    const name = driverLabel(drv, idx);
+                    const available = driverIsAvailable(drv);
+                    const exhausted = drv.quota?.status === "exhausted";
+                    const quotaSummary = driverQuotaSummary(drv);
+                    const resetsAt = drv.quota?.resets_at;
                     return (
-                      <Card key={name} padding="sm">
+                      <Card key={driverKind(drv, idx)} padding="sm">
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
-                            <span className="text-sm font-medium capitalize text-ink">
+                            <span className="text-sm font-medium text-ink">
                               {name}
                             </span>
-                            {drv.model && (
-                              <span className="ml-2 font-mono text-[11px] text-ink-muted">
-                                {drv.model}
-                              </span>
-                            )}
                           </div>
-                          <Badge tone={active ? "success" : "neutral"} dot>
-                            {active && <CheckCircle2 className="h-3 w-3" />}
-                            {active ? "Connecté" : "Non connecté"}
+                          <Badge
+                            tone={
+                              exhausted
+                                ? "warning"
+                                : available
+                                  ? "success"
+                                  : "neutral"
+                            }
+                            dot
+                          >
+                            {available && !exhausted && (
+                              <CheckCircle2 className="h-3 w-3" />
+                            )}
+                            {exhausted
+                              ? "Quota épuisé"
+                              : available
+                                ? "Disponible"
+                                : "Non disponible"}
                           </Badge>
                         </div>
-                        {(drv.quota_summary || drv.status || drv.detail) && (
+                        {quotaSummary && (
                           <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
-                            {drv.quota_summary || drv.status || drv.detail}
+                            {quotaSummary}
                           </p>
                         )}
-                        {drv.reset_at && (
+                        {resetsAt && (
                           <p className="tabular-nums mt-1 text-[11px] text-ink-muted">
-                            Renouvellement : {drv.reset_at}
+                            Renouvellement : {resetsAt}
                           </p>
                         )}
                       </Card>

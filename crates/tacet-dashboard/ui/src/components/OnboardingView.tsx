@@ -13,6 +13,11 @@ import {
   sortDriversSubscriptionsFirst,
   validateConnectionUrl,
 } from "../lib/onboarding";
+import {
+  driverIsAvailable,
+  driverKind,
+  driverLabel,
+} from "../lib/drivers";
 import { Badge, Button, Card, Input } from "./ui";
 
 interface OnboardingViewProps {
@@ -48,7 +53,7 @@ export function OnboardingView({
   if (!open) return null;
 
   const sortedDrivers = sortDriversSubscriptionsFirst(drivers).filter(
-    (d) => (d.kind || d.id || "").toLowerCase() !== "api",
+    (d) => driverKind(d).toLowerCase() !== "api",
   );
 
   const handleStartLocal = async () => {
@@ -258,13 +263,11 @@ export function OnboardingView({
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {sortedDrivers.map((drv, idx) => {
-                const label = drv.label || drv.name || drv.kind || `CLI ${idx + 1}`;
-                const detected = Boolean(
-                  drv.detected ?? drv.authenticated ?? drv.available,
-                );
+                const label = driverLabel(drv, idx);
+                const detected = driverIsAvailable(drv);
                 return (
                   <div
-                    key={drv.kind || label}
+                    key={driverKind(drv, idx)}
                     className="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-canvas/70 px-3 py-2"
                   >
                     <span className="truncate text-xs font-medium text-ink">

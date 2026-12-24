@@ -1,4 +1,9 @@
 import { Globe, ShieldCheck, X } from "lucide-react";
+import {
+  driverIsUsable,
+  driverKind,
+  driverLabel,
+} from "../lib/drivers";
 import type {
   AuthStatus,
   DriverInfo,
@@ -54,9 +59,7 @@ export function DetailsDrawer({
   const lastMessage = [...(sessionDetail?.messages ?? [])]
     .reverse()
     .find((message) => message.role !== "system");
-  const availableDrivers = drivers.filter((driver) =>
-    Boolean(driver.authenticated ?? driver.available),
-  );
+  const availableDrivers = drivers.filter(driverIsUsable);
   const recentMemory = memoryEntries.slice(0, 2);
 
   return (
@@ -206,10 +209,10 @@ export function DetailsDrawer({
               <div className="mt-1 flex flex-wrap gap-1">
                 {availableDrivers.slice(0, 4).map((driver, index) => (
                   <span
-                    key={driver.name || driver.id || index}
-                    className="rounded-full bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary capitalize"
+                    key={driverKind(driver, index)}
+                    className="rounded-full bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary"
                   >
-                    {driver.name || driver.id || "Abonnement"}
+                    {driverLabel(driver, index)}
                   </span>
                 ))}
               </div>

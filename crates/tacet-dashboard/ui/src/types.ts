@@ -313,22 +313,31 @@ export interface ActiveDriverConfig {
   model: string | null;
 }
 
+export type DriverQuotaStatus =
+  | "available"
+  | "exhausted"
+  | "unknown"
+  | "not_applicable";
+
+export type DriverTransport = "auto" | "acp" | "cli";
+
+export interface DriverQuotaInfo {
+  status: DriverQuotaStatus;
+  remaining_percent: number | null;
+  resets_at: string | null;
+  message: string | null;
+}
+
+/** Mirrors one entry of the `GET /v1/drivers` response (`drivers[]`). */
 export interface DriverInfo {
-  name?: string;
-  id?: string;
-  kind?: string;
-  label?: string;
+  kind: string;
+  label: string;
   binary?: string;
-  detected?: boolean;
-  configured?: boolean;
-  available?: boolean;
-  authenticated?: boolean;
-  status?: string;
-  model?: string;
-  quota?: Record<string, unknown>;
-  quota_summary?: string;
-  reset_at?: string;
-  detail?: string;
+  detected: boolean;
+  configured: boolean;
+  active: boolean;
+  transport: DriverTransport | null;
+  quota: DriverQuotaInfo;
 }
 
 export interface TeamAgent {

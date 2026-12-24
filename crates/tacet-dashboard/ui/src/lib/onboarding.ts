@@ -1,4 +1,5 @@
 import type { DriverInfo } from "../types.ts";
+import { driverIsAvailable } from "./drivers.ts";
 
 export interface DriverOption {
   kind: string;
@@ -41,9 +42,9 @@ export function sortDriversSubscriptionsFirst(
   drivers: DriverInfo[],
 ): DriverInfo[] {
   const rank = (drv: DriverInfo): number => {
-    const kind = (drv.kind || drv.id || drv.name || "").toLowerCase();
+    const kind = (drv.kind || "").trim().toLowerCase();
     if (kind === "api") return 3;
-    if (drv.detected || drv.authenticated || drv.available) return 0;
+    if (driverIsAvailable(drv)) return 0;
     return 1;
   };
   return [...drivers].sort((a, b) => rank(a) - rank(b));
