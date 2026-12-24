@@ -31,9 +31,33 @@ pub const DEFAULT_API_SOCKET_PATH: &str = ".tacet/api.sock";
 /// Default Windows named pipe prefix for the local daemon API.
 #[cfg(windows)]
 pub const DEFAULT_WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\tacet-daemon-api-";
-/// Default Windows named pipe name for the local daemon API.
+
+/// Returns the deterministic user-scoped Windows named pipe path matching
+/// `tacet-daemon`'s `pipe_name_for_identity`. The identity is hashed with
+/// 64-bit FNV-1a so no raw username or domain appears in pipe paths or logs.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_pipe_name_for_identity(identity: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in identity.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!(r"\\.\pipe\tacet-daemon-api-{hash:016x}")
+}
+
 #[cfg(windows)]
-pub const DEFAULT_WINDOWS_PIPE_NAME: &str = r"\\.\pipe\tacet-daemon-api-default";
+fn default_windows_pipe_name() -> String {
+    let user = env::var("USERNAME").unwrap_or_default();
+    let domain = env::var("USERDOMAIN").unwrap_or_default();
+    let identity = if user.is_empty() && domain.is_empty() {
+        "default".to_string()
+    } else if domain.is_empty() {
+        user
+    } else {
+        format!("{domain}\\{user}")
+    };
+    windows_pipe_name_for_identity(&identity)
+}
 /// Default fallback session store path when no OS user data directory is available.
 pub const DEFAULT_SESSION_STORE_PATH: &str = ".tacet/dashboard-sessions.json";
 /// Default fallback connection store path when no OS user data directory is available.
@@ -318,9 +342,7 @@ impl ApiConfig {
 
         #[cfg(windows)]
         {
-            vec![LocalIpcEndpoint::NamedPipe(
-                DEFAULT_WINDOWS_PIPE_NAME.to_string(),
-            )]
+            vec![LocalIpcEndpoint::NamedPipe(default_windows_pipe_name())]
         }
 
         #[cfg(not(windows))]
@@ -870,5 +892,20 @@ mod tests {
         assert!(!LocalIpcEndpoint::UnixSocket(link).is_available());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_pipe_name_matches_daemon_fnv1a_contract() {
+        let a = windows_pipe_name_for_identity("EXAMPLE\\alice");
+        let b = windows_pipe_name_for_identity("EXAMPLE\\bob");
+        assert!(a.starts_with(r"\\.\pipe\tacet-daemon-api-"));
+        assert_eq!(
+            a.len(),
+            r"\\.\pipe\tacet-daemon-api-".len() + 16,
+            "pipe suffix must be 16 lowercase hex chars"
+        );
+        assert_eq!(a, windows_pipe_name_for_identity("EXAMPLE\\alice"));
+        assert_ne!(a, b);
+        assert!(!a.to_ascii_lowercase().contains("alice"));
     }
 }
