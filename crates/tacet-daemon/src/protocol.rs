@@ -107,6 +107,14 @@ pub enum EventRecord {
         error_code: Option<String>,
         next_run_at: i64,
     },
+    RoutineRunFinished {
+        routine_id: String,
+        routine_name: String,
+        run_id: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+    },
     SessionCreated {
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -194,6 +202,21 @@ impl EventRecord {
             } => {
                 *job_id = redact_event_text(job_id);
                 *outcome = redact_event_text(outcome);
+                if let Some(code) = error_code {
+                    *code = redact_event_text(code);
+                }
+            }
+            Self::RoutineRunFinished {
+                routine_id,
+                routine_name,
+                run_id,
+                status,
+                error_code,
+            } => {
+                *routine_id = redact_event_text(routine_id);
+                *routine_name = redact_event_text(routine_name);
+                *run_id = redact_event_text(run_id);
+                *status = redact_event_text(status);
                 if let Some(code) = error_code {
                     *code = redact_event_text(code);
                 }

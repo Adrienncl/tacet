@@ -1325,3 +1325,176 @@ fn binary_health_and_logs_expose_scheduler_summary_without_prompt_or_secret() {
         .windows(secret.len())
         .any(|window| window == secret.as_bytes()));
 }
+
+fn schedule_routine_step(title: &str, instruction: &str) -> tacet_store::RoutineStep {
+    tacet_store::RoutineStep {
+        title: title.to_string(),
+        instruction: instruction.to_string(),
+        requires_approval: false,
+    }
+}
+
+async fn wait_for_routine_schedule(db_path: &Path, routine_id: &str) {
+    wait_until(
+        || {
+            Store::open(db_path)
+                .ok()
+                .and_then(|store| store.load_routine_schedule(routine_id).ok().flatten())
+                .is_some()
+        },
+        &format!("routine schedule for {routine_id}"),
+    )
+    .await;
+}
+
+async fn wait_for_routine_runs(db_path: &Path, routine_id: &str, expected: usize) {
+    wait_until(
+        || {
+            Store::open(db_path)
+                .ok()
+                .and_then(|store| store.list_routine_runs(routine_id, 20).ok())
+                .map(|runs| runs.len())
+                .unwrap_or(0)
+                >= expected
+        },
+        &format!("{expected} routine runs for {routine_id}"),
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sqlite_schedule_routine_fires_automatically_and_never_double_fires_on_restart() {
+    let tmp = TempDir::new("sched_routine_restart");
+    let clock = TestClock::new(utc_ts(2026, 1, 1, 12, 0, 30));
+    let config = base_config(&tmp, None, unlimited_limits(), RetentionPolicy::default());
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .insert_routine(
+                "rtn-auto",
+                "Auto digest",
+                "Scheduled test routine",
+                &[schedule_routine_step("Step 1", "run digest")],
+                tacet_store::RoutineTriggerMode::Schedule,
+                "* * * * *",
+                None,
+            )
+            .unwrap();
+    }
+
+    let daemon =
+        Daemon::new(config.clone(), StubProvider::new(Seen::default())).with_clock(clock.source());
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+    wait_for_routine_schedule(&config.database_path, "rtn-auto").await;
+
+    // Advance past 12:01:00 UTC so the cron routine fires once.
+    advance_time(&clock, 30).await;
+    wait_for_routine_runs(&config.database_path, "rtn-auto", 1).await;
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+
+    // Restart at the exact same minute (12:01:00 UTC): persisted next_run_at is 12:02:00 UTC,
+    // so the routine must NOT double-fire.
+    let daemon2 =
+        Daemon::new(config.clone(), StubProvider::new(Seen::default())).with_clock(clock.source());
+    let (shutdown_tx2, handle2) = start_daemon(daemon2, &config.health_path).await;
+    advance_time(&clock, 30).await;
+
+    let runs = Store::open(&config.database_path)
+        .unwrap()
+        .list_routine_runs("rtn-auto", 10)
+        .unwrap();
+    assert_eq!(runs.len(), 1, "routine must not double-fire after restart");
+    assert_eq!(runs[0].trigger, "schedule");
+
+    shutdown_tx2.send(()).unwrap();
+    handle2.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn sqlite_schedule_routine_picks_up_new_routine_without_restart() {
+    let tmp = TempDir::new("sched_routine_dynamic");
+    let clock = TestClock::new(utc_ts(2026, 1, 1, 12, 0, 0));
+    let config = base_config(&tmp, None, unlimited_limits(), RetentionPolicy::default());
+    let daemon =
+        Daemon::new(config.clone(), StubProvider::new(Seen::default())).with_clock(clock.source());
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+
+    // Create a schedule routine AFTER the daemon is already running.
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .insert_routine(
+                "rtn-dyn",
+                "Dynamic routine",
+                "Created at runtime",
+                &[schedule_routine_step("Step 1", "say hi")],
+                tacet_store::RoutineTriggerMode::Schedule,
+                "* * * * *",
+                None,
+            )
+            .unwrap();
+    }
+
+    // Advance past the poll interval (15s) so the scheduler discovers and initializes it.
+    advance_time(&clock, 20).await;
+    wait_for_routine_schedule(&config.database_path, "rtn-dyn").await;
+
+    // Advance past the next minute boundary (12:01:00 UTC).
+    advance_time(&clock, 45).await;
+    wait_for_routine_runs(&config.database_path, "rtn-dyn", 1).await;
+
+    let runs = Store::open(&config.database_path)
+        .unwrap()
+        .list_routine_runs("rtn-dyn", 10)
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].trigger, "schedule");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn sqlite_schedule_routine_skips_when_emergency_stop_active() {
+    let tmp = TempDir::new("sched_routine_estop");
+    let clock = TestClock::new(utc_ts(2026, 1, 1, 12, 0, 30));
+    let config = base_config(&tmp, None, unlimited_limits(), RetentionPolicy::default());
+    {
+        let mut store = Store::open(&config.database_path).unwrap();
+        store
+            .set_emergency_stop(true, clock.0.load(Ordering::SeqCst))
+            .unwrap();
+        store
+            .insert_routine(
+                "rtn-stop",
+                "Stopped routine",
+                "Must not run while emergency stop is active",
+                &[schedule_routine_step("Step 1", "do work")],
+                tacet_store::RoutineTriggerMode::Schedule,
+                "* * * * *",
+                None,
+            )
+            .unwrap();
+    }
+
+    let daemon =
+        Daemon::new(config.clone(), StubProvider::new(Seen::default())).with_clock(clock.source());
+    let (shutdown_tx, handle) = start_daemon(daemon, &config.health_path).await;
+
+    advance_time(&clock, 30).await;
+    advance_time(&clock, 60).await;
+
+    let runs = Store::open(&config.database_path)
+        .unwrap()
+        .list_routine_runs("rtn-stop", 10)
+        .unwrap();
+    assert!(
+        runs.is_empty(),
+        "scheduled routine must not launch while emergency stop is active"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

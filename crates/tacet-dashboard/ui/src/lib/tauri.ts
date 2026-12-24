@@ -251,6 +251,14 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_routine_runs", { id, limit })
       : httpTransport.api.fetchRoutineRuns(id, limit),
+  fetchTriggers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_triggers")
+      : httpTransport.api.fetchTriggers(),
+  pollTriggers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("poll_triggers")
+      : httpTransport.api.pollTriggers(),
   launchTask: (
     input: string,
     options?: { push?: boolean; pr?: boolean; agent?: string },

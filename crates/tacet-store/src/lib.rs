@@ -32,10 +32,10 @@ pub use models::{
     AuditEventInput, AuditExportQuery, AuthSessionRecord, CompletedTurn, ConnectorBinding,
     ConnectorBindingDraft, DailyAgentUsage, DailySessionUsage, DailyTaskUsage, MemoryCategory,
     MemoryEntry, Message, MessageRole, MessageStats, MissionCheckpoint, Routine, RoutineRun,
-    RoutineStep, RoutineTriggerMode, SchedulerJobState, SchedulerRun, SchedulerRunUpdate, Session,
-    SessionDigest, SessionSummary, StoredHandoff, StoredTurnMetrics, TaskBudgetKind, TaskRunState,
-    TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION, DEFAULT_ARCHIVE_SEARCH_LIMIT,
-    DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
+    RoutineScheduleState, RoutineStep, RoutineTriggerMode, SchedulerJobState, SchedulerRun,
+    SchedulerRunUpdate, Session, SessionDigest, SessionSummary, StoredHandoff, StoredTurnMetrics,
+    TaskBudgetKind, TaskRunState, TurnAccounting, TurnMetricsRecord, AUDIT_EXPORT_SCHEMA_VERSION,
+    DEFAULT_ARCHIVE_SEARCH_LIMIT, DEFAULT_ARCHIVE_SEARCH_SNIPPET_CHARS, DEFAULT_AUDIT_EXPORT_LIMIT,
     DEFAULT_SESSION_SUMMARY_CHARS, MAX_ARCHIVE_SEARCH_RESULTS, MAX_ARCHIVE_SEARCH_SNIPPET_CHARS,
     MAX_AUDIT_ACTION_CHARS, MAX_AUDIT_ACTOR_CHARS, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
     MAX_AUDIT_OUTCOME_CHARS, MAX_AUDIT_SUMMARY_CHARS, MAX_SESSION_SUMMARY_CHARS,
@@ -3051,6 +3051,90 @@ impl Store {
         Ok(deleted > 0)
     }
 
+    /// Loads one routine's persisted schedule cursor, if any.
+    pub fn load_routine_schedule(
+        &self,
+        routine_id: &str,
+    ) -> Result<Option<RoutineScheduleState>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT routine_id, expression, next_run_at, last_due_at, last_run_at, updated_at \
+                 FROM routine_schedules WHERE routine_id = ?1",
+                params![routine_id],
+                |row| {
+                    Ok(RoutineScheduleState {
+                        routine_id: row.get(0)?,
+                        expression: row.get(1)?,
+                        next_run_at: row.get(2)?,
+                        last_due_at: row.get(3)?,
+                        last_run_at: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or updates a routine's cron expression and next due timestamp
+    /// without clearing `last_due_at` or `last_run_at`.
+    pub fn set_routine_schedule_next(
+        &mut self,
+        routine_id: &str,
+        expression: &str,
+        next_run_at: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        validate_routine_id(routine_id)?;
+        self.conn.execute(
+            "INSERT INTO routine_schedules (routine_id, expression, next_run_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(routine_id) DO UPDATE SET \
+                expression = excluded.expression, \
+                next_run_at = excluded.next_run_at, \
+                updated_at = excluded.updated_at",
+            params![routine_id, expression, next_run_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Records that a scheduled routine slot was fired and advances `next_run_at`
+    /// atomically so restarts never double-fire the same slot.
+    pub fn record_routine_schedule_fire(
+        &mut self,
+        routine_id: &str,
+        expression: &str,
+        due_at: i64,
+        next_run_at: i64,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        validate_routine_id(routine_id)?;
+        self.conn.execute(
+            "INSERT INTO routine_schedules \
+                (routine_id, expression, next_run_at, last_due_at, last_run_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+             ON CONFLICT(routine_id) DO UPDATE SET \
+                expression = excluded.expression, \
+                next_run_at = excluded.next_run_at, \
+                last_due_at = excluded.last_due_at, \
+                last_run_at = excluded.last_run_at, \
+                updated_at = excluded.updated_at",
+            params![routine_id, expression, next_run_at, due_at, now],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a routine's persisted schedule cursor (for example when its
+    /// trigger mode changes away from `schedule`).
+    pub fn delete_routine_schedule(&mut self, routine_id: &str) -> Result<bool, StoreError> {
+        let deleted = self.conn.execute(
+            "DELETE FROM routine_schedules WHERE routine_id = ?1",
+            params![routine_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Inserts one routine run with a bounded per-routine history.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_routine_run(
@@ -3858,6 +3942,7 @@ mod tests {
                 "messages",
                 "mission_checkpoints",
                 "routine_runs",
+                "routine_schedules",
                 "routines",
                 "scheduler_jobs",
                 "scheduler_runs",

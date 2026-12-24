@@ -26,6 +26,7 @@ tacet-drivers = { path = "../tacet-drivers" }
 tacet-store = { path = "../tacet-store" }
 tacet-tools = { path = "../tacet-tools" }
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

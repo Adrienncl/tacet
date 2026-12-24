@@ -144,6 +144,7 @@ export interface BrowserPreviewFrame {
 
 export interface BrowserSession {
   agent: string;
+  backend_mode?: "cdp" | "simulated" | string;
   control: "agent" | "human" | string;
   active_tab_id?: string | null;
   tabs: BrowserTab[];
@@ -220,6 +221,28 @@ export interface RoutineRunItem {
   error?: string | null;
   created_at?: number;
   updated_at?: number;
+}
+
+export interface TriggerSourceStatus {
+  source: string;
+  label: string;
+  configured: boolean;
+  rules: number;
+  observed: number;
+  detail?: string;
+}
+
+export interface TriggerStatusView {
+  schema_version?: number;
+  generated_at?: number;
+  rules_path?: string;
+  state_path?: string;
+  sources: TriggerSourceStatus[];
+  queue_len: number;
+  seen_count: number;
+  audit_len: number;
+  dropped_overflow: number;
+  observed_count: number;
 }
 
 export interface MemoryEntry {

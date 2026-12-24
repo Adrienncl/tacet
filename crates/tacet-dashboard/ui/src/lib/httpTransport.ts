@@ -115,6 +115,10 @@ interface RawStreamEvent {
   kept?: number;
   calls_used?: number;
   job_id?: string;
+  routine_id?: string;
+  routine_name?: string;
+  run_id?: string;
+  status?: string;
   outcome?: string;
   tokens?: number;
   error_code?: string;
@@ -223,6 +227,8 @@ export function eventLabelFr(eventType: string): string {
       return "Tour terminé";
     case "scheduler_run_finished":
       return "Job planifié terminé";
+    case "routine_run_finished":
+      return "Routine terminée";
     case "tool_approval_requested":
       return "Approbation d'outil demandée";
     case "tool_approval_resolved":
@@ -303,6 +309,23 @@ function summarizeEvent(raw: RawStreamEvent, eventType: string): {
       const err = raw.error_code ? ` · erreur ${raw.error_code}` : "";
       return {
         summary: `Job ${job} · ${outcome} · ${tokens} tokens${err}`,
+        metrics: null,
+      };
+    }
+    case "routine_run_finished": {
+      const label = (raw.routine_name || raw.routine_id || "(routine)").slice(0, 80);
+      const status = raw.status || "inconnu";
+      const err = raw.error_code ? ` · ${raw.error_code}` : "";
+      return {
+        summary: `${label} · ${status}${err}`,
+        metrics: null,
+      };
+    }
+    case "tool_approval_requested": {
+      // Never include raw tool arguments or secrets in event summaries.
+      const tool = (raw.tool_name || "(outil)").slice(0, 80);
+      return {
+        summary: `Outil : ${tool} — validation requise`,
         metrics: null,
       };
     }
@@ -1107,6 +1130,12 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         `/v1/routines/${segment}/runs?limit=${bounded}`,
       );
     },
+
+    fetchTriggers: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/triggers"),
+
+    pollTriggers: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/triggers/poll", {}),
 
     launchTask: (
       input: string,

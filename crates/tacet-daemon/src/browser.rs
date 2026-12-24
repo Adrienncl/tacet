@@ -19,11 +19,17 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tacet_core::tool::{Tool, ToolSpec};
 use tacet_store::{AuditEventInput, Store};
 use tacet_tools::NetworkPolicy;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::api::{generate_hex_bytes, EventHub};
+use crate::browser_cdp::{
+    discover_chromium_binary, BackendFuture, BrowserBackend, BrowserBackendMode,
+    BrowserBackendPreference, CapturedFrame, CdpBrowserBackend, SimulatedBrowserBackend,
+};
 use crate::daemon::{log_event, Clock};
 use crate::protocol::EventRecord;
 use crate::team::normalize_agent_name;
@@ -96,8 +102,15 @@ enum BrowserAction {
     Navigate {
         url: String,
     },
-    Click,
-    Type,
+    Click {
+        selector: Option<String>,
+        x: Option<i64>,
+        y: Option<i64>,
+    },
+    Type {
+        selector: Option<String>,
+        text: String,
+    },
     NewTab {
         url: Option<String>,
     },
@@ -114,8 +127,8 @@ impl BrowserAction {
     fn name(&self) -> &'static str {
         match self {
             Self::Navigate { .. } => "navigate",
-            Self::Click => "click",
-            Self::Type => "type",
+            Self::Click { .. } => "click",
+            Self::Type { .. } => "type",
             Self::NewTab { .. } => "new_tab",
             Self::CloseTab => "close_tab",
             Self::SwitchTab => "switch_tab",
@@ -129,6 +142,14 @@ impl BrowserAction {
             self,
             Self::Navigate { .. } | Self::NewTab { .. } | Self::Download { .. }
         )
+    }
+
+    fn url(&self) -> Option<&str> {
+        match self {
+            Self::Navigate { url } => Some(url.as_str()),
+            Self::NewTab { url } | Self::Download { url, .. } => url.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -172,12 +193,17 @@ impl BrowserActionInput {
                         ));
                     }
                 }
-                BrowserAction::Click
+                BrowserAction::Click {
+                    selector,
+                    x: self.x,
+                    y: self.y,
+                }
             }
             "type" => {
-                if let Some(raw) = self.selector {
-                    validate_selector(&raw)?;
-                }
+                let selector = match self.selector {
+                    None => None,
+                    Some(raw) => Some(validate_selector(&raw)?),
+                };
                 let text = self.text.unwrap_or_default();
                 if text.is_empty() || text.len() > MAX_BROWSER_TEXT_BYTES {
                     return Err(BrowserError::InvalidAction(
@@ -192,7 +218,7 @@ impl BrowserActionInput {
                         "type text must not contain control characters".to_string(),
                     ));
                 }
-                BrowserAction::Type
+                BrowserAction::Type { selector, text }
             }
             "new_tab" => {
                 let url = self
@@ -282,6 +308,7 @@ pub struct BrowserPreviewFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowserSessionView {
     pub agent: String,
+    pub backend_mode: BrowserBackendMode,
     pub control: BrowserControl,
     pub active_tab_id: Option<String>,
     pub tabs: Vec<BrowserTabView>,
@@ -320,6 +347,7 @@ pub(crate) enum BrowserError {
     TabPermissionRequired,
     TabLimitReached,
     NetworkDenied,
+    BackendUnavailable,
     ProfileIo,
     Internal,
 }
@@ -338,6 +366,7 @@ impl BrowserError {
             Self::TabPermissionRequired => "browser_tab_permission_required",
             Self::TabLimitReached => "browser_tab_limit_reached",
             Self::NetworkDenied => "browser_network_denied",
+            Self::BackendUnavailable => "browser_backend_unavailable",
             Self::ProfileIo => "browser_profile_error",
             Self::Internal => "browser_internal_error",
         }
@@ -368,6 +397,9 @@ impl BrowserError {
             Self::NetworkDenied => {
                 "browser navigation was blocked by the sandbox network policy".to_string()
             }
+            Self::BackendUnavailable => {
+                "no local headless Chromium browser binary is available".to_string()
+            }
             Self::ProfileIo => "could not prepare the isolated browser profile".to_string(),
             Self::Internal => "could not update the browser session".to_string(),
         }
@@ -393,6 +425,7 @@ struct BrowserDownload {
 struct BrowserSession {
     agent: String,
     profile_dir: PathBuf,
+    backend: Arc<dyn BrowserBackend>,
     control: BrowserControl,
     tabs: Vec<BrowserTab>,
     active_tab_id: String,
@@ -407,6 +440,7 @@ impl BrowserSession {
     fn view(&self) -> BrowserSessionView {
         BrowserSessionView {
             agent: self.agent.clone(),
+            backend_mode: self.backend.mode(),
             control: self.control,
             active_tab_id: Some(self.active_tab_id.clone()),
             tabs: self
@@ -456,7 +490,8 @@ impl BrowserSession {
     }
 }
 
-/// In-memory browser workspace manager shared by daemon state and API routes.
+/// In-memory browser workspace manager shared by daemon state, API routes, and
+/// bounded agent browser tools.
 pub(crate) struct BrowserManager {
     inner: StdMutex<HashMap<String, BrowserSession>>,
     events: Arc<EventHub>,
@@ -464,6 +499,7 @@ pub(crate) struct BrowserManager {
     clock: Clock,
     profiles_dir: PathBuf,
     network_policy_path: PathBuf,
+    backend_preference: BrowserBackendPreference,
 }
 
 struct AppliedAction {
@@ -471,12 +507,31 @@ struct AppliedAction {
 }
 
 impl BrowserManager {
+    #[cfg(test)]
     pub(crate) fn new(
         events: Arc<EventHub>,
         store: Arc<AsyncMutex<Store>>,
         clock: Clock,
         profiles_dir: PathBuf,
         network_policy_path: PathBuf,
+    ) -> Self {
+        Self::new_with_preference(
+            events,
+            store,
+            clock,
+            profiles_dir,
+            network_policy_path,
+            BrowserBackendPreference::Simulated,
+        )
+    }
+
+    pub(crate) fn new_with_preference(
+        events: Arc<EventHub>,
+        store: Arc<AsyncMutex<Store>>,
+        clock: Clock,
+        profiles_dir: PathBuf,
+        network_policy_path: PathBuf,
+        backend_preference: BrowserBackendPreference,
     ) -> Self {
         Self {
             inner: StdMutex::new(HashMap::new()),
@@ -485,6 +540,7 @@ impl BrowserManager {
             clock,
             profiles_dir,
             network_policy_path,
+            backend_preference,
         }
     }
 
@@ -515,9 +571,8 @@ impl BrowserManager {
         raw_agent: &str,
     ) -> Result<BrowserSessionView, BrowserError> {
         let agent = normalize_agent(raw_agent)?;
-        let now = (self.clock)();
-        let (view, frame) = {
-            let mut inner = lock_inner(&self.inner);
+        let (profile_dir, tab_id) = {
+            let inner = lock_inner(&self.inner);
             if inner.contains_key(&agent) {
                 return Err(BrowserError::SessionExists);
             }
@@ -525,32 +580,119 @@ impl BrowserManager {
                 return Err(BrowserError::TooManySessions);
             }
             let profile_dir = self.profile_dir_for(&agent)?;
-            prepare_profile_dir(&profile_dir)?;
             let tab_id = generate_hex_bytes(8).map_err(|_| BrowserError::Internal)?;
-            let tab = BrowserTab {
-                id: tab_id.clone(),
-                url: "about:blank".to_string(),
-                title: "Nouvel onglet".to_string(),
-                permitted: false,
-                created_at: now,
+            (profile_dir, tab_id)
+        };
+        prepare_profile_dir(&profile_dir)?;
+        let backend: Arc<dyn BrowserBackend> =
+            match self.launch_backend(&profile_dir, &tab_id).await {
+                Ok(backend) => backend,
+                Err(err) => {
+                    let _ = remove_profile_dir(&profile_dir);
+                    return Err(err);
+                }
             };
-            let mut session = BrowserSession {
-                agent: agent.clone(),
-                profile_dir,
-                control: BrowserControl::Agent,
-                tabs: vec![tab],
-                active_tab_id: tab_id,
-                downloads: VecDeque::new(),
-                preview: None,
-                frame_sequence: 0,
-                created_at: now,
-                updated_at: now,
-            };
-            refresh_frame(&mut session, now);
-            let frame = session.preview.clone();
-            let view = session.view();
-            inner.insert(agent.clone(), session);
-            (view, frame)
+        self.register_started_session(actor, agent, profile_dir, tab_id, backend)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_with_backend(
+        &self,
+        actor: &str,
+        raw_agent: &str,
+        initial_tab_id: String,
+        backend: Arc<dyn BrowserBackend>,
+    ) -> Result<BrowserSessionView, BrowserError> {
+        let agent = normalize_agent(raw_agent)?;
+        let profile_dir = self.profile_dir_for(&agent)?;
+        prepare_profile_dir(&profile_dir)?;
+        self.register_started_session(actor, agent, profile_dir, initial_tab_id, backend)
+            .await
+    }
+
+    async fn launch_backend(
+        &self,
+        profile_dir: &Path,
+        initial_tab_id: &str,
+    ) -> Result<Arc<dyn BrowserBackend>, BrowserError> {
+        match self.backend_preference {
+            BrowserBackendPreference::Simulated => Ok(Arc::new(SimulatedBrowserBackend)),
+            BrowserBackendPreference::Cdp => {
+                let binary = discover_chromium_binary().ok_or(BrowserError::BackendUnavailable)?;
+                let backend =
+                    CdpBrowserBackend::launch(&binary, profile_dir, initial_tab_id).await?;
+                Ok(Arc::new(backend))
+            }
+            BrowserBackendPreference::Auto => {
+                if let Some(binary) = discover_chromium_binary() {
+                    match CdpBrowserBackend::launch(&binary, profile_dir, initial_tab_id).await {
+                        Ok(backend) => return Ok(Arc::new(backend)),
+                        Err(_) => {
+                            log_event(
+                                "warn",
+                                "browser_cdp_fallback_simulated",
+                                json!({"reason": "launch_failed"}),
+                            );
+                        }
+                    }
+                }
+                Ok(Arc::new(SimulatedBrowserBackend))
+            }
+        }
+    }
+
+    async fn register_started_session(
+        &self,
+        actor: &str,
+        agent: String,
+        profile_dir: PathBuf,
+        tab_id: String,
+        backend: Arc<dyn BrowserBackend>,
+    ) -> Result<BrowserSessionView, BrowserError> {
+        let now = (self.clock)();
+        let captured = backend.capture_screenshot(&tab_id).await.ok().flatten();
+        let inserted = {
+            let mut inner = lock_inner(&self.inner);
+            if inner.contains_key(&agent) {
+                Err(BrowserError::SessionExists)
+            } else if inner.len() >= MAX_BROWSER_SESSIONS {
+                Err(BrowserError::TooManySessions)
+            } else {
+                let tab = BrowserTab {
+                    id: tab_id.clone(),
+                    url: "about:blank".to_string(),
+                    title: "Nouvel onglet".to_string(),
+                    permitted: false,
+                    created_at: now,
+                };
+                let mut session = BrowserSession {
+                    agent: agent.clone(),
+                    profile_dir: profile_dir.clone(),
+                    backend: Arc::clone(&backend),
+                    control: BrowserControl::Agent,
+                    tabs: vec![tab],
+                    active_tab_id: tab_id,
+                    downloads: VecDeque::new(),
+                    preview: None,
+                    frame_sequence: 0,
+                    created_at: now,
+                    updated_at: now,
+                };
+                refresh_frame_with_capture(&mut session, now, captured);
+                let frame = session.preview.clone();
+                let view = session.view();
+                inner.insert(agent.clone(), session);
+                Ok((view, frame))
+            }
+        };
+        let (view, frame) = match inserted {
+            Ok(pair) => pair,
+            Err(err) => {
+                backend.shutdown().await;
+                let _ = remove_profile_dir(&profile_dir);
+                return Err(err);
+            }
         };
         self.publish_state(&view, actor, "session_started");
         if let Some(frame) = frame {
@@ -560,7 +702,7 @@ impl BrowserManager {
             actor,
             "browser_session_started",
             "success",
-            &audit_summary(&agent, "start", None, None),
+            &audit_summary(&agent, "start", None, Some(view.backend_mode.as_str())),
         )
         .await;
         Ok(view)
@@ -578,7 +720,7 @@ impl BrowserManager {
             .as_ref()
             .map(|(action, _)| action.name())
             .unwrap_or("invalid");
-        let outcome = self.perform_action(&agent, parsed, false);
+        let outcome = self.perform_action(&agent, parsed, false).await;
         self.finish_action(
             actor,
             &agent,
@@ -602,7 +744,7 @@ impl BrowserManager {
             .as_ref()
             .map(|(action, _)| action.name())
             .unwrap_or("invalid");
-        let outcome = self.perform_action(&agent, parsed, true);
+        let outcome = self.perform_action(&agent, parsed, true).await;
         self.finish_action(
             actor,
             &agent,
@@ -648,7 +790,7 @@ impl BrowserManager {
         }
     }
 
-    fn perform_action(
+    async fn perform_action(
         &self,
         agent: &str,
         parsed: Result<(BrowserAction, Option<String>), BrowserError>,
@@ -656,6 +798,107 @@ impl BrowserManager {
     ) -> Result<BrowserActionResult, BrowserError> {
         let (action, tab_id) = parsed?;
         let now = (self.clock)();
+        let (backend, target_tab_id, new_tab_id) = {
+            let inner = lock_inner(&self.inner);
+            let session = inner.get(agent).ok_or(BrowserError::SessionNotFound)?;
+            if human {
+                if session.control != BrowserControl::Human {
+                    return Err(BrowserError::HumanTakeoverRequired);
+                }
+            } else if session.control == BrowserControl::Human {
+                return Err(BrowserError::HumanTakeoverActive);
+            }
+            let index = session.target_tab_index(tab_id.as_deref())?;
+            require_agent_tab_permission(session, index, human)?;
+            let new_tab_id = match &action {
+                BrowserAction::NewTab { .. } => {
+                    if session.tabs.len() >= MAX_BROWSER_TABS {
+                        return Err(BrowserError::TabLimitReached);
+                    }
+                    let id = generate_hex_bytes(8).map_err(|_| BrowserError::Internal)?;
+                    if session.tabs.iter().any(|tab| tab.id == id) {
+                        return Err(BrowserError::Internal);
+                    }
+                    Some(id)
+                }
+                BrowserAction::CloseTab => {
+                    if session.tabs.len() <= 1 {
+                        return Err(BrowserError::InvalidAction(
+                            "cannot close the last remaining tab".to_string(),
+                        ));
+                    }
+                    None
+                }
+                _ => None,
+            };
+            (
+                Arc::clone(&session.backend),
+                session.tabs[index].id.clone(),
+                new_tab_id,
+            )
+        };
+
+        // Enforce NetworkPolicy before any CDP call.
+        let policy = if action.needs_network_policy() {
+            load_network_policy(&self.network_policy_path)?
+        } else {
+            NetworkPolicy::default()
+        };
+        let authorized_url = match action.url() {
+            Some(url) => Some(authorize_url(&policy, url)?),
+            None => None,
+        };
+
+        // Execute backend operation outside the session map mutex.
+        let backend_title = match &action {
+            BrowserAction::Navigate { .. } => {
+                let url = authorized_url
+                    .as_deref()
+                    .ok_or(BrowserError::NetworkDenied)?;
+                backend.navigate(&target_tab_id, url).await?.title
+            }
+            BrowserAction::Click { selector, x, y } => {
+                backend
+                    .click(&target_tab_id, selector.as_deref(), *x, *y)
+                    .await?;
+                None
+            }
+            BrowserAction::Type { selector, text } => {
+                backend
+                    .type_text(&target_tab_id, selector.as_deref(), text)
+                    .await?;
+                None
+            }
+            BrowserAction::NewTab { .. } => {
+                let url = authorized_url.as_deref().unwrap_or("about:blank");
+                let created_id = new_tab_id.as_deref().ok_or(BrowserError::Internal)?;
+                backend.new_tab(created_id, url).await?.title
+            }
+            BrowserAction::CloseTab => {
+                backend.close_tab(&target_tab_id).await?;
+                None
+            }
+            BrowserAction::SwitchTab => {
+                backend.switch_tab(&target_tab_id).await?;
+                None
+            }
+            BrowserAction::Download { .. } | BrowserAction::Screenshot => None,
+        };
+
+        let captured = match &action {
+            BrowserAction::Download { .. } => None,
+            BrowserAction::NewTab { .. } => {
+                let created_id = new_tab_id.as_deref().unwrap_or(&target_tab_id);
+                backend.capture_screenshot(created_id).await.ok().flatten()
+            }
+            BrowserAction::CloseTab => None,
+            _ => backend
+                .capture_screenshot(&target_tab_id)
+                .await
+                .ok()
+                .flatten(),
+        };
+
         let mut inner = lock_inner(&self.inner);
         let session = inner.get_mut(agent).ok_or(BrowserError::SessionNotFound)?;
         if human {
@@ -665,13 +908,17 @@ impl BrowserManager {
         } else if session.control == BrowserControl::Human {
             return Err(BrowserError::HumanTakeoverActive);
         }
-        let policy = if action.needs_network_policy() {
-            load_network_policy(&self.network_policy_path)?
-        } else {
-            NetworkPolicy::default()
-        };
-        let applied = apply_action(session, &action, tab_id.as_deref(), human, &policy, now)?;
-        refresh_frame(session, now);
+        let applied = apply_action(
+            session,
+            &action,
+            tab_id.as_deref(),
+            human,
+            &policy,
+            now,
+            new_tab_id,
+            backend_title,
+        )?;
+        refresh_frame_with_capture(session, now, captured);
         let view = session.view();
         Ok(BrowserActionResult {
             action: action.name(),
@@ -803,6 +1050,8 @@ impl BrowserManager {
             inner.remove(&agent)
         }
         .ok_or(BrowserError::SessionNotFound)?;
+        // Terminate any live CDP process group before wiping the profile directory.
+        removed.backend.shutdown().await;
         let profile_removed = remove_profile_dir(&removed.profile_dir);
         let view = removed.view();
         self.publish_state_with_counts(&view, actor, reason, 0, None);
@@ -1121,6 +1370,7 @@ fn sanitize_filename_with_url(
     Ok(from_url)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_action(
     session: &mut BrowserSession,
     action: &BrowserAction,
@@ -1128,6 +1378,8 @@ fn apply_action(
     human: bool,
     policy: &NetworkPolicy,
     now: i64,
+    preallocated_tab_id: Option<String>,
+    backend_title: Option<String>,
 ) -> Result<AppliedAction, BrowserError> {
     match action {
         BrowserAction::Navigate { url } => {
@@ -1136,19 +1388,21 @@ fn apply_action(
             let normalized = authorize_url(policy, url)?;
             let tab = &mut session.tabs[index];
             tab.url = normalized.clone();
-            tab.title = title_for_url(&normalized);
+            tab.title = backend_title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| title_for_url(&normalized));
             Ok(AppliedAction {
                 tab_id: tab.id.clone(),
             })
         }
-        BrowserAction::Click => {
+        BrowserAction::Click { .. } => {
             let index = session.target_tab_index(explicit_tab_id)?;
             require_agent_tab_permission(session, index, human)?;
             Ok(AppliedAction {
                 tab_id: session.tabs[index].id.clone(),
             })
         }
-        BrowserAction::Type => {
+        BrowserAction::Type { .. } => {
             let index = session.target_tab_index(explicit_tab_id)?;
             require_agent_tab_permission(session, index, human)?;
             // Form input is never stored or emitted: only the action is audited.
@@ -1166,13 +1420,18 @@ fn apply_action(
                 Some(url) => authorize_url(policy, url)?,
                 None => "about:blank".to_string(),
             };
-            let tab_id = generate_hex_bytes(8).map_err(|_| BrowserError::Internal)?;
+            let tab_id = match preallocated_tab_id {
+                Some(id) => id,
+                None => generate_hex_bytes(8).map_err(|_| BrowserError::Internal)?,
+            };
             if session.tabs.iter().any(|tab| tab.id == tab_id) {
                 return Err(BrowserError::Internal);
             }
             let tab = BrowserTab {
                 id: tab_id.clone(),
-                title: title_for_url(&normalized),
+                title: backend_title
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| title_for_url(&normalized)),
                 url: normalized,
                 permitted: false,
                 created_at: now,
@@ -1255,6 +1514,14 @@ fn require_agent_tab_permission(
 }
 
 fn refresh_frame(session: &mut BrowserSession, now: i64) {
+    refresh_frame_with_capture(session, now, None);
+}
+
+fn refresh_frame_with_capture(
+    session: &mut BrowserSession,
+    now: i64,
+    captured: Option<CapturedFrame>,
+) {
     let active_tab = session
         .tabs
         .iter()
@@ -1264,7 +1531,20 @@ fn refresh_frame(session: &mut BrowserSession, now: i64) {
         return;
     };
     let next_sequence = session.frame_sequence.saturating_add(1);
-    let frame = render_frame(session, &tab, now, next_sequence);
+    let frame = match captured {
+        Some(captured) if captured.data_uri.len() <= MAX_PREVIEW_FRAME_BYTES => {
+            BrowserPreviewFrame {
+                tab_id: tab.id.clone(),
+                mime: captured.mime,
+                data_uri: captured.data_uri,
+                width: captured.width,
+                height: captured.height,
+                captured_at: now,
+                sequence: next_sequence,
+            }
+        }
+        _ => render_frame(session, &tab, now, next_sequence),
+    };
     session.frame_sequence = next_sequence;
     session.preview = Some(frame);
     session.updated_at = now;
@@ -1384,6 +1664,325 @@ fn bounded_label(value: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     cleaned[..end].to_string()
+}
+
+/// Builds the bounded set of browser workspace tools bound to `agent`.
+///
+/// Every mutating call routes through [`BrowserManager::agent_action`], so
+/// `NetworkPolicy`, default-deny per-tab permission, human takeover lock,
+/// secret-free auditing, and bounded previews are always enforced.
+pub(crate) fn build_browser_tools(
+    browsers: Arc<BrowserManager>,
+    agent: &str,
+) -> Vec<Box<dyn Tool>> {
+    let agent = agent.to_string();
+    vec![
+        Box::new(BrowserNavigateTool {
+            browsers: Arc::clone(&browsers),
+            agent: agent.clone(),
+        }),
+        Box::new(BrowserClickTool {
+            browsers: Arc::clone(&browsers),
+            agent: agent.clone(),
+        }),
+        Box::new(BrowserTypeTool {
+            browsers: Arc::clone(&browsers),
+            agent: agent.clone(),
+        }),
+        Box::new(BrowserScreenshotTool {
+            browsers: Arc::clone(&browsers),
+            agent: agent.clone(),
+        }),
+        Box::new(BrowserTabsTool { browsers, agent }),
+    ]
+}
+
+fn format_browser_tool_error(err: BrowserError) -> String {
+    format!("{}: {}", err.code(), err.message())
+}
+
+fn parse_tool_args(arguments_json: &str) -> Result<Value, String> {
+    if arguments_json.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(arguments_json).map_err(|err| format!("invalid JSON arguments: {err}"))
+}
+
+fn opt_string_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+struct BrowserNavigateTool {
+    browsers: Arc<BrowserManager>,
+    agent: String,
+}
+
+impl Tool for BrowserNavigateTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser_navigate",
+            short_description: "Navigate a permitted isolated browser tab to an http/https URL.",
+            parameters_json_schema: r#"{"type":"object","properties":{"url":{"type":"string"},"tab_id":{"type":"string"}},"required":["url"],"additionalProperties":false}"#,
+        }
+    }
+
+    fn is_network_tool(&self) -> bool {
+        true
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> BackendFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let args = parse_tool_args(arguments_json)?;
+            let url = opt_string_arg(&args, "url")
+                .ok_or_else(|| "missing required string field 'url'".to_string())?;
+            let tab_id = opt_string_arg(&args, "tab_id");
+            let result = self
+                .browsers
+                .agent_action(
+                    "agent",
+                    &self.agent,
+                    BrowserActionInput {
+                        action: "navigate".to_string(),
+                        tab_id,
+                        url: Some(url),
+                        ..BrowserActionInput::default()
+                    },
+                )
+                .await
+                .map_err(format_browser_tool_error)?;
+            let tab = result
+                .tab_id
+                .as_deref()
+                .and_then(|id| result.view.tabs.iter().find(|tab| tab.id == id));
+            Ok(json!({
+                "ok": true,
+                "agent": result.view.agent,
+                "backend_mode": result.view.backend_mode,
+                "control": result.view.control,
+                "tab_id": result.tab_id,
+                "url": tab.map(|tab| tab.url.as_str()),
+                "title": tab.map(|tab| tab.title.as_str()),
+            })
+            .to_string())
+        })
+    }
+}
+
+struct BrowserClickTool {
+    browsers: Arc<BrowserManager>,
+    agent: String,
+}
+
+impl Tool for BrowserClickTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser_click",
+            short_description: "Click a CSS selector or (x, y) point on a permitted browser tab.",
+            parameters_json_schema: r#"{"type":"object","properties":{"selector":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},"tab_id":{"type":"string"}},"additionalProperties":false}"#,
+        }
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> BackendFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let args = parse_tool_args(arguments_json)?;
+            let result = self
+                .browsers
+                .agent_action(
+                    "agent",
+                    &self.agent,
+                    BrowserActionInput {
+                        action: "click".to_string(),
+                        tab_id: opt_string_arg(&args, "tab_id"),
+                        selector: opt_string_arg(&args, "selector"),
+                        x: args.get("x").and_then(Value::as_i64),
+                        y: args.get("y").and_then(Value::as_i64),
+                        ..BrowserActionInput::default()
+                    },
+                )
+                .await
+                .map_err(format_browser_tool_error)?;
+            Ok(json!({
+                "ok": true,
+                "agent": result.view.agent,
+                "backend_mode": result.view.backend_mode,
+                "tab_id": result.tab_id,
+                "action": "click",
+            })
+            .to_string())
+        })
+    }
+}
+
+struct BrowserTypeTool {
+    browsers: Arc<BrowserManager>,
+    agent: String,
+}
+
+impl Tool for BrowserTypeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser_type",
+            short_description: "Type text into a permitted browser tab without echoing the text.",
+            parameters_json_schema: r#"{"type":"object","properties":{"text":{"type":"string"},"selector":{"type":"string"},"tab_id":{"type":"string"}},"required":["text"],"additionalProperties":false}"#,
+        }
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> BackendFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let args = parse_tool_args(arguments_json)?;
+            let text = opt_string_arg(&args, "text")
+                .ok_or_else(|| "missing required string field 'text'".to_string())?;
+            let result = self
+                .browsers
+                .agent_action(
+                    "agent",
+                    &self.agent,
+                    BrowserActionInput {
+                        action: "type".to_string(),
+                        tab_id: opt_string_arg(&args, "tab_id"),
+                        selector: opt_string_arg(&args, "selector"),
+                        text: Some(text),
+                        ..BrowserActionInput::default()
+                    },
+                )
+                .await
+                .map_err(format_browser_tool_error)?;
+            // Never echo typed form text back into tool output or logs.
+            Ok(json!({
+                "ok": true,
+                "agent": result.view.agent,
+                "backend_mode": result.view.backend_mode,
+                "tab_id": result.tab_id,
+                "action": "type",
+            })
+            .to_string())
+        })
+    }
+}
+
+struct BrowserScreenshotTool {
+    browsers: Arc<BrowserManager>,
+    agent: String,
+}
+
+impl Tool for BrowserScreenshotTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser_screenshot",
+            short_description: "Capture a bounded preview screenshot of a permitted browser tab.",
+            parameters_json_schema: r#"{"type":"object","properties":{"tab_id":{"type":"string"}},"additionalProperties":false}"#,
+        }
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> BackendFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let args = parse_tool_args(arguments_json)?;
+            let result = self
+                .browsers
+                .agent_action(
+                    "agent",
+                    &self.agent,
+                    BrowserActionInput {
+                        action: "screenshot".to_string(),
+                        tab_id: opt_string_arg(&args, "tab_id"),
+                        ..BrowserActionInput::default()
+                    },
+                )
+                .await
+                .map_err(format_browser_tool_error)?;
+            let preview = result.view.preview.as_ref();
+            Ok(json!({
+                "ok": true,
+                "agent": result.view.agent,
+                "backend_mode": result.view.backend_mode,
+                "tab_id": result.tab_id,
+                "mime": preview.map(|frame| frame.mime.as_str()),
+                "width": preview.map(|frame| frame.width),
+                "height": preview.map(|frame| frame.height),
+                "bytes": preview.map(|frame| frame.data_uri.len()),
+                "captured_at": preview.map(|frame| frame.captured_at),
+                "sequence": preview.map(|frame| frame.sequence),
+            })
+            .to_string())
+        })
+    }
+}
+
+struct BrowserTabsTool {
+    browsers: Arc<BrowserManager>,
+    agent: String,
+}
+
+impl Tool for BrowserTabsTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "browser_tabs",
+            short_description: "List, open, switch, or close tabs in the isolated browser session.",
+            parameters_json_schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","new_tab","close_tab","switch_tab"]},"tab_id":{"type":"string"},"url":{"type":"string"}},"additionalProperties":false}"#,
+        }
+    }
+
+    fn execute_raw<'a>(
+        &'a self,
+        arguments_json: &'a str,
+    ) -> BackendFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let args = parse_tool_args(arguments_json)?;
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("list")
+                .to_ascii_lowercase();
+            let view = if action == "list" {
+                self.browsers
+                    .get(&self.agent)
+                    .map_err(format_browser_tool_error)?
+            } else if matches!(action.as_str(), "new_tab" | "close_tab" | "switch_tab") {
+                self.browsers
+                    .agent_action(
+                        "agent",
+                        &self.agent,
+                        BrowserActionInput {
+                            action,
+                            tab_id: opt_string_arg(&args, "tab_id"),
+                            url: opt_string_arg(&args, "url"),
+                            ..BrowserActionInput::default()
+                        },
+                    )
+                    .await
+                    .map_err(format_browser_tool_error)?
+                    .view
+            } else {
+                return Err(
+                    "invalid_browser_action: browser_tabs action must be list, new_tab, close_tab, or switch_tab"
+                        .to_string(),
+                );
+            };
+            Ok(json!({
+                "ok": true,
+                "agent": view.agent,
+                "backend_mode": view.backend_mode,
+                "control": view.control,
+                "active_tab_id": view.active_tab_id,
+                "tabs": view.tabs,
+            })
+            .to_string())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1743,5 +2342,334 @@ mod tests {
         let serialized = serde_json::to_string(&frames).unwrap();
         assert!(!serialized.contains(secret));
         assert!(!serialized.contains("#password"));
+    }
+
+    #[tokio::test]
+    async fn mock_cdp_backend_executes_actions_enforces_guards_and_tears_down() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        const TINY_PNG_BASE64: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let recorded_server = Arc::clone(&recorded);
+        let oversize_screenshot = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let oversize_server = Arc::clone(&oversize_screenshot);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let mut target_seq = 1u64;
+            while let Some(Ok(message)) = ws.next().await {
+                let Message::Text(text) = message else {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or_default();
+                recorded_server.lock().unwrap().push(req.clone());
+
+                let result = match method {
+                    "Target.getTargets" => json!({
+                        "targetInfos": [{
+                            "targetId": "target-1",
+                            "type": "page",
+                            "url": "about:blank"
+                        }]
+                    }),
+                    "Target.createTarget" => {
+                        target_seq += 1;
+                        json!({ "targetId": format!("target-{target_seq}") })
+                    }
+                    "Target.attachToTarget" => {
+                        let target_id = req["params"]["targetId"].as_str().unwrap_or("target-1");
+                        json!({ "sessionId": format!("session-{target_id}") })
+                    }
+                    "Target.closeTarget" => json!({ "success": true }),
+                    "Target.activateTarget" => json!({}),
+                    "Page.enable" | "Runtime.enable" => json!({}),
+                    "Page.navigate" => json!({ "frameId": "frame-1" }),
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or_default();
+                        if expr == "document.title" {
+                            json!({ "result": { "type": "string", "value": "Example Title" } })
+                        } else {
+                            json!({ "result": { "type": "boolean", "value": true } })
+                        }
+                    }
+                    "Input.dispatchMouseEvent" | "Input.insertText" => json!({}),
+                    "Page.captureScreenshot" => {
+                        if oversize_server.load(Ordering::SeqCst) {
+                            json!({ "data": "A".repeat(MAX_PREVIEW_FRAME_BYTES + 2048) })
+                        } else {
+                            json!({ "data": TINY_PNG_BASE64 })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": id, "result": result }).to_string();
+                if ws.send(Message::Text(reply.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let h = harness("mock_cdp");
+        let ws_url = format!("ws://{addr}/devtools/browser/mock");
+        let backend = Arc::new(
+            CdpBrowserBackend::connect_ws(&ws_url, "tab-initial")
+                .await
+                .unwrap(),
+        );
+        let view = h
+            .manager
+            .start_with_backend("api", "cdp_agent", "tab-initial".to_string(), backend)
+            .await
+            .unwrap();
+        assert_eq!(view.backend_mode, BrowserBackendMode::Cdp);
+        assert_eq!(
+            view.preview.as_ref().unwrap().mime,
+            "image/png",
+            "expected real PNG screenshot from mock CDP"
+        );
+        assert!(view
+            .preview
+            .as_ref()
+            .unwrap()
+            .data_uri
+            .starts_with("data:image/png;base64,"));
+
+        // Tab permission refusal happens before any CDP navigate call.
+        let count_before_denied = recorded.lock().unwrap().len();
+        assert_eq!(
+            h.manager
+                .agent_action("api", "cdp_agent", navigate("https://example.com"))
+                .await
+                .unwrap_err(),
+            BrowserError::TabPermissionRequired
+        );
+        assert_eq!(recorded.lock().unwrap().len(), count_before_denied);
+
+        h.manager
+            .set_tab_permission("panel", "cdp_agent", "tab-initial", true)
+            .await
+            .unwrap();
+
+        // Network policy refusal happens before any CDP navigate call.
+        let count_before_policy = recorded.lock().unwrap().len();
+        assert_eq!(
+            h.manager
+                .agent_action("api", "cdp_agent", navigate("http://127.0.0.1:9222/"))
+                .await
+                .unwrap_err(),
+            BrowserError::NetworkDenied
+        );
+        assert_eq!(recorded.lock().unwrap().len(), count_before_policy);
+
+        // Allowed navigate updates URL, title from CDP Runtime.evaluate, and screenshot.
+        let navigated = h
+            .manager
+            .agent_action("api", "cdp_agent", navigate("https://example.com"))
+            .await
+            .unwrap();
+        assert_eq!(navigated.view.tabs[0].url, "https://example.com/");
+        assert_eq!(navigated.view.tabs[0].title, "Example Title");
+        assert_eq!(navigated.view.preview.as_ref().unwrap().mime, "image/png");
+
+        // Click by selector and type text (secret must never appear in audit events).
+        let secret = "synthetic-cdp-input-never-logged";
+        h.manager
+            .agent_action(
+                "api",
+                "cdp_agent",
+                BrowserActionInput {
+                    action: "click".to_string(),
+                    selector: Some("#submit".to_string()),
+                    ..BrowserActionInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        h.manager
+            .agent_action(
+                "api",
+                "cdp_agent",
+                BrowserActionInput {
+                    action: "type".to_string(),
+                    selector: Some("#secret".to_string()),
+                    text: Some(secret.to_string()),
+                    ..BrowserActionInput::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Human takeover blocks agent actions before hitting CDP.
+        h.manager.take_over("panel", "cdp_agent").await.unwrap();
+        let count_before_lock = recorded.lock().unwrap().len();
+        assert_eq!(
+            h.manager
+                .agent_action("api", "cdp_agent", navigate("https://example.org"))
+                .await
+                .unwrap_err(),
+            BrowserError::HumanTakeoverActive
+        );
+        assert_eq!(recorded.lock().unwrap().len(), count_before_lock);
+        h.manager.hand_back("panel", "cdp_agent").await.unwrap();
+
+        // Oversized screenshot falls back safely to bounded SVG preview.
+        oversize_screenshot.store(true, Ordering::SeqCst);
+        let bounded = h
+            .manager
+            .agent_action(
+                "api",
+                "cdp_agent",
+                BrowserActionInput {
+                    action: "screenshot".to_string(),
+                    tab_id: Some("tab-initial".to_string()),
+                    ..BrowserActionInput::default()
+                },
+            )
+            .await
+            .unwrap();
+        let frame = bounded.view.preview.unwrap();
+        assert!(frame.data_uri.len() <= MAX_PREVIEW_FRAME_BYTES);
+        assert_eq!(frame.mime, "image/svg+xml");
+
+        // Teardown removes profile directory and closes WS cleanly.
+        let profile_dir = h.manager.profile_dir_for("cdp_agent").unwrap();
+        assert!(profile_dir.exists());
+        let torn = h.manager.teardown("api", "cdp_agent").await.unwrap();
+        assert!(torn.profile_removed);
+        assert!(!profile_dir.exists());
+        let _ = server.await;
+
+        let methods: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|req| req["method"].as_str().map(str::to_string))
+            .collect();
+        assert!(methods.contains(&"Page.navigate".to_string()));
+        assert!(methods.contains(&"Input.insertText".to_string()));
+        assert!(methods.contains(&"Page.captureScreenshot".to_string()));
+
+        let audit = h.store.lock().await.list_audit_events(50, None).unwrap();
+        let audit_debug = format!("{audit:?}");
+        assert!(!audit_debug.contains(secret));
+    }
+
+    #[tokio::test]
+    async fn agent_browser_tools_enforce_guards_and_never_echo_typed_text() {
+        let h = harness("agent_tools");
+        let browsers = Arc::new(h.manager);
+        let view = browsers.start("api", "helper").await.unwrap();
+        let tab_id = view.tabs[0].id.clone();
+
+        let tools = build_browser_tools(Arc::clone(&browsers), "helper");
+        let by_name = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.spec().name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+
+        // List tabs works and reports simulated mode truthfully.
+        let listed = by_name("browser_tabs")
+            .execute_raw(r#"{"action":"list"}"#)
+            .await
+            .unwrap();
+        let listed_json: Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed_json["ok"], true);
+        assert_eq!(listed_json["backend_mode"], "simulated");
+        assert_eq!(listed_json["tabs"].as_array().unwrap().len(), 1);
+
+        // Navigate is denied before per-tab permission is granted.
+        let err = by_name("browser_navigate")
+            .execute_raw(r#"{"url":"https://example.com"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("browser_tab_permission_required"));
+
+        browsers
+            .set_tab_permission("panel", "helper", &tab_id, true)
+            .await
+            .unwrap();
+
+        // Blocked scheme is denied by NetworkPolicy.
+        let err = by_name("browser_navigate")
+            .execute_raw(r#"{"url":"javascript:alert(1)"}"#)
+            .await
+            .unwrap_err();
+        assert!(err.contains("browser_network_denied"));
+
+        let nav = by_name("browser_navigate")
+            .execute_raw(r#"{"url":"https://example.com"}"#)
+            .await
+            .unwrap();
+        let nav_json: Value = serde_json::from_str(&nav).unwrap();
+        assert_eq!(nav_json["url"], "https://example.com/");
+
+        let secret = "synthetic-tool-secret-value";
+        let typed = by_name("browser_type")
+            .execute_raw(&json!({"selector": "#email", "text": secret}).to_string())
+            .await
+            .unwrap();
+        assert!(!typed.contains(secret));
+        assert!(typed.contains("\"ok\":true"));
+
+        let clicked = by_name("browser_click")
+            .execute_raw(r##"{"selector":"#submit"}"##)
+            .await
+            .unwrap();
+        assert!(clicked.contains("\"action\":\"click\""));
+
+        let shot = by_name("browser_screenshot")
+            .execute_raw("{}")
+            .await
+            .unwrap();
+        let shot_json: Value = serde_json::from_str(&shot).unwrap();
+        assert!(shot_json["bytes"].as_u64().unwrap() <= MAX_PREVIEW_FRAME_BYTES as u64);
+    }
+
+    #[test]
+    fn cdp_ws_url_parser_and_preference_parser_validate_inputs() {
+        use crate::browser_cdp::parse_devtools_ws_url;
+
+        assert_eq!(
+            parse_devtools_ws_url(
+                "DevTools listening on ws://127.0.0.1:43210/devtools/browser/abc-123"
+            )
+            .as_deref(),
+            Some("ws://127.0.0.1:43210/devtools/browser/abc-123")
+        );
+        assert!(parse_devtools_ws_url(
+            "DevTools listening on ws://0.0.0.0:9222/devtools/browser/abc"
+        )
+        .is_none());
+        assert!(parse_devtools_ws_url(
+            "DevTools listening on wss://example.com/devtools/browser/abc"
+        )
+        .is_none());
+        assert_eq!(
+            BrowserBackendPreference::parse(Some("cdp")),
+            BrowserBackendPreference::Cdp
+        );
+        assert_eq!(
+            BrowserBackendPreference::parse(Some("SIMULATED")),
+            BrowserBackendPreference::Simulated
+        );
+        assert_eq!(
+            BrowserBackendPreference::parse(None),
+            BrowserBackendPreference::Auto
+        );
     }
 }
