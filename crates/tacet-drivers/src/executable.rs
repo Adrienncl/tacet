@@ -573,4 +573,65 @@ mod tests {
         let output = command.output().await.expect("batch fixture should spawn");
         assert!(output.status.success(), "spaced argument was altered");
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_driver_command_delivers_escaped_arguments_to_real_cmd_shim() {
+        use crate::cli_runner::build_driver_command;
+        use crate::{DriverConfig, DriverKind, DriverRunRequest};
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new("argv");
+        let script = dir.write(
+            "dump.cmd",
+            concat!(
+                "@echo off\r\n",
+                "setlocal DisableDelayedExpansion\r\n",
+                "> \"%~dp0args.txt\" echo \"%~1\"\r\n",
+                ">> \"%~dp0args.txt\" echo \"%~2\"\r\n",
+                ">> \"%~dp0args.txt\" echo \"%~3\"\r\n",
+                ">> \"%~dp0args.txt\" echo \"%~4\"\r\n",
+                ">> \"%~dp0args.txt\" echo \"%~5\"\r\n",
+                "exit /b 0\r\n"
+            )
+            .as_bytes(),
+        );
+        let expected = [
+            "hello world",
+            "quote\"inside",
+            "a & b",
+            "percent%PATH%value",
+            "path\\with\\trailing\\",
+        ];
+        let args: Vec<String> = expected.iter().map(|arg| (*arg).to_string()).collect();
+        let config = DriverConfig {
+            kind: DriverKind::Opencode,
+            executable: script.to_string_lossy().into_owned(),
+            model: None,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            sandbox: None,
+        };
+        let request = DriverRunRequest {
+            prompt: "unused".to_string(),
+            workdir: dir.0.clone(),
+            model: None,
+            session_id: None,
+        };
+        let command =
+            build_driver_command(&config, &args, &request).expect("driver command should be built");
+        let output = command
+            .output()
+            .await
+            .expect("real .cmd shim should spawn via driver command");
+        assert!(
+            output.status.success(),
+            "shim failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = fs::read_to_string(dir.0.join("args.txt")).expect("args.txt should exist");
+        let actual: Vec<&str> = raw.lines().collect();
+        let wanted: Vec<String> = expected.iter().map(|arg| format!("\"{arg}\"")).collect();
+        assert_eq!(actual, wanted, "escaped argv was altered; raw={raw:?}");
+    }
 }
