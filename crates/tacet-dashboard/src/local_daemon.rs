@@ -103,13 +103,50 @@ pub fn loopback_bind_addr(base_url: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// Spawns `tacet-daemon` directly without a shell, redirecting stdio to null.
-pub fn spawn_daemon_process(binary: &Path, base_url: &str) -> std::io::Result<Child> {
+/// File name (inside `<workdir>/.tacet/`) receiving the spawned daemon's stderr.
+pub const DAEMON_LOG_FILE_NAME: &str = "daemon-desktop.log";
+
+/// Stable working directory for a desktop-spawned daemon: the user's home
+/// directory, so relative `.tacet/` paths (drivers config, token, socket)
+/// resolve to the same place as with `tacet init`, regardless of the
+/// desktop app's own (often read-only) launch directory.
+pub fn daemon_workdir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+}
+
+/// Returns the last non-empty line of a log file, truncated for UI display.
+fn last_log_line(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let line = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    Some(line.chars().take(400).collect())
+}
+
+/// Spawns `tacet-daemon` directly without a shell. Stderr goes to
+/// `log_path` when provided (so startup failures can be diagnosed), else null.
+pub fn spawn_daemon_process(
+    binary: &Path,
+    base_url: &str,
+    workdir: Option<&Path>,
+    log_path: Option<&Path>,
+) -> std::io::Result<Child> {
     let mut command = Command::new(binary);
+    let stderr = log_path
+        .and_then(|path| {
+            path.parent().map(fs::create_dir_all);
+            fs::File::create(path).ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
+    if let Some(dir) = workdir {
+        command.current_dir(dir);
+    }
     if let Some(bind) = loopback_bind_addr(base_url) {
         command.env("TACET_DAEMON_API_BIND", bind);
     }
@@ -170,7 +207,16 @@ pub async fn ensure_local_daemon(
     };
 
     let binary_label = binary.display().to_string();
-    let child = match spawn_daemon_process(&binary, backend.config().base_url()) {
+    let workdir = daemon_workdir();
+    let log_path = workdir
+        .as_ref()
+        .map(|dir| dir.join(".tacet").join(DAEMON_LOG_FILE_NAME));
+    let child = match spawn_daemon_process(
+        &binary,
+        backend.config().base_url(),
+        workdir.as_deref(),
+        log_path.as_deref(),
+    ) {
         Ok(child) => child,
         Err(err) => {
             return LocalDaemonStartResult {
@@ -195,8 +241,39 @@ pub async fn ensure_local_daemon(
         let _ = old.wait();
     }
 
-    for _ in 0..20 {
+    for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(250)).await;
+        let exit = {
+            let mut guard = owned_daemon
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_mut().map(Child::try_wait) {
+                Some(Ok(Some(status))) => {
+                    guard.take();
+                    Some(status)
+                }
+                _ => None,
+            }
+        };
+        if let Some(status) = exit {
+            let reason = log_path
+                .as_deref()
+                .and_then(last_log_line)
+                .unwrap_or_else(|| "aucun détail disponible".to_string());
+            let log_hint = log_path
+                .as_ref()
+                .map(|p| format!(" Journal : {}", p.display()))
+                .unwrap_or_default();
+            return LocalDaemonStartResult {
+                status: "failed".to_string(),
+                spawned: true,
+                authenticated: false,
+                binary_path: Some(binary_label),
+                message: format!(
+                    "tacet-daemon s'est arrêté au démarrage ({status}) : {reason}. Lancez `tacet init` pour connecter un abonnement IA.{log_hint}"
+                ),
+            };
+        }
         if backend.health().await.is_ok() {
             let authenticated = maybe_auto_auth(backend).await;
             return LocalDaemonStartResult {
@@ -350,6 +427,35 @@ mod tests {
             Some(valid)
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_log_line_returns_trailing_non_empty_line() {
+        let root = make_temp_dir("log_line");
+        let log = root.join("d.log");
+        fs::write(&log, "first\n{\"code\":\"missing_driver\"}\n\n").unwrap();
+        assert_eq!(
+            last_log_line(&log).as_deref(),
+            Some("{\"code\":\"missing_driver\"}")
+        );
+        assert_eq!(last_log_line(&root.join("absent.log")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_daemon_stderr_is_captured_in_log() {
+        let root = make_temp_dir("spawn_log");
+        let bin = root.join("fake-daemon");
+        fs::write(&bin, b"#!/bin/sh\necho boom-reason >&2\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = root.join(".tacet").join(DAEMON_LOG_FILE_NAME);
+        let mut child =
+            spawn_daemon_process(&bin, "http://127.0.0.1:1", Some(&root), Some(&log)).unwrap();
+        assert!(!child.wait().unwrap().success());
+        assert_eq!(last_log_line(&log).as_deref(), Some("boom-reason"));
         let _ = fs::remove_dir_all(&root);
     }
 
