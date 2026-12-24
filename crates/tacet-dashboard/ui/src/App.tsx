@@ -46,6 +46,11 @@ import { TasksView } from "./components/TasksView";
 import { FilesView } from "./components/FilesView";
 import { MemoryToolsView } from "./components/MemoryToolsView";
 import { SettingsView } from "./components/SettingsView";
+import { OnboardingView } from "./components/OnboardingView";
+import {
+  extractActiveDriverFromSettings,
+  shouldShowOnboarding,
+} from "./lib/onboarding";
 import { DevModeView } from "./components/DevModeView";
 import { ConfirmModal } from "./components/ConfirmModal";
 import { NavRail } from "./components/NavRail";
@@ -153,6 +158,10 @@ export function App() {
   });
   const [health, setHealth] = useState<HealthView | null>(null);
   const [connected, setConnected] = useState(false);
+  const [initialLoadDone, setInitialLoadDone] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [activeDriver, setActiveDriver] = useState<string | null>(null);
+  const [activeModel, setActiveModel] = useState<string | null>(null);
 
   const [sessions, setSessions] = useState<SessionListItemView[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
@@ -280,6 +289,7 @@ export function App() {
         teamRes,
         approvalsRes,
         driversRes,
+        settingsRes,
         tasksRes,
         memoryRes,
       ] = await Promise.allSettled([
@@ -287,6 +297,7 @@ export function App() {
         api.fetchTeam(),
         api.fetchApprovals(),
         api.fetchDrivers(),
+        api.fetchSettings(),
         api.fetchTasks(30),
         api.fetchMemory(),
       ]);
@@ -318,6 +329,11 @@ export function App() {
         const raw = driversRes.value.drivers ?? driversRes.value;
         setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
       }
+      if (settingsRes.status === "fulfilled") {
+        const parsed = extractActiveDriverFromSettings(settingsRes.value);
+        setActiveDriver(parsed.active);
+        setActiveModel(parsed.model);
+      }
       if (tasksRes.status === "fulfilled") {
         const list = Array.isArray(tasksRes.value.tasks)
           ? (tasksRes.value.tasks as TaskItem[])
@@ -332,6 +348,8 @@ export function App() {
       }
     } catch {
       setConnected(false);
+    } finally {
+      setInitialLoadDone(true);
     }
   }, [loadSessionDetail]);
 
@@ -1196,6 +1214,8 @@ export function App() {
               authStatus={authStatus}
               health={health}
               drivers={drivers}
+              activeDriver={activeDriver}
+              activeModel={activeModel}
               devMode={devMode}
               theme={themePreference}
               pairedSessions={pairedSessions}
@@ -1211,6 +1231,17 @@ export function App() {
               }}
               onThemeChange={handleThemeChange}
               onOpenDevMode={() => setSection("dev")}
+              onSaveActiveDriver={async (driver, model) => {
+                const res = await api.saveActiveDriver(driver, model);
+                const parsed = extractActiveDriverFromSettings(res);
+                setActiveDriver(parsed.active ?? driver);
+                setActiveModel(parsed.model);
+                pushToast(
+                  "success",
+                  `Driver actif mis à jour : ${parsed.active ?? driver}.`,
+                );
+                await refreshCore();
+              }}
               onConnectDaemon={async (url) => {
                 try {
                   const next = await api.connectDaemon(url);
@@ -1460,6 +1491,40 @@ export function App() {
           ))}
         </div>
       )}
+
+      {/* Guided first-run onboarding */}
+      <OnboardingView
+        open={shouldShowOnboarding({
+          initialLoadDone,
+          connected,
+          dismissed: onboardingDismissed,
+        })}
+        defaultUrl={config?.api_url || "http://127.0.0.1:7878"}
+        drivers={drivers}
+        connected={connected}
+        onStartLocal={async () => {
+          const result = await api.startLocalDaemon();
+          if (result.status === "started" || result.status === "already_running") {
+            pushToast("success", result.message);
+            await refreshCore();
+            await refreshPairedSessions();
+            await api.startLive().catch(() => {});
+          }
+          return result;
+        }}
+        onConnectRemote={async (url, pairingCode) => {
+          await api.connectDaemon(url);
+          if (pairingCode) {
+            const status = await api.pairWithCode(pairingCode);
+            setAuthStatus(status);
+          }
+          pushToast("success", "Connexion au serveur établie.");
+          await refreshCore();
+          await refreshPairedSessions();
+          await api.startLive().catch(() => {});
+        }}
+        onDismiss={() => setOnboardingDismissed(true)}
+      />
 
       {/* 1-click bot template sheet */}
       <NewBotSheet

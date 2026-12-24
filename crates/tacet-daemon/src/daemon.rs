@@ -680,6 +680,10 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         ));
         let state = Arc::new(State {
             config: config.clone(),
+            active_driver_config: StdMutex::new(ActiveDriverConfig {
+                active_driver: config.active_driver.clone(),
+                active_model: config.active_model.clone(),
+            }),
             provider,
             store,
             health: Arc::clone(&health),
@@ -895,8 +899,15 @@ impl<P: LlmProvider + 'static> Daemon<P> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveDriverConfig {
+    pub(crate) active_driver: Option<String>,
+    pub(crate) active_model: Option<String>,
+}
+
 pub(crate) struct State<P: LlmProvider> {
     pub(crate) config: DaemonConfig,
+    pub(crate) active_driver_config: StdMutex<ActiveDriverConfig>,
     pub(crate) provider: Arc<P>,
     pub(crate) store: Arc<AsyncMutex<Store>>,
     pub(crate) health: Arc<StdMutex<HealthManager>>,
@@ -934,6 +945,25 @@ enum StopScope<'a> {
 }
 
 impl<P: LlmProvider + 'static> State<P> {
+    /// Returns the active driver name and optional model override atomically.
+    pub(crate) fn active_driver_snapshot(&self) -> (Option<String>, Option<String>) {
+        let guard = self
+            .active_driver_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (guard.active_driver.clone(), guard.active_model.clone())
+    }
+
+    /// Atomically updates the active driver name and optional model override.
+    pub(crate) fn set_active_driver(&self, driver: String, model: Option<String>) {
+        let mut guard = self
+            .active_driver_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_driver = Some(driver);
+        guard.active_model = model;
+    }
+
     pub(crate) fn emergency_stop_active(&self) -> bool {
         self.emergency_stopped.load(Ordering::SeqCst)
     }

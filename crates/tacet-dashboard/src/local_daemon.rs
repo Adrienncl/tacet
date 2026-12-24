@@ -1,0 +1,378 @@
+//! Safe local `tacet-daemon` binary resolution and lifecycle helpers.
+//!
+//! All process spawning passes an explicit executable path with no shell
+//! interpolation. Only loopback configurations may start a local daemon.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+use crate::backend::DashboardBackend;
+
+/// Platform executable name for the Tacet daemon binary.
+pub const DAEMON_BINARY_NAME: &str = if cfg!(windows) {
+    "tacet-daemon.exe"
+} else {
+    "tacet-daemon"
+};
+
+/// Result returned by `start_local_daemon` to the desktop frontend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDaemonStartResult {
+    /// One of: `"already_running"`, `"started"`, `"not_installed"`, `"not_loopback"`, `"failed"`.
+    pub status: String,
+    /// `true` if this call spawned a new daemon child process owned by the app.
+    pub spawned: bool,
+    /// `true` if the dashboard backend is authenticated against the daemon after this call.
+    pub authenticated: bool,
+    /// Resolved executable path when found (never includes secrets).
+    pub binary_path: Option<String>,
+    /// User-facing status message (French UI string).
+    pub message: String,
+}
+
+/// Resolves a local `tacet-daemon` executable using standard system locations:
+/// 1. Sibling of the current desktop executable
+/// 2. `$HOME/.local/bin/tacet-daemon` (or `.exe` on Windows)
+/// 3. Entries in `PATH`
+pub fn resolve_local_daemon_binary() -> Option<PathBuf> {
+    let exe_path = std::env::current_exe().ok();
+    let exe_dir = exe_path.as_deref().and_then(Path::parent);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    resolve_local_daemon_from_sources(exe_dir, home.as_deref(), path_var.as_deref())
+}
+
+/// Deterministic resolver taking explicit lookup roots for testability.
+pub fn resolve_local_daemon_from_sources(
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join(DAEMON_BINARY_NAME));
+    }
+    if let Some(home) = home_dir {
+        candidates.push(home.join(".local").join("bin").join(DAEMON_BINARY_NAME));
+    }
+    if let Some(path) = path_var {
+        for dir in std::env::split_paths(path) {
+            if !dir.as_os_str().is_empty() {
+                candidates.push(dir.join(DAEMON_BINARY_NAME));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Extracts `host:port` bind address for a validated loopback `http://` base URL.
+pub fn loopback_bind_addr(base_url: &str) -> Option<String> {
+    let url = Url::parse(base_url).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some(format!("{host}:{port}"))
+}
+
+/// Spawns `tacet-daemon` directly without a shell, redirecting stdio to null.
+pub fn spawn_daemon_process(binary: &Path, base_url: &str) -> std::io::Result<Child> {
+    let mut command = Command::new(binary);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(bind) = loopback_bind_addr(base_url) {
+        command.env("TACET_DAEMON_API_BIND", bind);
+    }
+    command.spawn()
+}
+
+/// Stops and reaps an owned daemon child process if one is still tracked.
+pub fn stop_owned_daemon(slot: &Mutex<Option<Child>>) {
+    let child = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Ensures a local loopback daemon is running, spawning one if needed, then
+/// waits briefly for `/v1/health` and triggers local auto-authentication.
+pub async fn ensure_local_daemon(
+    backend: &DashboardBackend,
+    owned_daemon: &Mutex<Option<Child>>,
+) -> LocalDaemonStartResult {
+    if !backend.config().is_loopback() {
+        return LocalDaemonStartResult {
+            status: "not_loopback".to_string(),
+            spawned: false,
+            authenticated: backend.auth_status().authenticated,
+            binary_path: None,
+            message:
+                "Le démarrage automatique est réservé au serveur local (loopback). Pour un VPS distant, utilisez son adresse https://."
+                    .to_string(),
+        };
+    }
+
+    if backend.health().await.is_ok() {
+        let authenticated = maybe_auto_auth(backend).await;
+        return LocalDaemonStartResult {
+            status: "already_running".to_string(),
+            spawned: false,
+            authenticated,
+            binary_path: None,
+            message: "Le serveur Tacet local est déjà actif.".to_string(),
+        };
+    }
+
+    let Some(binary) = resolve_local_daemon_binary() else {
+        return LocalDaemonStartResult {
+            status: "not_installed".to_string(),
+            spawned: false,
+            authenticated: false,
+            binary_path: None,
+            message:
+                "tacet-daemon n'est pas installé sur cet ordinateur. Installez-le localement (ou via WSL sous Windows), ou connectez un serveur distant / VPS en https://."
+                    .to_string(),
+        };
+    };
+
+    let binary_label = binary.display().to_string();
+    let child = match spawn_daemon_process(&binary, backend.config().base_url()) {
+        Ok(child) => child,
+        Err(err) => {
+            return LocalDaemonStartResult {
+                status: "failed".to_string(),
+                spawned: false,
+                authenticated: false,
+                binary_path: Some(binary_label),
+                message: format!("Impossible de démarrer tacet-daemon : {err}"),
+            };
+        }
+    };
+
+    // Stop any previously tracked owned child before storing the new handle.
+    let previous = {
+        let mut guard = owned_daemon
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.replace(child)
+    };
+    if let Some(mut old) = previous {
+        let _ = old.kill();
+        let _ = old.wait();
+    }
+
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if backend.health().await.is_ok() {
+            let authenticated = maybe_auto_auth(backend).await;
+            return LocalDaemonStartResult {
+                status: "started".to_string(),
+                spawned: true,
+                authenticated,
+                binary_path: Some(binary_label),
+                message: "Le serveur Tacet local a démarré.".to_string(),
+            };
+        }
+    }
+
+    LocalDaemonStartResult {
+        status: "failed".to_string(),
+        spawned: true,
+        authenticated: false,
+        binary_path: Some(binary_label),
+        message:
+            "tacet-daemon a été lancé mais ne répond pas encore sur /v1/health. Réessayez dans un instant."
+                .to_string(),
+    }
+}
+
+async fn maybe_auto_auth(backend: &DashboardBackend) -> bool {
+    if backend.auth_status().authenticated {
+        return true;
+    }
+    if backend.client().is_auto_auth_suppressed() {
+        return false;
+    }
+    backend
+        .auto_authenticate_local()
+        .await
+        .map(|status| status.authenticated)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiConfig;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tacet_local_daemon_{label}_{}_{ts}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_fake_binary(path: &Path, executable: bool) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[test]
+    fn resolves_binary_in_priority_order_exe_home_path() {
+        let root = make_temp_dir("priority");
+        let exe_dir = root.join("exe");
+        let home_dir = root.join("home");
+        let path_dir = root.join("bin");
+
+        let exe_bin = exe_dir.join(DAEMON_BINARY_NAME);
+        let home_bin = home_dir.join(".local").join("bin").join(DAEMON_BINARY_NAME);
+        let path_bin = path_dir.join(DAEMON_BINARY_NAME);
+
+        // Nothing present yet.
+        assert_eq!(
+            resolve_local_daemon_from_sources(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            None
+        );
+
+        // Only PATH present.
+        write_fake_binary(&path_bin, true);
+        assert_eq!(
+            resolve_local_daemon_from_sources(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(path_bin.clone())
+        );
+
+        // $HOME/.local/bin beats PATH.
+        write_fake_binary(&home_bin, true);
+        assert_eq!(
+            resolve_local_daemon_from_sources(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(home_bin.clone())
+        );
+
+        // Sibling of current executable beats $HOME/.local/bin.
+        write_fake_binary(&exe_bin, true);
+        assert_eq!(
+            resolve_local_daemon_from_sources(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(exe_bin)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_non_executable_files_and_directories() {
+        let root = make_temp_dir("skip_invalid");
+        let exe_dir = root.join("exe");
+        let home_dir = root.join("home");
+        let path_dir = root.join("bin");
+
+        // Directory with matching name must be ignored.
+        fs::create_dir_all(exe_dir.join(DAEMON_BINARY_NAME)).unwrap();
+        // Non-executable file must be ignored.
+        write_fake_binary(
+            &home_dir.join(".local").join("bin").join(DAEMON_BINARY_NAME),
+            false,
+        );
+        // Valid executable in PATH is selected.
+        let valid = path_dir.join(DAEMON_BINARY_NAME);
+        write_fake_binary(&valid, true);
+
+        assert_eq!(
+            resolve_local_daemon_from_sources(
+                Some(&exe_dir),
+                Some(&home_dir),
+                Some(path_dir.as_os_str()),
+            ),
+            Some(valid)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loopback_bind_addr_extracts_http_loopback_only() {
+        assert_eq!(
+            loopback_bind_addr("http://127.0.0.1:7878"),
+            Some("127.0.0.1:7878".to_string())
+        );
+        assert_eq!(
+            loopback_bind_addr("http://localhost:8080/"),
+            Some("localhost:8080".to_string())
+        );
+        assert_eq!(loopback_bind_addr("https://tacet.example.com"), None);
+    }
+
+    #[tokio::test]
+    async fn ensure_local_daemon_refuses_remote_https_target() {
+        let config = ApiConfig::parse_connection("https://tacet.example.com").unwrap();
+        let backend = DashboardBackend::from_config(config).unwrap();
+        let owned = Mutex::new(None);
+        let result = ensure_local_daemon(&backend, &owned).await;
+        assert_eq!(result.status, "not_loopback");
+        assert!(!result.spawned);
+    }
+}

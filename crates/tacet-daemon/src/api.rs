@@ -58,6 +58,7 @@ use crate::daemon::{
     Clock, PrValidationError, RoutineLaunchError, ShutdownPhase, State as DaemonState,
     TaskLaunchError, TurnFailure,
 };
+use crate::driver_provider::parse_driver_kind;
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
 use crate::team::{bound_label, load_team_profiles, normalize_agent_name};
@@ -672,6 +673,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if matches!(segments.as_slice(), ["", "v1", "permissions"]) {
             return handle_put_permissions(state, request).await;
         }
+        if matches!(segments.as_slice(), ["", "v1", "settings", "driver"]) {
+            return handle_put_settings_driver(state, request).await;
+        }
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
         }
@@ -862,7 +866,7 @@ async fn handle_request<P: LlmProvider + 'static>(
     let result = match segments.as_slice() {
         ["", "v1", "health"] => handle_health(&state),
         ["", "v1", "permissions"] => handle_permissions(&state),
-        ["", "v1", "drivers"] => Ok(handle_drivers()),
+        ["", "v1", "drivers"] => Ok(handle_drivers(&state)),
         ["", "v1", "sessions"] => handle_sessions(&state, &params),
         ["", "v1", "sessions", raw_id] => {
             decode_segment(raw_id).and_then(|id| handle_session_detail(&state, &id))
@@ -896,6 +900,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "team"] => handle_team(&state),
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
+        ["", "v1", "settings", "driver"] => Ok(put_only_response()),
         ["", "v1", "triggers"] => handle_triggers(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
         ["", "v1", "browser", "sessions"] => handle_browser_sessions(&state),
@@ -3992,17 +3997,18 @@ fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
     ))
 }
 
-fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+fn handle_settings<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
     let config = &state.daemon.config;
     let engine = &config.engine_config;
     let retention = &config.retention_policy;
     let notifications = &config.notifications;
+    let (active_driver, active_model) = state.daemon.active_driver_snapshot();
     let response = SettingsResponse {
         schema_version: API_SCHEMA_VERSION,
         generated_at: (state.daemon.clock)(),
         driver: SettingsDriverJson {
-            active: safe_setting_label(config.active_driver.as_deref(), MAX_PLANNING_LABEL_BYTES),
-            model: safe_setting_label(config.active_model.as_deref(), MAX_PLANNING_LABEL_BYTES),
+            active: safe_setting_label(active_driver.as_deref(), MAX_PLANNING_LABEL_BYTES),
+            model: safe_setting_label(active_model.as_deref(), MAX_PLANNING_LABEL_BYTES),
         },
         engine: SettingsEngineJson {
             context_token_budget: engine.context_token_budget,
@@ -4635,7 +4641,116 @@ fn executable_on_path(name: &str) -> bool {
     })
 }
 
-fn handle_drivers() -> Response {
+const MAX_MODEL_NAME_BYTES: usize = 128;
+
+fn put_only_response() -> Response {
+    let mut response = error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "only PUT is allowed on this route",
+    );
+    response
+        .headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("PUT"));
+    response
+}
+
+fn validate_model_override(raw: Option<&Value>) -> Result<Option<String>, ApiFailure> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = value.as_str() else {
+        return Err(ApiFailure::bad_request(
+            "invalid_model",
+            "model must be a string or null",
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_MODEL_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_model",
+            format!("model must not exceed {MAX_MODEL_NAME_BYTES} bytes"),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@'))
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_model",
+            "model contains unsupported characters",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+async fn handle_put_settings_driver<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(object) = body.as_object() else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "expected a JSON object with a driver field",
+        ));
+    };
+    let Some(raw_driver) = object.get("driver").and_then(Value::as_str) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "driver is required and must be a string",
+        ));
+    };
+    let normalized = raw_driver.trim().to_ascii_lowercase();
+    if parse_driver_kind(&normalized).is_none() {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "unsupported driver; expected one of: claude, codex, agy, opencode, api",
+        ));
+    }
+    let model = match validate_model_override(object.get("model")) {
+        Ok(model) => model,
+        Err(failure) => return failure_response(failure),
+    };
+    state
+        .daemon
+        .set_active_driver(normalized.clone(), model.clone());
+    let summary = match model.as_deref() {
+        Some(model) => format!("active driver updated to {normalized} (model: {model})"),
+        None => format!("active driver updated to {normalized}"),
+    };
+    state
+        .daemon
+        .audit("api", "settings.driver.updated", "ok", None, None, &summary)
+        .await;
+    respond_json(
+        StatusCode::OK,
+        &json!({
+            "schema_version": API_SCHEMA_VERSION,
+            "driver": {
+                "active": normalized,
+                "model": model,
+            },
+            "restart_required": false,
+        }),
+        MAX_SETTINGS_RESPONSE_BYTES,
+    )
+}
+
+fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
+    let (active_driver, _) = state.daemon.active_driver_snapshot();
     let quota =
         |status: &str| json!({"status": status, "remaining_percent": null, "resets_at": null});
     let mut drivers: Vec<Value> = DRIVER_CATALOG
@@ -4643,14 +4758,16 @@ fn handle_drivers() -> Response {
         .map(|(kind, label, binary)| {
             json!({
                 "kind": kind, "label": label, "binary": binary,
-                "detected": executable_on_path(binary), "configured": false,
+                "detected": executable_on_path(binary),
+                "configured": active_driver.as_deref() == Some(*kind),
                 "quota": quota("unknown"),
             })
         })
         .collect();
     drivers.push(json!({
         "kind": "api", "label": "API key (optional)", "detected": false,
-        "configured": false, "quota": quota("not_applicable"),
+        "configured": active_driver.as_deref() == Some("api"),
+        "quota": quota("not_applicable"),
     }));
     respond_json(
         StatusCode::OK,

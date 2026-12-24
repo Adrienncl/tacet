@@ -8915,3 +8915,114 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
+    let tmp = TempDir::new("settings_driver");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    // Non-PUT method is refused with 405.
+    let get_resp = http_get(addr, "/v1/settings/driver").await;
+    assert_eq!(get_resp.status, 405);
+
+    // Unauthenticated PUT is refused.
+    let unauth = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        None,
+        &json!({"driver": "claude"}),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+
+    // Unknown driver is refused.
+    let unknown = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "unknown-cli"}),
+    )
+    .await;
+    assert_eq!(unknown.status, 400);
+    assert_eq!(unknown.json()["error"]["code"], "invalid_driver");
+
+    // Unsafe or oversized model override is refused.
+    let bad_model = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "claude", "model": "bad; rm -rf /"}),
+    )
+    .await;
+    assert_eq!(bad_model.status, 400);
+    assert_eq!(bad_model.json()["error"]["code"], "invalid_model");
+
+    let long_model = "a".repeat(129);
+    let too_long = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "claude", "model": long_model}),
+    )
+    .await;
+    assert_eq!(too_long.status, 400);
+    assert_eq!(too_long.json()["error"]["code"], "invalid_model");
+
+    // Valid Bearer update succeeds and reflects in GET /v1/settings & GET /v1/drivers.
+    let updated = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "CLAUDE", "model": "claude-sonnet-4-5"}),
+    )
+    .await;
+    assert_eq!(updated.status, 200, "{}", updated.text());
+    assert_eq!(updated.json()["driver"]["active"], "claude");
+    assert_eq!(updated.json()["driver"]["model"], "claude-sonnet-4-5");
+    assert_eq!(updated.json()["restart_required"], false);
+
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert_eq!(settings.json()["driver"]["active"], "claude");
+    assert_eq!(settings.json()["driver"]["model"], "claude-sonnet-4-5");
+
+    let drivers = http_get(addr, "/v1/drivers").await;
+    assert_eq!(drivers.status, 200);
+    let list = drivers.json()["drivers"].as_array().unwrap().clone();
+    assert_eq!(
+        list.iter().find(|d| d["kind"] == "claude").unwrap()["configured"],
+        true
+    );
+    assert_eq!(
+        list.iter().find(|d| d["kind"] == "codex").unwrap()["configured"],
+        false
+    );
+
+    // Paired session cookie can also update the driver and clear model override.
+    let cookie = paired_panel_cookie(addr).await;
+    let body = r#"{"driver":"agy","model":null}"#;
+    let raw = format!(
+        "PUT /v1/settings/driver HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let paired_update = send_raw_http(addr, raw.as_bytes()).await.unwrap();
+    assert_eq!(paired_update.status, 200, "{}", paired_update.text());
+    assert_eq!(paired_update.json()["driver"]["active"], "agy");
+    assert!(paired_update.json()["driver"]["model"].is_null());
+
+    // Audit trail records the updates without secrets.
+    let audit = http_get(addr, "/v1/audit?limit=10").await;
+    assert_eq!(audit.status, 200);
+    let events = audit.json()["events"].as_array().unwrap().clone();
+    assert!(events
+        .iter()
+        .any(|ev| ev["action"] == "settings.driver.updated"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

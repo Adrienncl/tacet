@@ -5,6 +5,7 @@ import type {
   ConnectorTemplate,
   ConnectorsView,
   DashboardConfigView,
+  LocalDaemonStartResult,
   HealthView,
   LiveEventView,
   LiveStatusView,
@@ -748,6 +749,15 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         error: null,
       }),
 
+    startLocalDaemon: async (): Promise<LocalDaemonStartResult> => ({
+      status: "not_installed",
+      spawned: false,
+      authenticated: false,
+      binary_path: null,
+      message:
+        "Le démarrage automatique du daemon local est disponible uniquement dans l'application desktop Tacet.",
+    }),
+
     connectDaemon: async (url: string): Promise<DashboardConfigView> => {
       const normalized = normalizeBaseUrl(url, getOrigin());
       baseUrl = normalized;
@@ -1212,6 +1222,15 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
 
     fetchSettings: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/settings"),
+
+    saveActiveDriver: (
+      driver: string,
+      model?: string | null,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("PUT", "/v1/settings/driver", {
+        driver: driver.trim(),
+        model: model && model.trim() ? model.trim() : null,
+      }),
 
     fetchPermissions: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/permissions"),
