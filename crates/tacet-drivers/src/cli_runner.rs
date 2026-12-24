@@ -69,6 +69,7 @@ pub(crate) fn build_driver_command(
     args: &[String],
     request: &DriverRunRequest,
 ) -> Result<Command, DriverError> {
+    let args_os: Vec<OsString> = args.iter().map(OsString::from).collect();
     let mut command = if let Some(sandbox) = &config.sandbox {
         let mut sandbox = sandbox.clone();
         for (key, value) in &config.env {
@@ -77,16 +78,14 @@ pub(crate) fn build_driver_command(
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());
         }
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        build_driver_bwrap_command(&sandbox, OsStr::new(&config.executable), &args).map_err(
+        build_driver_bwrap_command(&sandbox, OsStr::new(&config.executable), &args_os).map_err(
             |message| DriverError::Spawn {
                 command: config.executable.clone(),
                 message,
             },
         )?
     } else {
-        let mut command = Command::new(&config.executable);
-        command.args(args);
+        let mut command = crate::executable::command_for(OsStr::new(&config.executable), &args_os);
         command.env_clear().envs(sanitized_driver_env(&config.env));
         command
     };

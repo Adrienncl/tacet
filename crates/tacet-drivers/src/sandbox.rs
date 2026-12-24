@@ -60,13 +60,16 @@ fn canonical(path: &Path, what: &str) -> Result<PathBuf, String> {
 fn resolve_host_executable(executable: &OsStr) -> Option<PathBuf> {
     let raw = Path::new(executable);
     if raw.components().count() > 1 || raw.is_absolute() {
-        return std::fs::canonicalize(raw).ok();
+        #[cfg(windows)]
+        let resolved = crate::executable::resolve_explicit_executable(raw)?;
+        #[cfg(not(windows))]
+        let resolved = raw.to_path_buf();
+        return std::fs::canonicalize(resolved).ok();
     }
     let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|dir| dir.join(raw))
-        .find(|candidate| candidate.is_file())
-        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+    let resolved =
+        crate::executable::resolve_executable(&raw.to_string_lossy(), Some(paths.as_os_str()))?;
+    std::fs::canonicalize(resolved).ok()
 }
 
 fn mounted_read_only(path: &Path) -> bool {
@@ -365,10 +368,16 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tacet_sandbox_exec_{}", std::process::id()));
         let worktree = root.join("worktree");
         let credential = root.join("credential");
+        #[cfg(windows)]
+        let executable = root.join("bin/fake-driver.cmd");
+        #[cfg(not(windows))]
         let executable = root.join("bin/fake-driver");
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
         std::fs::write(&credential, "synthetic-credential").unwrap();
+        #[cfg(windows)]
+        std::fs::write(&executable, "@echo off\r\nexit /b 0\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
         let mut config = DriverSandboxConfig::new(
             &worktree,
