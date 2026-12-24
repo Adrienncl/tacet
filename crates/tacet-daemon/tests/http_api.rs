@@ -8609,6 +8609,7 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
     let mut config = auth_config(&tmp, EngineConfig::default());
     config.browser_profiles_dir = tmp.path().join("browser-profiles");
     config.browser_network_policy_path = tmp.path().join("browser-network.json");
+    config.browser_backend_preference = tacet_daemon::BrowserBackendPreference::Simulated;
     let daemon = Daemon::new(
         config.clone(),
         StubProvider::new(Arc::new(Mutex::new(Vec::new()))),

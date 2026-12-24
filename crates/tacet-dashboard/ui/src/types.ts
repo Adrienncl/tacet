@@ -137,6 +137,7 @@ export interface BrowserPreviewFrame {
 
 export interface BrowserSession {
   agent: string;
+  backend_mode?: "cdp" | "simulated" | string;
   control: "agent" | "human" | string;
   active_tab_id?: string | null;
   tabs: BrowserTab[];
