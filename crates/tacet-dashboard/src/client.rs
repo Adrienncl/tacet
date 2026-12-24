@@ -671,7 +671,11 @@ impl ApiClient {
             "token" => true,
             "paired" => match self.auth_sessions().await {
                 Ok(value) => {
-                    if value.get("current_session_id").and_then(Value::as_str).is_some() {
+                    if value
+                        .get("current_session_id")
+                        .and_then(Value::as_str)
+                        .is_some()
+                    {
                         true
                     } else {
                         self.clear_stale_session_cookie();
@@ -2150,12 +2154,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let store_path = dir.join("sessions.json");
         let config = ApiConfig::parse(&format!("http://{addr}")).unwrap();
-        save_persisted_session_cookie(
-            &store_path,
-            config.base_url(),
-            "tacet_session=stale_val",
-        )
-        .unwrap();
+        save_persisted_session_cookie(&store_path, config.base_url(), "tacet_session=stale_val")
+            .unwrap();
 
         let client = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
         assert!(client.auth_status().authenticated);

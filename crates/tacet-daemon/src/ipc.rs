@@ -415,7 +415,10 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::sync::watch;
 
-        assert!(API_IPC_PIPE_INSTANCES >= 8, "pipe pool supports concurrent reads");
+        assert!(
+            API_IPC_PIPE_INSTANCES >= 8,
+            "pipe pool supports concurrent reads"
+        );
         let pipe_name = format!(
             r"\\.\pipe\tacet-ipc-test-{}-{}",
             std::process::id(),
@@ -425,8 +428,7 @@ mod tests {
                 .unwrap_or(0)
         );
         let listener = bind_api_ipc_listener(Path::new(&pipe_name)).expect("bind named pipe pool");
-        let app =
-            axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" }));
+        let app = axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" }));
         let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::Running);
         let server = tokio::spawn(serve_api_ipc(listener, app, shutdown_rx));
 
