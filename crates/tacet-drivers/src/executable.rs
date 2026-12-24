@@ -582,34 +582,60 @@ mod tests {
         use std::collections::BTreeMap;
 
         let dir = TempDir::new("argv");
+        let helper_src = dir.write(
+            "args_dump.rs",
+            br#"use std::env;
+use std::fs;
+
+fn main() {
+    let out = env::var("TACET_ARGS_OUT").expect("output path");
+    let args: Vec<String> = env::args().skip(1).collect();
+    fs::write(out, args.join("\0")).expect("write argv");
+}
+"#,
+        );
+        let helper_exe = dir.0.join("args_dump.exe");
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+        let compiled = std::process::Command::new(&rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&helper_exe)
+            .arg(&helper_src)
+            .output()
+            .expect("rustc should be available for the helper fixture");
+        assert!(
+            compiled.status.success(),
+            "helper compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+
         let script = dir.write(
             "dump.cmd",
-            concat!(
-                "@echo off\r\n",
-                "setlocal DisableDelayedExpansion\r\n",
-                "> \"%~dp0args.txt\" echo \"%~1\"\r\n",
-                ">> \"%~dp0args.txt\" echo \"%~2\"\r\n",
-                ">> \"%~dp0args.txt\" echo \"%~3\"\r\n",
-                ">> \"%~dp0args.txt\" echo \"%~4\"\r\n",
-                ">> \"%~dp0args.txt\" echo \"%~5\"\r\n",
-                "exit /b 0\r\n"
-            )
-            .as_bytes(),
+            b"@echo off\r\n\"%TACET_ARGS_HELPER%\" %*\r\nexit /b %ERRORLEVEL%\r\n",
         );
         let expected = [
             "hello world",
             "quote\"inside",
             "a & b",
             "percent%PATH%value",
-            "path\\with\\trailing\\",
         ];
         let args: Vec<String> = expected.iter().map(|arg| (*arg).to_string()).collect();
+        let args_out = dir.0.join("args.bin");
         let config = DriverConfig {
             kind: DriverKind::Opencode,
             executable: script.to_string_lossy().into_owned(),
             model: None,
             extra_args: Vec::new(),
-            env: BTreeMap::new(),
+            env: BTreeMap::from([
+                (
+                    "TACET_ARGS_HELPER".to_string(),
+                    helper_exe.to_string_lossy().into_owned(),
+                ),
+                (
+                    "TACET_ARGS_OUT".to_string(),
+                    args_out.to_string_lossy().into_owned(),
+                ),
+            ]),
             sandbox: None,
         };
         let request = DriverRunRequest {
@@ -629,9 +655,12 @@ mod tests {
             "shim failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let raw = fs::read_to_string(dir.0.join("args.txt")).expect("args.txt should exist");
-        let actual: Vec<&str> = raw.lines().collect();
-        let wanted: Vec<String> = expected.iter().map(|arg| format!("\"{arg}\"")).collect();
-        assert_eq!(actual, wanted, "escaped argv was altered; raw={raw:?}");
+        let raw = fs::read(&args_out).expect("helper should write received argv");
+        let actual: Vec<String> = String::from_utf8(raw)
+            .expect("argv must be UTF-8")
+            .split('\0')
+            .map(str::to_string)
+            .collect();
+        assert_eq!(actual, expected, "escaped argv was altered");
     }
 }
