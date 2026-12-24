@@ -111,6 +111,20 @@ jobs:
             target/
           key: ${{ runner.os }}-desktop-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Stage bundled tacet-daemon sidecar
+        shell: bash
+        run: |
+          set -eu
+          host_triple=$(rustc -vV | sed -n 's/^host: //p')
+          ext=""
+          case "${RUNNER_OS:-}" in
+            Windows) ext=".exe" ;;
+          esac
+          cargo build --release --locked -p tacet-daemon
+          mkdir -p crates/tacet-dashboard/binaries
+          cp "target/release/tacet-daemon${ext}" \
+            "crates/tacet-dashboard/binaries/tacet-daemon-${host_triple}${ext}"
+
       - name: Install Tauri CLI
         shell: bash
         run: |
@@ -122,7 +136,7 @@ jobs:
         working-directory: crates/tacet-dashboard
         env:
           NO_STRIP: "true"
-        run: cargo tauri build --bundles ${{ matrix.bundles }} -- --locked
+        run: cargo tauri build --bundles ${{ matrix.bundles }} --config tauri.bundle.conf.json -- --locked
 
       - name: Collect desktop installers
         shell: bash

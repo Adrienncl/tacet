@@ -223,11 +223,11 @@ Chaque release GitHub taguée publie également des installateurs desktop Tauri 
 - **macOS** : image disque `.dmg`.
 - **Windows** : installateurs `.msi` et `.exe` (NSIS).
 
-Téléchargez l'installateur correspondant à votre système depuis la page GitHub Releases, vérifiez son empreinte dans `SHA256SUMS`, puis installez-le normalement.
+Téléchargez l'installateur correspondant à votre système depuis la page GitHub Releases, vérifiez son empreinte dans `SHA256SUMS`, puis installez-le normalement. Les installateurs desktop embarquent `tacet-daemon` comme binaire sidecar à côté de l'application : le mode local fonctionne dès le premier lancement sans installation CLI séparée.
 
 ### Connexion à un daemon local
 
-Par défaut, l'application desktop se connecte au daemon local sur la boucle locale `http://127.0.0.1:7878` (modifiable via `TACET_DASHBOARD_API_URL` vers une autre adresse locale). Démarrez `tacet-daemon` en local (ou dans WSL2 sous Windows, qui relaie `127.0.0.1:7878`), puis appairez la session avec un code d'appairage à usage unique généré via `/v1/auth/pairing-codes` (voir section 5).
+Par défaut, l'application desktop se connecte au daemon local sur la boucle locale `http://127.0.0.1:7878` (modifiable via `TACET_DASHBOARD_API_URL` vers une autre adresse locale). Dans l'assistant de bienvenue, cliquez sur **Démarrer Tacet** pour lancer le daemon embarqué et s'authentifier en local. Si vous avez installé `tacet-daemon` manuellement (ou dans WSL2 sous Windows, qui relaie `127.0.0.1:7878`), l'application le trouve aussi dans `~/.local/bin` ou dans le `PATH` ; vous pouvez alors appairer la session avec un code d'appairage à usage unique généré via `/v1/auth/pairing-codes` (voir section 5).
 
 ### Connexion à un daemon distant sur VPS via Tailscale Serve
 

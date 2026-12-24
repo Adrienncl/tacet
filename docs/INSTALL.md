@@ -223,11 +223,11 @@ Each tagged GitHub Release also publishes native Tauri desktop installers alongs
 - **macOS**: `.dmg` disk image.
 - **Windows**: `.msi` and `.exe` (NSIS) installers.
 
-Download the installer for your operating system from the GitHub Releases page, verify its checksum against `SHA256SUMS`, and install it normally.
+Download the installer for your operating system from the GitHub Releases page, verify its checksum against `SHA256SUMS`, and install it normally. Desktop installers bundle `tacet-daemon` as a sidecar next to the app binary, so first-run local mode works without a separate CLI install.
 
 ### Connecting to a local daemon
 
-By default, the desktop app connects to the local loopback daemon at `http://127.0.0.1:7878` (overrideable with `TACET_DASHBOARD_API_URL` for another loopback address). Start `tacet-daemon` locally (or inside WSL2 on Windows, which forwards `127.0.0.1:7878`), then pair the desktop session using a single-use pairing code minted from `/v1/auth/pairing-codes` (see section 5).
+By default, the desktop app connects to the local loopback daemon at `http://127.0.0.1:7878` (overrideable with `TACET_DASHBOARD_API_URL` for another loopback address). In the welcome assistant, click **Démarrer Tacet** to launch the bundled daemon and authenticate locally. If you installed `tacet-daemon` manually (or inside WSL2 on Windows, which forwards `127.0.0.1:7878`), the app also finds it in `~/.local/bin` or on `PATH`; you can then pair the desktop session using a single-use pairing code minted from `/v1/auth/pairing-codes` (see section 5).
 
 ### Connecting to a remote VPS daemon over Tailscale Serve
 
