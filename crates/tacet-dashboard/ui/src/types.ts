@@ -28,6 +28,46 @@ export interface MintedPairingCode {
   magic_url?: string;
 }
 
+/** Nested scheduler health returned by Tauri `fetch_health` (`view::HealthView`). */
+export interface DesktopSchedulerHealthView {
+  enabled_jobs?: number;
+  enabled_jobs_label?: string;
+  next_due_at?: number | null;
+  next_due_at_label?: string;
+  last_run_at?: number | null;
+  last_run_at_label?: string;
+  last_run_job_id?: string;
+  last_run_outcome?: string;
+  last_run_tokens?: number;
+  last_run_tokens_label?: string;
+  max_turns_per_day?: number;
+  max_turns_per_day_label?: string;
+  max_tokens_per_day?: number;
+  max_tokens_per_day_label?: string;
+}
+
+/**
+ * Raw desktop health view returned by Tauri `fetch_health`: numeric
+ * timestamps corrected by formatted labels and a nested scheduler object.
+ * It is normalized to `HealthView` before reaching UI components.
+ */
+export interface DesktopHealthView {
+  state?: string;
+  state_label?: string;
+  pid?: number;
+  started_at?: number;
+  started_at_label?: string;
+  turns_completed?: number;
+  turns_completed_label?: string;
+  turns_failed?: number;
+  turns_failed_label?: string;
+  last_turn_at?: number | null;
+  last_turn_at_label?: string;
+  scheduler?: DesktopSchedulerHealthView;
+  refresh_hint_seconds?: number;
+}
+
+/** Normalized health view consumed by UI components (web and desktop). */
 export interface HealthView {
   pid: number;
   state: string;

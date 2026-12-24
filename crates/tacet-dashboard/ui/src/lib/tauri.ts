@@ -4,6 +4,7 @@ import type {
   ConnectorBinding,
   ConnectorsView,
   DashboardConfigView,
+  DesktopHealthView,
   DesktopUpdateView,
   HealthView,
   LiveStatusView,
@@ -19,6 +20,7 @@ import {
   httpTransport,
   mapConnectorBinding,
   mapConnectorsView,
+  mapHealthSnapshot,
 } from "./httpTransport.ts";
 
 interface TauriCore {
@@ -245,10 +247,13 @@ export const api = {
       ? invoke<Record<string, unknown>>("revoke_auth_session", { id })
       : httpTransport.api.revokeAuthSession(id),
 
-  fetchHealth: () =>
-    isTauriRuntime()
-      ? invoke<HealthView>("fetch_health")
-      : httpTransport.api.fetchHealth(),
+  fetchHealth: async (): Promise<HealthView> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<DesktopHealthView>("fetch_health");
+      return mapHealthSnapshot(raw);
+    }
+    return httpTransport.api.fetchHealth();
+  },
   fetchSessions: (limit = 50, before?: string | null) =>
     isTauriRuntime()
       ? invoke<SessionsPageView>("fetch_sessions", {

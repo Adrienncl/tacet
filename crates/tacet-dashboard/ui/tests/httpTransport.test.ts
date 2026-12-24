@@ -4,6 +4,7 @@ import type { LiveUpdate } from "../src/types.ts";
 import {
   createHttpTransport,
   type EventSourceLike,
+  mapHealthSnapshot,
   mapStreamEventToLiveView,
 } from "../src/lib/httpTransport.ts";
 import { api, isTauriRuntime, listenLiveUpdates } from "../src/lib/tauri.ts";
@@ -156,6 +157,7 @@ describe("httpTransport", () => {
     const health = await transport.api.fetchHealth();
     assert.equal(health.pid, 4242);
     assert.equal(health.state_label, "Prêt");
+    assert.equal(health.last_turn_at, "2023-11-14 22:15:00 UTC");
     assert.equal(health.scheduler_enabled_jobs, 2);
     assert.equal(health.scheduler_last_run, "jamais");
 
@@ -175,6 +177,138 @@ describe("httpTransport", () => {
     for (const req of requests) {
       assert.equal(req.credentials, "same-origin");
     }
+  });
+
+  it("normalizes desktop Tauri health view labels and nested scheduler fields", async () => {
+    const originalWindow = (globalThis as { window?: unknown }).window;
+    let desktopHealth = {
+      state: "ready",
+      state_label: "Prêt",
+      pid: 4242,
+      started_at: 1700000000,
+      started_at_label: "2023-11-14 22:13:20 UTC",
+      turns_completed: 7,
+      turns_completed_label: "7",
+      turns_failed: 1,
+      turns_failed_label: "1",
+      last_turn_at: 1700000100,
+      last_turn_at_label: "2023-11-14 22:15:00 UTC",
+      scheduler: {
+        enabled_jobs: 2,
+        enabled_jobs_label: "2 jobs actifs",
+        next_due_at: 1700000500,
+        next_due_at_label: "2023-11-14 22:21:40 UTC",
+        last_run_at: 1700000200,
+        last_run_at_label: "2023-11-14 22:16:40 UTC",
+        last_run_job_id: "routine-1",
+        last_run_outcome: "ok",
+        last_run_tokens: 120,
+        last_run_tokens_label: "120 tokens",
+        max_turns_per_day: 50,
+        max_turns_per_day_label: "50 tours",
+        max_tokens_per_day: 250000,
+        max_tokens_per_day_label: "250 000 tokens",
+      },
+      refresh_hint_seconds: 15,
+    };
+
+    (globalThis as { window?: unknown }).window = {
+      __TAURI__: {
+        core: {
+          invoke: async <T,>(cmd: string) => {
+            assert.equal(cmd, "fetch_health");
+            return desktopHealth as T;
+          },
+        },
+        event: {
+          listen: async () => () => {},
+        },
+      },
+    };
+
+    try {
+      const health = await api.fetchHealth();
+      assert.equal(health.state_label, "Prêt");
+      assert.equal(health.started_at, "2023-11-14 22:13:20 UTC");
+      assert.equal(health.last_turn_at, "2023-11-14 22:15:00 UTC");
+      assert.equal(health.turns_completed, 7);
+      assert.equal(health.scheduler_enabled_jobs, 2);
+      assert.equal(
+        health.scheduler_next_due_at,
+        "2023-11-14 22:21:40 UTC",
+      );
+      assert.equal(health.scheduler_last_run, "2023-11-14 22:16:40 UTC");
+      assert.equal(health.scheduler_limits, "50 tours / 250000 tokens");
+
+      desktopHealth = {
+        ...desktopHealth,
+        last_turn_at: null,
+        last_turn_at_label: "jamais",
+        scheduler: {
+          ...desktopHealth.scheduler,
+          enabled_jobs: 0,
+          enabled_jobs_label: "0 job actif",
+          next_due_at: null,
+          next_due_at_label: "aucune",
+          last_run_at: null,
+          last_run_at_label: "jamais",
+        },
+      };
+      const emptyHealth = await api.fetchHealth();
+      assert.equal(emptyHealth.last_turn_at, "jamais");
+      assert.equal(emptyHealth.scheduler_enabled_jobs, 0);
+      assert.equal(emptyHealth.scheduler_next_due_at, "aucune");
+      assert.equal(emptyHealth.scheduler_last_run, "jamais");
+    } finally {
+      if (originalWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = originalWindow;
+      }
+    }
+  });
+
+  it("computes desktop health fallbacks when labels are missing", () => {
+    const noActivity = mapHealthSnapshot({
+      state: "ready",
+      pid: 7,
+      started_at: 1700000000,
+      last_turn_at: null,
+      scheduler: {
+        enabled_jobs: 0,
+        next_due_at: null,
+        last_run_at: null,
+        max_turns_per_day: 5,
+        max_tokens_per_day: 1000,
+      },
+    });
+    assert.equal(noActivity.started_at, "2023-11-14 22:13:20 UTC");
+    assert.equal(noActivity.last_turn_at, "jamais");
+    assert.equal(noActivity.scheduler_enabled_jobs, 0);
+    assert.equal(noActivity.scheduler_next_due_at, "aucune");
+    assert.equal(noActivity.scheduler_last_run, "jamais");
+
+    const withActivity = mapHealthSnapshot({
+      state: "busy",
+      pid: 8,
+      started_at: 1700000000,
+      last_turn_at: 1700000100,
+      scheduler: {
+        enabled_jobs: 1,
+        next_due_at: 1700000500,
+        last_run_at: 1700000200,
+        max_turns_per_day: 10,
+        max_tokens_per_day: 2000,
+      },
+    });
+    assert.equal(withActivity.state_label, "Occupé");
+    assert.equal(withActivity.last_turn_at, "2023-11-14 22:15:00 UTC");
+    assert.equal(withActivity.scheduler_enabled_jobs, 1);
+    assert.equal(
+      withActivity.scheduler_next_due_at,
+      "2023-11-14 22:21:40 UTC",
+    );
+    assert.equal(withActivity.scheduler_last_run, "2023-11-14 22:16:40 UTC");
   });
 
   it("supports pairing code login, cookie auth status, bearer token, and logout", async () => {
