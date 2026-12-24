@@ -138,12 +138,10 @@ fn dashboard_config(state: State<'_, AppState>) -> DashboardConfigView {
 #[tauri::command]
 async fn start_local_daemon(state: State<'_, AppState>) -> Result<LocalDaemonStartResult, String> {
     let backend = state.backend()?;
-    Ok(ensure_local_daemon_serialized(
-        &state.daemon_start_lock,
-        &backend,
-        &state.owned_daemon,
+    Ok(
+        ensure_local_daemon_serialized(&state.daemon_start_lock, &backend, &state.owned_daemon)
+            .await,
     )
-    .await)
 }
 
 #[tauri::command]
