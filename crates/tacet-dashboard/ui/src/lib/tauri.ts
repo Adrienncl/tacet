@@ -9,11 +9,13 @@ import type {
   LiveStatusView,
   LiveUpdate,
   LocalDaemonStartResult,
+  MessageView,
   MintedPairingCode,
   SessionDetailView,
   SessionsPageView,
 } from "../types";
 import {
+  formatTimestamp,
   httpTransport,
   mapConnectorBinding,
   mapConnectorsView,
@@ -59,6 +61,132 @@ export async function invoke<T>(
   args?: Record<string, unknown>,
 ): Promise<T> {
   return getTauri().core.invoke<T>(cmd, args);
+}
+
+interface RawDesktopTextContent {
+  full?: string;
+  preview?: string;
+  truncated?: boolean;
+  total_chars?: number;
+}
+
+interface RawDesktopMessageView {
+  position?: number;
+  role?: string;
+  role_label?: string;
+  agent?: string | null;
+  content?: string | RawDesktopTextContent | null;
+  created_at?: string | number;
+  created_at_label?: string;
+}
+
+interface RawDesktopSessionDetailView {
+  id?: string;
+  session_id?: string;
+  title?: string | null;
+  created_at?: string | number;
+  updated_at?: string | number;
+  created_at_label?: string;
+  updated_at_label?: string;
+  members?: string[];
+  messages?: RawDesktopMessageView[];
+}
+
+const ROLE_LABELS: Record<MessageView["role"], string> = {
+  system: "Système",
+  user: "Utilisateur",
+  assistant: "Assistant",
+};
+
+function normalizeRole(rawRole: unknown): MessageView["role"] {
+  if (rawRole === "system" || rawRole === "user" || rawRole === "assistant") {
+    return rawRole;
+  }
+  return "assistant";
+}
+
+function normalizeTextContent(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (content && typeof content === "object") {
+    const payload = content as RawDesktopTextContent;
+    if (typeof payload.full === "string") {
+      return payload.full;
+    }
+    if (typeof payload.preview === "string") {
+      return payload.preview;
+    }
+  }
+  return "";
+}
+
+function normalizeTimestamp(label: unknown, value: unknown): string {
+  if (typeof label === "string" && label.trim().length > 0) {
+    return label;
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    return value;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return formatTimestamp(value);
+  }
+  return "—";
+}
+
+/**
+ * Maps the Rust desktop view shape (`session_id`, `TextContent` bodies,
+ * numeric and `*_label` timestamps) to the shared UI `SessionDetailView`
+ * contract used by both the web transport and `ChatView`.
+ */
+export function mapTauriSessionDetail(
+  raw: RawDesktopSessionDetailView | null | undefined,
+  fallbackId: string,
+): SessionDetailView {
+  const rawMessages = Array.isArray(raw?.messages) ? raw.messages : [];
+  const messages: MessageView[] = [...rawMessages]
+    .sort((left, right) => (left?.position ?? 0) - (right?.position ?? 0))
+    .map((message, index) => {
+      const role = normalizeRole(message?.role);
+      const position =
+        typeof message?.position === "number" ? message.position : index;
+      const roleLabel =
+        typeof message?.role_label === "string" && message.role_label
+          ? message.role_label
+          : ROLE_LABELS[role];
+      const agent =
+        typeof message?.agent === "string" ? message.agent : null;
+      return {
+        position,
+        role,
+        role_label: roleLabel,
+        agent,
+        content: normalizeTextContent(message?.content),
+        created_at: normalizeTimestamp(
+          message?.created_at_label,
+          message?.created_at,
+        ),
+      };
+    });
+  const rawId =
+    typeof raw?.session_id === "string" && raw.session_id
+      ? raw.session_id
+      : typeof raw?.id === "string" && raw.id
+        ? raw.id
+        : fallbackId;
+  const members = Array.isArray(raw?.members)
+    ? raw.members.filter(
+        (member): member is string => typeof member === "string",
+      )
+    : undefined;
+  return {
+    id: rawId,
+    title: typeof raw?.title === "string" ? raw.title : null,
+    created_at: normalizeTimestamp(raw?.created_at_label, raw?.created_at),
+    updated_at: normalizeTimestamp(raw?.updated_at_label, raw?.updated_at),
+    members,
+    messages,
+  };
 }
 
 export async function listenLiveUpdates(
@@ -142,10 +270,15 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("delete_session", { session })
       : httpTransport.api.deleteSession(session),
-  fetchSession: (session: string) =>
-    isTauriRuntime()
-      ? invoke<SessionDetailView>("fetch_session", { session })
-      : httpTransport.api.fetchSession(session),
+  fetchSession: async (session: string): Promise<SessionDetailView> => {
+    if (isTauriRuntime()) {
+      const raw = await invoke<RawDesktopSessionDetailView>("fetch_session", {
+        session,
+      });
+      return mapTauriSessionDetail(raw, session);
+    }
+    return httpTransport.api.fetchSession(session);
+  },
   sendTurn: (
     session: string,
     prompt: string,
