@@ -14,6 +14,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::DashboardBackend;
+use crate::config::ApiConfig;
 
 /// Platform executable name for the Tacet daemon binary.
 pub const DAEMON_BINARY_NAME: &str = if cfg!(windows) {
@@ -163,6 +164,13 @@ pub fn stop_owned_daemon(slot: &Mutex<Option<Child>>) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+/// Returns `true` only when the configured daemon URL targets the local
+/// loopback interface, which is the only case where the desktop app may
+/// auto-start `tacet-daemon`. Remote HTTPS targets are never started locally.
+pub fn should_auto_start_local_daemon(config: &ApiConfig) -> bool {
+    config.is_loopback()
 }
 
 /// Ensures a local loopback daemon is running, spawning one if needed, then
@@ -470,6 +478,17 @@ mod tests {
             Some("localhost:8080".to_string())
         );
         assert_eq!(loopback_bind_addr("https://tacet.example.com"), None);
+    }
+
+    #[test]
+    fn auto_start_is_enabled_for_loopback_targets_only() {
+        let loopback_ip = ApiConfig::parse_connection("http://127.0.0.1:7878").unwrap();
+        let loopback_name = ApiConfig::parse_connection("http://localhost:7878").unwrap();
+        let remote = ApiConfig::parse_connection("https://tacet.example.com").unwrap();
+
+        assert!(should_auto_start_local_daemon(&loopback_ip));
+        assert!(should_auto_start_local_daemon(&loopback_name));
+        assert!(!should_auto_start_local_daemon(&remote));
     }
 
     #[tokio::test]

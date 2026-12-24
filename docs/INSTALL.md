@@ -227,7 +227,7 @@ Download the installer for your operating system from the GitHub Releases page, 
 
 ### Connecting to a local daemon
 
-By default, the desktop app connects to the local loopback daemon at `http://127.0.0.1:7878` (overrideable with `TACET_DASHBOARD_API_URL` for another loopback address). In the welcome assistant, click **Démarrer Tacet** to launch the bundled daemon and authenticate locally. If you installed `tacet-daemon` manually (or inside WSL2 on Windows, which forwards `127.0.0.1:7878`), the app also finds it in `~/.local/bin` or on `PATH`; you can then pair the desktop session using a single-use pairing code minted from `/v1/auth/pairing-codes` (see section 5).
+By default, the desktop app connects to the local loopback daemon at `http://127.0.0.1:7878` (overrideable with `TACET_DASHBOARD_API_URL` for another loopback address). When the configured URL is local, launching the app automatically starts the bundled daemon (reusing an already-running one) and authenticates locally. If the daemon is stopped or restarted, the app retries the health check with bounded backoff and reconnects automatically; you can also click the offline status badge to retry or use **Démarrer le serveur local** in Settings (or **Démarrer Tacet** in the welcome assistant). If you installed `tacet-daemon` manually (or inside WSL2 on Windows, which forwards `127.0.0.1:7878`), the app also finds it in `~/.local/bin` or on `PATH`; you can then pair the desktop session using a single-use pairing code minted from `/v1/auth/pairing-codes` (see section 5).
 
 ### Connecting to a remote VPS daemon over Tailscale Serve
 
