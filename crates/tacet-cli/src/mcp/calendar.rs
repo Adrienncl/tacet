@@ -368,7 +368,7 @@ async fn load_events(cfg: &CalendarConfig) -> Result<Vec<CalendarEvent>, String>
             "calendar server requires either --ics <path> or --caldav-url <url>".to_string(),
         );
     };
-    events.sort_by(|a, b| normalize_time_key(&a.start).cmp(&normalize_time_key(&b.start)));
+    events.sort_by_key(|a| normalize_time_key(&a.start));
     Ok(events)
 }
 

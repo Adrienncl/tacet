@@ -41,9 +41,10 @@ pub(crate) async fn run(args: &[String]) -> i32 {
             "unknown mcp server `{}` (expected `files`, `email`, or `calendar`)\nTry `tacet mcp --help`",
             bounded_arg(other)
         )),
-        None => Err(format!(
+        None => Err(
             "missing mcp server name (expected `files`, `email`, or `calendar`)\nTry `tacet mcp --help`"
-        )),
+                .to_string(),
+        ),
     };
     match result {
         Ok(()) => 0,
