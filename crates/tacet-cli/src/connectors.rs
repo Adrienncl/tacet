@@ -316,12 +316,12 @@ fn run_install(options: &InstallOptions) -> Result<(), String> {
     println!("Next steps:");
     if pack.has_credentials {
         println!(
-            "  1. Edit {} to replace placeholder credentials (example.com, your_token_here) and verify the server binary.",
+            "  1. Edit {} to replace placeholder host/account values (example.com) and set the secret token in `env` (`your_token_here`, never on argv).",
             mcp_path.display()
         );
     } else {
         println!(
-            "  1. Edit {} to verify the `--root` folder and server binary.",
+            "  1. Edit {} to verify the `--root` folder.",
             mcp_path.display()
         );
     }

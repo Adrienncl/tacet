@@ -31,7 +31,7 @@ Points d'API du daemon (les écritures exigent le jeton Bearer habituel ou le co
 | Méthode & chemin | Rôle |
 |---|---|
 | `GET /v1/connectors` | Liste les modèles et les liaisons actives par agent (sans secret). |
-| `GET /v1/connectors/{id}` | Vérifie un lien et l'état de son fichier isolé (`active`, `missing`, `invalid`). |
+| `GET /v1/connectors/{id}` | Vérifie un lien, son fichier isolé et la disponibilité de l'exécutable (`active`, `missing_binary`, `missing`, `invalid`). |
 | `POST /v1/connectors` | Activation guidée : `{template, agent, name?, config, credentials}`. |
 | `DELETE /v1/connectors/{id}` | Révocation en un clic : supprime les métadonnées et le fichier d'identifiants isolé de l'agent. |
 
@@ -64,7 +64,7 @@ Options utiles :
 - `--dir <chemin>` — cibler un autre répertoire de travail que `.`.
 - `--force` — écraser un fichier skill ou une entrée serveur MCP du même nom déjà présents (refusé par défaut pour protéger vos modifications locales).
 
-Après l'installation d'**Email** ou de **Calendrier**, modifiez `.tacet/mcp.json` en local pour remplacer les valeurs factices (`imap.example.com`, `smtp.example.com`, `caldav.example.com`, `assistant@example.com`, `your_token_here`) et faire pointer `command` vers votre binaire serveur MCP stdio installé. Sous Unix, `tacet connectors install` applique automatiquement des droits `0600` (propriétaire uniquement) sur `.tacet/mcp.json`.
+Après l'installation d'**Email** ou de **Calendrier**, modifiez `.tacet/mcp.json` en local pour remplacer les valeurs factices (`imap.example.com`, `smtp.example.com`, `caldav.example.com`, `assistant@example.com`, `your_token_here`). Les jetons secrets sont transmis via `env` (`TACET_EMAIL_TOKEN`, `TACET_CALENDAR_TOKEN`) et jamais en argument de ligne de commande. Les trois packs utilisent directement les serveurs stdio intégrés `tacet mcp <files|email|calendar>`. Sous Unix, `tacet connectors install` applique automatiquement des droits `0600` (propriétaire uniquement) sur `.tacet/mcp.json`.
 
 ### 2. Installation manuelle (référence)
 
@@ -83,22 +83,28 @@ Tacet lit un seul fichier `.tacet/mcp.json` contenant la table racine `mcpServer
 {
   "mcpServers": {
     "email": {
-      "command": "tacet-mcp-email",
-      "args": ["--imap-host", "imap.example.com", "--smtp-host", "smtp.example.com", "--account", "assistant@example.com", "--token", "your_token_here", "--read-only-default"],
+      "command": "tacet",
+      "args": ["mcp", "email", "--imap-host", "imap.example.com", "--smtp-host", "smtp.example.com", "--account", "assistant@example.com", "--read-only-default"],
+      "env": {
+        "TACET_EMAIL_TOKEN": "your_token_here"
+      },
       "timeout_ms": 15000,
       "network": "host",
       "max_response_bytes": 262144
     },
     "calendar": {
-      "command": "tacet-mcp-calendar",
-      "args": ["--caldav-url", "https://caldav.example.com/dav/assistant@example.com/", "--token", "your_token_here", "--timezone", "UTC"],
+      "command": "tacet",
+      "args": ["mcp", "calendar", "--caldav-url", "https://caldav.example.com/dav/assistant@example.com/", "--timezone", "UTC", "--read-only-default"],
+      "env": {
+        "TACET_CALENDAR_TOKEN": "your_token_here"
+      },
       "timeout_ms": 15000,
       "network": "host",
       "max_response_bytes": 131072
     },
     "files": {
-      "command": "tacet-mcp-files",
-      "args": ["--root", "./documents", "--read-only-default"],
+      "command": "tacet",
+      "args": ["mcp", "files", "--root", "./documents", "--read-only-default"],
       "timeout_ms": 10000,
       "network": "none",
       "max_response_bytes": 262144
