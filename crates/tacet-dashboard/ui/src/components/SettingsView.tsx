@@ -14,6 +14,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Play,
   QrCode,
   RefreshCw,
   Server,
@@ -28,6 +29,7 @@ import type {
   DesktopUpdateView,
   DriverInfo,
   HealthView,
+  LocalDaemonStartResult,
   MintedPairingCode,
   PairedSessionInfo,
 } from "../types";
@@ -50,7 +52,12 @@ import {
   driverLabel,
   driverQuotaSummary,
 } from "../lib/drivers";
-import { getAuthBadgeText, isLocalAuthMode } from "../lib/auth";
+import { localDaemonResultKind } from "../lib/connection";
+import {
+  getAuthBadgeText,
+  isLocalAuthMode,
+  isLoopbackDaemonUrl,
+} from "../lib/auth";
 import { api, isTauriRuntime } from "../lib/tauri";
 import {
   Badge,
@@ -76,6 +83,7 @@ interface SettingsViewProps {
   pairedSessions: PairedSessionInfo[];
   currentAuthSessionId: string | null;
   onToggleDevMode: (enabled: boolean) => void;
+  onStartLocalDaemon: () => Promise<LocalDaemonStartResult>;
   onThemeChange: (theme: ThemePreference) => void;
   onOpenDevMode: () => void;
   onConnectDaemon: (url: string) => Promise<void>;
@@ -101,6 +109,7 @@ export function SettingsView({
   pairedSessions,
   currentAuthSessionId,
   onToggleDevMode,
+  onStartLocalDaemon,
   onThemeChange,
   onOpenDevMode,
   onConnectDaemon,
@@ -151,6 +160,11 @@ export function SettingsView({
   const [bearerToken, setBearerToken] = useState("");
   const [showManualAuth, setShowManualAuth] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [localStartBusy, setLocalStartBusy] = useState(false);
+  const [localStartFeedback, setLocalStartFeedback] = useState<{
+    kind: "success" | "info" | "error";
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (config?.api_url) {
@@ -217,6 +231,8 @@ export function SettingsView({
 
   const desktop = isTauriRuntime();
   const localMode = isLocal ?? isLocalAuthMode(authStatus.mode);
+  const canStartLocalDaemon =
+    desktop && (localMode || isLoopbackDaemonUrl(serverUrl));
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<DesktopUpdateView | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -301,6 +317,23 @@ export function SettingsView({
       setDriverError(String(err));
     } finally {
       setDriverBusy(false);
+    }
+  };
+
+  const handleStartLocal = async () => {
+    if (localStartBusy) return;
+    setLocalStartBusy(true);
+    setLocalStartFeedback(null);
+    try {
+      const result = await onStartLocalDaemon();
+      setLocalStartFeedback({
+        kind: localDaemonResultKind(result),
+        text: result.message,
+      });
+    } catch (err) {
+      setLocalStartFeedback({ kind: "error", text: String(err) });
+    } finally {
+      setLocalStartBusy(false);
     }
   };
 
@@ -582,6 +615,49 @@ export function SettingsView({
             </code>{" "}
             (Tailscale Serve) pour activer l'appairage.
           </p>
+
+          {canStartLocalDaemon && (
+            <div className="space-y-2 rounded-xl border border-border-subtle bg-canvas/75 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-xs font-semibold text-ink">
+                    Serveur local
+                  </h3>
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-ink-secondary">
+                    Démarre tacet-daemon sur cet ordinateur (boucle locale
+                    sécurisée, sans jeton) et reconnecte l'application
+                    automatiquement.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  loading={localStartBusy}
+                  onClick={() => void handleStartLocal()}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Démarrer le serveur local
+                </Button>
+              </div>
+              {localStartFeedback && (
+                <p
+                  role={
+                    localStartFeedback.kind === "error" ? "alert" : "status"
+                  }
+                  className={`text-xs leading-relaxed ${
+                    localStartFeedback.kind === "error"
+                      ? "text-danger"
+                      : localStartFeedback.kind === "success"
+                        ? "text-success"
+                        : "text-ink-secondary"
+                  }`}
+                >
+                  {localStartFeedback.text}
+                </p>
+              )}
+            </div>
+          )}
         </Card>
 
         {/* Subscription quotas overview */}

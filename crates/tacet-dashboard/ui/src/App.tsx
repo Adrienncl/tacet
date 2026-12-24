@@ -46,6 +46,10 @@ import {
   storeTheme,
   type ThemePreference,
 } from "./lib/theme";
+import {
+  isLocalDaemonStartSuccess,
+  nextReconnectDelayMs,
+} from "./lib/connection";
 import { maybeShowDesktopNotification } from "./lib/notifications";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
@@ -218,6 +222,7 @@ export function App() {
   const toastSeq = useRef(1);
   const selectedSessionRef = useRef<string | null>(null);
   selectedSessionRef.current = selectedSessionId;
+  const reconnectAttemptRef = useRef(0);
 
   const pushToast = useCallback(
     (kind: ToastMessage["kind"], text: string) => {
@@ -281,7 +286,7 @@ export function App() {
     }
   }, []);
 
-  const refreshCore = useCallback(async () => {
+  const refreshCore = useCallback(async (): Promise<boolean> => {
     try {
       const [cfg, auth] = await Promise.all([
         api.dashboardConfig(),
@@ -356,8 +361,11 @@ export function App() {
           : [];
         setMemoryEntries(list);
       }
+      return true;
     } catch {
       setConnected(false);
+      setHealth(null);
+      return false;
     } finally {
       setInitialLoadDone(true);
     }
@@ -558,6 +566,66 @@ export function App() {
   useEffect(() => {
     void refreshCore();
   }, [refreshCore]);
+
+  // While offline, retry the daemon health check with bounded exponential
+  // backoff so the app reconnects automatically when the daemon returns.
+  useEffect(() => {
+    if (connected) {
+      reconnectAttemptRef.current = 0;
+      return;
+    }
+    if (!initialLoadDone) return;
+    let disposed = false;
+    let timer: number | undefined;
+    const scheduleNext = () => {
+      const delay = nextReconnectDelayMs(reconnectAttemptRef.current);
+      reconnectAttemptRef.current += 1;
+      timer = window.setTimeout(() => {
+        if (disposed) return;
+        void refreshCore().then((ok) => {
+          if (ok) {
+            void api.startLive().catch(() => {});
+            return;
+          }
+          if (!disposed) scheduleNext();
+        });
+      }, delay);
+    };
+    scheduleNext();
+    return () => {
+      disposed = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [connected, initialLoadDone, refreshCore]);
+
+  const handleStartLocalDaemon = useCallback(async () => {
+    const result = await api.startLocalDaemon();
+    if (isLocalDaemonStartSuccess(result)) {
+      pushToast("success", result.message);
+      const ok = await refreshCore();
+      if (ok) {
+        await refreshPairedSessions();
+        await api.startLive().catch(() => {});
+      }
+    }
+    return result;
+  }, [pushToast, refreshCore, refreshPairedSessions]);
+
+  const handleStatusBadgeClick = () => {
+    setSection("settings");
+    if (connected) return;
+    void refreshCore().then((ok) => {
+      if (ok) {
+        pushToast("success", "Connexion au serveur rétablie.");
+        void api.startLive().catch(() => {});
+      } else {
+        pushToast(
+          "info",
+          "Serveur Tacet hors ligne. Démarrez le serveur local ou vérifiez l'adresse.",
+        );
+      }
+    });
+  };
 
   useEffect(() => {
     applyTheme(themePreference);
@@ -1007,8 +1075,12 @@ export function App() {
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => setSection("settings")}
-              title={getHeaderAuthStatusText(authStatus, connected, isLocal)}
+              onClick={handleStatusBadgeClick}
+              title={
+                connected
+                  ? getHeaderAuthStatusText(authStatus, connected, isLocal)
+                  : "Serveur hors ligne — cliquez pour réessayer"
+              }
               className="hidden h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink sm:inline-flex"
             >
               <span
@@ -1365,6 +1437,7 @@ export function App() {
                     : "Mode Développeur désactivé.",
                 );
               }}
+              onStartLocalDaemon={handleStartLocalDaemon}
               onThemeChange={handleThemeChange}
               onOpenDevMode={() => setSection("dev")}
               onSaveActiveDriver={async (driver, model) => {
@@ -1646,16 +1719,7 @@ export function App() {
         defaultUrl={config?.api_url || "http://127.0.0.1:7878"}
         drivers={drivers}
         connected={connected}
-        onStartLocal={async () => {
-          const result = await api.startLocalDaemon();
-          if (result.status === "started" || result.status === "already_running") {
-            pushToast("success", result.message);
-            await refreshCore();
-            await refreshPairedSessions();
-            await api.startLive().catch(() => {});
-          }
-          return result;
-        }}
+        onStartLocal={handleStartLocalDaemon}
         onConnectRemote={async (url, pairingCode) => {
           await api.connectDaemon(url);
           if (pairingCode) {

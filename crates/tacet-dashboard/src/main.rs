@@ -12,7 +12,7 @@ use tacet_dashboard::client::{
     DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
 };
 use tacet_dashboard::local_daemon::{
-    ensure_local_daemon, stop_owned_daemon, LocalDaemonStartResult,
+    ensure_local_daemon, should_auto_start_local_daemon, stop_owned_daemon, LocalDaemonStartResult,
 };
 use tacet_dashboard::sse::{LiveControl, LiveOptions, LiveSink};
 use tacet_dashboard::view::{
@@ -89,6 +89,7 @@ struct AppState {
     live: Mutex<Option<LiveControl>>,
     live_generation: AtomicU64,
     owned_daemon: Mutex<Option<std::process::Child>>,
+    daemon_start_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -98,6 +99,7 @@ impl AppState {
             live: Mutex::new(None),
             live_generation: AtomicU64::new(0),
             owned_daemon: Mutex::new(None),
+            daemon_start_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -135,6 +137,7 @@ fn dashboard_config(state: State<'_, AppState>) -> DashboardConfigView {
 #[tauri::command]
 async fn start_local_daemon(state: State<'_, AppState>) -> Result<LocalDaemonStartResult, String> {
     let backend = state.backend()?;
+    let _start_guard = state.daemon_start_lock.lock().await;
     Ok(ensure_local_daemon(&backend, &state.owned_daemon).await)
 }
 
@@ -978,9 +981,14 @@ fn main() {
         .manage(AppState::new())
         .setup(|app| {
             if let Ok(backend) = app.state::<AppState>().backend() {
-                if !backend.auth_status().authenticated && backend.config().is_loopback() {
+                // Remote HTTPS targets never trigger a local spawn; pairing
+                // stays explicit for remote daemons.
+                if should_auto_start_local_daemon(backend.config()) {
+                    let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = backend.auto_authenticate_local().await;
+                        let state = handle.state::<AppState>();
+                        let _start_guard = state.daemon_start_lock.lock().await;
+                        let _ = ensure_local_daemon(&backend, &state.owned_daemon).await;
                     });
                 }
             }
