@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -187,7 +188,9 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), DaemonE
 
     let write_result = (|| -> io::Result<()> {
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
         let mut file = options.open(&temp_path)?;
         file.write_all(&bytes)?;
         file.write_all(b"\n")?;

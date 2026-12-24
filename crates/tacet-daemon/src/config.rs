@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -344,6 +345,7 @@ fn load_or_generate_token_file(path: &Path) -> Result<ApiToken, DaemonError> {
                     "API token path must be a regular file".to_string(),
                 ));
             }
+            #[cfg(unix)]
             if metadata.mode() & 0o077 != 0 {
                 return Err(DaemonError::InvalidApiConfig(
                     "API token file must be owner-only (0600)".to_string(),
@@ -372,18 +374,23 @@ fn load_or_generate_token_file(path: &Path) -> Result<ApiToken, DaemonError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
     match options.open(path) {
         Ok(mut file) => {
             let write_result = (|| -> std::io::Result<()> {
                 file.write_all(token.expose().as_bytes())?;
                 file.write_all(b"\n")?;
                 file.sync_all()?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                #[cfg(unix)]
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                Ok(())
             })();
             if let Err(err) = write_result {
                 let _ = fs::remove_file(path);

@@ -13,6 +13,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4843,8 +4844,23 @@ fn executable_on_path(name: &str) -> bool {
         return false;
     };
     std::env::split_paths(&path).any(|dir| {
-        fs::metadata(dir.join(name))
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        #[cfg(unix)]
+        {
+            fs::metadata(dir.join(name))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            let direct = fs::metadata(dir.join(name)).is_ok_and(|meta| meta.is_file());
+            if direct {
+                return true;
+            }
+            if cfg!(windows) && !name.ends_with(".exe") {
+                return fs::metadata(dir.join(format!("{name}.exe")))
+                    .is_ok_and(|meta| meta.is_file());
+            }
+            false
+        }
     })
 }
 
