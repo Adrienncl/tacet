@@ -54,7 +54,9 @@ use crate::config::{
     MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
 };
 use crate::connectors::{ActivateConnectorRequest, ConnectorFailure};
-use crate::driver_provider::{resolve_driver_config, DriverLlmProvider};
+use crate::driver_provider::{
+    resolve_driver_config, DaemonPermissionGateSlot, DriverLlmProvider, SharedDriverState,
+};
 use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
@@ -417,6 +419,8 @@ pub struct Daemon<P: LlmProvider> {
     provider: Arc<P>,
     clock: Clock,
     api_addr_slot: Option<Arc<OnceLock<SocketAddr>>>,
+    permission_gate_slot: Option<DaemonPermissionGateSlot>,
+    driver_state: SharedDriverState,
 }
 
 impl<P: LlmProvider + 'static> Daemon<P> {
@@ -427,7 +431,24 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             provider: Arc::new(provider),
             clock: Arc::new(now_unix),
             api_addr_slot: None,
+            permission_gate_slot: None,
+            driver_state: SharedDriverState::default(),
         }
+    }
+
+    /// Attaches a late-bound permission gate slot for ACP drivers so
+    /// `session/request_permission` requests are routed through the daemon's
+    /// [`ApprovalManager`] once initialized.
+    pub fn with_permission_gate_slot(mut self, slot: DaemonPermissionGateSlot) -> Self {
+        self.permission_gate_slot = Some(slot);
+        self
+    }
+
+    /// Attaches shared driver registry and quota status exposed by
+    /// `GET /v1/drivers`.
+    pub fn with_driver_state(mut self, state: SharedDriverState) -> Self {
+        self.driver_state = state;
+        self
     }
 
     /// Overrides the UTC wall clock used for schedules and daily limits.
@@ -498,6 +519,8 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             provider,
             clock,
             api_addr_slot,
+            permission_gate_slot,
+            driver_state,
         } = self;
         validate_api_bind(config.api_bind)?;
         if config.api_event_queue_capacity == 0 {
@@ -685,19 +708,38 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             config.browser_profiles_dir.clone(),
             config.browser_network_policy_path.clone(),
         ));
+        let shutdown_token = CancellationToken::new();
+        if let Some(slot) = permission_gate_slot.as_ref() {
+            if let Some(timeout) = config.approval_timeout {
+                let rules = load_permission_rules(&config.permissions_path)
+                    .ok()
+                    .flatten();
+                let inner: Arc<dyn ToolPermissionGate> = Arc::new(DaemonApprovalGate::new(
+                    Arc::clone(&approvals),
+                    "acp-driver".to_string(),
+                    timeout,
+                    CancellationToken::new(),
+                    shutdown_token.clone(),
+                    "acp".to_string(),
+                ));
+                let gate = build_daemon_permission_gate_with_inner(rules, None, inner);
+                slot.bind(gate);
+            }
+        }
         let state = Arc::new(State {
             config: config.clone(),
             provider,
             store,
             health: Arc::clone(&health),
             shutting_down: AtomicBool::new(false),
-            shutdown_token: CancellationToken::new(),
+            shutdown_token,
             emergency_stopped: AtomicBool::new(emergency_stopped_at.is_some()),
             emergency_stopped_at: AtomicI64::new(emergency_stopped_at.unwrap_or(0)),
             clock: Arc::clone(&clock),
             events: Arc::clone(&events),
             approvals,
             browsers,
+            driver_state,
             active_turns: Arc::new(ActiveTurns::new()),
             task_slots: Arc::new(TaskSlots::new(config.api_max_task_processes)),
             task_handles: StdMutex::new(Vec::new()),
@@ -915,6 +957,7 @@ pub(crate) struct State<P: LlmProvider> {
     pub(crate) events: Arc<EventHub>,
     pub(crate) approvals: Arc<ApprovalManager>,
     pub(crate) browsers: Arc<BrowserManager>,
+    pub(crate) driver_state: SharedDriverState,
     active_turns: Arc<ActiveTurns>,
     task_slots: Arc<TaskSlots>,
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
