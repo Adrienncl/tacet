@@ -28,6 +28,7 @@ pub use codex::CodexDriver;
 pub use registry::{
     build_driver, build_driver_with_transport, build_driver_with_transport_and_gate,
     resolve_acp_command, DriverProfile, DriverQuotaStatus, DriverRegistry, DriversConfig,
+    SETTINGS_SELECTED_PROFILE_NAME,
 };
 pub use review::{
     parse_review_verdict, run_cross_model_review, validate_reviewer_distinct, ReviewRequest,

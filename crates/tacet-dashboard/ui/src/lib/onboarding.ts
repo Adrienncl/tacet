@@ -120,17 +120,19 @@ export function validateDriverSelection(
 }
 
 /**
- * Extracts `{ active, model }` from a raw `GET /v1/settings` payload.
+ * Extracts `{ active, model, reason }` from a raw `GET /v1/settings` payload.
+ * `reason` is a stable selection code (`detected_cli`, `env_override`,
+ * `profile`, `saved_selection`, `settings_selection`, `api_key_fallback`).
  */
 export function extractActiveDriverFromSettings(
   payload: Record<string, unknown> | null | undefined,
-): { active: string | null; model: string | null } {
+): { active: string | null; model: string | null; reason: string | null } {
   if (!payload || typeof payload !== "object") {
-    return { active: null, model: null };
+    return { active: null, model: null, reason: null };
   }
   const driverObj = payload.driver;
   if (!driverObj || typeof driverObj !== "object") {
-    return { active: null, model: null };
+    return { active: null, model: null, reason: null };
   }
   const rec = driverObj as Record<string, unknown>;
   const active =
@@ -141,5 +143,9 @@ export function extractActiveDriverFromSettings(
     typeof rec.model === "string" && rec.model.trim()
       ? rec.model.trim()
       : null;
-  return { active, model };
+  const reason =
+    typeof rec.reason === "string" && rec.reason.trim()
+      ? rec.reason.trim().toLowerCase()
+      : null;
+  return { active, model, reason };
 }

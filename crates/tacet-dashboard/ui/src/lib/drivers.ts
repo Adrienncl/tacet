@@ -35,6 +35,38 @@ export function driverIsUsable(driver: DriverInfo): boolean {
   return driverIsAvailable(driver) && driver.quota?.status !== "exhausted";
 }
 
+/**
+ * Formats why the daemon selected its active driver for the Settings view.
+ * Returns `null` for unknown/absent codes so the UI hides the reason row.
+ */
+export function driverSelectionReasonLabel(
+  driver: string | null | undefined,
+  reason: string | null | undefined,
+): string | null {
+  const code = (reason ?? "").trim().toLowerCase();
+  switch (code) {
+    case "detected_cli":
+      return "CLI détecté";
+    case "env_override": {
+      const name = (driver ?? "").trim().toLowerCase();
+      return name
+        ? `Forcé par TACET_DRIVER=${name}`
+        : "Forcé par TACET_DRIVER";
+    }
+    case "profile":
+      return "Profil configuré";
+    case "saved_selection":
+    case "settings_selection":
+      return "Sélectionné dans Réglages";
+    case "api_key_fallback":
+      return "Repli clé API";
+    case "unknown":
+      return "Sélection automatique";
+    default:
+      return null;
+  }
+}
+
 /** Short human-readable quota status for a driver card or subscription row. */
 export function driverQuotaSummary(driver: DriverInfo): string | undefined {
   const quota = driver.quota;

@@ -13,8 +13,8 @@ use tacet_core::redact::redact_secrets;
 use tacet_core::tool::ToolSpec;
 use tacet_drivers::sandbox::DriverSandboxConfig;
 use tacet_drivers::{
-    build_driver_with_transport_and_gate, Driver, DriverConfig, DriverError, DriverEvent,
-    DriverKind, DriverQuotaStatus, DriverRegistry, DriverRunRequest, DriverTransport,
+    build_driver_with_transport_and_gate, ApiDriver, Driver, DriverConfig, DriverError,
+    DriverEvent, DriverKind, DriverQuotaStatus, DriverRegistry, DriverRunRequest, DriverTransport,
 };
 use tokio::sync::mpsc;
 
@@ -512,29 +512,107 @@ pub fn parse_driver_kind(name: &str) -> Option<DriverKind> {
 /// Resolved subscription driver name and backend instance.
 pub type ResolvedDriver = (String, Arc<dyn Driver>);
 
+/// Stable reason code explaining why a driver was selected at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverSelectionReason {
+    /// Explicit `TACET_DRIVER` environment variable/profile name.
+    EnvOverride,
+    /// First configured profile in `.tacet/drivers.json`.
+    Profile,
+    /// Reserved profile written by the Settings driver selector.
+    SavedSelection,
+    /// First authenticated subscription CLI found on `PATH`.
+    DetectedCli,
+    /// `TACET_API_KEY` fallback after no CLI/profile was available.
+    ApiKeyFallback,
+    /// Updated at runtime through `PUT /v1/settings/driver`.
+    SettingsSelection,
+    /// Reason unknown (for example a manually constructed `DaemonConfig`).
+    Unknown,
+}
+
+impl DriverSelectionReason {
+    /// Stable lowercase identifier returned by `GET /v1/settings`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvOverride => "env_override",
+            Self::Profile => "profile",
+            Self::SavedSelection => "saved_selection",
+            Self::DetectedCli => "detected_cli",
+            Self::ApiKeyFallback => "api_key_fallback",
+            Self::SettingsSelection => "settings_selection",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Canonical lowercase name for a driver kind (`claude`, `codex`, `agy`,
+/// `opencode`, `api`).
+pub(crate) fn driver_kind_name(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::Claude => "claude",
+        DriverKind::Codex => "codex",
+        DriverKind::Agy => "agy",
+        DriverKind::Opencode => "opencode",
+        DriverKind::Api => "api",
+    }
+}
+
+/// Builds the static driver configuration for one profile, applying an
+/// optional model override and the platform sandbox settings.
+pub(crate) fn profile_driver_config(
+    profile: &tacet_drivers::DriverProfile,
+    model_override: Option<String>,
+) -> Result<DriverConfig, String> {
+    let mut config = profile.driver_config();
+    if model_override.is_some() {
+        config.model = model_override;
+    }
+    config.sandbox = sandbox_config_for(config.kind)?;
+    Ok(config)
+}
+
+/// Complete result of driver resolution including why it was selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDriverSelection {
+    pub name: String,
+    pub config: DriverConfig,
+    pub transport: DriverTransport,
+    pub reason: DriverSelectionReason,
+}
+
 /// Resolves one driver configuration and its requested transport policy from an
 /// explicit name, a configured profile (`.tacet/drivers.json`), or the first
 /// supported CLI on `PATH`.
 ///
 /// Subscription profiles are preferred over an `api` profile in automatic
-/// selection; an explicit `api` name/profile always selects the API path.
-pub fn resolve_driver_config_with_transport(
+/// selection; an explicit active profile, settings-saved profile, or `api`
+/// name/profile selects the requested backend.
+pub fn resolve_driver_selection_with_transport(
     explicit_driver: Option<&str>,
     drivers_config_path: &Path,
     model_override: Option<String>,
-) -> Result<Option<(String, DriverConfig, DriverTransport)>, String> {
-    let config_from_profile = |name: &str, profile: &tacet_drivers::DriverProfile| {
-        let mut config = profile.driver_config();
-        if model_override.is_some() {
-            config.model.clone_from(&model_override);
-        }
-        config.sandbox = sandbox_config_for(config.kind)?;
-        Ok::<_, String>((name.to_string(), config, profile.transport))
-    };
+) -> Result<Option<ResolvedDriverSelection>, String> {
+    let config_from_profile =
+        |name: &str, profile: &tacet_drivers::DriverProfile, reason: DriverSelectionReason| {
+            let config = profile_driver_config(profile, model_override.clone())?;
+            let active_name = if reason == DriverSelectionReason::SavedSelection {
+                driver_kind_name(config.kind)
+            } else {
+                name
+            };
+            Ok::<_, String>(ResolvedDriverSelection {
+                name: active_name.to_string(),
+                config,
+                transport: profile.transport,
+                reason,
+            })
+        };
     if let Some(name) = explicit_driver.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
             if let Some(profile) = registry.config().profiles.get(name) {
-                return config_from_profile(name, profile).map(Some);
+                return config_from_profile(name, profile, DriverSelectionReason::EnvOverride)
+                    .map(Some);
             }
         }
         let kind = parse_driver_kind(name)
@@ -547,18 +625,42 @@ pub fn resolve_driver_config_with_transport(
             env: BTreeMap::new(),
             sandbox: sandbox_config_for(kind)?,
         };
-        return Ok(Some((name.to_string(), config, DriverTransport::Auto)));
+        return Ok(Some(ResolvedDriverSelection {
+            name: name.to_string(),
+            config,
+            transport: DriverTransport::Auto,
+            reason: DriverSelectionReason::EnvOverride,
+        }));
     }
 
     if drivers_config_path.exists() {
         if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
             let profiles = &registry.config().profiles;
+            if let Some(active) = registry
+                .config()
+                .active
+                .as_deref()
+                .filter(|name| profiles.contains_key(*name))
+            {
+                let reason = if active == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
+                    DriverSelectionReason::SavedSelection
+                } else {
+                    DriverSelectionReason::Profile
+                };
+                return config_from_profile(active, &profiles[active], reason).map(Some);
+            }
             let selected = profiles
                 .iter()
                 .find(|(_, profile)| profile.kind != DriverKind::Api)
                 .or_else(|| profiles.iter().next());
             if let Some((profile_name, profile)) = selected {
-                return config_from_profile(profile_name, profile).map(Some);
+                let reason =
+                    if profile_name.as_str() == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
+                        DriverSelectionReason::SavedSelection
+                    } else {
+                        DriverSelectionReason::Profile
+                    };
+                return config_from_profile(profile_name, profile, reason).map(Some);
             }
         }
     }
@@ -579,11 +681,30 @@ pub fn resolve_driver_config_with_transport(
                 env: BTreeMap::new(),
                 sandbox: sandbox_config_for(kind)?,
             };
-            return Ok(Some((name.to_string(), config, DriverTransport::Auto)));
+            return Ok(Some(ResolvedDriverSelection {
+                name: name.to_string(),
+                config,
+                transport: DriverTransport::Auto,
+                reason: DriverSelectionReason::DetectedCli,
+            }));
         }
     }
 
     Ok(None)
+}
+
+/// Compatibility wrapper returning `(name, config, transport)` without reason.
+pub fn resolve_driver_config_with_transport(
+    explicit_driver: Option<&str>,
+    drivers_config_path: &Path,
+    model_override: Option<String>,
+) -> Result<Option<(String, DriverConfig, DriverTransport)>, String> {
+    Ok(resolve_driver_selection_with_transport(
+        explicit_driver,
+        drivers_config_path,
+        model_override,
+    )?
+    .map(|selection| (selection.name, selection.config, selection.transport)))
 }
 
 /// Resolves one driver configuration from an explicit name, a configured
@@ -595,6 +716,48 @@ pub fn resolve_driver_config(
 ) -> Result<Option<(String, DriverConfig)>, String> {
     resolve_driver_config_with_transport(explicit_driver, drivers_config_path, model_override)
         .map(|opt| opt.map(|(name, config, _)| (name, config)))
+}
+
+/// Result of building one runnable driver provider.
+pub struct BuiltDriverProvider {
+    pub provider: Arc<dyn LlmProvider>,
+    pub model: Option<String>,
+    pub transport: DriverTransport,
+}
+
+/// Builds a runnable `LlmProvider` for one resolved driver configuration.
+///
+/// Subscription CLI/ACP drivers run through [`DriverLlmProvider`]; the optional
+/// `api` driver is exposed directly as an [`LlmProvider`] so the engine keeps
+/// its native tool loop and permission gate.
+pub fn build_driver_provider(
+    name: &str,
+    config: &DriverConfig,
+    transport: DriverTransport,
+    workdir: PathBuf,
+    driver_state: SharedDriverState,
+    permission_gate: Option<Arc<dyn ToolPermissionGate>>,
+) -> Result<BuiltDriverProvider, String> {
+    if config.kind == DriverKind::Api {
+        let driver = ApiDriver::from_config(config).map_err(|err| err.to_string())?;
+        let model = Some(driver.model().to_string());
+        Ok(BuiltDriverProvider {
+            provider: Arc::new(driver),
+            model,
+            transport: DriverTransport::Cli,
+        })
+    } else {
+        let driver = build_driver_with_transport_and_gate(config, transport, permission_gate)
+            .map_err(|err| err.to_string())?;
+        let model = config.model.clone();
+        let provider = DriverLlmProvider::new(Arc::from(driver), workdir, model.clone())
+            .with_driver_state(name.to_string(), driver_state);
+        Ok(BuiltDriverProvider {
+            provider: Arc::new(provider),
+            model,
+            transport,
+        })
+    }
 }
 
 /// Resolves a driver backend (subscription CLI/ACP or optional `api`), using
@@ -1093,5 +1256,64 @@ mod tests {
         assert_eq!(explicit.1.kind(), DriverKind::Api);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&path_explicit);
+    }
+
+    #[test]
+    fn reports_explicit_profile_and_saved_selection_reasons() {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-daemon-selection-reason-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drivers.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"claude-main":{"kind":"claude","model":"claude-opus"}}}"#,
+        )
+        .unwrap();
+
+        let automatic = resolve_driver_selection_with_transport(None, &path, None)
+            .unwrap()
+            .expect("profile should resolve");
+        assert_eq!(automatic.name, "claude-main");
+        assert_eq!(automatic.reason, DriverSelectionReason::Profile);
+
+        let explicit = resolve_driver_selection_with_transport(Some("api"), &path, None)
+            .unwrap()
+            .expect("explicit api should resolve");
+        assert_eq!(explicit.reason, DriverSelectionReason::EnvOverride);
+        assert_eq!(explicit.config.kind, DriverKind::Api);
+
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"claude-main":{"kind":"claude"},"tacet-settings-selected":{"kind":"api","model":"stub-model"}},"active":"tacet-settings-selected"}"#,
+        )
+        .unwrap();
+        let saved = resolve_driver_selection_with_transport(None, &path, None)
+            .unwrap()
+            .expect("saved selection should resolve");
+        assert_eq!(saved.name, "api");
+        assert_ne!(saved.name, tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME);
+        assert_eq!(saved.config.kind, DriverKind::Api);
+        assert_eq!(saved.config.model.as_deref(), Some("stub-model"));
+        assert_eq!(saved.reason, DriverSelectionReason::SavedSelection);
+
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"claude-main":{"kind":"claude"},"tacet-settings-selected":{"kind":"claude"}},"active":"tacet-settings-selected"}"#,
+        )
+        .unwrap();
+        let saved_cli = resolve_driver_selection_with_transport(None, &path, None)
+            .unwrap()
+            .expect("saved CLI selection should resolve");
+        assert_eq!(saved_cli.name, "claude");
+        assert_eq!(saved_cli.config.kind, DriverKind::Claude);
+        assert_eq!(saved_cli.reason, DriverSelectionReason::SavedSelection);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

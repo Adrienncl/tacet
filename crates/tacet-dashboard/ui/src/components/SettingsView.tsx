@@ -51,6 +51,7 @@ import {
   driverKind,
   driverLabel,
   driverQuotaSummary,
+  driverSelectionReasonLabel,
 } from "../lib/drivers";
 import {
   localDaemonResultKind,
@@ -81,6 +82,7 @@ interface SettingsViewProps {
   drivers: DriverInfo[];
   activeDriver: string | null;
   activeModel: string | null;
+  activeDriverReason: string | null;
   devMode: boolean;
   theme: ThemePreference;
   pairedSessions: PairedSessionInfo[];
@@ -107,6 +109,7 @@ export function SettingsView({
   drivers,
   activeDriver,
   activeModel,
+  activeDriverReason,
   devMode,
   theme,
   pairedSessions,
@@ -131,6 +134,10 @@ export function SettingsView({
     activeDriver || "claude",
   );
   const [modelOverride, setModelOverride] = useState(activeModel || "");
+  const activeReasonLabel = driverSelectionReasonLabel(
+    activeDriver,
+    activeDriverReason,
+  );
   const [driverBusy, setDriverBusy] = useState(false);
   const [driverError, setDriverError] = useState<string | null>(null);
   const [driverSaved, setDriverSaved] = useState(false);
@@ -676,12 +683,22 @@ export function SettingsView({
             className="grid grid-cols-1 gap-3 rounded-xl border border-border-subtle bg-canvas/70 p-3.5 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
           >
             <div className="space-y-1">
-              <label
-                htmlFor="active-driver-select"
-                className="block text-[11.5px] font-medium text-ink"
-              >
-                Driver actif
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="active-driver-select"
+                  className="block text-[11.5px] font-medium text-ink"
+                >
+                  Driver actif
+                </label>
+                {activeReasonLabel && (
+                  <span
+                    className="inline-flex items-center rounded-full border border-accent-border bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent"
+                    title="Raison de la sélection du driver actif"
+                  >
+                    {activeReasonLabel}
+                  </span>
+                )}
+              </div>
               <select
                 id="active-driver-select"
                 value={selectedDriver}
@@ -742,6 +759,15 @@ export function SettingsView({
           {driverError && (
             <p className="text-xs text-danger">{driverError}</p>
           )}
+          {!driverError && activeReasonLabel && (
+            <p className="text-[11px] leading-relaxed text-ink-secondary">
+              Driver actif :{" "}
+              <span className="font-medium text-ink">
+                {activeDriver || "auto"}
+              </span>{" "}
+              — {activeReasonLabel}
+            </p>
+          )}
 
           {drivers.length === 0 ? (
             <EmptyState
@@ -788,6 +814,11 @@ export function SettingsView({
                     {quotaSummary && (
                       <p className="mt-1.5 text-xs text-ink-secondary">
                         {quotaSummary}
+                      </p>
+                    )}
+                    {drv.active && activeReasonLabel && (
+                      <p className="mt-1 text-[11px] text-ink-muted">
+                        {activeReasonLabel}
                       </p>
                     )}
                     {resetsAt && (

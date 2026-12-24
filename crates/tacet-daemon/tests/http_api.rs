@@ -79,6 +79,7 @@ fn base_config(dir: &TempDir, engine_config: EngineConfig, grace: Duration) -> D
     config.engine_config = engine_config;
     config.shutdown_grace = grace;
     config.schedules_path = dir.path().join("schedules.json");
+    config.drivers_config_path = dir.path().join("drivers.json");
     config.api_bind = "127.0.0.1:0".parse().unwrap();
     config
 }
@@ -8958,6 +8959,7 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
 async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
     let tmp = TempDir::new("settings_driver");
     let config = auth_config(&tmp, EngineConfig::default());
+    let drivers_path = config.drivers_config_path.clone();
     let daemon = Daemon::new(
         config.clone(),
         StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
@@ -9022,12 +9024,26 @@ async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
     assert_eq!(updated.status, 200, "{}", updated.text());
     assert_eq!(updated.json()["driver"]["active"], "claude");
     assert_eq!(updated.json()["driver"]["model"], "claude-sonnet-4-5");
+    assert_eq!(updated.json()["driver"]["reason"], "settings_selection");
     assert_eq!(updated.json()["restart_required"], false);
+
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert_eq!(persisted["active"], "tacet-settings-selected");
+    assert_eq!(
+        persisted["profiles"]["tacet-settings-selected"]["kind"],
+        "claude"
+    );
+    assert_eq!(
+        persisted["profiles"]["tacet-settings-selected"]["model"],
+        "claude-sonnet-4-5"
+    );
 
     let settings = http_get(addr, "/v1/settings").await;
     assert_eq!(settings.status, 200);
     assert_eq!(settings.json()["driver"]["active"], "claude");
     assert_eq!(settings.json()["driver"]["model"], "claude-sonnet-4-5");
+    assert_eq!(settings.json()["driver"]["reason"], "settings_selection");
 
     let drivers = http_get(addr, "/v1/drivers").await;
     assert_eq!(drivers.status, 200);
@@ -9060,6 +9076,54 @@ async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
     assert!(events
         .iter()
         .any(|ev| ev["action"] == "settings.driver.updated"));
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_put_failed_switch_preserves_persisted_selection() {
+    struct ApiKeyEnvGuard(Option<std::ffi::OsString>);
+
+    impl Drop for ApiKeyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("TACET_API_KEY", value),
+                None => std::env::remove_var("TACET_API_KEY"),
+            }
+        }
+    }
+
+    let previous_api_key = std::env::var_os("TACET_API_KEY");
+    std::env::remove_var("TACET_API_KEY");
+    let _guard = ApiKeyEnvGuard(previous_api_key);
+
+    let tmp = TempDir::new("settings_driver_failed_switch");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let drivers_path = config.drivers_config_path.clone();
+    let original = r#"{"profiles":{"claude-main":{"kind":"claude"}}}"#;
+    fs::write(&drivers_path, original).unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_dynamic_driver_switching();
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let failed = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "api"}),
+    )
+    .await;
+    assert_eq!(failed.status, 500, "{}", failed.text());
+    assert_eq!(failed.json()["error"]["code"], "driver_switch_failed");
+    assert_eq!(fs::read_to_string(&drivers_path).unwrap(), original);
+
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert!(settings.json()["driver"]["active"].is_null());
 
     shutdown_tx.send(()).unwrap();
     handle.await.unwrap().unwrap();
