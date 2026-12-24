@@ -25,6 +25,7 @@ import type {
   TeamAgent,
   TurnAttachment,
 } from "../types";
+import { isLocalAuthMode, isRemoteAuthRequired } from "../lib/auth";
 
 const MAX_ATTACHMENTS = 4;
 const MAX_ATTACHMENT_BYTES = 16 * 1024;
@@ -146,6 +147,7 @@ interface ChatViewProps {
   tasks: TaskItem[];
   handoffs: HandoffView[];
   authStatus: AuthStatus;
+  isLocal?: boolean;
   preselectedAgent?: string;
   browserOpen: boolean;
   onCloseBrowser: () => void;
@@ -171,6 +173,7 @@ export function ChatView({
   tasks,
   handoffs,
   authStatus,
+  isLocal,
   preselectedAgent,
   browserOpen,
   onCloseBrowser,
@@ -359,7 +362,10 @@ export function ChatView({
         {/* Messages stream */}
         <div className="flex-1 overflow-y-auto px-4 py-6 sm:px-8">
           <div className="mx-auto max-w-3xl">
-            {!authStatus.authenticated && (
+            {isRemoteAuthRequired(
+              authStatus,
+              isLocal ?? isLocalAuthMode(authStatus.mode),
+            ) && (
               <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-surface-2 px-4 py-3 text-sm">
                 <span className="text-xs leading-relaxed text-ink-secondary sm:text-sm">
                   Connectez votre session (code d'appairage ou jeton) pour
@@ -819,6 +825,7 @@ export function ChatView({
             agents={agents}
             liveEvents={liveEvents}
             authStatus={authStatus}
+            isLocal={isLocal}
             onClose={onCloseBrowser}
           />
         </div>

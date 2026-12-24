@@ -8,6 +8,7 @@ import type {
   TeamAgent,
 } from "../types";
 import { agentInitials, agentRoleLabel } from "../lib/agents";
+import { getDrawerAuthStatusText, isLocalAuthMode } from "../lib/auth";
 
 interface DetailsDrawerProps {
   open: boolean;
@@ -20,6 +21,7 @@ interface DetailsDrawerProps {
   drivers: DriverInfo[];
   connected: boolean;
   authStatus: AuthStatus;
+  isLocal?: boolean;
   emergencyStopped: boolean;
   browserOpen?: boolean;
   onToggleBrowser?: () => void;
@@ -42,6 +44,7 @@ export function DetailsDrawer({
   drivers,
   connected,
   authStatus,
+  isLocal,
   emergencyStopped,
   browserOpen = false,
   onToggleBrowser,
@@ -235,10 +238,13 @@ export function DetailsDrawer({
               </div>
               <div className="flex items-center gap-1.5">
                 <span
-                  className={`h-1.5 w-1.5 rounded-full ${authStatus.authenticated ? "bg-success" : "bg-ink-muted"}`}
+                  className={`h-1.5 w-1.5 rounded-full ${(isLocal ?? isLocalAuthMode(authStatus.mode)) || authStatus.authenticated ? "bg-success" : "bg-ink-muted"}`}
                 />
                 <span>
-                  {authStatus.authenticated ? "Session active" : "Non connecté"}
+                  {getDrawerAuthStatusText(
+                    authStatus,
+                    isLocal ?? isLocalAuthMode(authStatus.mode),
+                  )}
                 </span>
               </div>
               {emergencyStopped && (
