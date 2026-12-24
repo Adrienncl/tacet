@@ -5,6 +5,8 @@ import type {
   ConnectorTemplate,
   ConnectorsView,
   DashboardConfigView,
+  DesktopHealthView,
+  DesktopSchedulerHealthView,
   LocalDaemonStartResult,
   HealthView,
   LiveEventView,
@@ -371,23 +373,40 @@ export function mapStreamEventToLiveView(data: string): LiveEventView | null {
   };
 }
 
-export function mapHealthSnapshot(raw: RawHealthSnapshot): HealthView {
+function nonEmptyLabel(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+export function mapHealthSnapshot(
+  raw: RawHealthSnapshot | DesktopHealthView,
+): HealthView {
+  const desktop = raw as DesktopHealthView;
   const state = raw.state ?? "unknown";
   const sched = raw.scheduler;
+  const desktopSched = sched as DesktopSchedulerHealthView | undefined;
   return {
     pid: raw.pid ?? 0,
     state,
-    state_label: healthStateLabel(state),
-    started_at: formatTimestamp(raw.started_at),
+    state_label: nonEmptyLabel(desktop.state_label) ?? healthStateLabel(state),
+    started_at:
+      nonEmptyLabel(desktop.started_at_label) ??
+      formatTimestamp(raw.started_at),
     last_turn_at:
-      raw.last_turn_at != null ? formatTimestamp(raw.last_turn_at) : "jamais",
+      nonEmptyLabel(desktop.last_turn_at_label) ??
+      (raw.last_turn_at != null ? formatTimestamp(raw.last_turn_at) : "jamais"),
     turns_completed: raw.turns_completed ?? 0,
     turns_failed: raw.turns_failed ?? 0,
     scheduler_enabled_jobs: sched?.enabled_jobs ?? 0,
     scheduler_next_due_at:
-      sched?.next_due_at != null ? formatTimestamp(sched.next_due_at) : "aucune",
+      nonEmptyLabel(desktopSched?.next_due_at_label) ??
+      (sched?.next_due_at != null
+        ? formatTimestamp(sched.next_due_at)
+        : "aucune"),
     scheduler_last_run:
-      sched?.last_run_at != null ? formatTimestamp(sched.last_run_at) : "jamais",
+      nonEmptyLabel(desktopSched?.last_run_at_label) ??
+      (sched?.last_run_at != null
+        ? formatTimestamp(sched.last_run_at)
+        : "jamais"),
     scheduler_limits: `${sched?.max_turns_per_day ?? 0} tours / ${sched?.max_tokens_per_day ?? 0} tokens`,
   };
 }
