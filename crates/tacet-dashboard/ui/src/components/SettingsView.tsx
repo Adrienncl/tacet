@@ -140,7 +140,20 @@ export function SettingsView({
   };
   const [pairingCode, setPairingCode] = useState("");
   const [bearerToken, setBearerToken] = useState("");
+  const [showManualAuth, setShowManualAuth] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (config?.api_url) {
+      setServerUrl(config.api_url);
+    }
+  }, [config?.api_url]);
+
+  useEffect(() => {
+    if (authStatus.authenticated) {
+      setShowManualAuth(false);
+    }
+  }, [authStatus.authenticated]);
   const [qrBusy, setQrBusy] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [qrLoginUrl, setQrLoginUrl] = useState<string | null>(null);
@@ -707,62 +720,102 @@ export function SettingsView({
             }
           />
 
-          <form onSubmit={(e) => void handlePair(e)} className="space-y-2">
-            <label
-              htmlFor="pairing-code-input"
-              className="block text-xs font-medium text-ink"
-            >
-              Code d'appairage à usage unique{" "}
-              <span className="font-normal text-ink-muted">
-                (recommandé — débloque aussi les approbations d'outils)
-              </span>
-            </label>
-            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
-              <Input
-                id="pairing-code-input"
-                type="password"
-                value={pairingCode}
-                onChange={(e) => setPairingCode(e.target.value)}
-                placeholder="Collez le code d'appairage…"
-                className="min-w-0 flex-1"
-              />
+          {authStatus.authenticated && !showManualAuth ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border-subtle bg-canvas/75 px-3.5 py-3">
+              <p className="text-xs text-ink-secondary">
+                {authStatus.mode === "paired"
+                  ? "Session appairée et mémorisée automatiquement sur cet appareil — aucun code d'appairage à ressaisir."
+                  : "Jeton API actif pour cette session."}
+              </p>
               <Button
-                type="submit"
-                variant="primary"
-                size="md"
-                disabled={!pairingCode.trim() || busy}
+                variant="ghost"
+                size="xs"
+                onClick={() => setShowManualAuth(true)}
               >
-                Appairer
+                Ré-appairer manuellement
               </Button>
             </div>
-          </form>
+          ) : (
+            <>
+              {!authStatus.authenticated && (
+                <p className="text-xs leading-relaxed text-ink-muted">
+                  En local, l'application s'appaire automatiquement dès que le
+                  daemon est joignable. Pour un serveur distant (VPS), un seul
+                  appairage suffit : l'adresse et la session sont mémorisées
+                  après redémarrage.
+                </p>
+              )}
 
-          <form onSubmit={(e) => void handleToken(e)} className="space-y-2">
-            <label
-              htmlFor="bearer-token-input"
-              className="block text-xs font-medium text-ink-secondary"
-            >
-              Ou jeton API local (optionnel)
-            </label>
-            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
-              <Input
-                id="bearer-token-input"
-                type="password"
-                value={bearerToken}
-                onChange={(e) => setBearerToken(e.target.value)}
-                placeholder="Jeton Bearer local…"
-                className="min-w-0 flex-1"
-              />
-              <Button
-                type="submit"
-                variant="secondary"
-                size="md"
-                disabled={!bearerToken.trim() || busy}
-              >
-                Utiliser
-              </Button>
-            </div>
-          </form>
+              <form onSubmit={(e) => void handlePair(e)} className="space-y-2">
+                <label
+                  htmlFor="pairing-code-input"
+                  className="block text-xs font-medium text-ink"
+                >
+                  Code d'appairage à usage unique{" "}
+                  <span className="font-normal text-ink-muted">
+                    (recommandé — débloque aussi les approbations d'outils)
+                  </span>
+                </label>
+                <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+                  <Input
+                    id="pairing-code-input"
+                    type="password"
+                    value={pairingCode}
+                    onChange={(e) => setPairingCode(e.target.value)}
+                    placeholder="Collez le code d'appairage…"
+                    className="min-w-0 flex-1"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="md"
+                    disabled={!pairingCode.trim() || busy}
+                  >
+                    Appairer
+                  </Button>
+                </div>
+              </form>
+
+              <form onSubmit={(e) => void handleToken(e)} className="space-y-2">
+                <label
+                  htmlFor="bearer-token-input"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Ou jeton API local (optionnel)
+                </label>
+                <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+                  <Input
+                    id="bearer-token-input"
+                    type="password"
+                    value={bearerToken}
+                    onChange={(e) => setBearerToken(e.target.value)}
+                    placeholder="Jeton Bearer local…"
+                    className="min-w-0 flex-1"
+                  />
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    size="md"
+                    disabled={!bearerToken.trim() || busy}
+                  >
+                    Utiliser
+                  </Button>
+                </div>
+              </form>
+
+              {authStatus.authenticated && (
+                <div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setShowManualAuth(false)}
+                  >
+                    Masquer les champs manuels
+                  </Button>
+                </div>
+              )}
+            </>
+          )}
 
           {authStatus.authenticated && (
             <div className="space-y-3 border-t border-border-subtle pt-4">

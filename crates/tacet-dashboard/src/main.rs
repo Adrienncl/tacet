@@ -150,6 +150,10 @@ async fn connect_daemon(
     )
     .map(Arc::new)
     .map_err(|error| error.message)?;
+    let _ = tacet_dashboard::config::save_persisted_connection_url(
+        &ApiConfig::default_connection_store_path(),
+        next_backend.config(),
+    );
     if !next_backend.auth_status().authenticated && next_backend.config().is_loopback() {
         let _ = next_backend.auto_authenticate_local().await;
     }
