@@ -80,6 +80,7 @@ fn messages_are_sorted_by_position_and_use_french_role_labels() {
             id: "demo".to_string(),
             created_at: 1_700_000_000,
             updated_at: 1_700_000_002,
+            title: None,
         },
         messages: vec![
             MessageDto {
@@ -156,6 +157,7 @@ fn message_preview_bound_and_cap_keep_large_payloads_safe() {
             id: "huge".to_string(),
             created_at: 0,
             updated_at: 0,
+            title: None,
         },
         messages: many,
     });
@@ -175,6 +177,7 @@ fn sessions_page_formats_counts_and_caps_rendered_rows() {
             updated_at: 1_700_000_001,
             message_count: 5,
             archived_count: 1,
+            title: None,
         }],
     };
     let view = sessions_page_view(&page);
@@ -206,6 +209,7 @@ fn sessions_page_formats_counts_and_caps_rendered_rows() {
                 updated_at: 0,
                 message_count: 0,
                 archived_count: 0,
+                title: None,
             })
             .collect(),
     };
@@ -227,6 +231,7 @@ fn session_row_keeps_raw_id_for_selection_and_truncates_display_label() {
             updated_at: 0,
             message_count: 1,
             archived_count: 0,
+            title: None,
         }],
     };
     let view = sessions_page_view(&page);

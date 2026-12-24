@@ -139,6 +139,7 @@ interface ChatViewProps {
   sessionDetail: SessionDetailView | null;
   loadingSession: boolean;
   sending: boolean;
+  streamingText?: string;
   liveEvents: LiveEventView[];
   approvals: PendingApproval[];
   agents: TeamAgent[];
@@ -163,6 +164,7 @@ export function ChatView({
   sessionDetail,
   loadingSession,
   sending,
+  streamingText = "",
   liveEvents,
   approvals,
   agents,
@@ -214,7 +216,7 @@ export function ChatView({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [visibleMessages.length, sending, approvals.length]);
+  }, [visibleMessages.length, sending, streamingText, approvals.length]);
 
   const addFiles = async (fileList: FileList | File[]) => {
     setAttachmentError(null);
@@ -538,15 +540,34 @@ export function ChatView({
 
                 {sending && (
                   <div className="flex flex-col gap-2">
-                    <InlineProgressCard
-                      title={
-                        activeSessionEvents[0]?.event_label ??
-                        "Tacet prépare sa réponse…"
-                      }
-                      percent={computeTurnProgress(activeSessionEvents.length)}
-                      status="En cours"
-                      detail={activeSessionEvents[0]?.summary || undefined}
-                    />
+                    {streamingText ? (
+                      <article
+                        aria-live="polite"
+                        className="flex flex-col gap-1.5"
+                      >
+                        <div className="flex items-center gap-2 text-[11px] font-medium text-ink-secondary">
+                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                          <span>Réponse en cours…</span>
+                        </div>
+                        <div className="max-w-[85%] rounded-2xl rounded-tl-md border border-border-subtle bg-surface-1 px-4 py-3 text-sm text-ink shadow-xs">
+                          <MarkdownMessage content={streamingText} />
+                          <span
+                            aria-hidden="true"
+                            className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-accent align-middle"
+                          />
+                        </div>
+                      </article>
+                    ) : (
+                      <InlineProgressCard
+                        title={
+                          activeSessionEvents[0]?.event_label ??
+                          "Tacet prépare sa réponse…"
+                        }
+                        percent={computeTurnProgress(activeSessionEvents.length)}
+                        status="En cours"
+                        detail={activeSessionEvents[0]?.summary || undefined}
+                      />
+                    )}
                     {activeSessionEvents.length > 0 && (
                       <div className="max-w-[360px]">
                         <button

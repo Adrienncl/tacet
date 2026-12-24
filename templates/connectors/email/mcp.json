@@ -1,18 +1,21 @@
 {
   "mcpServers": {
     "email": {
-      "command": "tacet-mcp-email",
+      "command": "tacet",
       "args": [
+        "mcp",
+        "email",
         "--imap-host",
         "imap.example.com",
         "--smtp-host",
         "smtp.example.com",
         "--account",
         "assistant@example.com",
-        "--token",
-        "your_token_here",
         "--read-only-default"
       ],
+      "env": {
+        "TACET_EMAIL_TOKEN": "your_token_here"
+      },
       "timeout_ms": 15000,
       "network": "host",
       "max_response_bytes": 262144

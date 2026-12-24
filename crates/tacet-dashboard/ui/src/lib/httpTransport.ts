@@ -55,6 +55,7 @@ interface RawHealthSnapshot {
 
 interface RawSessionSummary {
   id: string;
+  title?: string | null;
   created_at?: number;
   updated_at?: number;
   message_count?: number;
@@ -77,6 +78,7 @@ interface RawMessageDto {
 interface RawSessionDetail {
   session?: {
     id?: string;
+    title?: string | null;
     created_at?: number;
     updated_at?: number;
     members?: string[];
@@ -102,6 +104,7 @@ interface RawStreamEvent {
   timestamp?: number;
   session_id?: string;
   type?: string;
+  delta?: string;
   tool_name?: string;
   duration_ms?: number;
   raw_chars?: number;
@@ -214,6 +217,8 @@ export function eventLabelFr(eventType: string): string {
       return "Historique compacté";
     case "tool_budget_exhausted":
       return "Budget d'outils épuisé";
+    case "answer_delta":
+      return "Réponse en cours";
     case "turn_completed":
       return "Tour terminé";
     case "scheduler_run_finished":
@@ -284,6 +289,11 @@ function summarizeEvent(raw: RawStreamEvent, eventType: string): {
           raw.calls_used != null
             ? `${raw.calls_used} appel(s) utilisé(s)`
             : "",
+        metrics: null,
+      };
+    case "answer_delta":
+      return {
+        summary: typeof raw.delta === "string" ? raw.delta : "",
         metrics: null,
       };
     case "scheduler_run_finished": {
@@ -361,6 +371,7 @@ export function mapHealthSnapshot(raw: RawHealthSnapshot): HealthView {
 export function mapSessionsPage(raw: RawSessionsPage): SessionsPageView {
   const sessions: SessionListItemView[] = (raw.sessions ?? []).map((s) => ({
     id: s.id,
+    title: typeof s.title === "string" ? s.title : null,
     created_at: formatTimestamp(s.created_at),
     updated_at: formatTimestamp(s.updated_at),
     message_count: s.message_count ?? 0,
@@ -389,6 +400,7 @@ export function mapSessionDetail(
   }));
   return {
     id: raw.session?.id ?? fallbackId,
+    title: typeof raw.session?.title === "string" ? raw.session.title : null,
     created_at: formatTimestamp(raw.session?.created_at),
     updated_at: formatTimestamp(raw.session?.updated_at),
     members: raw.session?.members,
@@ -572,7 +584,7 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
   }
 
   async function requestJson<T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
     path: string,
     body?: Record<string, unknown>,
     timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
@@ -850,6 +862,26 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         "POST",
         "/v1/sessions",
         trimmed ? { title: trimmed } : {},
+      );
+    },
+
+    renameSession: (
+      session: string,
+      title: string,
+    ): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      return requestJson<Record<string, unknown>>(
+        "PATCH",
+        `/v1/sessions/${segment}`,
+        { title: title.trim() },
+      );
+    },
+
+    deleteSession: (session: string): Promise<Record<string, unknown>> => {
+      const segment = encodePathSegment(session);
+      return requestJson<Record<string, unknown>>(
+        "DELETE",
+        `/v1/sessions/${segment}`,
       );
     },
 

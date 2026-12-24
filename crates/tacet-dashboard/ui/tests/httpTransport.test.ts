@@ -907,6 +907,87 @@ describe("httpTransport", () => {
       }
     }
   });
+
+  it("maps answer_delta SSE events and session titles with rename/delete calls", async () => {
+    const {
+      createHttpTransport,
+      mapSessionDetail,
+      mapSessionsPage,
+      mapStreamEventToLiveView,
+    } = await import("../src/lib/httpTransport.ts");
+
+    const deltaEvent = mapStreamEventToLiveView(
+      JSON.stringify({
+        schema_version: 1,
+        cursor: 9,
+        timestamp: 1_700_000_000,
+        session_id: "sess-1",
+        type: "answer_delta",
+        delta: "Bonjour ",
+      }),
+    );
+    assert.ok(deltaEvent);
+    assert.equal(deltaEvent.event_type, "answer_delta");
+    assert.equal(deltaEvent.summary, "Bonjour ");
+
+    const page = mapSessionsPage({
+      sessions: [
+        {
+          id: "sess-1",
+          title: "Projet alpha",
+          created_at: 1_700_000_000,
+          updated_at: 1_700_000_001,
+          message_count: 2,
+          archived_count: 0,
+        },
+      ],
+    });
+    assert.equal(page.sessions[0].title, "Projet alpha");
+
+    const detail = mapSessionDetail(
+      {
+        session: {
+          id: "sess-1",
+          title: "Projet alpha",
+          created_at: 1_700_000_000,
+          updated_at: 1_700_000_001,
+        },
+        messages: [],
+      },
+      "sess-1",
+    );
+    assert.equal(detail.title, "Projet alpha");
+
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const transport = createHttpTransport({
+      baseUrl: "http://127.0.0.1:8787",
+      fetchImpl: async (input, init) => {
+        calls.push({
+          method: init?.method ?? "GET",
+          url: String(input),
+          body: typeof init?.body === "string" ? init.body : undefined,
+        });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await transport.api.renameSession("sess-1", "Nouveau titre");
+    await transport.api.deleteSession("sess-1");
+    assert.deepEqual(calls, [
+      {
+        method: "PATCH",
+        url: "/v1/sessions/sess-1",
+        body: JSON.stringify({ title: "Nouveau titre" }),
+      },
+      {
+        method: "DELETE",
+        url: "/v1/sessions/sess-1",
+        body: undefined,
+      },
+    ]);
+  });
 });
 
 describe("httpTransport sendTurn attachments", () => {
