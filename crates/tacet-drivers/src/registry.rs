@@ -234,23 +234,7 @@ impl DriverRegistry {
 }
 
 fn find_executable(binary: &str, path: Option<&OsStr>) -> Option<PathBuf> {
-    let path = path?;
-    env::split_paths(path)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| is_executable(candidate))
-}
-
-#[cfg(unix)]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
+    crate::executable::resolve_executable(binary, path)
 }
 
 /// Resolves an ACP-capable executable and leading subcommand args for `kind`
@@ -520,7 +504,13 @@ mod tests {
     fn transport_auto_prefers_acp_and_falls_back_to_cli() {
         let dir = std::env::temp_dir().join(format!("tacet-acp-resolve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let acp_bin = dir.join("claude-code-acp.cmd");
+        #[cfg(not(windows))]
         let acp_bin = dir.join("claude-code-acp");
+        #[cfg(windows)]
+        std::fs::write(&acp_bin, "@echo off\r\nexit /b 0\r\n").unwrap();
+        #[cfg(not(windows))]
         std::fs::write(&acp_bin, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {

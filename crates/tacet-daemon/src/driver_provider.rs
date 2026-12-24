@@ -570,7 +570,7 @@ pub fn resolve_driver_config_with_transport(
         ("opencode", DriverKind::Opencode),
     ] {
         let exe = default_executable(kind);
-        if executable_on_path(exe) {
+        if tacet_drivers::executable_on_path(exe) {
             let config = DriverConfig {
                 kind,
                 executable: exe.to_string(),
@@ -639,13 +639,6 @@ fn default_executable(kind: DriverKind) -> &'static str {
         DriverKind::Opencode => "opencode",
         DriverKind::Api => "api",
     }
-}
-
-fn executable_on_path(exe: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file())
 }
 
 #[cfg(test)]

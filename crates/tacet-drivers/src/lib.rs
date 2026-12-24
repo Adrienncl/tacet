@@ -14,6 +14,7 @@ mod cli;
 mod cli_runner;
 pub mod codex;
 pub mod error;
+pub mod executable;
 pub mod opencode;
 pub mod process;
 pub mod registry;
@@ -43,6 +44,10 @@ use tokio::sync::mpsc;
 
 pub use claude::ClaudeDriver;
 pub use error::{is_quota_limit_message, parse_quota_error, DriverError};
+pub use executable::{
+    command_for, executable_on_path, resolve_executable, resolve_explicit_executable,
+    std_command_for,
+};
 pub use opencode::OpencodeDriver;
 pub use process::{
     configure_process_group, kill_process_group, kill_process_tree, terminate_child,
