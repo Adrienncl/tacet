@@ -19,6 +19,7 @@ import type {
   HandoffView,
   HealthView,
   LiveEventView,
+  LocalDaemonStartResult,
   MemoryEntry,
   NavSection,
   PairedSessionInfo,
@@ -47,8 +48,11 @@ import {
   type ThemePreference,
 } from "./lib/theme";
 import {
+  HealthMonitor,
+  attemptDaemonRecovery,
   isLocalDaemonStartSuccess,
   nextReconnectDelayMs,
+  shouldAutoRecoverLocalDaemon,
 } from "./lib/connection";
 import { maybeShowDesktopNotification } from "./lib/notifications";
 import { ChatView } from "./components/ChatView";
@@ -222,10 +226,34 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [confirmDialog, setConfirmDialog] =
     useState<ConfirmDialogState | null>(null);
+  const desktop = isTauriRuntime();
   const toastSeq = useRef(1);
   const selectedSessionRef = useRef<string | null>(null);
   selectedSessionRef.current = selectedSessionId;
   const reconnectAttemptRef = useRef(0);
+  const localDaemonStartRef =
+    useRef<Promise<LocalDaemonStartResult> | null>(null);
+
+  const startLocalDaemonOnce = useCallback((): Promise<LocalDaemonStartResult> => {
+    const inFlight = localDaemonStartRef.current;
+    if (inFlight) return inFlight;
+    const pending = api.startLocalDaemon();
+    localDaemonStartRef.current = pending;
+    void pending
+      .finally(() => {
+        if (localDaemonStartRef.current === pending) {
+          localDaemonStartRef.current = null;
+        }
+      })
+      .catch(() => {});
+    return pending;
+  }, []);
+
+  const canAutoRecoverLocalDaemon = shouldAutoRecoverLocalDaemon({
+    apiUrl: config?.api_url,
+    authStatus,
+    isDesktop: desktop,
+  });
 
   const pushToast = useCallback(
     (kind: ToastMessage["kind"], text: string) => {
@@ -571,28 +599,61 @@ export function App() {
     void refreshCore();
   }, [refreshCore]);
 
+  // While connected, poll bounded health surveillance so a daemon that dies
+  // behind an active connection is detected and recovery starts automatically.
+  useEffect(() => {
+    if (!connected) return;
+    const monitor = new HealthMonitor({
+      fetchHealth: () => api.fetchHealth(),
+      initialHealth: health,
+      onHealth: (next) => setHealth(next),
+      onFailure: () => {
+        setHealth(null);
+        setConnected(false);
+        void api.stopLive().catch(() => {});
+      },
+    });
+    monitor.start();
+    return () => monitor.stop();
+    // Only re-create when the hint changes, not on every health payload.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected, health?.refresh_hint_seconds]);
+
   // While offline, retry the daemon health check with bounded exponential
-  // backoff so the app reconnects automatically when the daemon returns.
+  // backoff and, for local desktop targets only, reuse the serialized local
+  // daemon start path so the daemon restarts automatically.
   useEffect(() => {
     if (connected) {
       reconnectAttemptRef.current = 0;
       return;
     }
     if (!initialLoadDone) return;
+    const canStartLocalDaemon = canAutoRecoverLocalDaemon;
     let disposed = false;
     let timer: number | undefined;
+    let attemptInFlight = false;
     const scheduleNext = () => {
       const delay = nextReconnectDelayMs(reconnectAttemptRef.current);
       reconnectAttemptRef.current += 1;
       timer = window.setTimeout(() => {
-        if (disposed) return;
-        void refreshCore().then((ok) => {
-          if (ok) {
-            void api.startLive().catch(() => {});
-            return;
-          }
-          if (!disposed) scheduleNext();
-        });
+        if (disposed || attemptInFlight) return;
+        attemptInFlight = true;
+        void attemptDaemonRecovery({
+          refreshCore,
+          startLive: () => api.startLive(),
+          startLocalDaemon: startLocalDaemonOnce,
+          canStartLocalDaemon,
+        })
+          .then((outcome) => {
+            if (outcome.connected) return;
+            if (!disposed) scheduleNext();
+          })
+          .catch(() => {
+            if (!disposed) scheduleNext();
+          })
+          .finally(() => {
+            attemptInFlight = false;
+          });
       }, delay);
     };
     scheduleNext();
@@ -600,10 +661,16 @@ export function App() {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [connected, initialLoadDone, refreshCore]);
+  }, [
+    connected,
+    initialLoadDone,
+    refreshCore,
+    canAutoRecoverLocalDaemon,
+    startLocalDaemonOnce,
+  ]);
 
   const handleStartLocalDaemon = useCallback(async () => {
-    const result = await api.startLocalDaemon();
+    const result = await startLocalDaemonOnce();
     if (isLocalDaemonStartSuccess(result)) {
       pushToast("success", result.message);
       const ok = await refreshCore();
@@ -613,7 +680,12 @@ export function App() {
       }
     }
     return result;
-  }, [pushToast, refreshCore, refreshPairedSessions]);
+  }, [
+    pushToast,
+    refreshCore,
+    refreshPairedSessions,
+    startLocalDaemonOnce,
+  ]);
 
   const handleStatusBadgeClick = () => {
     setSection("settings");
@@ -708,7 +780,6 @@ export function App() {
     };
   }, [refreshApprovals]);
 
-  const desktop = isTauriRuntime();
   const isLocal = isLocalSession({
     authStatus,
     apiUrl: config?.api_url,

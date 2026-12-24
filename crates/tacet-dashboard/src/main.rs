@@ -12,7 +12,8 @@ use tacet_dashboard::client::{
     DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
 };
 use tacet_dashboard::local_daemon::{
-    ensure_local_daemon, should_auto_start_local_daemon, stop_owned_daemon, LocalDaemonStartResult,
+    ensure_local_daemon_serialized, should_auto_start_local_daemon, stop_owned_daemon,
+    LocalDaemonStartResult,
 };
 use tacet_dashboard::sse::{LiveControl, LiveOptions, LiveSink};
 use tacet_dashboard::view::{
@@ -137,8 +138,12 @@ fn dashboard_config(state: State<'_, AppState>) -> DashboardConfigView {
 #[tauri::command]
 async fn start_local_daemon(state: State<'_, AppState>) -> Result<LocalDaemonStartResult, String> {
     let backend = state.backend()?;
-    let _start_guard = state.daemon_start_lock.lock().await;
-    Ok(ensure_local_daemon(&backend, &state.owned_daemon).await)
+    Ok(ensure_local_daemon_serialized(
+        &state.daemon_start_lock,
+        &backend,
+        &state.owned_daemon,
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -987,8 +992,12 @@ fn main() {
                     let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let state = handle.state::<AppState>();
-                        let _start_guard = state.daemon_start_lock.lock().await;
-                        let _ = ensure_local_daemon(&backend, &state.owned_daemon).await;
+                        let _ = ensure_local_daemon_serialized(
+                            &state.daemon_start_lock,
+                            &backend,
+                            &state.owned_daemon,
+                        )
+                        .await;
                     });
                 }
             }

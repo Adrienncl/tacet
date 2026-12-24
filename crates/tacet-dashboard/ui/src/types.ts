@@ -80,6 +80,7 @@ export interface HealthView {
   scheduler_next_due_at: string;
   scheduler_last_run: string;
   scheduler_limits: string;
+  refresh_hint_seconds?: number;
 }
 
 export interface SessionListItemView {
