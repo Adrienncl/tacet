@@ -52,7 +52,10 @@ import {
   driverLabel,
   driverQuotaSummary,
 } from "../lib/drivers";
-import { localDaemonResultKind } from "../lib/connection";
+import {
+  localDaemonResultKind,
+  localDaemonResultMessage,
+} from "../lib/connection";
 import {
   getAuthBadgeText,
   isLocalAuthMode,
@@ -328,7 +331,7 @@ export function SettingsView({
       const result = await onStartLocalDaemon();
       setLocalStartFeedback({
         kind: localDaemonResultKind(result),
-        text: result.message,
+        text: localDaemonResultMessage(result),
       });
     } catch (err) {
       setLocalStartFeedback({ kind: "error", text: String(err) });

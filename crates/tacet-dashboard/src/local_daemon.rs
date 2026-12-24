@@ -34,6 +34,9 @@ pub struct LocalDaemonStartResult {
     pub authenticated: bool,
     /// Resolved executable path when found (never includes secrets).
     pub binary_path: Option<String>,
+    /// Stable daemon failure code when a startup failure was classified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     /// User-facing status message (French UI string).
     pub message: String,
 }
@@ -118,11 +121,63 @@ pub fn daemon_workdir() -> Option<PathBuf> {
         .filter(|dir| dir.is_dir())
 }
 
+/// Dedicated message shown when another daemon already owns the local IPC
+/// endpoint for this user.
+pub const DAEMON_ALREADY_RUNNING_MESSAGE: &str =
+    "Un daemon Tacet tourne déjà pour cet utilisateur. Utilisez le serveur déjà démarré ou arrêtez-le avant d'en lancer un nouveau.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DaemonFailureLog {
+    code: Option<String>,
+    reason: Option<String>,
+}
+
 /// Returns the last non-empty line of a log file, truncated for UI display.
 fn last_log_line(path: &Path) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let line = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
     Some(line.chars().take(400).collect())
+}
+
+fn last_daemon_failure(path: &Path) -> Option<DaemonFailureLog> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines().rev() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if value.get("event").and_then(serde_json::Value::as_str) != Some("daemon_failed") {
+            continue;
+        }
+        return Some(DaemonFailureLog {
+            code: value
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+            reason: value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        });
+    }
+    None
+}
+
+fn is_daemon_already_running(failure: &DaemonFailureLog) -> bool {
+    match failure.code.as_deref() {
+        Some("daemon_already_running") | Some("api_ipc_in_use") | Some("socket_in_use") => true,
+        Some("api_bind_failed") => failure.reason.as_deref().is_some_and(|reason| {
+            let lower = reason.to_ascii_lowercase();
+            lower.contains("already running")
+                || lower.contains("os error 5")
+                || lower.contains("os error 123")
+                || lower.contains("os error 231")
+                || lower.contains("pipe")
+        }),
+        _ => failure
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("already running for this user")),
+    }
 }
 
 /// Spawns `tacet-daemon` directly without a shell. Stderr goes to
@@ -185,6 +240,7 @@ pub async fn ensure_local_daemon(
             spawned: false,
             authenticated: backend.auth_status().authenticated,
             binary_path: None,
+            error_code: None,
             message:
                 "Le démarrage automatique est réservé au serveur local (loopback). Pour un VPS distant, utilisez son adresse https://."
                     .to_string(),
@@ -198,6 +254,7 @@ pub async fn ensure_local_daemon(
             spawned: false,
             authenticated,
             binary_path: None,
+            error_code: None,
             message: "Le serveur Tacet local est déjà actif.".to_string(),
         };
     }
@@ -208,6 +265,7 @@ pub async fn ensure_local_daemon(
             spawned: false,
             authenticated: false,
             binary_path: None,
+            error_code: None,
             message:
                 "tacet-daemon n'est pas installé sur cet ordinateur. Installez-le localement (ou via WSL sous Windows), ou connectez un serveur distant / VPS en https://."
                     .to_string(),
@@ -232,6 +290,7 @@ pub async fn ensure_local_daemon(
                 spawned: false,
                 authenticated: false,
                 binary_path: Some(binary_label),
+                error_code: None,
                 message: format!("Impossible de démarrer tacet-daemon : {err}"),
             };
         }
@@ -264,10 +323,23 @@ pub async fn ensure_local_daemon(
             }
         };
         if let Some(status) = exit {
-            let reason = log_path
-                .as_deref()
-                .and_then(last_log_line)
+            let failure = log_path.as_deref().and_then(last_daemon_failure);
+            if failure.as_ref().is_some_and(is_daemon_already_running) {
+                return LocalDaemonStartResult {
+                    status: "failed".to_string(),
+                    spawned: true,
+                    authenticated: false,
+                    binary_path: Some(binary_label),
+                    error_code: Some("daemon_already_running".to_string()),
+                    message: DAEMON_ALREADY_RUNNING_MESSAGE.to_string(),
+                };
+            }
+            let reason = failure
+                .as_ref()
+                .and_then(|failure| failure.reason.clone())
+                .or_else(|| log_path.as_deref().and_then(last_log_line))
                 .unwrap_or_else(|| "aucun détail disponible".to_string());
+            let error_code = failure.and_then(|failure| failure.code);
             let log_hint = log_path
                 .as_ref()
                 .map(|p| format!(" Journal : {}", p.display()))
@@ -277,6 +349,7 @@ pub async fn ensure_local_daemon(
                 spawned: true,
                 authenticated: false,
                 binary_path: Some(binary_label),
+                error_code,
                 message: format!(
                     "tacet-daemon s'est arrêté au démarrage ({status}) : {reason}. Lancez `tacet init` pour connecter un abonnement IA.{log_hint}"
                 ),
@@ -289,6 +362,7 @@ pub async fn ensure_local_daemon(
                 spawned: true,
                 authenticated,
                 binary_path: Some(binary_label),
+                error_code: None,
                 message: "Le serveur Tacet local a démarré.".to_string(),
             };
         }
@@ -299,6 +373,7 @@ pub async fn ensure_local_daemon(
         spawned: true,
         authenticated: false,
         binary_path: Some(binary_label),
+        error_code: None,
         message:
             "tacet-daemon a été lancé mais ne répond pas encore sur /v1/health. Réessayez dans un instant."
                 .to_string(),
@@ -448,6 +523,40 @@ mod tests {
             Some("{\"code\":\"missing_driver\"}")
         );
         assert_eq!(last_log_line(&root.join("absent.log")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_already_running_daemon_failures_from_structured_log() {
+        let root = make_temp_dir("already_running");
+        let log = root.join("daemon.log");
+        fs::write(
+            &log,
+            concat!(
+                "{\"level\":\"info\",\"event\":\"effective_config\"}\n",
+                "{\"level\":\"error\",\"event\":\"daemon_failed\",\"code\":\"daemon_already_running\",\"reason\":\"a Tacet daemon is already running for this user\"}\n"
+            ),
+        )
+        .unwrap();
+        let failure = last_daemon_failure(&log).expect("failure log should parse");
+        assert_eq!(failure.code.as_deref(), Some("daemon_already_running"));
+        assert!(is_daemon_already_running(&failure));
+
+        fs::write(
+            &log,
+            "{\"level\":\"error\",\"event\":\"daemon_failed\",\"code\":\"api_bind_failed\",\"reason\":\"could not bind API listener: ... (os error 5)\"}\n",
+        )
+        .unwrap();
+        let legacy = last_daemon_failure(&log).expect("legacy failure should parse");
+        assert!(is_daemon_already_running(&legacy));
+
+        fs::write(
+            &log,
+            "{\"level\":\"error\",\"event\":\"daemon_failed\",\"code\":\"missing_driver\",\"reason\":\"no CLI\"}\n",
+        )
+        .unwrap();
+        let other = last_daemon_failure(&log).expect("other failure should parse");
+        assert!(!is_daemon_already_running(&other));
         let _ = fs::remove_dir_all(&root);
     }
 
