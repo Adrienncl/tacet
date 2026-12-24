@@ -384,6 +384,14 @@ impl DashboardBackend {
         self.client.settings().await
     }
 
+    pub async fn save_active_driver(
+        &self,
+        driver: &str,
+        model: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        self.client.save_active_driver(driver, model).await
+    }
+
     pub async fn permissions(&self) -> Result<Value, DashboardError> {
         self.client.permissions().await
     }

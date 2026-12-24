@@ -300,6 +300,19 @@ export interface ActivateConnectorPayload {
   credentials: Record<string, string>;
 }
 
+export interface LocalDaemonStartResult {
+  status: "already_running" | "started" | "not_installed" | "not_loopback" | "failed" | string;
+  spawned: boolean;
+  authenticated: boolean;
+  binary_path?: string | null;
+  message: string;
+}
+
+export interface ActiveDriverConfig {
+  active: string | null;
+  model: string | null;
+}
+
 export interface DriverInfo {
   name?: string;
   id?: string;

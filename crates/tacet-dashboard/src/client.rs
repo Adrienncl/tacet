@@ -1007,6 +1007,21 @@ impl ApiClient {
         self.get_json_value("/v1/settings").await
     }
 
+    /// Updates the active default driver and optional model via `PUT /v1/settings/driver`.
+    pub async fn save_active_driver(
+        &self,
+        driver: &str,
+        model: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let mut payload = json!({ "driver": driver.trim() });
+        if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            payload["model"] = json!(model);
+        } else {
+            payload["model"] = Value::Null;
+        }
+        self.put_json_value("/v1/settings/driver", &payload).await
+    }
+
     /// Fetches `GET /v1/permissions`.
     pub async fn permissions(&self) -> Result<Value, DashboardError> {
         self.get_json_value("/v1/permissions").await

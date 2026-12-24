@@ -8,6 +8,7 @@ import type {
   HealthView,
   LiveStatusView,
   LiveUpdate,
+  LocalDaemonStartResult,
   MintedPairingCode,
   SessionDetailView,
   SessionsPageView,
@@ -79,6 +80,10 @@ export const api = {
     isTauriRuntime()
       ? invoke<DashboardConfigView>("dashboard_config")
       : httpTransport.api.dashboardConfig(),
+  startLocalDaemon: () =>
+    isTauriRuntime()
+      ? invoke<LocalDaemonStartResult>("start_local_daemon")
+      : httpTransport.api.startLocalDaemon(),
   connectDaemon: (url: string) =>
     isTauriRuntime()
       ? invoke<DashboardConfigView>("connect_daemon", { url })
@@ -367,6 +372,13 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_settings")
       : httpTransport.api.fetchSettings(),
+  saveActiveDriver: (driver: string, model?: string | null) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("save_active_driver", {
+          driver,
+          model: model && model.trim() ? model.trim() : null,
+        })
+      : httpTransport.api.saveActiveDriver(driver, model),
   fetchPermissions: () =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_permissions")

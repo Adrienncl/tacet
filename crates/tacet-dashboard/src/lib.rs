@@ -10,6 +10,7 @@ pub mod backend;
 pub mod client;
 pub mod config;
 pub mod error;
+pub mod local_daemon;
 pub mod models;
 pub mod sse;
 pub mod view;
