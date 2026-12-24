@@ -132,6 +132,7 @@ pub fn build_mcp_command(config: &McpServerConfig) -> Result<Command, String> {
             if !config.env.is_empty() {
                 cmd.envs(&config.env);
             }
+            crate::process::hide_console_window(&mut cmd);
             Ok(cmd)
         }
         McpNetworkPolicy::None => {

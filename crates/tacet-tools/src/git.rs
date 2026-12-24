@@ -413,6 +413,7 @@ async fn run_git(repo: &Path, args: &[&str]) -> Result<std::process::Output, Str
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    crate::process::hide_console_window(&mut cmd);
     timeout(GIT_TIMEOUT, cmd.output())
         .await
         .map_err(|_| format!("git timed out after {}s", GIT_TIMEOUT.as_secs()))?

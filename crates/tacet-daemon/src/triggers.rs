@@ -1436,6 +1436,7 @@ async fn poll_github_events(root: &Path, repo: &str) -> Result<Vec<TriggerEvent>
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1")
         .current_dir(root);
+    tacet_drivers::hide_console_window(&mut issue_cmd);
     let (status, stdout, stderr, truncated) =
         run_bounded(&mut issue_cmd, GH_TIMEOUT, MAX_GH_OUTPUT_BYTES).await?;
     if truncated {
@@ -1584,6 +1585,7 @@ async fn dispatch_queued(
                 .env("GH_PROMPT_DISABLED", "1")
                 .env("NO_COLOR", "1")
                 .current_dir(ctx.root);
+            tacet_drivers::hide_console_window(&mut cmd);
             match run_bounded(&mut cmd, ctx.task_timeout, MAX_TASK_OUTPUT_BYTES).await {
                 Ok((status, _, _, _)) if status.success() => (
                     TriggerOutcome::Succeeded,

@@ -69,6 +69,7 @@ impl GithubTool {
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::null())
                 .kill_on_drop(true);
+            crate::process::hide_console_window(&mut cmd);
             match timeout(GH_TIMEOUT, cmd.output()).await {
                 Ok(Ok(output)) => return Ok(output),
                 Ok(Err(err)) if is_text_file_busy(&err) && attempt < GH_LAUNCH_ATTEMPTS => {

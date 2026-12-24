@@ -67,10 +67,12 @@ pub fn command_for(program: &OsStr, args: &[OsString]) -> Command {
                 " /D /V:OFF /S /C {}",
                 build_cmd_tail(target.as_os_str(), args)
             ));
+            crate::process::hide_console_window(&mut command);
             return command;
         }
         let mut command = Command::new(&target);
         command.args(args);
+        crate::process::hide_console_window(&mut command);
         command
     }
     #[cfg(not(windows))]
@@ -93,10 +95,12 @@ pub fn std_command_for(program: &OsStr, args: &[OsString]) -> std::process::Comm
                 " /D /V:OFF /S /C {}",
                 build_cmd_tail(target.as_os_str(), args)
             ));
+            crate::process::hide_console_window_std(&mut command);
             return command;
         }
         let mut command = std::process::Command::new(&target);
         command.args(args);
+        crate::process::hide_console_window_std(&mut command);
         command
     }
     #[cfg(not(windows))]
@@ -665,5 +669,163 @@ fn main() {
             .map(str::to_string)
             .collect();
         assert_eq!(actual, expected, "escaped argv was altered");
+    }
+
+    #[cfg(windows)]
+    const CONSOLE_PROBE_SOURCE: &str = r#"use std::env;
+use std::ffi::c_void;
+use std::fs;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetConsoleWindow() -> *mut c_void;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+}
+
+fn main() {
+    let out = env::var("TACET_CONSOLE_PROBE_OUT").expect("probe output path");
+    let hwnd = unsafe { GetConsoleWindow() };
+    let outcome = if hwnd.is_null() {
+        "no-console"
+    } else if unsafe { IsWindowVisible(hwnd) } != 0 {
+        "visible"
+    } else {
+        "hidden-window"
+    };
+    fs::write(out, outcome).expect("write probe result");
+}
+"#;
+
+    #[cfg(windows)]
+    fn compile_console_probe(dir: &TempDir) -> PathBuf {
+        let source = dir.write("console_probe.rs", CONSOLE_PROBE_SOURCE.as_bytes());
+        let exe = dir.0.join("console_probe.exe");
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+        let compiled = std::process::Command::new(&rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&source)
+            .output()
+            .expect("rustc should be available for the console probe fixture");
+        assert!(
+            compiled.status.success(),
+            "console probe compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        exe
+    }
+
+    #[cfg(windows)]
+    async fn assert_hidden_tokio(mut command: tokio::process::Command, probe_out: &Path) {
+        let _ = fs::remove_file(probe_out);
+        command
+            .env("TACET_CONSOLE_PROBE_OUT", probe_out)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let status = command.status().await.expect("console probe should spawn");
+        assert!(status.success(), "console probe exited with {status}");
+        let outcome =
+            fs::read_to_string(probe_out).expect("console probe should report visibility");
+        assert_eq!(
+            outcome, "no-console",
+            "spawned console process allocated a console window"
+        );
+    }
+
+    #[cfg(windows)]
+    fn assert_hidden_std(mut command: std::process::Command, probe_out: &Path) {
+        let _ = fs::remove_file(probe_out);
+        command.env("TACET_CONSOLE_PROBE_OUT", probe_out);
+        let output = command.output().expect("console probe should spawn");
+        assert!(
+            output.status.success(),
+            "console probe exited with {}",
+            output.status
+        );
+        let outcome =
+            fs::read_to_string(probe_out).expect("console probe should report visibility");
+        assert_eq!(
+            outcome, "no-console",
+            "spawned console process allocated a console window"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_commands_hide_console_window() {
+        const CHILD_ENV: &str = "TACET_CONSOLE_PROBE_CHILD";
+        if env::var_os(CHILD_ENV).is_none() {
+            // Re-run this test in a detached process without a console so a
+            // child spawned without CREATE_NO_WINDOW would allocate its own
+            // console window.
+            use std::os::windows::process::CommandExt;
+            let test_exe = env::current_exe().expect("current test binary");
+            let output = std::process::Command::new(test_exe)
+                .arg("--nocapture")
+                .arg("windows_commands_hide_console_window")
+                .env(CHILD_ENV, "1")
+                .creation_flags(0x0000_0008)
+                .output()
+                .expect("detached test process should spawn");
+            assert!(
+                output.status.success(),
+                "detached probe failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        use crate::cli_runner::build_driver_command;
+        use crate::{DriverConfig, DriverKind, DriverRunRequest};
+        use std::collections::BTreeMap;
+
+        let dir = TempDir::new("console-hidden");
+        let probe = compile_console_probe(&dir);
+        let probe_out = dir.0.join("probe.txt");
+
+        assert_hidden_tokio(command_for(probe.as_os_str(), &[]), &probe_out).await;
+        assert_hidden_std(std_command_for(probe.as_os_str(), &[]), &probe_out);
+
+        let script = dir.write(
+            "probe.cmd",
+            b"@echo off\r\n\"%TACET_CONSOLE_PROBE%\"\r\nexit /b %ERRORLEVEL%\r\n",
+        );
+        let mut batch = command_for(script.as_os_str(), &[]);
+        batch.env("TACET_CONSOLE_PROBE", &probe);
+        assert_hidden_tokio(batch, &probe_out).await;
+
+        let mut batch_std = std_command_for(script.as_os_str(), &[]);
+        batch_std.env("TACET_CONSOLE_PROBE", &probe);
+        assert_hidden_std(batch_std, &probe_out);
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "TACET_CONSOLE_PROBE_OUT".to_string(),
+            probe_out.to_string_lossy().into_owned(),
+        );
+        let config = DriverConfig {
+            kind: DriverKind::Opencode,
+            executable: probe.to_string_lossy().into_owned(),
+            model: None,
+            extra_args: Vec::new(),
+            env,
+            sandbox: None,
+        };
+        let request = DriverRunRequest {
+            prompt: "unused".to_string(),
+            workdir: dir.0.clone(),
+            model: None,
+            session_id: None,
+        };
+        let driver_command =
+            build_driver_command(&config, &[], &request).expect("driver command should build");
+        assert_hidden_tokio(driver_command, &probe_out).await;
     }
 }
