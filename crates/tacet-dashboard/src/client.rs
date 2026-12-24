@@ -676,6 +676,18 @@ impl ApiClient {
         self.post_json_value(&path, Some(&payload)).await
     }
 
+    /// Fetches `GET /v1/triggers`.
+    pub async fn get_triggers(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/triggers").await
+    }
+
+    /// Triggers an immediate bounded multi-source poll via `POST /v1/triggers/poll`.
+    pub async fn poll_triggers(&self) -> Result<Value, DashboardError> {
+        let payload = json!({});
+        self.post_json_value("/v1/triggers/poll", Some(&payload))
+            .await
+    }
+
     /// Lists isolated per-agent browser sessions via `GET /v1/browser/sessions`.
     pub async fn list_browser_sessions(&self) -> Result<Value, DashboardError> {
         self.get_json_value("/v1/browser/sessions").await

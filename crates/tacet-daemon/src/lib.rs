@@ -19,6 +19,7 @@ mod notifications;
 mod protocol;
 mod scheduler;
 mod team;
+mod triggers;
 mod web;
 
 pub use api::{
@@ -50,9 +51,9 @@ pub use browser::{
     MAX_BROWSER_TEXT_BYTES, MAX_BROWSER_URL_BYTES, MAX_PREVIEW_FRAME_BYTES,
 };
 pub use config::{
-    parse_api_bind, parse_approval_timeout, parse_session_ttl_secs, resolve_api_token,
-    validate_api_bind, ApiToken, DaemonConfig, SessionLimitKind, SessionLimits, TaskLimits,
-    DEFAULT_AGENTS_DIR, DEFAULT_API_EVENT_QUEUE_CAPACITY, DEFAULT_API_MAX_ACTIVE_TURNS,
+    parse_api_bind, parse_approval_timeout, parse_session_ttl_secs, parse_triggers_poll_interval,
+    resolve_api_token, validate_api_bind, ApiToken, DaemonConfig, SessionLimitKind, SessionLimits,
+    TaskLimits, DEFAULT_AGENTS_DIR, DEFAULT_API_EVENT_QUEUE_CAPACITY, DEFAULT_API_MAX_ACTIVE_TURNS,
     DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_SESSION_TTL_SECS, DEFAULT_API_SSE_KEEPALIVE,
     DEFAULT_API_TASK_TIMEOUT, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_BROWSER_NETWORK_POLICY_PATH,
     DEFAULT_BROWSER_PROFILES_DIR, DEFAULT_CONNECTORS_DIR, DEFAULT_DAEMON_API_BIND,
@@ -63,7 +64,7 @@ pub use config::{
     DEFAULT_TASK_MAX_TOKENS_PER_TASK, DEFAULT_TRIGGERS_RULES_PATH, DEFAULT_TRIGGERS_STATE_PATH,
     MAX_AGENT_NAME_BYTES, MAX_API_BODY_BYTES, MAX_API_PROMPT_BYTES, MAX_API_SESSION_TITLE_BYTES,
     MAX_API_SESSION_TTL_SECS, MAX_API_TASK_STDERR_BYTES, MAX_API_TASK_STDOUT_BYTES,
-    MAX_APPROVAL_TIMEOUT_SECS,
+    MAX_APPROVAL_TIMEOUT_SECS, MAX_TRIGGERS_POLL_INTERVAL_SECS,
 };
 pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
@@ -85,3 +86,4 @@ pub use protocol::{
     DaemonResponse, ErrorInfo, EventRecord, MetricsSummary, TurnRequest, MAX_EVENT_TEXT_BYTES,
 };
 pub use scheduler::{CronSchedule, ScheduleJob};
+pub use triggers::{SourcePollSummary, TriggerPollSummary};

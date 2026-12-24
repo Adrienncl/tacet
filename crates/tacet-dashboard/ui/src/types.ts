@@ -213,6 +213,28 @@ export interface RoutineRunItem {
   updated_at?: number;
 }
 
+export interface TriggerSourceStatus {
+  source: string;
+  label: string;
+  configured: boolean;
+  rules: number;
+  observed: number;
+  detail?: string;
+}
+
+export interface TriggerStatusView {
+  schema_version?: number;
+  generated_at?: number;
+  rules_path?: string;
+  state_path?: string;
+  sources: TriggerSourceStatus[];
+  queue_len: number;
+  seen_count: number;
+  audit_len: number;
+  dropped_overflow: number;
+  observed_count: number;
+}
+
 export interface MemoryEntry {
   id: number;
   category: "fact" | "lesson" | "rule" | string;
