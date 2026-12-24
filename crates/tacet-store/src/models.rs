@@ -450,6 +450,17 @@ pub struct Routine {
     pub updated_at: i64,
 }
 
+/// Persisted scheduling cursor for one schedule-triggered routine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutineScheduleState {
+    pub routine_id: String,
+    pub expression: String,
+    pub next_run_at: i64,
+    pub last_due_at: Option<i64>,
+    pub last_run_at: Option<i64>,
+    pub updated_at: i64,
+}
+
 /// One persisted execution of a routine, with safe status and step summary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutineRun {
