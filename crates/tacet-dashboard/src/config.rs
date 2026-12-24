@@ -13,8 +13,12 @@ pub const API_URL_ENV: &str = "TACET_DASHBOARD_API_URL";
 pub const API_TOKEN_PATH_ENV: &str = "TACET_DASHBOARD_API_TOKEN_PATH";
 /// Daemon token path env var checked as fallback when `TACET_DASHBOARD_API_TOKEN_PATH` is unset.
 pub const DAEMON_API_TOKEN_PATH_ENV: &str = "TACET_DAEMON_API_TOKEN_PATH";
+/// Environment variable overriding the owner-only persisted paired session store path.
+pub const SESSION_STORE_PATH_ENV: &str = "TACET_DASHBOARD_SESSION_STORE_PATH";
 /// Default owner-only local daemon API token path.
 pub const DEFAULT_API_TOKEN_PATH: &str = ".tacet/api-token";
+/// Default fallback session store path when no OS user data directory is available.
+pub const DEFAULT_SESSION_STORE_PATH: &str = ".tacet/dashboard-sessions.json";
 /// Default loopback daemon API URL, matching `TACET_DAEMON_API_BIND`.
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7878";
 
@@ -149,12 +153,115 @@ impl ApiConfig {
 
     /// Resolves the owner-only local daemon API token file path.
     pub fn default_local_token_path() -> PathBuf {
+        Self::local_token_candidate_paths()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_API_TOKEN_PATH))
+    }
+
+    /// Resolves candidate paths for the owner-only local daemon API token file,
+    /// in priority order.
+    ///
+    /// When `TACET_DASHBOARD_API_TOKEN_PATH` or `TACET_DAEMON_API_TOKEN_PATH` is
+    /// explicitly set, only that path is returned. Otherwise, checks the current
+    /// working directory (`.tacet/api-token`) followed by standard OS user data
+    /// locations (e.g. `~/.local/share/tacet-daemon/api-token` and `~/.tacet/api-token`)
+    /// so GUI launches whose working directory is not a project root still find
+    /// the local daemon token.
+    pub fn local_token_candidate_paths() -> Vec<PathBuf> {
         for key in [API_TOKEN_PATH_ENV, DAEMON_API_TOKEN_PATH_ENV] {
             if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-                return PathBuf::from(value);
+                return vec![PathBuf::from(value)];
             }
         }
-        PathBuf::from(DEFAULT_API_TOKEN_PATH)
+        let mut candidates = Vec::new();
+        push_unique_path(&mut candidates, PathBuf::from(DEFAULT_API_TOKEN_PATH));
+        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            push_unique_path(
+                &mut candidates,
+                PathBuf::from(xdg_data)
+                    .join("tacet-daemon")
+                    .join("api-token"),
+            );
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let home = PathBuf::from(home);
+            push_unique_path(
+                &mut candidates,
+                home.join(".local")
+                    .join("share")
+                    .join("tacet-daemon")
+                    .join("api-token"),
+            );
+            #[cfg(target_os = "macos")]
+            push_unique_path(
+                &mut candidates,
+                home.join("Library")
+                    .join("Application Support")
+                    .join("tacet-daemon")
+                    .join("api-token"),
+            );
+            push_unique_path(&mut candidates, home.join(".tacet").join("api-token"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for key in ["LOCALAPPDATA", "APPDATA"] {
+                if let Some(dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                    push_unique_path(
+                        &mut candidates,
+                        PathBuf::from(dir).join("tacet-daemon").join("api-token"),
+                    );
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Resolves the owner-only file path used to persist paired session cookies
+    /// across desktop restarts.
+    pub fn default_session_store_path() -> PathBuf {
+        if let Some(value) =
+            std::env::var_os(SESSION_STORE_PATH_ENV).filter(|value| !value.is_empty())
+        {
+            return PathBuf::from(value);
+        }
+        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg_data)
+                .join("tacet-dashboard")
+                .join("sessions.json");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for key in ["LOCALAPPDATA", "APPDATA"] {
+                if let Some(dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                    return PathBuf::from(dir)
+                        .join("tacet-dashboard")
+                        .join("sessions.json");
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let home = PathBuf::from(home);
+            #[cfg(target_os = "macos")]
+            return home
+                .join("Library")
+                .join("Application Support")
+                .join("tacet-dashboard")
+                .join("sessions.json");
+            #[cfg(not(target_os = "macos"))]
+            return home
+                .join(".local")
+                .join("share")
+                .join("tacet-dashboard")
+                .join("sessions.json");
+        }
+        PathBuf::from(DEFAULT_SESSION_STORE_PATH)
+    }
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.contains(&candidate) {
+        paths.push(candidate);
     }
 }
 

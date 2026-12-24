@@ -1,8 +1,9 @@
 //! Bounded HTTP client for the Tacet daemon API (read and write).
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ pub const MAX_SESSION_SUMMARY_CHARS: usize = 4_000;
 const MAX_SESSION_ID_BYTES: usize = 2048;
 const MAX_CURSOR_BYTES: usize = 1024;
 const MAX_LOCAL_TOKEN_BYTES: usize = 1024;
+const MAX_SESSION_STORE_BYTES: usize = 64 * 1024;
 const DEFAULT_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
 const TURN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Timeout for `POST /v1/prs/{number}/validate`, exceeding the daemon's 60s merge timeout.
@@ -100,16 +102,34 @@ pub struct ApiClient {
     stream_http: Client,
     limits: ClientLimits,
     auth: Arc<RwLock<AuthCredentials>>,
+    session_store_path: Option<PathBuf>,
 }
 
 impl ApiClient {
-    /// Builds a client with default bounds.
+    /// Builds a client with default bounds and no on-disk session persistence.
     pub fn new(config: &ApiConfig) -> Result<Self, DashboardError> {
         Self::with_limits(config, ClientLimits::default())
     }
 
+    /// Builds a client with default bounds and optional on-disk paired session persistence.
+    pub fn with_session_store(
+        config: &ApiConfig,
+        session_store_path: Option<PathBuf>,
+    ) -> Result<Self, DashboardError> {
+        Self::with_limits_and_session_store(config, ClientLimits::default(), session_store_path)
+    }
+
     /// Builds a client with explicit bounds (used by tests as well).
     pub fn with_limits(config: &ApiConfig, limits: ClientLimits) -> Result<Self, DashboardError> {
+        Self::with_limits_and_session_store(config, limits, None)
+    }
+
+    /// Builds a client with explicit bounds and optional on-disk paired session persistence.
+    pub fn with_limits_and_session_store(
+        config: &ApiConfig,
+        limits: ClientLimits,
+        session_store_path: Option<PathBuf>,
+    ) -> Result<Self, DashboardError> {
         let http = build_client(limits.request_timeout, limits.connect_timeout)?;
         let pr_validate_http = build_client(
             PR_VALIDATE_TIMEOUT.max(limits.request_timeout),
@@ -122,14 +142,24 @@ impl ApiClient {
             Duration::from_secs(365 * 24 * 60 * 60),
             limits.connect_timeout,
         )?;
+        let base_url = config.base_url().to_string();
+        let initial_cookie = session_store_path
+            .as_deref()
+            .and_then(|path| load_persisted_session_cookie(path, &base_url));
+        let auth = AuthCredentials {
+            bearer_token: None,
+            session_cookie: initial_cookie,
+            auto_auth_suppressed: false,
+        };
         Ok(Self {
-            base_url: config.base_url().to_string(),
+            base_url,
             http,
             pr_validate_http,
             turn_http,
             stream_http,
             limits,
-            auth: Arc::new(RwLock::new(AuthCredentials::default())),
+            auth: Arc::new(RwLock::new(auth)),
+            session_store_path,
         })
     }
 
@@ -226,6 +256,9 @@ impl ApiClient {
             .map_err(|err| map_transport_error(&self.base_url, &err))?;
         let status = response.status();
         if !status.is_success() {
+            if status == StatusCode::UNAUTHORIZED {
+                self.clear_stale_session_cookie();
+            }
             return Err(self.response_error(status, response).await);
         }
         read_bounded(response, max_bytes, &self.base_url).await
@@ -254,6 +287,9 @@ impl ApiClient {
             .map_err(|err| map_transport_error(&self.base_url, &err))?;
         let status = response.status();
         if !status.is_success() {
+            if status == StatusCode::UNAUTHORIZED {
+                self.clear_stale_session_cookie();
+            }
             return Err(self.response_error(status, response).await);
         }
         let set_cookies: Vec<String> = response
@@ -366,19 +402,50 @@ impl ApiClient {
                 .auth
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.session_cookie = Some(cookie_pair);
+            guard.session_cookie = Some(cookie_pair.clone());
             guard.bearer_token = None;
             guard.auto_auth_suppressed = false;
+        }
+        if let Some(path) = self.session_store_path.as_deref() {
+            let _ = save_persisted_session_cookie(path, &self.base_url, &cookie_pair);
         }
         Ok(self.auth_status())
     }
 
     /// Silently authenticates against a local loopback daemon by reading the
-    /// default owner-only token file and exchanging it for a paired session
-    /// cookie held only in Rust memory. Remote daemon URLs are always refused.
+    /// default owner-only token file (checking cwd and standard OS user data
+    /// paths) and exchanging it for a paired session cookie. Remote daemon URLs
+    /// are always refused.
     pub async fn auto_authenticate_local(&self) -> Result<AuthStatus, DashboardError> {
-        let path = ApiConfig::default_local_token_path();
-        self.auto_authenticate_local_from_path(&path).await
+        let candidates = ApiConfig::local_token_candidate_paths();
+        self.auto_authenticate_local_from_candidates(&candidates)
+            .await
+    }
+
+    /// Silently authenticates against a local loopback daemon by trying each
+    /// candidate token path in order, skipping missing files and refusing
+    /// insecure or non-regular files.
+    pub async fn auto_authenticate_local_from_candidates(
+        &self,
+        candidates: &[PathBuf],
+    ) -> Result<AuthStatus, DashboardError> {
+        if !is_loopback_base_url(&self.base_url) {
+            return Err(DashboardError::new(
+                ErrorKind::InvalidConfig,
+                "Authentification locale automatique refusée pour un serveur distant.",
+            ));
+        }
+        for path in candidates {
+            match fs::symlink_metadata(path) {
+                Ok(_) => return self.auto_authenticate_local_from_path(path).await,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => continue,
+            }
+        }
+        Err(DashboardError::new(
+            ErrorKind::InvalidConfig,
+            "Jeton local introuvable pour l'authentification automatique.",
+        ))
     }
 
     /// Silently authenticates against a local loopback daemon using the given
@@ -445,7 +512,25 @@ impl ApiClient {
             guard.session_cookie = None;
             guard.auto_auth_suppressed = true;
         }
+        if let Some(path) = self.session_store_path.as_deref() {
+            let _ = delete_persisted_session_cookie(path, &self.base_url);
+        }
         Ok(self.auth_status())
+    }
+
+    fn clear_stale_session_cookie(&self) {
+        let had_cookie = {
+            let mut guard = self
+                .auth
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.session_cookie.take().is_some()
+        };
+        if had_cookie {
+            if let Some(path) = self.session_store_path.as_deref() {
+                let _ = delete_persisted_session_cookie(path, &self.base_url);
+            }
+        }
     }
 
     /// Lists active paired browser/desktop sessions via `GET /v1/auth/sessions`.
@@ -488,6 +573,9 @@ impl ApiClient {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.session_cookie = None;
+            if let Some(path) = self.session_store_path.as_deref() {
+                let _ = delete_persisted_session_cookie(path, &self.base_url);
+            }
         }
         serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
     }
@@ -1232,6 +1320,112 @@ fn read_owner_only_token(path: &Path) -> Result<String, DashboardError> {
     Ok(token.to_string())
 }
 
+fn is_valid_session_cookie_pair(value: &str) -> bool {
+    let Some(token) = value.strip_prefix("tacet_session=") else {
+        return false;
+    };
+    !token.is_empty()
+        && token.len() <= MAX_LOCAL_TOKEN_BYTES
+        && !token
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == ';')
+}
+
+fn read_session_store(path: &Path) -> Option<BTreeMap<String, String>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take((MAX_SESSION_STORE_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_SESSION_STORE_BYTES {
+        return None;
+    }
+    serde_json::from_str::<BTreeMap<String, String>>(&raw).ok()
+}
+
+fn write_session_store(path: &Path, map: &BTreeMap<String, String>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite non-regular session store file",
+            ));
+        }
+    }
+    let payload = serde_json::to_vec(map)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("sessions.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp_path, path)
+}
+
+fn load_persisted_session_cookie(path: &Path, base_url: &str) -> Option<String> {
+    let map = read_session_store(path)?;
+    let value = map.get(base_url)?.trim();
+    if is_valid_session_cookie_pair(value) {
+        Some(value.to_string())
+    } else {
+        None
+    }
+}
+
+fn save_persisted_session_cookie(path: &Path, base_url: &str, cookie: &str) -> std::io::Result<()> {
+    if !is_valid_session_cookie_pair(cookie) {
+        return Ok(());
+    }
+    let mut map = read_session_store(path).unwrap_or_default();
+    map.insert(base_url.to_string(), cookie.to_string());
+    write_session_store(path, &map)
+}
+
+fn delete_persisted_session_cookie(path: &Path, base_url: &str) -> std::io::Result<()> {
+    let Some(mut map) = read_session_store(path) else {
+        return Ok(());
+    };
+    if map.remove(base_url).is_some() {
+        write_session_store(path, &map)?;
+    }
+    Ok(())
+}
+
 fn encode_query_component(raw: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(raw.len());
@@ -1602,6 +1796,188 @@ mod tests {
         let (saw_bearer, saw_pair_code) = server.await.unwrap();
         assert!(saw_bearer);
         assert!(saw_pair_code);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_session_survives_restart_and_clears_on_logout_and_401() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                match step {
+                    0 => {
+                        assert!(req.starts_with("POST /v1/auth/pair "));
+                        let body = r#"{"status":"paired"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: tacet_session=persisted_val; HttpOnly; SameSite=Strict; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    1 => {
+                        assert!(req.contains("cookie: tacet_session=persisted_val"));
+                        let body = r#"{"error":"unauthorized"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    _ => {
+                        assert!(req.starts_with("POST /v1/auth/logout "));
+                        let body = r#"{"status":"logged_out"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        socket.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("tacet-sess-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("sessions.json");
+
+        let config = ApiConfig::parse(&format!("http://{addr}")).unwrap();
+        let client1 = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
+        let status = client1.pair_with_code("synthetic_code").await.unwrap();
+        assert!(status.authenticated);
+        assert_eq!(status.mode, "paired");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Simulate app restart: a brand-new client loads the persisted cookie.
+        let client2 = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
+        let restarted_status = client2.auth_status();
+        assert!(restarted_status.authenticated);
+        assert_eq!(restarted_status.mode, "paired");
+
+        // A 401 Unauthorized clears both in-memory and on-disk stale cookie.
+        assert!(client2.auth_sessions().await.is_err());
+        assert!(!client2.auth_status().authenticated);
+        let client3 = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
+        assert!(!client3.auth_status().authenticated);
+
+        // Save again for a remote HTTPS URL and verify logout clears it.
+        save_persisted_session_cookie(
+            &store_path,
+            config.base_url(),
+            "tacet_session=persisted_val",
+        )
+        .unwrap();
+        let client4 = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
+        assert!(client4.auth_status().authenticated);
+        let after_logout = client4.logout().await.unwrap();
+        assert!(!after_logout.authenticated);
+        let client5 = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
+        assert!(!client5.auth_status().authenticated);
+
+        server.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_store_refuses_insecure_permissions_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("tacet-sess-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let remote_url = "https://vps.example.com:8448";
+
+        let store_path = dir.join("sessions.json");
+        save_persisted_session_cookie(&store_path, remote_url, "tacet_session=remote_cookie")
+            .unwrap();
+        assert_eq!(
+            load_persisted_session_cookie(&store_path, remote_url).as_deref(),
+            Some("tacet_session=remote_cookie")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_persisted_session_cookie(&store_path, remote_url).is_none());
+
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("sessions-link.json");
+            symlink(&store_path, &link).unwrap();
+            assert!(load_persisted_session_cookie(&link, remote_url).is_none());
+            assert!(save_persisted_session_cookie(&link, remote_url, "tacet_session=x").is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_authenticate_local_from_candidates_skips_missing_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let resp = if step == 0 {
+                    let body = r#"{"code":"cand_code","expires_in_secs":600}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = r#"{"status":"paired"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: tacet_session=cand_val; HttpOnly; SameSite=Strict; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("tacet-cand-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing-token");
+        let valid = dir.join("api-token");
+        fs::write(&valid, "synthetic_cand_token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&valid, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let config = ApiConfig::parse(&format!("http://{addr}")).unwrap();
+        let client = ApiClient::new(&config).unwrap();
+        let status = client
+            .auto_authenticate_local_from_candidates(&[missing, valid])
+            .await
+            .unwrap();
+        assert!(status.authenticated);
+        assert_eq!(status.mode, "paired");
+
+        server.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

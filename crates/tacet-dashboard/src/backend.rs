@@ -20,14 +20,28 @@ pub struct DashboardBackend {
 }
 
 impl DashboardBackend {
-    /// Resolves `TACET_DASHBOARD_API_URL` (default `http://127.0.0.1:7878`).
+    /// Resolves `TACET_DASHBOARD_API_URL` (default `http://127.0.0.1:7878`) and
+    /// enables owner-only paired session persistence across restarts.
     pub fn from_env() -> Result<Self, DashboardError> {
-        Self::from_config(ApiConfig::from_env()?)
+        Self::from_config_with_session_store(
+            ApiConfig::from_env()?,
+            Some(ApiConfig::default_session_store_path()),
+        )
     }
 
-    /// Builds the backend from an already validated configuration.
+    /// Builds the backend from an already validated configuration (no on-disk
+    /// session persistence, suitable for isolated tests).
     pub fn from_config(config: ApiConfig) -> Result<Self, DashboardError> {
-        let client = ApiClient::new(&config)?;
+        Self::from_config_with_session_store(config, None)
+    }
+
+    /// Builds the backend from an already validated configuration with optional
+    /// on-disk paired session persistence.
+    pub fn from_config_with_session_store(
+        config: ApiConfig,
+        session_store_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, DashboardError> {
+        let client = ApiClient::with_session_store(&config, session_store_path)?;
         Ok(Self { config, client })
     }
 
