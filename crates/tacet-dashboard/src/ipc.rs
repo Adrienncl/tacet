@@ -73,9 +73,19 @@ pub(crate) async fn send_ipc_request(
             )),
             #[cfg(windows)]
             LocalIpcEndpoint::NamedPipe(pipe_name) => {
-                let mut stream = tokio::net::windows::named_pipe::ClientOptions::new()
-                    .open(pipe_name)
-                    .map_err(|err| map_io_error(&label, &err))?;
+                let deadline = tokio::time::Instant::now() + effective_connect;
+                let mut stream = loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name) {
+                        Ok(stream) => break stream,
+                        Err(err) if is_transient_named_pipe_open_error(&err) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(map_io_error(&label, &err));
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(err) => return Err(map_io_error(&label, &err)),
+                    }
+                };
                 execute_http1(&mut stream, &request_bytes, &label, max_bytes).await
             }
         }
@@ -358,6 +368,13 @@ fn response_too_large(max_bytes: usize) -> DashboardError {
     )
 }
 
+#[cfg(windows)]
+fn is_transient_named_pipe_open_error(err: &std::io::Error) -> bool {
+    // ERROR_FILE_NOT_FOUND (daemon still creating the pipe) and
+    // ERROR_PIPE_BUSY (all listening instances momentarily occupied).
+    matches!(err.raw_os_error(), Some(2) | Some(231))
+}
+
 fn timeout_error(label: &str) -> DashboardError {
     DashboardError::new(
         ErrorKind::Timeout,
@@ -376,6 +393,10 @@ fn map_io_error(label: &str, err: &std::io::Error) -> DashboardError {
             ),
         ),
         std::io::ErrorKind::TimedOut => timeout_error(label),
+        _ if err.raw_os_error() == Some(231) => DashboardError::new(
+            ErrorKind::Offline,
+            format!("Le daemon local via IPC ({label}) est temporairement occupé. Réessayez."),
+        ),
         _ => DashboardError::new(
             ErrorKind::Transport,
             format!("Erreur IPC avec le daemon local ({label})."),

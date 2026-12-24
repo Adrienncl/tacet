@@ -401,7 +401,7 @@ pub async fn ensure_local_daemon_serialized(
 }
 
 async fn maybe_auto_auth(backend: &DashboardBackend) -> bool {
-    if backend.auth_status().authenticated {
+    if backend.auth_status().authenticated && backend.client().has_valid_local_auth().await {
         return true;
     }
     if backend.client().is_auto_auth_suppressed() {
