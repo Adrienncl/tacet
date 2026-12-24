@@ -465,6 +465,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
     if kind == DriverKind::Api {
         return Ok(None);
@@ -487,6 +488,13 @@ fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, S
     let mut config = DriverSandboxConfig::new(worktree, credential_path, credential_home_path);
     config.share_network = true;
     Ok(Some(config))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sandbox_config_for(_kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
+    // `bwrap` sandboxing is Linux-only. On Windows and macOS, fall back to the
+    // driver runner's sanitized environment so the desktop daemon can start.
+    Ok(None)
 }
 
 /// Parses a driver name (`claude`, `codex`, `agy`, `opencode`, `api`).
