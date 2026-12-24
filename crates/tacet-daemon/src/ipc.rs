@@ -98,9 +98,16 @@ pub(crate) struct ApiIpcListener {
 
 #[cfg(windows)]
 pub(crate) struct ApiIpcListener {
-    first_server: tokio::net::windows::named_pipe::NamedPipeServer,
+    servers: Vec<tokio::net::windows::named_pipe::NamedPipeServer>,
     path: PathBuf,
 }
+
+/// Number of pre-created Named Pipe server instances. Windows rejects clients
+/// with `ERROR_PIPE_BUSY` when every listening instance is occupied; keeping a
+/// bounded pool lets concurrent dashboard reads (drivers, settings, sessions)
+/// connect without transient failures.
+#[cfg(windows)]
+const API_IPC_PIPE_INSTANCES: usize = 16;
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) struct ApiIpcListener {
@@ -147,7 +154,9 @@ pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, Daemo
 #[cfg(windows)]
 pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, DaemonError> {
     use tokio::net::windows::named_pipe::ServerOptions;
+    let instance_limit = API_IPC_PIPE_INSTANCES as u8;
     let first_server = ServerOptions::new()
+        .instance_limit(instance_limit)
         .first_pipe_instance(true)
         .reject_remote_clients(true)
         .create(path)
@@ -158,8 +167,18 @@ pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, Daemo
                 DaemonError::ApiBind(err)
             }
         })?;
+    let mut servers = Vec::with_capacity(API_IPC_PIPE_INSTANCES);
+    servers.push(first_server);
+    while servers.len() < API_IPC_PIPE_INSTANCES {
+        let server = ServerOptions::new()
+            .instance_limit(instance_limit)
+            .reject_remote_clients(true)
+            .create(path)
+            .map_err(DaemonError::ApiBind)?;
+        servers.push(server);
+    }
     Ok(ApiIpcListener {
-        first_server,
+        servers,
         path: path.to_path_buf(),
     })
 }
@@ -267,11 +286,25 @@ pub(crate) async fn serve_api_ipc(
     app: Router,
     mut shutdown: watch::Receiver<ShutdownPhase>,
 ) {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let ApiIpcListener {
-        mut first_server,
-        path,
-    } = ipc;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    async fn connect_client(mut server: NamedPipeServer) -> (NamedPipeServer, std::io::Result<()>) {
+        let result = server.connect().await;
+        (server, result)
+    }
+
+    fn create_listener(path: &Path) -> std::io::Result<NamedPipeServer> {
+        ServerOptions::new()
+            .instance_limit(API_IPC_PIPE_INSTANCES as u8)
+            .reject_remote_clients(true)
+            .create(path)
+    }
+
+    let ApiIpcListener { servers, path } = ipc;
+    let mut listeners: JoinSet<(NamedPipeServer, std::io::Result<()>)> = JoinSet::new();
+    for server in servers {
+        listeners.spawn(connect_client(server));
+    }
     let mut connections = JoinSet::new();
     loop {
         if current_shutdown_phase(&shutdown).is_some() {
@@ -289,32 +322,36 @@ pub(crate) async fn serve_api_ipc(
                     Err(_) => break,
                 }
             }
-            connected = first_server.connect() => {
-                match connected {
-                    Ok(()) => {
-                        let next_server = match ServerOptions::new()
-                            .reject_remote_clients(true)
-                            .create(&path)
-                        {
-                            Ok(server) => server,
-                            Err(_) => {
-                                log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                                continue;
-                            }
-                        };
-                        let stream = std::mem::replace(&mut first_server, next_server);
-                        let connection_app = app.clone();
-                        let connection_shutdown = shutdown.clone();
-                        connections.spawn(async move {
-                            serve_connection(stream, connection_app, connection_shutdown).await;
-                        });
-                    }
+            joined = listeners.join_next(), if !listeners.is_empty() => {
+                let joined = match joined {
+                    Some(joined) => joined,
+                    None => continue,
+                };
+                let (server, connected) = match joined {
+                    Ok(pair) => pair,
                     Err(_) => {
                         log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
                     }
+                };
+                if connected.is_err() {
+                    log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
+                    if let Ok(replacement) = create_listener(&path) {
+                        listeners.spawn(connect_client(replacement));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
+                if let Ok(replacement) = create_listener(&path) {
+                    listeners.spawn(connect_client(replacement));
+                } else {
+                    log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
+                }
+                let connection_app = app.clone();
+                let connection_shutdown = shutdown.clone();
+                connections.spawn(async move {
+                    serve_connection(server, connection_app, connection_shutdown).await;
+                });
             }
             joined = connections.join_next(), if !connections.is_empty() => {
                 if let Some(Err(_)) = joined {
@@ -323,7 +360,8 @@ pub(crate) async fn serve_api_ipc(
             }
         }
     }
-    drop(first_server);
+    listeners.abort_all();
+    while listeners.join_next().await.is_some() {}
     while let Some(joined) = connections.join_next().await {
         if joined.is_err() {
             log_event(
@@ -366,5 +404,64 @@ mod tests {
     fn default_ipc_path_is_sibling_api_sock() {
         let path = default_api_ipc_path(Path::new(".tacet/tacet.db"));
         assert_eq!(path, Path::new(".tacet/api.sock"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_pool_serves_concurrent_dashboard_requests() {
+        use super::{bind_api_ipc_listener, serve_api_ipc, API_IPC_PIPE_INSTANCES};
+        use crate::daemon::ShutdownPhase;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::watch;
+
+        assert!(API_IPC_PIPE_INSTANCES >= 8, "pipe pool supports concurrent reads");
+        let pipe_name = format!(
+            r"\\.\pipe\tacet-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let listener = bind_api_ipc_listener(Path::new(&pipe_name)).expect("bind named pipe pool");
+        let app =
+            axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" }));
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::Running);
+        let server = tokio::spawn(serve_api_ipc(listener, app, shutdown_rx));
+
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            let pipe_name = pipe_name.clone();
+            clients.push(tokio::spawn(async move {
+                let mut stream = tokio::net::windows::named_pipe::ClientOptions::new()
+                    .open(&pipe_name)
+                    .expect("pooled named pipe must accept concurrent connections");
+                let request =
+                    "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+                stream.write_all(request.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut response = Vec::new();
+                stream.read_to_end(&mut response).await.unwrap();
+                String::from_utf8_lossy(&response).into_owned()
+            }));
+        }
+        for client in clients {
+            let response = tokio::time::timeout(Duration::from_secs(5), client)
+                .await
+                .expect("concurrent pipe request timed out")
+                .unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "unexpected pipe response: {response}"
+            );
+            assert!(response.contains("ok"), "missing response body: {response}");
+        }
+
+        let _ = shutdown_tx.send(ShutdownPhase::Graceful);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("pipe server shutdown timed out")
+            .unwrap();
     }
 }

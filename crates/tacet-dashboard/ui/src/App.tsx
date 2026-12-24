@@ -54,6 +54,7 @@ import {
   nextReconnectDelayMs,
   shouldAutoRecoverLocalDaemon,
 } from "./lib/connection";
+import { retryCoreBurst, retryCoreFetch } from "./lib/coreRefresh";
 import { maybeShowDesktopNotification } from "./lib/notifications";
 import { ChatView } from "./components/ChatView";
 import { TasksView } from "./components/TasksView";
@@ -319,79 +320,96 @@ export function App() {
 
   const refreshCore = useCallback(async (): Promise<boolean> => {
     try {
-      const [cfg, auth] = await Promise.all([
-        api.dashboardConfig(),
-        api.authStatus().catch(() => ({ authenticated: false, mode: "none" })),
+      const [cfgResult, authResult] = await Promise.all([
+        retryCoreFetch(() => api.dashboardConfig()),
+        retryCoreFetch(() => api.authStatus()),
       ]);
-      setConfig(cfg);
+      if (!cfgResult.ok) {
+        throw cfgResult.error;
+      }
+      const auth = authResult.ok
+        ? authResult.value
+        : { authenticated: false, mode: "none" };
+      setConfig(cfgResult.value);
       setAuthStatus(auth);
+      if (!authResult.ok) {
+        pushToast(
+          "error",
+          `Statut d'authentification indisponible : ${String(authResult.error)}`,
+        );
+      }
 
-      const healthRes = await api.fetchHealth();
-      setHealth(healthRes);
+      const healthResult = await retryCoreFetch(() => api.fetchHealth());
+      if (!healthResult.ok) {
+        throw healthResult.error;
+      }
+      setHealth(healthResult.value);
       setConnected(true);
 
-      const [
-        sessionsRes,
-        teamRes,
-        approvalsRes,
-        driversRes,
-        settingsRes,
-        tasksRes,
-        memoryRes,
-      ] = await Promise.allSettled([
-        api.fetchSessions(50),
-        api.fetchTeam(),
-        api.fetchApprovals(),
-        api.fetchDrivers(),
-        api.fetchSettings(),
-        api.fetchTasks(30),
-        api.fetchMemory(),
-      ]);
+      const core = await retryCoreBurst({
+        sessions: () => api.fetchSessions(50),
+        team: () => api.fetchTeam(),
+        approvals: () => api.fetchApprovals(),
+        drivers: () => api.fetchDrivers(),
+        settings: () => api.fetchSettings(),
+        tasks: () => api.fetchTasks(30),
+        memory: () => api.fetchMemory(),
+      });
+      const { values, failures } = core;
 
-      if (sessionsRes.status === "fulfilled") {
-        setSessions(sessionsRes.value.sessions);
+      if (values.sessions !== undefined) {
+        setSessions(values.sessions.sessions);
         if (
           !selectedSessionRef.current &&
-          sessionsRes.value.sessions.length > 0
+          values.sessions.sessions.length > 0
         ) {
-          const firstId = sessionsRes.value.sessions[0].id;
+          const firstId = values.sessions.sessions[0].id;
           setSelectedSessionId(firstId);
           void loadSessionDetail(firstId);
         }
       }
-      if (teamRes.status === "fulfilled") {
-        const list = Array.isArray(teamRes.value.agents)
-          ? (teamRes.value.agents as TeamAgent[])
+      if (values.team !== undefined) {
+        const list = Array.isArray(values.team.agents)
+          ? (values.team.agents as TeamAgent[])
           : [];
         setAgents(list);
       }
-      if (approvalsRes.status === "fulfilled") {
-        const list = Array.isArray(approvalsRes.value.approvals)
-          ? (approvalsRes.value.approvals as PendingApproval[])
+      if (values.approvals !== undefined) {
+        const list = Array.isArray(values.approvals.approvals)
+          ? (values.approvals.approvals as PendingApproval[])
           : [];
         setApprovals(list);
       }
-      if (driversRes.status === "fulfilled") {
-        const raw = driversRes.value.drivers ?? driversRes.value;
+      if (values.drivers !== undefined) {
+        const raw = values.drivers.drivers ?? values.drivers;
         setDrivers(Array.isArray(raw) ? (raw as DriverInfo[]) : []);
       }
-      if (settingsRes.status === "fulfilled") {
-        const parsed = extractActiveDriverFromSettings(settingsRes.value);
+      if (values.settings !== undefined) {
+        const parsed = extractActiveDriverFromSettings(values.settings);
         setActiveDriver(parsed.active);
         setActiveModel(parsed.model);
         setActiveDriverReason(parsed.reason);
       }
-      if (tasksRes.status === "fulfilled") {
-        const list = Array.isArray(tasksRes.value.tasks)
-          ? (tasksRes.value.tasks as TaskItem[])
+      if (values.tasks !== undefined) {
+        const list = Array.isArray(values.tasks.tasks)
+          ? (values.tasks.tasks as TaskItem[])
           : [];
         setTasks(list);
       }
-      if (memoryRes.status === "fulfilled") {
-        const list = Array.isArray(memoryRes.value.entries)
-          ? (memoryRes.value.entries as MemoryEntry[])
+      if (values.memory !== undefined) {
+        const list = Array.isArray(values.memory.entries)
+          ? (values.memory.entries as MemoryEntry[])
           : [];
         setMemoryEntries(list);
+      }
+      if (failures.length > 0) {
+        const details = failures
+          .map((failure) => `${failure.key}: ${String(failure.error)}`)
+          .join("; ");
+        pushToast(
+          "error",
+          `Certaines données n'ont pas pu être chargées après plusieurs tentatives (${details}).`,
+        );
       }
       return true;
     } catch {
@@ -401,7 +419,7 @@ export function App() {
     } finally {
       setInitialLoadDone(true);
     }
-  }, [loadSessionDetail]);
+  }, [loadSessionDetail, pushToast]);
 
   const refreshTasks = useCallback(async () => {
     try {
@@ -571,8 +589,9 @@ export function App() {
   }, [pushToast]);
 
   const refreshPairedSessions = useCallback(async () => {
-    try {
-      const res = await api.fetchAuthSessions();
+    const result = await retryCoreFetch(() => api.fetchAuthSessions());
+    if (result.ok) {
+      const res = result.value;
       const list = Array.isArray(res.sessions)
         ? (res.sessions as PairedSessionInfo[])
         : [];
@@ -582,16 +601,16 @@ export function App() {
           ? res.current_session_id
           : null,
       );
-    } catch (err) {
-      setPairedSessions([]);
-      setCurrentAuthSessionId(null);
-      const message = String(err);
-      if (
-        !message.includes("401") &&
-        !message.toLowerCase().includes("authentification")
-      ) {
-        pushToast("error", message);
-      }
+      return;
+    }
+    setPairedSessions([]);
+    setCurrentAuthSessionId(null);
+    const message = String(result.error);
+    if (
+      !message.includes("401") &&
+      !message.toLowerCase().includes("authentification")
+    ) {
+      pushToast("error", message);
     }
   }, [pushToast]);
 

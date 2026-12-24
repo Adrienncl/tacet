@@ -659,6 +659,31 @@ impl ApiClient {
         Ok(self.auth_status())
     }
 
+    /// Checks that paired session credentials are still accepted by the
+    /// current local daemon. Stale persisted cookies are cleared so callers can
+    /// re-authenticate after the daemon restarts with fresh state. Local OS IPC
+    /// and explicit bearer tokens are trusted without a probe.
+    pub async fn has_valid_local_auth(&self) -> bool {
+        if self.ipc_endpoint.is_some() {
+            return true;
+        }
+        match self.auth_status().mode.as_str() {
+            "token" => true,
+            "paired" => match self.auth_sessions().await {
+                Ok(value) => {
+                    if value.get("current_session_id").and_then(Value::as_str).is_some() {
+                        true
+                    } else {
+                        self.clear_stale_session_cookie();
+                        false
+                    }
+                }
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    }
+
     fn clear_stale_session_cookie(&self) {
         let had_cookie = {
             let mut guard = self
@@ -2085,6 +2110,59 @@ mod tests {
         assert!(!after_logout.authenticated);
         let client5 = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
         assert!(!client5.auth_status().authenticated);
+
+        server.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_persisted_session_cookie_is_cleared_before_reauthentication() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]);
+            assert!(request.starts_with("GET /v1/auth/sessions "));
+            assert!(request.contains("cookie: tacet_session=stale_val"));
+            let body = r#"{"sessions":[],"current_session_id":null}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-stale-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("sessions.json");
+        let config = ApiConfig::parse(&format!("http://{addr}")).unwrap();
+        save_persisted_session_cookie(
+            &store_path,
+            config.base_url(),
+            "tacet_session=stale_val",
+        )
+        .unwrap();
+
+        let client = ApiClient::with_session_store(&config, Some(store_path.clone())).unwrap();
+        assert!(client.auth_status().authenticated);
+        assert_eq!(client.auth_status().mode, "paired");
+        assert!(!client.has_valid_local_auth().await);
+        assert!(!client.auth_status().authenticated);
+        assert!(load_persisted_session_cookie(&store_path, config.base_url()).is_none());
 
         server.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
