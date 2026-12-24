@@ -435,17 +435,26 @@ impl ApiClient {
                 "Authentification locale automatique refusée pour un serveur distant.",
             ));
         }
+        let mut last_unauthorized: Option<DashboardError> = None;
         for path in candidates {
             match fs::symlink_metadata(path) {
-                Ok(_) => return self.auto_authenticate_local_from_path(path).await,
+                Ok(_) => match self.auto_authenticate_local_from_path(path).await {
+                    Ok(status) => return Ok(status),
+                    Err(err) if err.kind == ErrorKind::Unauthorized => {
+                        last_unauthorized = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                },
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => continue,
             }
         }
-        Err(DashboardError::new(
-            ErrorKind::InvalidConfig,
-            "Jeton local introuvable pour l'authentification automatique.",
-        ))
+        Err(last_unauthorized.unwrap_or_else(|| {
+            DashboardError::new(
+                ErrorKind::InvalidConfig,
+                "Jeton local introuvable pour l'authentification automatique.",
+            )
+        }))
     }
 
     /// Silently authenticates against a local loopback daemon using the given
@@ -1972,6 +1981,82 @@ mod tests {
         let client = ApiClient::new(&config).unwrap();
         let status = client
             .auto_authenticate_local_from_candidates(&[missing, valid])
+            .await
+            .unwrap();
+        assert!(status.authenticated);
+        assert_eq!(status.mode, "paired");
+
+        server.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_authenticate_local_from_candidates_falls_back_past_stale_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for step in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = match step {
+                    0 => {
+                        assert!(req
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer stale_token"));
+                        let body = r#"{"error":{"code":"unauthorized"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    1 => {
+                        assert!(req
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer fresh_token"));
+                        let body = r#"{"code":"fresh_pair_code","expires_in_secs":600}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => {
+                        let body = r#"{"status":"paired"}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: tacet_session=fresh_val; HttpOnly; SameSite=Strict; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("tacet-cand-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join("stale-token");
+        let fresh = dir.join("fresh-token");
+        fs::write(&stale, "stale_token\n").unwrap();
+        fs::write(&fresh, "fresh_token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&fresh, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let config = ApiConfig::parse(&format!("http://{addr}")).unwrap();
+        let client = ApiClient::new(&config).unwrap();
+        let status = client
+            .auto_authenticate_local_from_candidates(&[stale, fresh])
             .await
             .unwrap();
         assert!(status.authenticated);

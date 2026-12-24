@@ -1,9 +1,12 @@
 //! Loopback-only daemon API configuration for the dashboard.
 
+use std::fs;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 
 use crate::error::DashboardError;
 
@@ -15,12 +18,17 @@ pub const API_TOKEN_PATH_ENV: &str = "TACET_DASHBOARD_API_TOKEN_PATH";
 pub const DAEMON_API_TOKEN_PATH_ENV: &str = "TACET_DAEMON_API_TOKEN_PATH";
 /// Environment variable overriding the owner-only persisted paired session store path.
 pub const SESSION_STORE_PATH_ENV: &str = "TACET_DASHBOARD_SESSION_STORE_PATH";
+/// Environment variable overriding the owner-only persisted daemon connection URL path.
+pub const CONNECTION_STORE_PATH_ENV: &str = "TACET_DASHBOARD_CONNECTION_STORE_PATH";
 /// Default owner-only local daemon API token path.
 pub const DEFAULT_API_TOKEN_PATH: &str = ".tacet/api-token";
 /// Default fallback session store path when no OS user data directory is available.
 pub const DEFAULT_SESSION_STORE_PATH: &str = ".tacet/dashboard-sessions.json";
+/// Default fallback connection store path when no OS user data directory is available.
+pub const DEFAULT_CONNECTION_STORE_PATH: &str = ".tacet/dashboard-connection.json";
 /// Default loopback daemon API URL, matching `TACET_DAEMON_API_BIND`.
 pub const DEFAULT_API_URL: &str = "http://127.0.0.1:7878";
+const MAX_CONNECTION_STORE_BYTES: usize = 4 * 1024;
 
 /// Validated loopback API configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +46,18 @@ impl ApiConfig {
 
     /// Reads `TACET_DASHBOARD_API_URL` from the process environment.
     pub fn from_env() -> Result<Self, DashboardError> {
+        Self::from_env_or_store(None)
+    }
+
+    /// Reads `TACET_DASHBOARD_API_URL` from the process environment, falling back
+    /// to a persisted desktop connection URL (if present and valid) before
+    /// defaulting to `http://127.0.0.1:7878`.
+    pub fn from_env_or_store(connection_store_path: Option<&Path>) -> Result<Self, DashboardError> {
         match std::env::var(API_URL_ENV) {
             Ok(value) => Self::parse(&value),
-            Err(std::env::VarError::NotPresent) => Ok(Self::default_config()),
+            Err(std::env::VarError::NotPresent) => Ok(connection_store_path
+                .and_then(load_persisted_connection_url)
+                .unwrap_or_else(Self::default_config)),
             Err(std::env::VarError::NotUnicode(_)) => Err(DashboardError::invalid_config(format!(
                 "{API_URL_ENV} invalide : la valeur n'est pas du texte UTF-8."
             ))),
@@ -174,89 +191,242 @@ impl ApiConfig {
                 return vec![PathBuf::from(value)];
             }
         }
-        let mut candidates = Vec::new();
-        push_unique_path(&mut candidates, PathBuf::from(DEFAULT_API_TOKEN_PATH));
-        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            push_unique_path(
-                &mut candidates,
-                PathBuf::from(xdg_data)
-                    .join("tacet-daemon")
-                    .join("api-token"),
-            );
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let home = PathBuf::from(home);
-            push_unique_path(
-                &mut candidates,
-                home.join(".local")
-                    .join("share")
-                    .join("tacet-daemon")
-                    .join("api-token"),
-            );
-            #[cfg(target_os = "macos")]
-            push_unique_path(
-                &mut candidates,
-                home.join("Library")
-                    .join("Application Support")
-                    .join("tacet-daemon")
-                    .join("api-token"),
-            );
-            push_unique_path(&mut candidates, home.join(".tacet").join("api-token"));
-        }
+        let xdg_data = non_empty_env_path("XDG_DATA_HOME");
+        let home = non_empty_env_path("HOME");
         #[cfg(target_os = "windows")]
-        {
-            for key in ["LOCALAPPDATA", "APPDATA"] {
-                if let Some(dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-                    push_unique_path(
-                        &mut candidates,
-                        PathBuf::from(dir).join("tacet-daemon").join("api-token"),
-                    );
-                }
-            }
-        }
-        candidates
+        let windows_data_dirs: Vec<PathBuf> = ["LOCALAPPDATA", "APPDATA"]
+            .into_iter()
+            .filter_map(non_empty_env_path)
+            .collect();
+        #[cfg(not(target_os = "windows"))]
+        let windows_data_dirs: Vec<PathBuf> = Vec::new();
+        #[cfg(target_os = "windows")]
+        let windows_profile = resolve_windows_user_profile(
+            non_empty_env_path("USERPROFILE"),
+            non_empty_env_path("HOMEDRIVE"),
+            non_empty_env_path("HOMEPATH"),
+        );
+        #[cfg(not(target_os = "windows"))]
+        let windows_profile: Option<PathBuf> = None;
+
+        build_local_token_candidate_paths(
+            xdg_data.as_deref(),
+            home.as_deref(),
+            &windows_data_dirs,
+            windows_profile.as_deref(),
+        )
     }
 
     /// Resolves the owner-only file path used to persist paired session cookies
     /// across desktop restarts.
     pub fn default_session_store_path() -> PathBuf {
-        if let Some(value) =
-            std::env::var_os(SESSION_STORE_PATH_ENV).filter(|value| !value.is_empty())
+        default_dashboard_store_path(
+            SESSION_STORE_PATH_ENV,
+            "sessions.json",
+            DEFAULT_SESSION_STORE_PATH,
+        )
+    }
+
+    /// Resolves the owner-only file path used to persist the last connected
+    /// daemon URL across desktop restarts.
+    pub fn default_connection_store_path() -> PathBuf {
+        default_dashboard_store_path(
+            CONNECTION_STORE_PATH_ENV,
+            "connection.json",
+            DEFAULT_CONNECTION_STORE_PATH,
+        )
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedConnection {
+    url: String,
+}
+
+/// Loads a previously saved daemon connection URL from an owner-only JSON file.
+/// Returns `None` if the file is missing, unreadable, insecure, or invalid.
+pub fn load_persisted_connection_url(path: &Path) -> Option<ApiConfig> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    file.take((MAX_CONNECTION_STORE_BYTES + 1) as u64)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_CONNECTION_STORE_BYTES {
+        return None;
+    }
+    let record: PersistedConnection = serde_json::from_str(&raw).ok()?;
+    ApiConfig::parse_connection(&record.url).ok()
+}
+
+/// Persists the validated daemon connection URL in an owner-only JSON file using
+/// an atomic write so desktop restarts reconnect to the same server.
+pub fn save_persisted_connection_url(path: &Path, config: &ApiConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
         {
-            return PathBuf::from(value);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
-        if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(xdg_data)
-                .join("tacet-dashboard")
-                .join("sessions.json");
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to overwrite non-regular connection store file",
+            ));
         }
-        #[cfg(target_os = "windows")]
-        {
-            for key in ["LOCALAPPDATA", "APPDATA"] {
-                if let Some(dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-                    return PathBuf::from(dir)
-                        .join("tacet-dashboard")
-                        .join("sessions.json");
-                }
-            }
+    }
+    let payload = serde_json::to_vec(&PersistedConnection {
+        url: config.base_url().to_string(),
+    })
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("connection.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp_path)?;
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp_path, path)
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn resolve_windows_user_profile(
+    userprofile: Option<PathBuf>,
+    homedrive: Option<PathBuf>,
+    homepath: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(profile) = userprofile {
+        return Some(profile);
+    }
+    match (homedrive, homepath) {
+        (Some(drive), Some(path)) => {
+            let mut combined = drive.into_os_string();
+            combined.push(path.as_os_str());
+            Some(PathBuf::from(combined))
         }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let home = PathBuf::from(home);
-            #[cfg(target_os = "macos")]
-            return home
-                .join("Library")
+        _ => None,
+    }
+}
+
+fn build_local_token_candidate_paths(
+    xdg_data: Option<&Path>,
+    home: Option<&Path>,
+    windows_data_dirs: &[PathBuf],
+    windows_profile: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    push_unique_path(&mut candidates, PathBuf::from(DEFAULT_API_TOKEN_PATH));
+    if let Some(xdg_data) = xdg_data {
+        push_unique_path(
+            &mut candidates,
+            xdg_data.join("tacet-daemon").join("api-token"),
+        );
+    }
+    if let Some(home) = home {
+        push_unique_path(
+            &mut candidates,
+            home.join(".local")
+                .join("share")
+                .join("tacet-daemon")
+                .join("api-token"),
+        );
+        #[cfg(target_os = "macos")]
+        push_unique_path(
+            &mut candidates,
+            home.join("Library")
                 .join("Application Support")
-                .join("tacet-dashboard")
-                .join("sessions.json");
-            #[cfg(not(target_os = "macos"))]
-            return home
+                .join("tacet-daemon")
+                .join("api-token"),
+        );
+        push_unique_path(&mut candidates, home.join(".tacet").join("api-token"));
+    }
+    for dir in windows_data_dirs {
+        push_unique_path(&mut candidates, dir.join("tacet-daemon").join("api-token"));
+    }
+    if let Some(profile) = windows_profile {
+        push_unique_path(&mut candidates, profile.join(".tacet").join("api-token"));
+        push_unique_path(
+            &mut candidates,
+            profile
                 .join(".local")
                 .join("share")
-                .join("tacet-dashboard")
-                .join("sessions.json");
-        }
-        PathBuf::from(DEFAULT_SESSION_STORE_PATH)
+                .join("tacet-daemon")
+                .join("api-token"),
+        );
     }
+    candidates
+}
+
+fn default_dashboard_store_path(env_key: &str, file_name: &str, fallback: &str) -> PathBuf {
+    if let Some(value) = non_empty_env_path(env_key) {
+        return value;
+    }
+    if let Some(xdg_data) = non_empty_env_path("XDG_DATA_HOME") {
+        return xdg_data.join("tacet-dashboard").join(file_name);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for key in ["LOCALAPPDATA", "APPDATA"] {
+            if let Some(dir) = non_empty_env_path(key) {
+                return dir.join("tacet-dashboard").join(file_name);
+            }
+        }
+        if let Some(profile) = resolve_windows_user_profile(
+            non_empty_env_path("USERPROFILE"),
+            non_empty_env_path("HOMEDRIVE"),
+            non_empty_env_path("HOMEPATH"),
+        ) {
+            return profile.join(".tacet").join(file_name);
+        }
+    }
+    if let Some(home) = non_empty_env_path("HOME") {
+        #[cfg(target_os = "macos")]
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("tacet-dashboard")
+            .join(file_name);
+        #[cfg(not(target_os = "macos"))]
+        return home
+            .join(".local")
+            .join("share")
+            .join("tacet-dashboard")
+            .join(file_name);
+    }
+    PathBuf::from(fallback)
 }
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -375,5 +545,59 @@ mod tests {
         assert!(ApiConfig::parse_connection("http://tacet.example.com").is_err());
         assert!(ApiConfig::parse_connection("ftp://tacet.example.com").is_err());
         assert!(ApiConfig::parse_connection("https://tacet.example.com/v1").is_err());
+    }
+
+    #[test]
+    fn persisted_connection_url_round_trips_and_refuses_symlinks_and_insecure_perms() {
+        let dir = std::env::temp_dir().join(format!("tacet-conn-persist-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store_path = dir.join("connection.json");
+
+        let remote = ApiConfig::parse_connection("https://tacet.example.com:8448/").unwrap();
+        save_persisted_connection_url(&store_path, &remote).unwrap();
+        assert_eq!(load_persisted_connection_url(&store_path), Some(remote));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(load_persisted_connection_url(&store_path).is_none());
+
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let link = dir.join("connection-link.json");
+            symlink(&store_path, &link).unwrap();
+            assert!(load_persisted_connection_url(&link).is_none());
+            let loopback = ApiConfig::default_config();
+            assert!(save_persisted_connection_url(&link, &loopback).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_userprofile_and_homedrive_resolve_token_candidates() {
+        let profile = resolve_windows_user_profile(
+            None,
+            Some(PathBuf::from("X:")),
+            Some(PathBuf::from("\\profile")),
+        )
+        .unwrap();
+        assert_eq!(profile, PathBuf::from("X:\\profile"));
+
+        let data_dirs = vec![PathBuf::from("example-localappdata")];
+        let explicit_profile = PathBuf::from("example-userprofile");
+        let candidates =
+            build_local_token_candidate_paths(None, None, &data_dirs, Some(&explicit_profile));
+        assert!(candidates.contains(&PathBuf::from(DEFAULT_API_TOKEN_PATH)));
+        assert!(candidates.contains(&PathBuf::from(
+            "example-localappdata/tacet-daemon/api-token"
+        )));
+        assert!(candidates.contains(&PathBuf::from("example-userprofile/.tacet/api-token")));
+        assert!(candidates.contains(&PathBuf::from(
+            "example-userprofile/.local/share/tacet-daemon/api-token"
+        )));
     }
 }
