@@ -13,6 +13,7 @@ import {
   sortDriversSubscriptionsFirst,
   validateConnectionUrl,
 } from "../lib/onboarding";
+import { localDaemonResultMessage } from "../lib/connection";
 import {
   driverIsAvailable,
   driverKind,
@@ -62,12 +63,13 @@ export function OnboardingView({
     setFeedback(null);
     try {
       const result = await onStartLocal();
+      const message = localDaemonResultMessage(result);
       if (result.status === "started" || result.status === "already_running") {
-        setFeedback({ kind: "success", text: result.message });
+        setFeedback({ kind: "success", text: message });
       } else if (result.status === "not_installed") {
-        setFeedback({ kind: "info", text: result.message });
+        setFeedback({ kind: "info", text: message });
       } else {
-        setFeedback({ kind: "error", text: result.message });
+        setFeedback({ kind: "error", text: message });
       }
     } catch (err) {
       setFeedback({ kind: "error", text: String(err) });

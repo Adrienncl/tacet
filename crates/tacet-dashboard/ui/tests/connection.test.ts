@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  DAEMON_ALREADY_RUNNING_MESSAGE,
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_MAX_DELAY_MS,
   isLocalDaemonStartSuccess,
   localDaemonResultKind,
+  localDaemonResultMessage,
   nextReconnectDelayMs,
 } from "../src/lib/connection.ts";
 
@@ -42,5 +44,27 @@ describe("desktop connection retry helpers", () => {
     assert.equal(localDaemonResultKind({ status: "failed" }), "error");
     assert.equal(localDaemonResultKind({ status: "not_loopback" }), "error");
     assert.equal(localDaemonResultKind(undefined), "error");
+  });
+
+  it("surfaces the dedicated already-running daemon message in UI feedback", () => {
+    assert.equal(
+      localDaemonResultMessage({
+        error_code: "daemon_already_running",
+        message: "raw log line",
+      }),
+      DAEMON_ALREADY_RUNNING_MESSAGE,
+    );
+    assert.equal(
+      localDaemonResultMessage({
+        error_code: "missing_driver",
+        message: "Un autre message",
+      }),
+      "Un autre message",
+    );
+    assert.ok(
+      DAEMON_ALREADY_RUNNING_MESSAGE.includes(
+        "Un daemon Tacet tourne déjà pour cet utilisateur",
+      ),
+    );
   });
 });

@@ -305,6 +305,7 @@ export interface LocalDaemonStartResult {
   spawned: boolean;
   authenticated: boolean;
   binary_path?: string | null;
+  error_code?: string | null;
   message: string;
 }
 

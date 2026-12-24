@@ -128,7 +128,7 @@ pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, Daemo
             return Err(DaemonError::InvalidSocketPath(path.to_path_buf()));
         }
         if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err(DaemonError::SocketInUse(path.to_path_buf()));
+            return Err(DaemonError::DaemonAlreadyRunning(path.to_path_buf()));
         }
         fs::remove_file(path)?;
     }
@@ -151,11 +151,36 @@ pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, Daemo
         .first_pipe_instance(true)
         .reject_remote_clients(true)
         .create(path)
-        .map_err(DaemonError::ApiBind)?;
+        .map_err(|err| {
+            if windows_pipe_already_running(path, &err) {
+                DaemonError::DaemonAlreadyRunning(path.to_path_buf())
+            } else {
+                DaemonError::ApiBind(err)
+            }
+        })?;
     Ok(ApiIpcListener {
         first_server,
         path: path.to_path_buf(),
     })
+}
+
+/// Detects an existing user-scoped Named Pipe. `FIRST_PIPE_INSTANCE` fails
+/// with `ERROR_ACCESS_DENIED` (5) when another daemon owns it; some Windows
+/// configurations report `ERROR_INVALID_NAME` (123), so confirm ownership by
+/// probing the pipe with a client open when the error is not conclusive.
+#[cfg(windows)]
+fn windows_pipe_already_running(path: &Path, err: &std::io::Error) -> bool {
+    if matches!(err.raw_os_error(), Some(5) | Some(231)) {
+        return true;
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(_) => true,
+        Err(probe) => matches!(probe.raw_os_error(), Some(231)),
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

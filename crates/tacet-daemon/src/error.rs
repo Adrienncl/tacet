@@ -13,6 +13,9 @@ pub enum DaemonError {
     Store(StoreError),
     Json(serde_json::Error),
     SocketInUse(PathBuf),
+    /// The local daemon API IPC endpoint is already owned by a running daemon
+    /// for this user (Windows Named Pipe or Unix API socket).
+    DaemonAlreadyRunning(PathBuf),
     InvalidSocketPath(PathBuf),
     ScheduleConfig(String),
     InvalidApiBind(String),
@@ -31,6 +34,7 @@ impl DaemonError {
             Self::Store(_) => "store_error",
             Self::Json(_) => "json_error",
             Self::SocketInUse(_) => "socket_in_use",
+            Self::DaemonAlreadyRunning(_) => "daemon_already_running",
             Self::InvalidSocketPath(_) => "invalid_socket_path",
             Self::ScheduleConfig(_) => "invalid_schedule_config",
             Self::InvalidApiBind(_) => "invalid_api_bind",
@@ -51,6 +55,9 @@ impl DaemonError {
             Self::NonLoopbackApiBind(addr) => {
                 Some(format!("API bind address must be loopback, got {addr}"))
             }
+            Self::DaemonAlreadyRunning(_) => {
+                Some("a Tacet daemon is already running for this user".to_string())
+            }
             Self::ApiBind(err) => Some(format!("could not bind API listener: {err}")),
             _ => None,
         }
@@ -65,6 +72,13 @@ impl fmt::Display for DaemonError {
             Self::Json(err) => write!(f, "JSON error: {err}"),
             Self::SocketInUse(path) => {
                 write!(f, "socket is already in use: {}", path.display())
+            }
+            Self::DaemonAlreadyRunning(path) => {
+                write!(
+                    f,
+                    "a Tacet daemon is already running for this user ({})",
+                    path.display()
+                )
             }
             Self::InvalidSocketPath(path) => {
                 write!(f, "socket path is not a Unix socket: {}", path.display())
@@ -109,5 +123,20 @@ impl From<StoreError> for DaemonError {
 impl From<serde_json::Error> for DaemonError {
     fn from(err: serde_json::Error) -> Self {
         Self::Json(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DaemonError;
+
+    #[test]
+    fn daemon_already_running_has_stable_code_and_clear_reason() {
+        let err = DaemonError::DaemonAlreadyRunning(std::path::PathBuf::from("api.sock"));
+        assert_eq!(err.code(), "daemon_already_running");
+        assert_eq!(
+            err.reason().as_deref(),
+            Some("a Tacet daemon is already running for this user")
+        );
     }
 }

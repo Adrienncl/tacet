@@ -33,6 +33,21 @@ export function nextReconnectDelayMs(
 
 export type LocalDaemonResultKind = "success" | "info" | "error";
 
+export const DAEMON_ALREADY_RUNNING_CODE = "daemon_already_running";
+
+export const DAEMON_ALREADY_RUNNING_MESSAGE =
+  "Un daemon Tacet tourne déjà pour cet utilisateur. Utilisez le serveur déjà démarré ou arrêtez-le avant d'en lancer un nouveau.";
+
+/** Returns the user-facing message for a daemon start result. */
+export function localDaemonResultMessage(
+  result: Pick<LocalDaemonStartResult, "message" | "error_code">,
+): string {
+  if (result.error_code === DAEMON_ALREADY_RUNNING_CODE) {
+    return DAEMON_ALREADY_RUNNING_MESSAGE;
+  }
+  return result.message;
+}
+
 /** Returns `true` when the daemon is reachable and the app is connected. */
 export function isLocalDaemonStartSuccess(
   result: Pick<LocalDaemonStartResult, "status"> | null | undefined,

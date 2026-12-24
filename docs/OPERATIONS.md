@@ -449,7 +449,7 @@ Common events:
 | Event | Level | Fields |
 | --- | --- | --- |
 | `daemon_ready` | info | `pid`, `scheduled_jobs`, `api_addr` |
-| `daemon_failed` | error | `code`, optional `reason` for schedule configuration errors; followed by exit code `1` |
+| `daemon_failed` | error | `code`, optional `reason` for startup failures (schedule configuration, driver, API bind, or `daemon_already_running`); followed by exit code `1` |
 | `turn_started`, `turn_completed`, `turn_failed` | info, info, warn | `session_id`, optional `job_id`; completion adds `tokens`; failure adds `code` |
 | `scheduled_job_completed`, `scheduled_job_failed` | info, warn | `job_id`, `session_id`, `outcome`, `tokens`, `next_run_at`; failure adds `error` |
 | `scheduler_started`, `scheduler_stopped` | info | `enabled_jobs` on start |
@@ -761,6 +761,7 @@ Restoring a backup rolls the database back to the backup point: turns completed 
 - **Connection refused or socket missing:** the daemon is not running, is still starting, or the client uses a different `TACET_DAEMON_SOCKET`. Check `systemctl status tacet-daemon`, the stderr logs, and `test -S /run/tacet/daemon.sock`. Under systemd, `/run/tacet` is created by `RuntimeDirectory`; without systemd, create the socket directory yourself with mode `0700` owned by the daemon user.
 - **Permission denied:** the socket is always created `0600` and the parent directory is `0700`. Clients and gateways must run as the same user as the daemon (or the monitoring client must be privileged). Do not `chmod 0666` the socket. A gateway running under another systemd unit should use `User=tacet` (or connect through a privileged proxy); a different group does not help a `0600` socket.
 - **Stale socket after crash or `kill -9`:** the health file may still show `ready` or `busy` and the socket file remains. On startup the daemon detects an existing Unix socket with no listener, removes it, and binds a fresh `0600` socket. If an old daemon is still serving that socket, startup fails with `socket_in_use` and leaves it alone. If the path is a regular file or symlink instead of a socket, startup fails with `invalid_socket_path`. Only delete `/run/tacet/daemon.sock` manually after confirming the daemon is stopped and the path is a stale socket; then restart the service.
+- **A second daemon exits immediately (`daemon_already_running`):** the local API IPC endpoint is already owned by a daemon for this user — a Unix API socket on Unix, or the user-scoped Named Pipe on Windows. Startup logs `daemon_failed` with code `daemon_already_running` and reason `a Tacet daemon is already running for this user`; the desktop onboarding and Réglages display “Un daemon Tacet tourne déjà pour cet utilisateur.” Stop the existing `tacet-daemon` process (or use the daemon already running) before starting another. Older Windows binaries may report `api_bind_failed` with OS error `5`, `123` or `231`; the desktop app classifies those as the same already-running case.
 
 ### Missing API key or bad configuration
 
