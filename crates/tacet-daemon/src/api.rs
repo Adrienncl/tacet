@@ -11,7 +11,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs;
-use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -441,11 +440,7 @@ fn lock_auth(auth: &Arc<StdMutex<AuthState>>) -> StdMutexGuard<'_, AuthState> {
 }
 
 pub(crate) fn generate_hex_bytes(len: usize) -> Result<String, ()> {
-    let mut bytes = vec![0u8; len];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|_| ())?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    crate::random::random_hex(len).map_err(|_| ())
 }
 
 impl<P: LlmProvider> Clone for ApiState<P> {

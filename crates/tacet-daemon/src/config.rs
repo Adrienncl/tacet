@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -406,18 +406,9 @@ fn load_or_generate_token_file(path: &Path) -> Result<ApiToken, DaemonError> {
 }
 
 fn generate_token() -> Result<ApiToken, DaemonError> {
-    let mut bytes = [0u8; 32];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|err| {
-            DaemonError::InvalidApiConfig(format!("could not generate API token: {err}"))
-        })?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        token.push(HEX[(byte >> 4) as usize] as char);
-        token.push(HEX[(byte & 0x0f) as usize] as char);
-    }
+    let token = crate::random::random_hex(32).map_err(|err| {
+        DaemonError::InvalidApiConfig(format!("could not generate API token: {err}"))
+    })?;
     ApiToken::new(token)
 }
 
@@ -646,5 +637,33 @@ mod tests {
             parse_session_ttl_secs(Some("999999999")),
             Duration::from_secs(MAX_API_SESSION_TTL_SECS)
         );
+    }
+
+    #[test]
+    fn generate_token_uses_os_csprng_across_platforms() {
+        let first =
+            super::generate_token().expect("token generation must not depend on /dev/urandom");
+        let second =
+            super::generate_token().expect("token generation must not depend on /dev/urandom");
+        assert_eq!(first.expose().len(), 64);
+        assert!(first
+            .expose()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+        assert_ne!(first.expose(), second.expose());
+    }
+
+    #[test]
+    fn token_file_round_trips_across_restarts() {
+        let dir =
+            std::env::temp_dir().join(format!("tacet_token_file_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(".tacet").join("api-token");
+        let created = super::load_or_generate_token_file(&path).expect("token file is created");
+        let loaded =
+            super::load_or_generate_token_file(&path).expect("token file reloads on startup");
+        assert_eq!(created.expose(), loaded.expose());
+        assert_eq!(created.expose().len(), 64);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

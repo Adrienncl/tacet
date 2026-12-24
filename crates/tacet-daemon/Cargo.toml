@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 axum.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 reqwest.workspace = true
