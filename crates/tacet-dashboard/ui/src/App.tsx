@@ -714,7 +714,11 @@ export function App() {
     return { ok: true };
   };
 
-  const handleSendMessage = async (prompt: string, agent?: string) => {
+  const handleSendMessage = async (
+    prompt: string,
+    agent?: string,
+    attachments?: import("./types").TurnAttachment[],
+  ) => {
     setSending(true);
     try {
       let targetSession = selectedSessionId;
@@ -727,7 +731,7 @@ export function App() {
         }
         setSelectedSessionId(targetSession);
       }
-      await api.sendTurn(targetSession, prompt, agent);
+      await api.sendTurn(targetSession, prompt, agent, attachments);
       await loadSessionDetail(targetSession);
       const list = await api.fetchSessions(50);
       setSessions(list.sessions);

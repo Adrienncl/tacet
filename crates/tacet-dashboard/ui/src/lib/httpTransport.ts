@@ -866,12 +866,21 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       session: string,
       prompt: string,
       agent?: string,
+      attachments?: Array<{
+        name: string;
+        mime_type: string;
+        text?: string;
+        size_bytes?: number;
+      }>,
     ): Promise<Record<string, unknown>> => {
       const segment = encodePathSegment(session);
       const payload: Record<string, unknown> = { prompt };
       const trimmedAgent = agent?.trim() ?? "";
       if (trimmedAgent) {
         payload.agent = trimmedAgent;
+      }
+      if (attachments && attachments.length > 0) {
+        payload.attachments = attachments;
       }
       return requestJson<Record<string, unknown>>(
         "POST",

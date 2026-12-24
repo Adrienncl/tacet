@@ -198,6 +198,21 @@ pub const MAX_ROUTINE_STEP_INSTRUCTION_BYTES: usize = 4096;
 pub const MAX_BROWSER_RESPONSE_BYTES: usize = 512 * 1024;
 /// Maximum serialized response bytes for connector catalog and bindings.
 pub const MAX_CONNECTORS_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum HTTP JSON request body accepted on `POST /v1/sessions/{id}/turns`
+/// to accommodate bounded prompt text plus up to 4 bounded attachments.
+pub const MAX_API_TURN_BODY_BYTES: usize = 128 * 1024;
+/// Maximum number of attachments accepted on one chat turn.
+pub const MAX_API_ATTACHMENTS: usize = 4;
+/// Maximum byte size accepted for a single chat attachment.
+pub const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
+/// Maximum combined byte size accepted across all attachments in one turn.
+pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 byte length accepted for a sanitized attachment filename.
+pub const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
+/// Maximum characters extracted from one text attachment into turn context.
+pub const MAX_ATTACHMENT_TEXT_PREVIEW_CHARS: usize = 4 * 1024;
+/// Maximum total characters added to turn context across all attachments.
+pub const MAX_ATTACHMENT_CONTEXT_CHARS: usize = 12 * 1024;
 const MAX_CONNECTOR_ID_BYTES: usize = 128;
 const MAX_TEAM_ACTIVE_ITEMS: usize = 100;
 const MAX_PLANNING_JOBS: usize = 100;
@@ -1132,6 +1147,13 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 async fn read_json_body(request: Request) -> Result<Value, ApiFailure> {
+    read_json_body_with_limit(request, MAX_API_BODY_BYTES).await
+}
+
+async fn read_json_body_with_limit(
+    request: Request,
+    max_bytes: usize,
+) -> Result<Value, ApiFailure> {
     let content_type = {
         let mut values = request.headers().get_all(header::CONTENT_TYPE).iter();
         let Some(value) = values.next() else {
@@ -1195,16 +1217,16 @@ async fn read_json_body(request: Request) -> Result<Value, ApiFailure> {
                     "Content-Length must be a non-negative integer",
                 )
             })?;
-        if length > MAX_API_BODY_BYTES {
+        if length > max_bytes {
             return Err(ApiFailure::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request_too_large",
-                format!("request body exceeds {MAX_API_BODY_BYTES} bytes"),
+                format!("request body exceeds {max_bytes} bytes"),
             ));
         }
         length
     };
-    let body = axum::body::to_bytes(request.into_body(), MAX_API_BODY_BYTES)
+    let body = axum::body::to_bytes(request.into_body(), max_bytes)
         .await
         .map_err(|_| ApiFailure::bad_request("invalid_request", "could not read request body"))?;
     if body.len() != content_length {
@@ -1382,7 +1404,7 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
         Ok(id) => id,
         Err(failure) => return failure_response(failure),
     };
-    let body = match read_json_body(request).await {
+    let body = match read_json_body_with_limit(request, MAX_API_TURN_BODY_BYTES).await {
         Ok(body) => body,
         Err(failure) => return failure_response(failure),
     };
@@ -1391,7 +1413,7 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
         Err(_) => {
             return failure_response(ApiFailure::bad_request(
                 "invalid_request",
-                "expected string field 'prompt'",
+                "expected string field 'prompt' and optional valid 'attachments'",
             ))
         }
     };
@@ -1409,6 +1431,10 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
             format!("prompt exceeds {MAX_API_PROMPT_BYTES} bytes"),
         ));
     }
+    let attachment_context = match validate_and_format_attachments(&parsed.attachments) {
+        Ok(ctx) => ctx,
+        Err(failure) => return failure_response(failure),
+    };
     let agent = match parsed.agent.as_deref() {
         None => None,
         Some(raw) => match validate_agent_attribution(raw, &state.daemon.config.agents_dir) {
@@ -1430,9 +1456,13 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
                 return failure_response(ApiFailure::bad_request(code, detail.to_string()));
             }
         };
+    let effective_prompt = match attachment_context {
+        Some(context) => format!("{prompt}\n\n{context}"),
+        None => prompt.to_string(),
+    };
     let (outcome, events) = state
         .daemon
-        .submit_api_turn(&session_id, prompt, agent)
+        .submit_api_turn(&session_id, &effective_prompt, agent)
         .await;
     match outcome {
         Ok(success) => {
@@ -5868,6 +5898,17 @@ struct SessionCreateResponse {
     session: SessionMetaJson,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TurnAttachmentInput {
+    name: String,
+    mime_type: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<usize>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TurnSubmitRequest {
@@ -5875,6 +5916,151 @@ struct TurnSubmitRequest {
     prompt: String,
     #[serde(default)]
     agent: Option<String>,
+    #[serde(default)]
+    attachments: Vec<TurnAttachmentInput>,
+}
+
+enum AttachmentKind {
+    Text,
+    Document,
+    Image,
+}
+
+fn classify_attachment_mime(raw_mime: &str) -> Option<(String, AttachmentKind)> {
+    let base = raw_mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let kind = match base.as_str() {
+        "text/plain"
+        | "text/markdown"
+        | "text/csv"
+        | "application/json"
+        | "application/x-ndjson"
+        | "text/xml"
+        | "application/xml"
+        | "application/yaml"
+        | "text/yaml"
+        | "application/toml" => AttachmentKind::Text,
+        "application/pdf"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/msword"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.ms-excel" => AttachmentKind::Document,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" => AttachmentKind::Image,
+        _ => return None,
+    };
+    Some((base, kind))
+}
+
+fn validate_attachment_filename(raw_name: &str) -> Result<String, ApiFailure> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ATTACHMENT_NAME_BYTES {
+        return Err(ApiFailure::bad_request(
+            "invalid_attachment_name",
+            format!("attachment filename must be 1..={MAX_ATTACHMENT_NAME_BYTES} bytes"),
+        ));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return Err(ApiFailure::bad_request(
+            "invalid_attachment_name",
+            "attachment filename must be a single sanitized path segment",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clamp_attachment_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return (text.to_string(), false);
+    }
+    let truncated: String = text.chars().take(max_chars).collect();
+    (truncated, true)
+}
+
+fn validate_and_format_attachments(
+    attachments: &[TurnAttachmentInput],
+) -> Result<Option<String>, ApiFailure> {
+    if attachments.is_empty() {
+        return Ok(None);
+    }
+    if attachments.len() > MAX_API_ATTACHMENTS {
+        return Err(ApiFailure::bad_request(
+            "too_many_attachments",
+            format!("at most {MAX_API_ATTACHMENTS} attachments are allowed per turn"),
+        ));
+    }
+
+    let mut total_bytes = 0usize;
+    let mut blocks = Vec::with_capacity(attachments.len());
+    let mut remaining_chars = MAX_ATTACHMENT_CONTEXT_CHARS;
+
+    for item in attachments {
+        let name = validate_attachment_filename(&item.name)?;
+        let (mime, kind) = classify_attachment_mime(&item.mime_type).ok_or_else(|| {
+            ApiFailure::bad_request(
+                "unsupported_attachment_type",
+                "attachment MIME type is not in the allowlist",
+            )
+        })?;
+        let text_len = item.text.as_deref().map(str::len).unwrap_or(0);
+        let effective_bytes = item.size_bytes.unwrap_or(text_len).max(text_len);
+        if effective_bytes > MAX_ATTACHMENT_BYTES {
+            return Err(ApiFailure::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attachment_too_large",
+                format!("attachment '{name}' exceeds {MAX_ATTACHMENT_BYTES} bytes"),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(effective_bytes);
+        if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            return Err(ApiFailure::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attachments_too_large",
+                format!("total attachments exceed {MAX_TOTAL_ATTACHMENT_BYTES} bytes"),
+            ));
+        }
+
+        let block = match (&kind, item.text.as_deref()) {
+            (AttachmentKind::Text, Some(raw_text)) if !raw_text.trim().is_empty() => {
+                let redacted = tacet_core::redact::redact_secrets(raw_text);
+                let budget = remaining_chars.min(MAX_ATTACHMENT_TEXT_PREVIEW_CHARS);
+                if budget == 0 {
+                    format!(
+                        "[Attached file: {name} ({mime}, {effective_bytes} bytes) — content truncated to stay within turn budget]"
+                    )
+                } else {
+                    let (excerpt, truncated) = clamp_attachment_chars(&redacted, budget);
+                    remaining_chars = remaining_chars.saturating_sub(excerpt.chars().count());
+                    let suffix = if truncated { "\n[truncated]" } else { "" };
+                    format!(
+                        "[Attached file: {name} ({mime}, {effective_bytes} bytes)]\n{excerpt}{suffix}\n[/Attached file]"
+                    )
+                }
+            }
+            (AttachmentKind::Image, _) => format!(
+                "[Attached image: {name} ({mime}, {effective_bytes} bytes) — binary content omitted from context]"
+            ),
+            (AttachmentKind::Document, _) => format!(
+                "[Attached document: {name} ({mime}, {effective_bytes} bytes) — binary content omitted from context]"
+            ),
+            (AttachmentKind::Text, _) => {
+                format!("[Attached file: {name} ({mime}, {effective_bytes} bytes) — empty]")
+            }
+        };
+        blocks.push(block);
+    }
+
+    Ok(Some(blocks.join("\n\n")))
 }
 
 #[derive(Serialize)]

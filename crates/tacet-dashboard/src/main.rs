@@ -265,10 +265,11 @@ async fn send_turn(
     session: String,
     prompt: String,
     agent: Option<String>,
+    attachments: Option<Vec<Value>>,
 ) -> Result<Value, String> {
     let backend = state.backend()?;
     backend
-        .send_turn(&session, &prompt, agent.as_deref())
+        .send_turn(&session, &prompt, agent.as_deref(), attachments.as_deref())
         .await
         .map_err(|error| error.message)
 }
