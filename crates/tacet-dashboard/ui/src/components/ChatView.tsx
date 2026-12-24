@@ -7,9 +7,13 @@ import {
   CalendarDays,
   ChevronDown,
   FilePenLine,
+  FileText,
+  Image as ImageIcon,
   Mail,
+  Paperclip,
   ShieldAlert,
   Square,
+  X,
 } from "lucide-react";
 import type {
   AuthStatus,
@@ -19,7 +23,76 @@ import type {
   SessionDetailView,
   TaskItem,
   TeamAgent,
+  TurnAttachment,
 } from "../types";
+
+const MAX_ATTACHMENTS = 4;
+const MAX_ATTACHMENT_BYTES = 16 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 32 * 1024;
+
+const TEXT_ATTACHMENT_MIMES = new Set([
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+  "application/x-ndjson",
+  "text/xml",
+  "application/xml",
+  "application/yaml",
+  "text/yaml",
+  "application/toml",
+]);
+
+const DOCUMENT_ATTACHMENT_MIMES = new Set([
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+]);
+
+const IMAGE_ATTACHMENT_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+function inferAttachmentMime(file: File): string {
+  const declared = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (
+    TEXT_ATTACHMENT_MIMES.has(declared) ||
+    DOCUMENT_ATTACHMENT_MIMES.has(declared) ||
+    IMAGE_ATTACHMENT_MIMES.has(declared)
+  ) {
+    return declared;
+  }
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".md") || lower.endsWith(".markdown")) return "text/markdown";
+  if (lower.endsWith(".txt") || lower.endsWith(".log")) return "text/plain";
+  if (lower.endsWith(".csv")) return "text/csv";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".ndjson")) return "application/x-ndjson";
+  if (lower.endsWith(".xml")) return "application/xml";
+  if (lower.endsWith(".yaml") || lower.endsWith(".yml")) return "application/yaml";
+  if (lower.endsWith(".toml")) return "application/toml";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return declared;
+}
+
+function sanitizeAttachmentName(name: string): string {
+  const segment = name.split(/[/\\]/).pop() ?? "";
+  return segment.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 128);
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} o`;
+  return `${(bytes / 1024).toFixed(1)} Ko`;
+}
 import { baseName, extractFileReferences } from "../lib/files";
 import {
   computeTurnProgress,
@@ -76,7 +149,11 @@ interface ChatViewProps {
   preselectedAgent?: string;
   browserOpen: boolean;
   onCloseBrowser: () => void;
-  onSendMessage: (prompt: string, agent?: string) => Promise<void>;
+  onSendMessage: (
+    prompt: string,
+    agent?: string,
+    attachments?: TurnAttachment[],
+  ) => Promise<void>;
   onStopTurn: () => Promise<void>;
   onDecideApproval: (id: string, approve: boolean) => Promise<void>;
   onOpenSettings: () => void;
@@ -106,6 +183,10 @@ export function ChatView({
   const [selectedAgent, setSelectedAgent] = useState("");
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [eventsExpanded, setEventsExpanded] = useState(false);
+  const [attachments, setAttachments] = useState<TurnAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [draggingFiles, setDraggingFiles] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -137,12 +218,81 @@ export function ChatView({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [visibleMessages.length, sending, streamingText, approvals.length]);
 
+  const addFiles = async (fileList: FileList | File[]) => {
+    setAttachmentError(null);
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+    if (attachments.length + incoming.length > MAX_ATTACHMENTS) {
+      setAttachmentError(
+        `Maximum ${MAX_ATTACHMENTS} pièces jointes par message.`,
+      );
+      return;
+    }
+
+    let runningBytes = attachments.reduce(
+      (sum, item) => sum + (item.size_bytes ?? item.text?.length ?? 0),
+      0,
+    );
+    const next: TurnAttachment[] = [];
+
+    for (const file of incoming) {
+      const name = sanitizeAttachmentName(file.name);
+      if (!name || name === "." || name === ".." || name.includes("..")) {
+        setAttachmentError(`Nom de fichier invalide : ${file.name}`);
+        return;
+      }
+      const mime = inferAttachmentMime(file);
+      const isText = TEXT_ATTACHMENT_MIMES.has(mime);
+      const isDoc = DOCUMENT_ATTACHMENT_MIMES.has(mime);
+      const isImage = IMAGE_ATTACHMENT_MIMES.has(mime);
+      if (!isText && !isDoc && !isImage) {
+        setAttachmentError(
+          `Type de fichier non autorisé pour « ${name} » (${mime || "inconnu"}).`,
+        );
+        return;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setAttachmentError(
+          `« ${name} » dépasse la limite de ${formatBytes(MAX_ATTACHMENT_BYTES)} par fichier.`,
+        );
+        return;
+      }
+      if (runningBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+        setAttachmentError(
+          `La taille totale dépasse ${formatBytes(MAX_TOTAL_ATTACHMENT_BYTES)}.`,
+        );
+        return;
+      }
+      runningBytes += file.size;
+      if (isText) {
+        const text = await file.text();
+        next.push({ name, mime_type: mime, text, size_bytes: file.size });
+      } else {
+        next.push({ name, mime_type: mime, size_bytes: file.size });
+      }
+    }
+
+    setAttachments((prev) => [...prev, ...next]);
+  };
+
+  const removeAttachment = (index: number) => {
+    setAttachments((prev) => prev.filter((_, idx) => idx !== index));
+    setAttachmentError(null);
+  };
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
+    const toSend = attachments;
     setDraft("");
-    await onSendMessage(trimmed, selectedAgent || undefined);
+    setAttachments([]);
+    setAttachmentError(null);
+    await onSendMessage(
+      trimmed,
+      selectedAgent || undefined,
+      toSend.length > 0 ? toSend : undefined,
+    );
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -493,7 +643,40 @@ export function ChatView({
             onSubmit={(e) => void handleSubmit(e)}
             className="mx-auto max-w-3xl"
           >
-            <div className="rounded-2xl border border-border-strong bg-surface-2 p-2.5 shadow-sm transition-colors focus-within:border-accent-border">
+            <div
+              className={`rounded-2xl border bg-surface-2 p-2.5 shadow-sm transition-colors ${
+                draggingFiles
+                  ? "border-accent ring-2 ring-accent/25"
+                  : "border-border-strong focus-within:border-accent-border"
+              }`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!draggingFiles) setDraggingFiles(true);
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget === e.target) setDraggingFiles(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDraggingFiles(false);
+                if (e.dataTransfer.files?.length) {
+                  void addFiles(e.dataTransfer.files);
+                }
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                accept=".txt,.md,.csv,.json,.ndjson,.xml,.yaml,.yml,.toml,.pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.webp,.gif"
+                onChange={(e) => {
+                  if (e.target.files?.length) {
+                    void addFiles(e.target.files);
+                  }
+                  e.target.value = "";
+                }}
+              />
               {agents.length > 1 && (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-border-subtle px-1 pb-2">
                   <span className="inline-flex items-center gap-1 text-[11px] text-ink-muted">
@@ -529,8 +712,56 @@ export function ChatView({
                 placeholder="Écrivez un message à Tacet ou mentionnez @coéquipier…"
                 className="w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-ink placeholder:text-ink-muted outline-none"
               />
+              {attachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
+                  {attachments.map((file, idx) => {
+                    const isImage = IMAGE_ATTACHMENT_MIMES.has(file.mime_type);
+                    const Icon = isImage ? ImageIcon : FileText;
+                    return (
+                      <span
+                        key={`${file.name}-${idx}`}
+                        className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border bg-surface-3 px-2 py-1 text-[11px] text-ink-secondary"
+                      >
+                        <Icon className="h-3.5 w-3.5 shrink-0 text-accent" />
+                        <span className="max-w-[160px] truncate font-medium text-ink">
+                          {file.name}
+                        </span>
+                        <span className="tabular-nums text-[10px] text-ink-muted">
+                          {formatBytes(file.size_bytes ?? file.text?.length ?? 0)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => removeAttachment(idx)}
+                          aria-label={`Retirer ${file.name}`}
+                          className="rounded p-0.5 text-ink-muted transition-colors hover:bg-canvas hover:text-ink"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+              {attachmentError && (
+                <p
+                  role="alert"
+                  className="mb-2 px-1 text-[11px] font-medium text-red-400"
+                >
+                  {attachmentError}
+                </p>
+              )}
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle px-1 pt-2">
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={sending || attachments.length >= MAX_ATTACHMENTS}
+                    title={`Joindre un fichier (max ${MAX_ATTACHMENTS}, ${formatBytes(MAX_ATTACHMENT_BYTES)}/fichier)`}
+                    aria-label="Joindre un fichier"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface-3 text-ink-secondary transition-colors hover:border-accent-border hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                  </button>
                   {agents.length > 1 && (
                     <Select
                       aria-label="Choisir un assistant"

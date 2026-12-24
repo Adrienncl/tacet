@@ -631,12 +631,16 @@ impl ApiClient {
         session_id: &str,
         prompt: &str,
         agent: Option<&str>,
+        attachments: Option<&[Value]>,
     ) -> Result<Value, DashboardError> {
         let segment = encode_session_id(session_id)?;
         let path = format!("/v1/sessions/{segment}/turns");
         let mut payload = json!({ "prompt": prompt });
         if let Some(agent) = agent.map(str::trim).filter(|value| !value.is_empty()) {
             payload["agent"] = json!(agent);
+        }
+        if let Some(attachments) = attachments.filter(|items| !items.is_empty()) {
+            payload["attachments"] = json!(attachments);
         }
         self.post_long_json_value(&path, Some(&payload)).await
     }
@@ -710,6 +714,18 @@ impl ApiClient {
         let path = format!("/v1/approvals/{segment}/{action}");
         let payload = json!({});
         self.post_json_value(&path, Some(&payload)).await
+    }
+
+    /// Fetches `GET /v1/triggers`.
+    pub async fn get_triggers(&self) -> Result<Value, DashboardError> {
+        self.get_json_value("/v1/triggers").await
+    }
+
+    /// Triggers an immediate bounded multi-source poll via `POST /v1/triggers/poll`.
+    pub async fn poll_triggers(&self) -> Result<Value, DashboardError> {
+        let payload = json!({});
+        self.post_json_value("/v1/triggers/poll", Some(&payload))
+            .await
     }
 
     /// Lists isolated per-agent browser sessions via `GET /v1/browser/sessions`.

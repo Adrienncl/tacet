@@ -298,10 +298,11 @@ async fn send_turn(
     session: String,
     prompt: String,
     agent: Option<String>,
+    attachments: Option<Vec<Value>>,
 ) -> Result<Value, String> {
     let backend = state.backend()?;
     backend
-        .send_turn(&session, &prompt, agent.as_deref())
+        .send_turn(&session, &prompt, agent.as_deref(), attachments.as_deref())
         .await
         .map_err(|error| error.message)
 }
@@ -541,6 +542,18 @@ async fn fetch_routine_runs(
         .list_routine_runs(&id, limit.unwrap_or(20))
         .await
         .map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn fetch_triggers(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.get_triggers().await.map_err(|error| error.message)
+}
+
+#[tauri::command]
+async fn poll_triggers(state: State<'_, AppState>) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend.poll_triggers().await.map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -1007,6 +1020,8 @@ fn main() {
             update_routine,
             delete_routine,
             run_routine,
+            fetch_triggers,
+            poll_triggers,
             fetch_routine_runs,
             launch_task,
             validate_pr,

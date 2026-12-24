@@ -170,8 +170,11 @@ impl DashboardBackend {
         session_id: &str,
         prompt: &str,
         agent: Option<&str>,
+        attachments: Option<&[Value]>,
     ) -> Result<Value, DashboardError> {
-        self.client.send_turn(session_id, prompt, agent).await
+        self.client
+            .send_turn(session_id, prompt, agent, attachments)
+            .await
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> Result<Value, DashboardError> {
@@ -267,6 +270,14 @@ impl DashboardBackend {
 
     pub async fn list_routine_runs(&self, id: &str, limit: usize) -> Result<Value, DashboardError> {
         self.client.list_routine_runs(id, limit).await
+    }
+
+    pub async fn get_triggers(&self) -> Result<Value, DashboardError> {
+        self.client.get_triggers().await
+    }
+
+    pub async fn poll_triggers(&self) -> Result<Value, DashboardError> {
+        self.client.poll_triggers().await
     }
 
     pub async fn get_task(&self, task_id: &str) -> Result<Value, DashboardError> {

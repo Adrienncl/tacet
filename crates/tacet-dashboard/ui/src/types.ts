@@ -65,6 +65,13 @@ export interface MessageView {
   created_at: string;
 }
 
+export interface TurnAttachment {
+  name: string;
+  mime_type: string;
+  text?: string;
+  size_bytes?: number;
+}
+
 export interface SessionDetailView {
   id: string;
   title?: string | null;
@@ -214,6 +221,28 @@ export interface RoutineRunItem {
   error?: string | null;
   created_at?: number;
   updated_at?: number;
+}
+
+export interface TriggerSourceStatus {
+  source: string;
+  label: string;
+  configured: boolean;
+  rules: number;
+  observed: number;
+  detail?: string;
+}
+
+export interface TriggerStatusView {
+  schema_version?: number;
+  generated_at?: number;
+  rules_path?: string;
+  state_path?: string;
+  sources: TriggerSourceStatus[];
+  queue_len: number;
+  seen_count: number;
+  audit_len: number;
+  dropped_overflow: number;
+  observed_count: number;
 }
 
 export interface MemoryEntry {

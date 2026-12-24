@@ -146,14 +146,25 @@ export const api = {
     isTauriRuntime()
       ? invoke<SessionDetailView>("fetch_session", { session })
       : httpTransport.api.fetchSession(session),
-  sendTurn: (session: string, prompt: string, agent?: string) =>
+  sendTurn: (
+    session: string,
+    prompt: string,
+    agent?: string,
+    attachments?: Array<{
+      name: string;
+      mime_type: string;
+      text?: string;
+      size_bytes?: number;
+    }>,
+  ) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("send_turn", {
           session,
           prompt,
           agent: agent || undefined,
+          attachments: attachments?.length ? attachments : undefined,
         })
-      : httpTransport.api.sendTurn(session, prompt, agent),
+      : httpTransport.api.sendTurn(session, prompt, agent, attachments),
   interruptSession: (session: string) =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("interrupt_session", { session })
@@ -245,6 +256,14 @@ export const api = {
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_routine_runs", { id, limit })
       : httpTransport.api.fetchRoutineRuns(id, limit),
+  fetchTriggers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("fetch_triggers")
+      : httpTransport.api.fetchTriggers(),
+  pollTriggers: () =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("poll_triggers")
+      : httpTransport.api.pollTriggers(),
   launchTask: (
     input: string,
     options?: { push?: boolean; pr?: boolean; agent?: string },
