@@ -47,7 +47,10 @@ use tacet_store::{
 use tacet_tools::process::{configure_process_group, ProcessGroupGuard};
 
 use crate::agents_admin::{resolve_mention_routing, MentionRouting};
-use crate::api::{router as api_router, serve as serve_api, ApiState, EventHub, StreamEvent};
+use crate::api::{
+    router as api_router, router_local_ipc as api_router_local_ipc, serve as serve_api, ApiState,
+    EventHub, StreamEvent,
+};
 use crate::approval::{
     ApprovalManager, ApprovalWaitOutcome, DaemonApprovalGate, MAX_PENDING_APPROVALS,
 };
@@ -64,6 +67,7 @@ use crate::error::DaemonError;
 use crate::health::{
     now_unix, EmergencyStopHealth, HealthManager, HealthState, SchedulerHealth, TaskBudgetHealth,
 };
+use crate::ipc::{bind_api_ipc_listener, remove_api_ipc_socket, serve_api_ipc};
 use crate::memory_tools::{
     apply_system_context_addendum, format_agent_context_block, load_scoped_memory_for_turn,
     RecallMemoryTool, SaveMemoryTool,
@@ -595,10 +599,19 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 return Err(DaemonError::ApiBind(err));
             }
         };
+        let api_ipc_listener = match bind_api_ipc_listener(&config.api_socket_path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                remove_socket(&config.socket_path);
+                return Err(err);
+            }
+        };
+        let api_ipc_path = api_ipc_listener.path().to_path_buf();
         let api_token = match resolve_api_token(&config) {
             Ok(token) => token,
             Err(err) => {
                 remove_socket(&config.socket_path);
+                remove_api_ipc_socket(&api_ipc_path);
                 return Err(err);
             }
         };
@@ -610,6 +623,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 Ok(store) => store,
                 Err(err) => {
                     remove_socket(&config.socket_path);
+                    remove_api_ipc_socket(&api_ipc_path);
                     return Err(err.into());
                 }
             };
@@ -617,6 +631,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             Ok(store) => store,
             Err(err) => {
                 remove_socket(&config.socket_path);
+                remove_api_ipc_socket(&api_ipc_path);
                 return Err(err.into());
             }
         };
@@ -628,6 +643,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             Ok(_) => {}
             Err(err) => {
                 remove_socket(&config.socket_path);
+                remove_api_ipc_socket(&api_ipc_path);
                 return Err(err.into());
             }
         }
@@ -642,12 +658,14 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             Ok(_) => {}
             Err(err) => {
                 remove_socket(&config.socket_path);
+                remove_api_ipc_socket(&api_ipc_path);
                 return Err(err.into());
             }
         }
         let active_ids: Vec<String> = schedules.iter().map(|job| job.id.clone()).collect();
         if let Err(err) = store.prune_scheduler_jobs(&active_ids) {
             remove_socket(&config.socket_path);
+            remove_api_ipc_socket(&api_ipc_path);
             return Err(err.into());
         }
         for job in schedules.iter().filter(|job| job.enabled) {
@@ -655,6 +673,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 Some(next) => next,
                 None => {
                     remove_socket(&config.socket_path);
+                    remove_api_ipc_socket(&api_ipc_path);
                     return Err(DaemonError::ScheduleConfig(format!(
                         "schedule '{}' has no upcoming occurrence",
                         job.id
@@ -665,6 +684,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 store.initialize_scheduler_job(&job.id, &job.session_id, next_run_at, clock_now)
             {
                 remove_socket(&config.socket_path);
+                remove_api_ipc_socket(&api_ipc_path);
                 return Err(err.into());
             }
         }
@@ -676,6 +696,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 Ok(summary) => summary,
                 Err(err) => {
                     remove_socket(&config.socket_path);
+                    remove_api_ipc_socket(&api_ipc_path);
                     return Err(err.into());
                 }
             };
@@ -683,6 +704,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             Ok(stopped_at) => stopped_at,
             Err(err) => {
                 remove_socket(&config.socket_path);
+                remove_api_ipc_socket(&api_ipc_path);
                 return Err(err.into());
             }
         };
@@ -692,6 +714,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 Ok(usage) => usage,
                 Err(err) => {
                     remove_socket(&config.socket_path);
+                    remove_api_ipc_socket(&api_ipc_path);
                     return Err(err.into());
                 }
             };
@@ -714,6 +737,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         }
         if let Err(err) = initialize_health(&health, initial_scheduler_health) {
             remove_socket(&config.socket_path);
+            remove_api_ipc_socket(&api_ipc_path);
             return Err(err);
         }
 
@@ -848,11 +872,17 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             });
         }
         {
+            let ipc_app = api_router_local_ipc(api_state.clone());
             let app = api_router(api_state);
             let api_shutdown = shutdown_rx.clone();
+            let ipc_shutdown = shutdown_rx.clone();
             tasks.spawn(async move {
                 serve_api(api_listener, app, api_shutdown).await;
                 log_event("info", "api_server_stopped", json!({}));
+            });
+            tasks.spawn(async move {
+                serve_api_ipc(api_ipc_listener, ipc_app, ipc_shutdown).await;
+                log_event("info", "api_ipc_server_stopped", json!({}));
             });
         }
         let mut watch_open = true;
@@ -922,6 +952,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             while tasks.join_next().await.is_some() {}
             write_final_health(&health, HealthState::Stopped);
             remove_socket(&socket_path);
+            remove_api_ipc_socket(&api_ipc_path);
             log_event(
                 "warn",
                 "daemon_shutdown_forced",
@@ -977,6 +1008,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             while tasks.join_next().await.is_some() {}
             write_final_health(&health, HealthState::Stopped);
             remove_socket(&socket_path);
+            remove_api_ipc_socket(&api_ipc_path);
             log_event("warn", "daemon_shutdown_forced", json!({"reason": reason}));
             return Err(if reason == "grace_expired" {
                 DaemonError::ShutdownTimedOut
@@ -992,10 +1024,12 @@ impl<P: LlmProvider + 'static> Daemon<P> {
         state.abort_tasks();
         if let Err(err) = lock_health(&health).set_state(HealthState::Stopped) {
             remove_socket(&socket_path);
+            remove_api_ipc_socket(&api_ipc_path);
             log_event("error", "health_write_failed", json!({"kind": err.code()}));
             return Err(err);
         }
         remove_socket(&socket_path);
+        remove_api_ipc_socket(&api_ipc_path);
         log_event("info", "daemon_stopped", json!({}));
         Ok(())
     }

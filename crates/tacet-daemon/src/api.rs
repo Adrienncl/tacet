@@ -489,8 +489,33 @@ impl<P: LlmProvider> ApiState<P> {
     }
 }
 
+/// Marker extension inserted into requests accepted over the owner-only
+/// local OS IPC listener (Unix domain socket or Windows Named Pipe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalIpcTrusted;
+
+fn is_local_ipc(extensions: &axum::http::Extensions) -> bool {
+    extensions.get::<LocalIpcTrusted>().is_some()
+}
+
 pub(crate) fn router<P: LlmProvider + 'static>(state: ApiState<P>) -> Router {
     Router::new().fallback(handle_request).with_state(state)
+}
+
+/// Router used exclusively by the owner-only local OS IPC listener.
+/// Every request arriving through this router is tagged as trusted local IPC.
+pub(crate) fn router_local_ipc<P: LlmProvider + 'static>(state: ApiState<P>) -> Router {
+    Router::new()
+        .fallback(handle_request_local_ipc)
+        .with_state(state)
+}
+
+async fn handle_request_local_ipc<P: LlmProvider + 'static>(
+    state: State<ApiState<P>>,
+    mut request: Request,
+) -> Response {
+    request.extensions_mut().insert(LocalIpcTrusted);
+    handle_request(state, request).await
 }
 
 /// Serves the API with hard HTTP/1 head limits and graceful connection shutdown.
@@ -546,11 +571,13 @@ pub(crate) async fn serve(
     }
 }
 
-async fn serve_connection(
-    stream: tokio::net::TcpStream,
+pub(crate) async fn serve_connection<S>(
+    stream: S,
     app: Router,
     mut shutdown: watch::Receiver<ShutdownPhase>,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let mut builder = http1::Builder::new();
     builder
         .max_header_size(MAX_HTTP_HEADER_BYTES)
@@ -668,7 +695,9 @@ async fn handle_request<P: LlmProvider + 'static>(
     State(state): State<ApiState<P>>,
     request: Request,
 ) -> Response {
-    if !has_allowed_host(request.headers(), state.api_public_url.as_ref()) {
+    if !is_local_ipc(request.extensions())
+        && !has_allowed_host(request.headers(), state.api_public_url.as_ref())
+    {
         return error_response(
             StatusCode::FORBIDDEN,
             "forbidden_host",
@@ -1011,6 +1040,9 @@ fn origin_prelude<P: LlmProvider>(state: &ApiState<P>, request: &Request) -> Res
             "write routes do not accept query parameters, including tokens",
         ));
     }
+    if is_local_ipc(request.extensions()) {
+        return Ok(());
+    }
     if !has_allowed_origin(request.headers(), state.api_public_url.as_ref()) {
         return Err(error_response(
             StatusCode::FORBIDDEN,
@@ -1033,6 +1065,7 @@ async fn write_prelude<P: LlmProvider>(
     state: &ApiState<P>,
     headers: &HeaderMap,
     query: Option<&str>,
+    trusted_local_ipc: bool,
 ) -> Result<(), Response> {
     if query.is_some_and(|value| !value.is_empty()) {
         return Err(error_response(
@@ -1040,6 +1073,9 @@ async fn write_prelude<P: LlmProvider>(
             "query_not_allowed",
             "write routes do not accept query parameters, including tokens",
         ));
+    }
+    if trusted_local_ipc {
+        return Ok(());
     }
     if !has_allowed_origin(headers, state.api_public_url.as_ref()) {
         return Err(error_response(
@@ -1335,7 +1371,14 @@ async fn handle_post_session<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1428,7 +1471,14 @@ async fn handle_patch_session<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let session_id = match decode_segment(raw_id).and_then(|id| {
@@ -1488,7 +1538,14 @@ async fn handle_delete_session<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let session_id = match decode_segment(raw_id).and_then(|id| {
@@ -1522,7 +1579,14 @@ async fn handle_post_turn<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let session_id = match decode_segment(raw_id).and_then(|id| {
@@ -1635,7 +1699,14 @@ async fn handle_post_interrupt<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let session_id = match decode_segment(raw_id).and_then(|id| {
@@ -1675,7 +1746,14 @@ async fn handle_post_task<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1823,7 +1901,14 @@ async fn handle_post_validate_pr<P: LlmProvider + 'static>(
     request: Request,
     raw_number: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let number = match parse_pr_number(raw_number) {
@@ -1860,7 +1945,14 @@ async fn handle_post_emergency_stop<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1899,7 +1991,14 @@ async fn handle_post_emergency_reset<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1936,7 +2035,14 @@ async fn handle_post_team_stop<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -1973,7 +2079,14 @@ async fn handle_post_agent_stop<P: LlmProvider + 'static>(
     request: Request,
     raw_name: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let name = match decode_segment(raw_name).and_then(|raw| {
@@ -2078,7 +2191,14 @@ async fn handle_post_pairing_codes<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     if let Err(failure) = read_empty_or_json_body(request).await {
@@ -2343,7 +2463,14 @@ async fn handle_post_auth_sessions_revoke<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let cookie_token = session_cookie_token(request.headers()).map(str::to_string);
@@ -2769,7 +2896,14 @@ async fn handle_post_connector<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -2807,7 +2941,14 @@ async fn handle_delete_connector<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let id = match parse_connector_id(raw_id) {
@@ -2886,7 +3027,14 @@ async fn handle_post_memory<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -2925,7 +3073,14 @@ async fn handle_put_memory<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let id = match parse_memory_id(raw_id) {
@@ -2962,7 +3117,14 @@ async fn handle_delete_memory<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let id = match parse_memory_id(raw_id) {
@@ -2987,7 +3149,14 @@ async fn handle_post_memory_purge<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -3432,7 +3601,14 @@ async fn handle_post_routine<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -3471,7 +3647,14 @@ async fn handle_put_routine<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let id = match decode_routine_id(raw_id) {
@@ -3516,7 +3699,14 @@ async fn handle_delete_routine<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let id = match decode_routine_id(raw_id) {
@@ -3542,7 +3732,14 @@ async fn handle_post_routine_run<P: LlmProvider + 'static>(
     request: Request,
     raw_id: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let id = match decode_routine_id(raw_id) {
@@ -4158,7 +4355,14 @@ async fn handle_post_triggers_poll<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     if state.daemon.emergency_stop_active() {
@@ -4346,9 +4550,13 @@ async fn handle_post_approval_decision<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    let panel_session_id = match require_paired_session_cookie(&state, request.headers()).await {
-        Ok(session_id) => session_id,
-        Err(response) => return response,
+    let panel_session_id = if is_local_ipc(request.extensions()) {
+        "local-ipc".to_string()
+    } else {
+        match require_paired_session_cookie(&state, request.headers()).await {
+            Ok(session_id) => session_id,
+            Err(response) => return response,
+        }
     };
     if let Err(failure) = read_json_body(request).await {
         return failure_response(failure);
@@ -4477,7 +4685,14 @@ async fn handle_post_browser_session<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let actor = browser_actor(&state, request.headers()).await;
@@ -4518,12 +4733,20 @@ async fn handle_post_browser_action<P: LlmProvider + 'static>(
         if let Err(response) = origin_prelude(&state, &request) {
             return response;
         }
-        if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
-            return response;
+        if !is_local_ipc(request.extensions()) {
+            if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
+                return response;
+            }
         }
         "panel"
     } else {
-        if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await
+        if let Err(response) = write_prelude(
+            &state,
+            request.headers(),
+            request.uri().query(),
+            is_local_ipc(request.extensions()),
+        )
+        .await
         {
             return response;
         }
@@ -4583,8 +4806,10 @@ async fn handle_post_browser_takeover<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
-        return response;
+    if !is_local_ipc(request.extensions()) {
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
+            return response;
+        }
     }
     let actor = "panel";
     let agent = match decode_agent_name(raw_agent) {
@@ -4617,8 +4842,10 @@ async fn handle_post_browser_handback<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
-        return response;
+    if !is_local_ipc(request.extensions()) {
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
+            return response;
+        }
     }
     let actor = "panel";
     let agent = match decode_agent_name(raw_agent) {
@@ -4648,7 +4875,14 @@ async fn handle_post_browser_teardown<P: LlmProvider + 'static>(
     request: Request,
     raw_agent: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let actor = browser_actor(&state, request.headers()).await;
@@ -4683,8 +4917,10 @@ async fn handle_post_browser_tab_permission<P: LlmProvider + 'static>(
     if let Err(response) = origin_prelude(&state, &request) {
         return response;
     }
-    if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
-        return response;
+    if !is_local_ipc(request.extensions()) {
+        if let Err(response) = require_paired_browser_cookie(&state, request.headers()).await {
+            return response;
+        }
     }
     let actor = "panel";
     let agent = match decode_agent_name(raw_agent) {
@@ -4776,7 +5012,14 @@ async fn handle_put_permissions<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -4917,7 +5160,14 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -5174,7 +5424,14 @@ async fn handle_post_agent<P: LlmProvider + 'static>(
     state: ApiState<P>,
     request: Request,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let body = match read_json_body(request).await {
@@ -5217,7 +5474,14 @@ async fn handle_put_agent<P: LlmProvider + 'static>(
     request: Request,
     raw_name: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let name = match route_agent_name(raw_name) {
@@ -5262,7 +5526,14 @@ async fn handle_delete_agent<P: LlmProvider + 'static>(
     request: Request,
     raw_name: &str,
 ) -> Response {
-    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
         return response;
     }
     let name = match route_agent_name(raw_name) {
