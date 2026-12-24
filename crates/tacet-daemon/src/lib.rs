@@ -20,6 +20,7 @@ mod ipc;
 mod memory_tools;
 mod notifications;
 mod protocol;
+mod random;
 mod scheduler;
 mod team;
 mod triggers;
