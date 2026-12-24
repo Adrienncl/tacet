@@ -160,6 +160,9 @@ async fn main() {
             "TACET_BROWSER_NETWORK_POLICY",
             DEFAULT_BROWSER_NETWORK_POLICY_PATH,
         ),
+        browser_backend_preference: tacet_daemon::BrowserBackendPreference::parse(
+            env::var("TACET_BROWSER_MODE").ok().as_deref(),
+        ),
         triggers_rules_path: env_path("TACET_TRIGGERS_RULES_PATH", ".tacet/triggers.json"),
         triggers_state_path: env_path("TACET_TRIGGERS_STATE_PATH", ".tacet/triggers-state.json"),
         triggers_poll_interval: tacet_daemon::parse_triggers_poll_interval(

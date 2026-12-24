@@ -282,6 +282,23 @@ fn sanitize_error_code(value: Option<&str>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+fn sanitize_display_name(value: &str, fallback: &str, max_chars: usize) -> String {
+    let redacted = tacet_core::redact::redact_secrets(value);
+    let cleaned: String = redacted
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn sanitize_pr_url(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_URL_CHARS {
@@ -364,6 +381,43 @@ pub fn notification_text(event: &EventRecord, task_report: Option<&Value>) -> Op
             sanitize_label(job_id, MAX_LABEL_CHARS),
             sanitize_error_code(error_code.as_deref())
         ),
+        EventRecord::ToolApprovalRequested {
+            tool_name,
+            created_at,
+            expires_at,
+            ..
+        } => {
+            // Never include raw tool arguments or approval payloads in notifications.
+            let tool = sanitize_label(tool_name, MAX_LABEL_CHARS);
+            let ttl_secs = expires_at.saturating_sub(*created_at);
+            if ttl_secs > 0 {
+                format!("Approval required for tool {tool} (expires in {ttl_secs}s)")
+            } else {
+                format!("Approval required for tool {tool}")
+            }
+        }
+        EventRecord::RoutineRunFinished {
+            routine_id,
+            routine_name,
+            status,
+            error_code,
+            ..
+        } => {
+            let safe_id = sanitize_label(routine_id, MAX_LABEL_CHARS);
+            let label = sanitize_display_name(routine_name, &safe_id, MAX_LABEL_CHARS);
+            match status.as_str() {
+                "success" => format!("Routine {label} succeeded"),
+                "denied" => format!(
+                    "Routine {label} denied: {}",
+                    sanitize_error_code(error_code.as_deref())
+                ),
+                other => format!(
+                    "Routine {label} {}: {}",
+                    sanitize_label(other, MAX_ACTOR_CHARS),
+                    sanitize_error_code(error_code.as_deref())
+                ),
+            }
+        }
         _ => return None,
     };
     Some(bound_text(text))
@@ -592,6 +646,73 @@ mod tests {
         assert_eq!(
             notification_text(&scheduler, None).as_deref(),
             Some("Scheduled job nightly failed: task_budget_exceeded")
+        );
+    }
+
+    #[test]
+    fn message_builder_covers_approval_and_routine_without_leaking_secrets() {
+        let secret = "sk-synthetic-super-secret-value-1234567890";
+        let approval = EventRecord::ToolApprovalRequested {
+            approval_id: "apr-1".to_string(),
+            tool_name: "run_shell".to_string(),
+            arguments_json: format!(r#"{{"command":"curl -H Authorization:{secret}"}}"#),
+            created_at: 100,
+            expires_at: 220,
+        };
+        let rendered = notification_text(&approval, None).expect("approval notification");
+        assert_eq!(
+            rendered,
+            "Approval required for tool run_shell (expires in 120s)"
+        );
+        assert!(!rendered.contains(secret));
+        assert!(!rendered.contains("curl"));
+
+        let approval_no_ttl = EventRecord::ToolApprovalRequested {
+            approval_id: "apr-2".to_string(),
+            tool_name: "write_file".to_string(),
+            arguments_json: r#"{"content":"hidden"}"#.to_string(),
+            created_at: 200,
+            expires_at: 200,
+        };
+        assert_eq!(
+            notification_text(&approval_no_ttl, None).as_deref(),
+            Some("Approval required for tool write_file")
+        );
+
+        let routine_ok = EventRecord::RoutineRunFinished {
+            routine_id: "rtn-1".to_string(),
+            routine_name: "Morning digest".to_string(),
+            run_id: "run-1".to_string(),
+            status: "success".to_string(),
+            error_code: None,
+        };
+        assert_eq!(
+            notification_text(&routine_ok, None).as_deref(),
+            Some("Routine Morning digest succeeded")
+        );
+
+        let routine_denied = EventRecord::RoutineRunFinished {
+            routine_id: "rtn-2".to_string(),
+            routine_name: format!("Sync {secret}"),
+            run_id: "run-2".to_string(),
+            status: "denied".to_string(),
+            error_code: Some("approval_expired".to_string()),
+        };
+        let rendered_denied =
+            notification_text(&routine_denied, None).expect("denied routine notification");
+        assert!(rendered_denied.contains("denied: approval_expired"));
+        assert!(!rendered_denied.contains(secret));
+
+        let routine_failed = EventRecord::RoutineRunFinished {
+            routine_id: "rtn-3".to_string(),
+            routine_name: "".to_string(),
+            run_id: "run-3".to_string(),
+            status: "failed".to_string(),
+            error_code: Some("emergency_stop_active".to_string()),
+        };
+        assert_eq!(
+            notification_text(&routine_failed, None).as_deref(),
+            Some("Routine rtn-3 failed: emergency_stop_active")
         );
     }
 }

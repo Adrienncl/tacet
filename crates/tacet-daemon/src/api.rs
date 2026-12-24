@@ -4394,9 +4394,10 @@ fn browser_failure(error: BrowserError) -> ApiFailure {
         | "browser_tab_limit_reached" => StatusCode::CONFLICT,
         "browser_tab_permission_required" | "browser_network_denied" => StatusCode::FORBIDDEN,
         "too_many_browser_sessions" => StatusCode::TOO_MANY_REQUESTS,
-        "browser_profile_error" | "internal_error" | "browser_internal_error" => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        "browser_profile_error"
+        | "browser_backend_unavailable"
+        | "internal_error"
+        | "browser_internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     };
     ApiFailure::new(status, error.code(), error.message())

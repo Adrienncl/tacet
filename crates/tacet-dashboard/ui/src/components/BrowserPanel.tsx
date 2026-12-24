@@ -97,6 +97,10 @@ export function BrowserPanel({
   const selectedSession =
     sessions.find((session) => session.agent === selectedAgent) ?? null;
   const humanControl = selectedSession?.control === "human";
+  const isCdpBackend = selectedSession?.backend_mode === "cdp";
+  const isRasterPreview =
+    selectedSession?.preview?.mime === "image/jpeg" ||
+    selectedSession?.preview?.mime === "image/png";
 
   const runAction = async (
     key: string,
@@ -382,9 +386,16 @@ export function BrowserPanel({
                     {selectedSession.downloads.length} téléchargement(s)
                   </div>
                 </div>
-                <Badge tone={humanControl ? "accent" : "success"} dot>
-                  {humanControl ? "Contrôle humain" : "Contrôle agent"}
-                </Badge>
+                <div className="flex shrink-0 flex-col items-end gap-1">
+                  <Badge tone={humanControl ? "accent" : "success"} dot>
+                    {humanControl ? "Contrôle humain" : "Contrôle agent"}
+                  </Badge>
+                  <Badge tone={isCdpBackend ? "success" : "warning"}>
+                    {isCdpBackend
+                      ? "CDP"
+                      : "Mode simulé (Chromium non détecté)"}
+                  </Badge>
+                </div>
               </div>
               <Button
                 variant={humanControl ? "success" : "danger-subtle"}
@@ -403,7 +414,11 @@ export function BrowserPanel({
                 <img
                   src={selectedSession.preview.data_uri}
                   alt={`Aperçu en direct du navigateur de ${selectedSession.agent}`}
-                  className="aspect-[16/10] w-full bg-surface-2 object-cover"
+                  className={
+                    isRasterPreview
+                      ? "aspect-[16/10] w-full bg-surface-2 object-contain"
+                      : "aspect-[16/10] w-full bg-surface-2 object-cover"
+                  }
                 />
               ) : (
                 <div className="flex aspect-[16/10] w-full items-center justify-center bg-surface-2 text-xs text-ink-muted">
