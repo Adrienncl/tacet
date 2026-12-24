@@ -86,7 +86,7 @@ Procedure:
 
 ## Local checks before opening a PR
 
-Prerequisites are stable Rust with the `rustfmt` and `clippy` components. Workspace-wide checks and the desktop dashboard also need the Tauri Linux libraries listed in the README (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev`, `librsvg2-dev`); building the install script targets only `tacet-cli` and `tacet-daemon`.
+Prerequisites are stable Rust with the `rustfmt` and `clippy` components. Workspace-wide checks and the desktop dashboard also need the Tauri Linux libraries listed in the README (`libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libsoup-3.0-dev`, `libjavascriptcoregtk-4.1-dev`, `librsvg2-dev`); building the install script targets only `tacet-cli` and `tacet-daemon`. For a native Windows local build (rustup/MSVC Build Tools, Node.js 22 for the UI assets, Tauri CLI, and `scripts/dev-windows.ps1`), see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ```bash
 cargo fmt --all -- --check
