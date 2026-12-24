@@ -13,8 +13,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::{is_loopback_base_url, ApiConfig};
+use crate::config::{is_loopback_base_url, ApiConfig, LocalIpcEndpoint};
 use crate::error::{DashboardError, ErrorKind};
+use crate::ipc::send_ipc_request;
 use crate::models::{ArchivePage, HealthSnapshot, MetricsPage, SessionDetail, SessionsPage};
 
 /// Default page size for `GET /v1/sessions`.
@@ -62,6 +63,7 @@ struct AuthCredentials {
 pub struct AuthStatus {
     pub authenticated: bool,
     pub mode: String,
+    pub requires_pairing: bool,
 }
 
 /// Bounds applied to every HTTP request and response body.
@@ -96,6 +98,7 @@ impl Default for ClientLimits {
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
+    ipc_endpoint: Option<LocalIpcEndpoint>,
     http: Client,
     pr_validate_http: Client,
     turn_http: Client,
@@ -143,9 +146,15 @@ impl ApiClient {
             limits.connect_timeout,
         )?;
         let base_url = config.base_url().to_string();
-        let initial_cookie = session_store_path
-            .as_deref()
-            .and_then(|path| load_persisted_session_cookie(path, &base_url));
+        let ipc_endpoint = config.ipc_endpoint().cloned();
+        // On the OS IPC transport, never load persisted pairing cookies.
+        let initial_cookie = if ipc_endpoint.is_some() {
+            None
+        } else {
+            session_store_path
+                .as_deref()
+                .and_then(|path| load_persisted_session_cookie(path, &base_url))
+        };
         let auth = AuthCredentials {
             bearer_token: None,
             session_cookie: initial_cookie,
@@ -153,6 +162,7 @@ impl ApiClient {
         };
         Ok(Self {
             base_url,
+            ipc_endpoint,
             http,
             pr_validate_http,
             turn_http,
@@ -163,8 +173,25 @@ impl ApiClient {
         })
     }
 
+    /// Returns the configured local OS IPC endpoint, if any.
+    pub fn ipc_endpoint(&self) -> Option<&LocalIpcEndpoint> {
+        self.ipc_endpoint.as_ref()
+    }
+
+    /// Returns `true` when this client communicates over local OS IPC.
+    pub fn is_local_ipc(&self) -> bool {
+        self.ipc_endpoint.is_some()
+    }
+
     /// Returns a secret-free summary of whether write auth is configured.
     pub fn auth_status(&self) -> AuthStatus {
+        if self.ipc_endpoint.is_some() {
+            return AuthStatus {
+                authenticated: true,
+                mode: "local_ipc".to_string(),
+                requires_pairing: false,
+            };
+        }
         let guard = self
             .auth
             .read()
@@ -173,16 +200,19 @@ impl ApiClient {
             AuthStatus {
                 authenticated: true,
                 mode: "paired".to_string(),
+                requires_pairing: false,
             }
         } else if guard.bearer_token.is_some() {
             AuthStatus {
                 authenticated: true,
                 mode: "token".to_string(),
+                requires_pairing: false,
             }
         } else {
             AuthStatus {
                 authenticated: false,
                 mode: "none".to_string(),
+                requires_pairing: true,
             }
         }
     }
@@ -246,6 +276,24 @@ impl ApiClient {
     }
 
     async fn get_bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, DashboardError> {
+        if let Some(endpoint) = &self.ipc_endpoint {
+            let response = send_ipc_request(
+                endpoint,
+                "GET",
+                path,
+                None,
+                "application/json",
+                self.limits.request_timeout,
+                self.limits.connect_timeout,
+                max_bytes,
+            )
+            .await?;
+            if !response.status.is_success() {
+                let code = parse_error_code_from_bytes(&response.body);
+                return Err(error_for_status(response.status, code.as_deref()));
+            }
+            return Ok(response.body);
+        }
         let url = self.endpoint(path);
         let request = self
             .attach_auth(self.http.get(&url))
@@ -272,6 +320,54 @@ impl ApiClient {
         body: Option<&Value>,
         max_bytes: usize,
     ) -> Result<(Vec<u8>, Vec<String>), DashboardError> {
+        self.send_json_request_with_timeout(
+            client,
+            method,
+            path,
+            body,
+            max_bytes,
+            self.limits.request_timeout,
+        )
+        .await
+    }
+
+    async fn send_json_request_with_timeout(
+        &self,
+        client: &Client,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&Value>,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, Vec<String>), DashboardError> {
+        if let Some(endpoint) = &self.ipc_endpoint {
+            let encoded_body = body
+                .map(serde_json::to_vec)
+                .transpose()
+                .map_err(|_| invalid_json_error())?;
+            let response = send_ipc_request(
+                endpoint,
+                method.as_str(),
+                path,
+                encoded_body.as_deref(),
+                "application/json",
+                timeout,
+                self.limits.connect_timeout,
+                max_bytes,
+            )
+            .await?;
+            if !response.status.is_success() {
+                let code = parse_error_code_from_bytes(&response.body);
+                return Err(error_for_status(response.status, code.as_deref()));
+            }
+            let set_cookies = response
+                .headers
+                .into_iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| value)
+                .collect();
+            return Ok((response.body, set_cookies));
+        }
         let url = self.endpoint(path);
         let mut request = self
             .attach_auth(client.request(method, &url))
@@ -340,12 +436,13 @@ impl ApiClient {
         let empty = json!({});
         let payload = body.unwrap_or(&empty);
         let (bytes, _) = self
-            .send_json_request(
+            .send_json_request_with_timeout(
                 &self.turn_http,
                 reqwest::Method::POST,
                 path,
                 Some(payload),
                 self.limits.max_session_detail_bytes,
+                TURN_TIMEOUT,
             )
             .await?;
         serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
@@ -429,11 +526,15 @@ impl ApiClient {
         Ok(self.auth_status())
     }
 
-    /// Silently authenticates against a local loopback daemon by reading the
-    /// default owner-only token file (checking cwd and standard OS user data
-    /// paths) and exchanging it for a paired session cookie. Remote daemon URLs
-    /// are always refused.
+    /// Silently authenticates against a local loopback daemon.
+    ///
+    /// When the client is connected over local OS IPC, returns the trusted
+    /// `local_ipc` status immediately without reading any token file or
+    /// performing pairing. Remote daemon URLs are always refused.
     pub async fn auto_authenticate_local(&self) -> Result<AuthStatus, DashboardError> {
+        if self.ipc_endpoint.is_some() {
+            return Ok(self.auth_status());
+        }
         let candidates = ApiConfig::local_token_candidate_paths();
         self.auto_authenticate_local_from_candidates(&candidates)
             .await
@@ -442,10 +543,15 @@ impl ApiClient {
     /// Silently authenticates against a local loopback daemon by trying each
     /// candidate token path in order, skipping missing files and refusing
     /// insecure or non-regular files.
+    ///
+    /// Skipped immediately when using the local OS IPC transport.
     pub async fn auto_authenticate_local_from_candidates(
         &self,
         candidates: &[PathBuf],
     ) -> Result<AuthStatus, DashboardError> {
+        if self.ipc_endpoint.is_some() {
+            return Ok(self.auth_status());
+        }
         if !is_loopback_base_url(&self.base_url) {
             return Err(DashboardError::new(
                 ErrorKind::InvalidConfig,
@@ -477,10 +583,15 @@ impl ApiClient {
     /// Silently authenticates against a local loopback daemon using the given
     /// owner-only token file path. The static token is dropped immediately after
     /// minting the single-use pairing code and is never stored or exposed to JS.
+    ///
+    /// Skipped immediately when using the local OS IPC transport.
     pub async fn auto_authenticate_local_from_path(
         &self,
         token_path: &Path,
     ) -> Result<AuthStatus, DashboardError> {
+        if self.ipc_endpoint.is_some() {
+            return Ok(self.auth_status());
+        }
         if !is_loopback_base_url(&self.base_url) {
             return Err(DashboardError::new(
                 ErrorKind::InvalidConfig,
@@ -524,7 +635,11 @@ impl ApiClient {
     }
 
     /// Logs out of the paired session on the daemon and clears local auth.
+    /// No-op on the OS-trusted local IPC transport.
     pub async fn logout(&self) -> Result<AuthStatus, DashboardError> {
+        if self.ipc_endpoint.is_some() {
+            return Ok(self.auth_status());
+        }
         let payload = json!({});
         let _ = self
             .post_json_value("/v1/auth/logout", Some(&payload))
@@ -870,12 +985,13 @@ impl ApiClient {
     pub async fn validate_pr(&self, number: u64) -> Result<Value, DashboardError> {
         let payload = json!({});
         let (bytes, _) = self
-            .send_json_request(
+            .send_json_request_with_timeout(
                 &self.pr_validate_http,
                 reqwest::Method::POST,
                 &format!("/v1/prs/{number}/validate"),
                 Some(&payload),
                 DEFAULT_JSON_MAX_BYTES,
+                PR_VALIDATE_TIMEOUT.max(self.limits.request_timeout),
             )
             .await?;
         serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_json_error())
@@ -1567,6 +1683,10 @@ async fn read_bounded(
 
 async fn read_error_code(response: Response, max_bytes: usize) -> Option<String> {
     let body = read_bounded(response, max_bytes, "").await.ok()?;
+    parse_error_code_from_bytes(&body)
+}
+
+fn parse_error_code_from_bytes(body: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct ErrorEnvelope {
         error: ErrorDetail,
@@ -1575,7 +1695,7 @@ async fn read_error_code(response: Response, max_bytes: usize) -> Option<String>
     struct ErrorDetail {
         code: String,
     }
-    let envelope: ErrorEnvelope = serde_json::from_slice(&body).ok()?;
+    let envelope: ErrorEnvelope = serde_json::from_slice(body).ok()?;
     let code = envelope.error.code;
     if code.is_empty()
         || code.len() > 48
@@ -2131,5 +2251,117 @@ mod tests {
 
         server.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_ipc_client_executes_requests_without_token_or_auth_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("tacet-ipc-client-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("api.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(!req.contains("authorization:"));
+                assert!(!req.contains("cookie:"));
+
+                let resp = if step == 0 {
+                    assert!(req.starts_with("get /v1/settings "));
+                    let body = r#"{"ok":true,"transport":"local_ipc"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    assert!(req.starts_with("post /v1/sessions "));
+                    let body = r#"{"session_id":"ipc-demo-1"}"#;
+                    format!(
+                        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let config = ApiConfig::from_ipc(LocalIpcEndpoint::UnixSocket(sock.clone()));
+        assert!(config.is_local_ipc());
+        let store_path = dir.join("sessions.json");
+        save_persisted_session_cookie(&store_path, config.base_url(), "tacet_session=stale_cookie")
+            .unwrap();
+
+        let client = ApiClient::with_session_store(&config, Some(store_path)).unwrap();
+        assert!(client.is_local_ipc());
+
+        let status = client.auth_status();
+        assert_eq!(
+            status,
+            AuthStatus {
+                authenticated: true,
+                mode: "local_ipc".to_string(),
+                requires_pairing: false,
+            }
+        );
+
+        // Even with a missing token path, auto-auth succeeds immediately via IPC.
+        let missing_token = dir.join("does-not-exist-api-token");
+        let auto_status = client
+            .auto_authenticate_local_from_path(&missing_token)
+            .await
+            .unwrap();
+        assert_eq!(auto_status.mode, "local_ipc");
+        assert!(!auto_status.requires_pairing);
+
+        let settings = client.settings().await.unwrap();
+        assert_eq!(settings["transport"], "local_ipc");
+
+        let created = client.create_session(Some("IPC Session")).await.unwrap();
+        assert_eq!(created["session_id"], "ipc-demo-1");
+
+        // Logout is a safe no-op on OS-trusted local IPC.
+        let after_logout = client.logout().await.unwrap();
+        assert!(after_logout.authenticated);
+        assert_eq!(after_logout.mode, "local_ipc");
+        assert!(!after_logout.requires_pairing);
+
+        server.await.unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_status_requires_pairing_only_when_unauthenticated_over_http() {
+        let client = ApiClient::new(&ApiConfig::default_config()).unwrap();
+        assert_eq!(
+            client.auth_status(),
+            AuthStatus {
+                authenticated: false,
+                mode: "none".to_string(),
+                requires_pairing: true,
+            }
+        );
+
+        client.set_bearer_token(Some("synthetic_token".to_string()));
+        assert_eq!(
+            client.auth_status(),
+            AuthStatus {
+                authenticated: true,
+                mode: "token".to_string(),
+                requires_pairing: false,
+            }
+        );
+
+        client.clear_auth();
+        assert!(client.auth_status().requires_pairing);
     }
 }

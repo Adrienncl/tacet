@@ -143,7 +143,9 @@ async fn connect_daemon(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<DashboardConfigView, String> {
-    let config = ApiConfig::parse_connection(&url).map_err(|error| error.message)?;
+    let config = ApiConfig::parse_connection(&url)
+        .map(ApiConfig::with_preferred_local_ipc)
+        .map_err(|error| error.message)?;
     let next_backend = DashboardBackend::from_config_with_session_store(
         config,
         Some(ApiConfig::default_session_store_path()),
