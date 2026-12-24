@@ -1,4 +1,4 @@
-import { ShieldCheck, X } from "lucide-react";
+import { Globe, ShieldCheck, X } from "lucide-react";
 import type {
   AuthStatus,
   DriverInfo,
@@ -21,6 +21,8 @@ interface DetailsDrawerProps {
   connected: boolean;
   authStatus: AuthStatus;
   emergencyStopped: boolean;
+  browserOpen?: boolean;
+  onToggleBrowser?: () => void;
 }
 
 function compactText(text: string, max = 150): string {
@@ -41,6 +43,8 @@ export function DetailsDrawer({
   connected,
   authStatus,
   emergencyStopped,
+  browserOpen = false,
+  onToggleBrowser,
 }: DetailsDrawerProps) {
   if (!open) return null;
 
@@ -102,6 +106,41 @@ export function DetailsDrawer({
             </div>
           )}
         </section>
+
+        {onToggleBrowser && (
+          <section className="space-y-1.5">
+            <div className="text-[9.5px] font-semibold tracking-[0.04em] text-ink-secondary uppercase">
+              Navigateur isolé
+            </div>
+            <div className="rounded-[9px] border border-border bg-canvas px-2 py-2 text-[11px]">
+              <div className="flex items-center justify-between gap-1.5 font-semibold text-ink">
+                <span className="flex items-center gap-1.5">
+                  <Globe className="h-3.5 w-3.5 text-accent" />
+                  <span>Aperçu en direct</span>
+                </span>
+                {browserOpen && (
+                  <span className="rounded-full bg-accent-soft px-1.5 py-0.5 text-[9.5px] font-semibold text-accent">
+                    Ouvert
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[10px] leading-relaxed text-ink-secondary">
+                Navigateur isolé par agent avec aperçu live et prise de main.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleBrowser();
+                  onClose();
+                }}
+                aria-pressed={browserOpen}
+                className="mt-2 w-full rounded-lg border border-border bg-surface-2 px-2 py-1.5 text-[11px] font-medium text-ink transition-colors hover:bg-surface-3"
+              >
+                {browserOpen ? "Fermer le navigateur" : "Ouvrir le navigateur"}
+              </button>
+            </div>
+          </section>
+        )}
 
         <section className="space-y-1.5">
           <div className="text-[9.5px] font-semibold tracking-[0.04em] text-ink-secondary uppercase">
