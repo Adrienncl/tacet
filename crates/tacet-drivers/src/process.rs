@@ -6,12 +6,40 @@ use tokio::process::Command;
 /// Grace period between `SIGTERM` and `SIGKILL` when terminating a driver.
 const TERMINATE_GRACE: Duration = Duration::from_millis(500);
 
+/// Windows process-creation flag that runs a console program without allocating
+/// a visible console window.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Places the spawned command at the head of a dedicated process group so that
 /// grandchildren (wrappers, tool subprocesses) receive group signals too.
 pub fn configure_process_group(command: &mut Command) {
     #[cfg(unix)]
     command.process_group(0);
     #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// Hides any console window a spawned child process would otherwise allocate.
+///
+/// On Windows the desktop/daemon path has no user terminal, so console
+/// programs (`tacet.exe`, `cmd.exe`, CLI drivers) must be started with
+/// `CREATE_NO_WINDOW`. Other platforms have no such console windows.
+pub fn hide_console_window(command: &mut Command) {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
+/// Standard-library counterpart of [`hide_console_window`].
+pub fn hide_console_window_std(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
     let _ = command;
 }
 

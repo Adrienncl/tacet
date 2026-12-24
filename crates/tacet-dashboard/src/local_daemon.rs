@@ -206,6 +206,14 @@ pub fn spawn_daemon_process(
     if let Some(bind) = loopback_bind_addr(base_url) {
         command.env("TACET_DAEMON_API_BIND", bind);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The daemon keeps its console subsystem for manual terminal use, but
+        // a GUI auto-start must not allocate a visible console window.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command.spawn()
 }
 
@@ -608,5 +616,98 @@ mod tests {
         let result = ensure_local_daemon(&backend, &owned).await;
         assert_eq!(result.status, "not_loopback");
         assert!(!result.spawned);
+    }
+
+    #[cfg(windows)]
+    const CONSOLE_PROBE_SOURCE: &str = r#"use std::env;
+use std::ffi::c_void;
+use std::fs;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetConsoleWindow() -> *mut c_void;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+}
+
+fn main() {
+    let out = env::var("TACET_CONSOLE_PROBE_OUT").expect("probe output path");
+    let hwnd = unsafe { GetConsoleWindow() };
+    let outcome = if hwnd.is_null() {
+        "no-console"
+    } else if unsafe { IsWindowVisible(hwnd) } != 0 {
+        "visible"
+    } else {
+        "hidden-window"
+    };
+    fs::write(out, outcome).expect("write probe result");
+}
+"#;
+
+    #[cfg(windows)]
+    fn compile_console_probe(dir: &Path) -> PathBuf {
+        let source = dir.join("console_probe.rs");
+        fs::write(&source, CONSOLE_PROBE_SOURCE).unwrap();
+        let exe = dir.join("console_probe.exe");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| std::ffi::OsString::from("rustc"));
+        let compiled = std::process::Command::new(&rustc)
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&source)
+            .output()
+            .expect("rustc should be available for the console probe fixture");
+        assert!(
+            compiled.status.success(),
+            "console probe compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        exe
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_daemon_spawn_hides_console_window() {
+        const CHILD_ENV: &str = "TACET_DAEMON_CONSOLE_PROBE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Re-run this test without a console so a daemon spawned without
+            // CREATE_NO_WINDOW would allocate its own console window.
+            use std::os::windows::process::CommandExt;
+            let root = make_temp_dir("daemon_console_parent");
+            let probe_out = root.join("probe.txt");
+            let test_exe = std::env::current_exe().expect("current test binary");
+            let output = std::process::Command::new(test_exe)
+                .arg("--nocapture")
+                .arg("windows_daemon_spawn_hides_console_window")
+                .env(CHILD_ENV, "1")
+                .env("TACET_CONSOLE_PROBE_OUT", &probe_out)
+                .creation_flags(0x0000_0008)
+                .output()
+                .expect("detached test process should spawn");
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                output.status.success(),
+                "detached probe failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let probe_out = PathBuf::from(
+            std::env::var_os("TACET_CONSOLE_PROBE_OUT").expect("probe output path from parent"),
+        );
+        let root = make_temp_dir("daemon_console_child");
+        let probe = compile_console_probe(&root);
+        let mut child = spawn_daemon_process(&probe, "http://127.0.0.1:1", Some(&root), None)
+            .expect("console probe should spawn as daemon");
+        let status = child.wait().expect("daemon probe should exit");
+        assert!(status.success(), "daemon probe failed");
+        let outcome = fs::read_to_string(&probe_out).expect("probe should report visibility");
+        assert_eq!(outcome, "no-console", "daemon process allocated a console window");
+        let _ = fs::remove_dir_all(&root);
     }
 }

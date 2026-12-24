@@ -365,6 +365,7 @@ fn fallback_cmd(command: &str, warn: Option<&str>) -> (Command, bool) {
     cmd.args(args)
         .env_clear()
         .envs(sanitized_env(std::env::vars_os(), false));
+    crate::process::hide_console_window(&mut cmd);
     (cmd, false)
 }
 

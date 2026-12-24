@@ -1496,6 +1496,7 @@ impl<P: LlmProvider + 'static> State<P> {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .kill_on_drop(true);
+                    tacet_drivers::hide_console_window(&mut command);
                     match tokio::time::timeout(Duration::from_secs(60), command.status()).await {
                         Ok(Ok(status)) if status.success() => Ok((true, "success")),
                         Ok(Ok(_)) | Ok(Err(_)) => Err(PrValidationError::MergeFailed),
@@ -2234,6 +2235,7 @@ impl<P: LlmProvider + 'static> State<P> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        tacet_drivers::hide_console_window(&mut command);
         configure_process_group(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,

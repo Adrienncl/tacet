@@ -51,8 +51,8 @@ pub use executable::{
 };
 pub use opencode::OpencodeDriver;
 pub use process::{
-    configure_process_group, kill_process_group, kill_process_tree, terminate_child,
-    ProcessGroupGuard,
+    configure_process_group, hide_console_window, hide_console_window_std, kill_process_group,
+    kill_process_tree, terminate_child, ProcessGroupGuard,
 };
 
 /// Transport protocol used by a driver instance.

@@ -472,6 +472,7 @@ impl CdpBrowserBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        tacet_drivers::hide_console_window(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|err| {
             log_event(

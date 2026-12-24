@@ -92,6 +92,7 @@ pub(crate) fn build_driver_command(
     command.current_dir(&request.workdir);
     command.stdin(Stdio::null()).stdout(Stdio::piped());
     command.stderr(Stdio::piped()).kill_on_drop(true);
+    crate::process::hide_console_window(&mut command);
     configure_process_group(&mut command);
     Ok(command)
 }
