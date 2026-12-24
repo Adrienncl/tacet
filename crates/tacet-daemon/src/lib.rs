@@ -9,6 +9,7 @@ mod agents_admin;
 mod api;
 mod approval;
 mod browser;
+mod browser_cdp;
 mod config;
 mod connectors;
 mod daemon;
@@ -50,6 +51,7 @@ pub use browser::{
     MAX_BROWSER_SELECTOR_BYTES, MAX_BROWSER_SESSIONS, MAX_BROWSER_TABS, MAX_BROWSER_TAB_ID_BYTES,
     MAX_BROWSER_TEXT_BYTES, MAX_BROWSER_URL_BYTES, MAX_PREVIEW_FRAME_BYTES,
 };
+pub use browser_cdp::{BrowserBackendMode, BrowserBackendPreference};
 pub use config::{
     parse_api_bind, parse_approval_timeout, parse_session_ttl_secs, resolve_api_token,
     validate_api_bind, ApiToken, DaemonConfig, SessionLimitKind, SessionLimits, TaskLimits,
