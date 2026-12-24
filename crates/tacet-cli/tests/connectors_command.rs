@@ -104,7 +104,9 @@ fn connectors_install_fresh_works_from_any_working_directory() {
         .expect("mcp.json should parse");
     assert_eq!(cfg.mcp_servers.len(), 1);
     let files = cfg.mcp_servers.get("files").expect("files server entry");
-    assert_eq!(files.command, "tacet-mcp-files");
+    assert_eq!(files.command, "tacet");
+    assert_eq!(files.args.first().map(String::as_str), Some("mcp"));
+    assert_eq!(files.args.get(1).map(String::as_str), Some("files"));
     assert_eq!(files.network, McpNetworkPolicy::None);
 
     let skill = fs::read_to_string(&skill_path).unwrap();
@@ -192,9 +194,22 @@ fn connectors_install_merges_into_existing_mcp_json_without_clobbering() {
     assert_eq!(cfg.mcp_servers.len(), 3);
     assert_eq!(cfg.mcp_servers["notes"].command, "custom-notes-mcp");
     assert_eq!(cfg.mcp_servers["notes"].timeout_ms, 8000);
-    assert_eq!(cfg.mcp_servers["email"].command, "tacet-mcp-email");
+    assert_eq!(cfg.mcp_servers["email"].command, "tacet");
+    assert_eq!(cfg.mcp_servers["email"].args[..2], ["mcp", "email"]);
+    assert!(cfg.mcp_servers["email"]
+        .env
+        .contains_key("TACET_EMAIL_TOKEN"));
+    assert!(!cfg.mcp_servers["email"].args.iter().any(|a| a == "--token"));
     assert_eq!(cfg.mcp_servers["email"].network, McpNetworkPolicy::Host);
-    assert_eq!(cfg.mcp_servers["calendar"].command, "tacet-mcp-calendar");
+    assert_eq!(cfg.mcp_servers["calendar"].command, "tacet");
+    assert_eq!(cfg.mcp_servers["calendar"].args[..2], ["mcp", "calendar"]);
+    assert!(cfg.mcp_servers["calendar"]
+        .env
+        .contains_key("TACET_CALENDAR_TOKEN"));
+    assert!(!cfg.mcp_servers["calendar"]
+        .args
+        .iter()
+        .any(|a| a == "--token"));
     assert_eq!(cfg.mcp_servers["calendar"].network, McpNetworkPolicy::Host);
 
     assert!(tacet_dir
@@ -301,8 +316,8 @@ fn connectors_install_refuses_overwrite_without_force_and_allows_with_force() {
         String::from_utf8_lossy(&forced.stderr)
     );
     let updated_cfg = load_mcp_config(&mcp_path).unwrap().unwrap();
-    assert_eq!(updated_cfg.mcp_servers["files"].command, "tacet-mcp-files");
-    assert_eq!(updated_cfg.mcp_servers["email"].command, "tacet-mcp-email");
+    assert_eq!(updated_cfg.mcp_servers["files"].command, "tacet");
+    assert_eq!(updated_cfg.mcp_servers["email"].command, "tacet");
     assert!(fs::read_to_string(&skill_path)
         .unwrap()
         .contains("name: files-assistant"));

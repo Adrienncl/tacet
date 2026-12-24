@@ -153,6 +153,18 @@ impl DashboardBackend {
         self.client.create_session(title).await
     }
 
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Value, DashboardError> {
+        self.client.rename_session(session_id, title).await
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<Value, DashboardError> {
+        self.client.delete_session(session_id).await
+    }
+
     pub async fn send_turn(
         &self,
         session_id: &str,

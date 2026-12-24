@@ -55,8 +55,8 @@ use crate::config::{
 };
 use crate::daemon::{
     current_shutdown_phase, log_event, session_members_setting_key, session_title_setting_key,
-    Clock, PrValidationError, RoutineLaunchError, ShutdownPhase, State as DaemonState,
-    TaskLaunchError, TurnFailure,
+    Clock, DeleteSessionOutcome, PrValidationError, RoutineLaunchError, ShutdownPhase,
+    State as DaemonState, TaskLaunchError, TurnFailure,
 };
 use crate::driver_provider::parse_driver_kind;
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
@@ -713,8 +713,30 @@ async fn handle_request<P: LlmProvider + 'static>(
         return response;
     }
 
+    if request.method() == Method::PATCH {
+        let segments: Vec<&str> = path.split('/').collect();
+        if let ["", "v1", "sessions", raw_id] = segments.as_slice() {
+            return handle_patch_session(state, request, raw_id).await;
+        }
+        if !is_known_get_route(&segments) && !web::is_known_asset_path(&path) {
+            return error_response(StatusCode::NOT_FOUND, "not_found", "unknown route");
+        }
+        let mut response = error_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "only GET is allowed on this route",
+        );
+        response
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return response;
+    }
+
     if request.method() == Method::DELETE {
         let segments: Vec<&str> = path.split('/').collect();
+        if let ["", "v1", "sessions", raw_id] = segments.as_slice() {
+            return handle_delete_session(state, request, raw_id).await;
+        }
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_delete_memory(state, request, raw_id).await;
         }
@@ -1369,6 +1391,100 @@ async fn handle_post_session<P: LlmProvider + 'static>(
             respond_json(StatusCode::CREATED, &response, MAX_WRITE_RESPONSE_BYTES)
         }
         Err(_) => failure_response(store_failure("create_session")),
+    }
+}
+
+async fn handle_patch_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    let session_id = match decode_segment(raw_id).and_then(|id| {
+        validate_session_id(&id)?;
+        Ok(id)
+    }) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let parsed: RenameSessionRequest = match serde_json::from_value(body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return failure_response(ApiFailure::bad_request(
+                "invalid_request",
+                "expected string field 'title'",
+            ))
+        }
+    };
+    let title = parsed.title.trim();
+    if title.is_empty() {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "'title' must not be empty",
+        ));
+    }
+    if title.len() > MAX_API_SESSION_TITLE_BYTES {
+        return failure_response(ApiFailure::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "title_too_long",
+            format!("session title exceeds {MAX_API_SESSION_TITLE_BYTES} bytes"),
+        ));
+    }
+    if title.chars().any(|ch| ch.is_control()) {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_request",
+            "session title must not contain control characters",
+        ));
+    }
+    match state.daemon.rename_api_session(&session_id, title).await {
+        Ok(Some((session, members))) => {
+            let response = SessionCreateResponse {
+                session: session_meta_json(&session, Some(title.to_string()), members),
+            };
+            respond_json(StatusCode::OK, &response, MAX_WRITE_RESPONSE_BYTES)
+        }
+        Ok(None) => failure_response(session_not_found()),
+        Err(_) => failure_response(store_failure("rename_session")),
+    }
+}
+
+async fn handle_delete_session<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_id: &str,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    let session_id = match decode_segment(raw_id).and_then(|id| {
+        validate_session_id(&id)?;
+        Ok(id)
+    }) {
+        Ok(id) => id,
+        Err(failure) => return failure_response(failure),
+    };
+    if let Err(failure) = read_empty_or_json_body(request).await {
+        return failure_response(failure);
+    }
+    match state.daemon.delete_api_session(&session_id).await {
+        Ok(DeleteSessionOutcome::Deleted) => respond_json(
+            StatusCode::OK,
+            &json!({"ok": true, "id": session_id, "deleted": true}),
+            MAX_WRITE_RESPONSE_BYTES,
+        ),
+        Ok(DeleteSessionOutcome::NotFound) => failure_response(session_not_found()),
+        Ok(DeleteSessionOutcome::ActiveTurn) => failure_response(ApiFailure::new(
+            StatusCode::CONFLICT,
+            "session_active",
+            "cannot delete session while a turn is active",
+        )),
+        Err(_) => failure_response(store_failure("delete_session")),
     }
 }
 
@@ -4224,9 +4340,10 @@ fn browser_failure(error: BrowserError) -> ApiFailure {
         | "browser_tab_limit_reached" => StatusCode::CONFLICT,
         "browser_tab_permission_required" | "browser_network_denied" => StatusCode::FORBIDDEN,
         "too_many_browser_sessions" => StatusCode::TOO_MANY_REQUESTS,
-        "browser_profile_error" | "internal_error" | "browser_internal_error" => {
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
+        "browser_profile_error"
+        | "browser_backend_unavailable"
+        | "internal_error"
+        | "browser_internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     };
     ApiFailure::new(status, error.code(), error.message())
@@ -4749,25 +4866,63 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
     )
 }
 
+fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
+    match transport {
+        tacet_drivers::DriverTransport::Auto => "auto",
+        tacet_drivers::DriverTransport::Acp => "acp",
+        tacet_drivers::DriverTransport::Cli => "cli",
+    }
+}
+
 fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
     let (active_driver, _) = state.daemon.active_driver_snapshot();
-    let quota =
-        |status: &str| json!({"status": status, "remaining_percent": null, "resets_at": null});
+    let quota_json = |status: &str, resets_at: Option<&str>, message: Option<&str>| {
+        json!({
+            "status": status,
+            "remaining_percent": null,
+            "resets_at": resets_at,
+            "message": message,
+        })
+    };
     let mut drivers: Vec<Value> = DRIVER_CATALOG
         .iter()
         .map(|(kind, label, binary)| {
+            let driver_kind = crate::driver_provider::parse_driver_kind(kind)
+                .unwrap_or(tacet_drivers::DriverKind::Api);
+            let snap = state.daemon.driver_state.status_for_kind(driver_kind);
+            let quota = match snap.quota {
+                Some(tacet_drivers::DriverQuotaStatus::Available) => {
+                    quota_json("available", None, None)
+                }
+                Some(tacet_drivers::DriverQuotaStatus::Exhausted { reset_at, message }) => {
+                    quota_json("exhausted", reset_at.as_deref(), Some(message.as_str()))
+                }
+                None => quota_json("unknown", None, None),
+            };
             json!({
-                "kind": kind, "label": label, "binary": binary,
+                "kind": kind,
+                "label": label,
+                "binary": binary,
                 "detected": executable_on_path(binary),
-                "configured": active_driver.as_deref() == Some(*kind),
-                "quota": quota("unknown"),
+                "configured": snap.configured || active_driver.as_deref() == Some(*kind),
+                "active": snap.active || active_driver.as_deref() == Some(*kind),
+                "transport": snap.transport.map(transport_label),
+                "quota": quota,
             })
         })
         .collect();
+    let api_snap = state
+        .daemon
+        .driver_state
+        .status_for_kind(tacet_drivers::DriverKind::Api);
     drivers.push(json!({
-        "kind": "api", "label": "API key (optional)", "detected": false,
-        "configured": active_driver.as_deref() == Some("api"),
-        "quota": quota("not_applicable"),
+        "kind": "api",
+        "label": "API key (optional)",
+        "detected": false,
+        "configured": api_snap.configured || active_driver.as_deref() == Some("api"),
+        "active": api_snap.active || active_driver.as_deref() == Some("api"),
+        "transport": null,
+        "quota": quota_json("not_applicable", None, None),
     }));
     respond_json(
         StatusCode::OK,
@@ -5978,6 +6133,12 @@ struct CreateSessionRequest {
     title: Option<String>,
     #[serde(default, alias = "agents", alias = "group_agents")]
     members: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameSessionRequest {
+    title: String,
 }
 
 #[derive(Serialize)]

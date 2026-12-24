@@ -175,6 +175,9 @@ export function App() {
   const [profileAgentName, setProfileAgentName] = useState<string | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
   const [sending, setSending] = useState(false);
+  const [streamingBySession, setStreamingBySession] = useState<
+    Record<string, string>
+  >({});
 
   const [liveEvents, setLiveEvents] = useState<LiveEventView[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
@@ -567,6 +570,28 @@ export function App() {
       unlisten = await listenLiveUpdates((update) => {
         if (update.event) {
           const ev = update.event;
+          if (ev.event_type === "answer_delta") {
+            const delta = ev.summary;
+            if (ev.session_id && delta) {
+              setStreamingBySession((prev) => ({
+                ...prev,
+                [ev.session_id]: (prev[ev.session_id] ?? "") + delta,
+              }));
+            }
+            return;
+          }
+          if (
+            ev.event_type === "turn_started" ||
+            ev.event_type === "turn_completed" ||
+            ev.event_type === "turn_interrupted"
+          ) {
+            setStreamingBySession((prev) => {
+              if (!ev.session_id || !(ev.session_id in prev)) return prev;
+              const next = { ...prev };
+              delete next[ev.session_id];
+              return next;
+            });
+          }
           setLiveEvents((prev) => [ev, ...prev].slice(0, MAX_LIVE_EVENTS));
           if (ev.event_type.includes("approval")) {
             void refreshApprovals();
@@ -636,6 +661,51 @@ export function App() {
         setSelectedSessionId(newId);
         await loadSessionDetail(newId);
       }
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleRenameSession = async (id: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      await api.renameSession(id, trimmed);
+      setSessions((prev) =>
+        prev.map((session) =>
+          session.id === id ? { ...session, title: trimmed } : session,
+        ),
+      );
+      setSessionDetail((prev) =>
+        prev && prev.id === id ? { ...prev, title: trimmed } : prev,
+      );
+      pushToast("success", "Session renommée.");
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleDeleteSession = async (id: string) => {
+    try {
+      await api.deleteSession(id);
+      setStreamingBySession((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      const list = await api.fetchSessions(50);
+      setSessions(list.sessions);
+      if (selectedSessionId === id) {
+        const nextId = list.sessions[0]?.id ?? null;
+        setSelectedSessionId(nextId);
+        if (nextId) {
+          await loadSessionDetail(nextId);
+        } else {
+          setSessionDetail(null);
+        }
+      }
+      pushToast("success", "Session supprimée.");
     } catch (err) {
       pushToast("error", String(err));
     }
@@ -747,6 +817,12 @@ export function App() {
       }
       await api.sendTurn(targetSession, prompt, agent);
       await loadSessionDetail(targetSession);
+      setStreamingBySession((prev) => {
+        if (!targetSession || !(targetSession in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetSession];
+        return next;
+      });
       const list = await api.fetchSessions(50);
       setSessions(list.sessions);
     } catch (err) {
@@ -847,6 +923,8 @@ export function App() {
         onSelectAgent={handleSelectAgent}
         onAddAgent={() => setNewBotOpen(true)}
         onCreateSession={() => void handleCreateSession()}
+        onRenameSession={handleRenameSession}
+        onDeleteSession={handleDeleteSession}
       />
 
       {/* Main content column */}
@@ -984,6 +1062,11 @@ export function App() {
               sessionDetail={sessionDetail}
               loadingSession={loadingSession}
               sending={sending}
+              streamingText={
+                selectedSessionId
+                  ? (streamingBySession[selectedSessionId] ?? "")
+                  : ""
+              }
               liveEvents={liveEvents}
               approvals={approvals}
               agents={agents}

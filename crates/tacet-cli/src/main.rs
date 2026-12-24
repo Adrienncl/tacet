@@ -4,6 +4,7 @@ mod connectors;
 mod detection;
 mod eval;
 mod init;
+mod mcp;
 mod open;
 mod queue;
 mod restore;
@@ -97,6 +98,18 @@ async fn main() {
             return;
         }
         let code = connectors::run(&args[1..]);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("mcp") {
+        if args.len() == 1 || (args.len() == 2 && (args[1] == "--help" || args[1] == "-h")) {
+            mcp::print_help();
+            return;
+        }
+        let code = mcp::run(&args[1..]).await;
         if code != 0 {
             std::process::exit(code);
         }

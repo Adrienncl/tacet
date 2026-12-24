@@ -44,6 +44,7 @@ export interface HealthView {
 
 export interface SessionListItemView {
   id: string;
+  title?: string | null;
   updated_at: string;
   created_at: string;
   message_count: number;
@@ -66,6 +67,7 @@ export interface MessageView {
 
 export interface SessionDetailView {
   id: string;
+  title?: string | null;
   created_at: string;
   updated_at: string;
   members?: string[];
@@ -135,6 +137,7 @@ export interface BrowserPreviewFrame {
 
 export interface BrowserSession {
   agent: string;
+  backend_mode?: "cdp" | "simulated" | string;
   control: "agent" | "human" | string;
   active_tab_id?: string | null;
   tabs: BrowserTab[];

@@ -9,12 +9,14 @@ mod agents_admin;
 mod api;
 mod approval;
 mod browser;
+mod browser_cdp;
 mod config;
 mod connectors;
 mod daemon;
 mod driver_provider;
 mod error;
 mod health;
+mod memory_tools;
 mod notifications;
 mod protocol;
 mod scheduler;
@@ -49,6 +51,7 @@ pub use browser::{
     MAX_BROWSER_SELECTOR_BYTES, MAX_BROWSER_SESSIONS, MAX_BROWSER_TABS, MAX_BROWSER_TAB_ID_BYTES,
     MAX_BROWSER_TEXT_BYTES, MAX_BROWSER_URL_BYTES, MAX_PREVIEW_FRAME_BYTES,
 };
+pub use browser_cdp::{BrowserBackendMode, BrowserBackendPreference};
 pub use config::{
     parse_api_bind, parse_approval_timeout, parse_session_ttl_secs, resolve_api_token,
     validate_api_bind, ApiToken, DaemonConfig, SessionLimitKind, SessionLimits, TaskLimits,
@@ -68,8 +71,10 @@ pub use config::{
 pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
 pub use driver_provider::{
-    build_driver_prompt, parse_driver_kind, resolve_driver_config, resolve_subscription_driver,
-    DriverLlmProvider,
+    build_driver_prompt, parse_driver_kind, resolve_driver_config,
+    resolve_driver_config_with_transport, resolve_subscription_driver,
+    resolve_subscription_driver_with_gate, DaemonPermissionGateSlot, DriverLlmProvider,
+    DriverStatusSnapshot, SharedDriverState, MAX_DRIVER_SYSTEM_PROMPT_CHARS,
 };
 pub use error::DaemonError;
 pub use health::{
