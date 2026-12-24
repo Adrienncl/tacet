@@ -13,6 +13,7 @@ mod browser_cdp;
 mod config;
 mod connectors;
 mod daemon;
+mod dotenv;
 mod driver_provider;
 mod error;
 mod health;
@@ -73,6 +74,7 @@ pub use config::{
 };
 pub use config::{parse_api_public_url, ApiPublicUrl};
 pub use daemon::{Daemon, MAX_REQUEST_BYTES};
+pub use dotenv::load_dotenv_from_env;
 pub use driver_provider::{
     build_driver_prompt, parse_driver_kind, resolve_driver_config,
     resolve_driver_config_with_transport, resolve_subscription_driver,

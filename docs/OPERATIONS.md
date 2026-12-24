@@ -25,7 +25,7 @@ Tagged releases publish `tacet-x86_64-unknown-linux-gnu.tar.gz` and `tacet-aarch
 
 ### Environment variables
 
-The daemon reads configuration from its process environment, then falls back to a `.env` file in its current working directory (or `../../.env` if `.env` is absent). Existing process variables win over `.env` values. The `.env` parser accepts plain `KEY=VALUE` lines, ignores blank lines and lines starting with `#`, and strips matching surrounding quotes. It does not expand variables or accept `export KEY=VALUE`.
+The daemon reads configuration from its process environment, then from candidate `.env` files in decreasing precedence order: `./.env` in the current working directory, `../../.env` (legacy repository fallback), and the user-home `.env` (`%USERPROFILE%\.env` on Windows, `$HOME/.env` on Unix). Every present file is read in that order; existing process environment variables always win, and the first definition of each key wins. The Tacet desktop app starts the daemon with its working directory set to the user's home directory, so place desktop-daemon configuration such as `TACET_DRIVER=api` in `%USERPROFILE%\.env` or `~/.env` (a repository `.env` is only read when the daemon runs from that repository). The `.env` parser accepts plain `KEY=VALUE` lines, ignores blank lines and lines starting with `#`, and strips matching surrounding quotes. It does not expand variables or accept `export KEY=VALUE`.
 
 Keep `.env` owner-only (`0600`) and never commit it. `.env` and `.tacet/` are already ignored by Git. Copy the template only as a starting point:
 
@@ -34,7 +34,7 @@ cp .env.example .env
 chmod 600 .env
 ```
 
-Replace the placeholder key in `.env` with your real OpenAI-compatible key if you use the optional `api` driver; the daemon prefers a detected authenticated subscription CLI driver first. Never paste keys into logs, issues, or support transcripts; rotate a key at the provider if it leaks.
+Replace the placeholder key in `.env` with your real OpenAI-compatible key if you use the optional `api` driver; the daemon prefers a detected authenticated subscription CLI driver first. To force the built-in `api` driver even when a subscription CLI is installed, add `TACET_DRIVER=api` to the same `.env` and restart the daemon. Never paste keys into logs, issues, or support transcripts; rotate a key at the provider if it leaks.
 
 #### Daemon and engine variables
 
@@ -771,6 +771,8 @@ Startup failures log `daemon_failed` and exit `1`:
 ```
 
 The daemon does not print the key or prompt for it. Check that `TACET_API_KEY` is set in the process environment or `.env`/`EnvironmentFile`, is not empty or whitespace, and does not contain the `.env.example` placeholder marker `colle_ta_cle`. Note that another placeholder, such as `your_api_key_here`, passes startup and fails later at the provider with `provider_error`. Fix the file permissions (`0600`) without pasting the key into logs or chat, and remember that process environment variables override `.env`; under systemd edit `/etc/tacet/tacet.env` and run `sudo systemctl restart tacet-daemon`. For `invalid_schedule_config`, the log includes a `reason` pointing to the malformed job or cron expression.
+
+- **Daemon uses a subscription CLI instead of the configured `TACET_API_KEY`:** automatic selection prefers a detected authenticated subscription CLI. Add `TACET_DRIVER=api` next to `TACET_API_KEY` in the daemon's `.env` and restart it. For the desktop app, the daemon runs from the user-home directory, so use `%USERPROFILE%\.env` (Windows) or `~/.env` (Unix); a repository `.env` is only read when the daemon runs from that repository. The startup `effective_config` log line reports loaded recognized overrides by variable name only (`env_file_overrides`) and never logs secret values.
 
 ### Provider errors
 
