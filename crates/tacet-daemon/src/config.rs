@@ -25,7 +25,7 @@ pub const DEFAULT_SCHEDULES_PATH: &str = ".tacet/schedules.json";
 pub const DEFAULT_PERMISSIONS_PATH: &str = ".tacet/permissions.json";
 /// Default directory holding optional per-agent JSON profiles.
 pub const DEFAULT_AGENTS_DIR: &str = ".tacet/agents";
-pub const DEFAULT_DRIVERS_CONFIG_PATH: &str = ".tacet/drivers.toml";
+pub const DEFAULT_DRIVERS_CONFIG_PATH: &str = ".tacet/drivers.json";
 /// Default root directory holding isolated browser profiles per agent.
 pub const DEFAULT_BROWSER_PROFILES_DIR: &str = ".tacet/browser-profiles";
 /// Default browser sandbox network policy file.
@@ -479,6 +479,8 @@ pub struct DaemonConfig {
     pub active_driver: Option<String>,
     /// Optional active model label exposed read-only by the settings view.
     pub active_model: Option<String>,
+    /// Stable reason code describing why `active_driver` was selected.
+    pub active_driver_reason: Option<String>,
     /// Optional one-line effective configuration summary logged once the daemon
     /// has successfully bound its sockets and opened its store at startup.
     pub effective_config_summary: Option<String>,
@@ -544,6 +546,7 @@ impl DaemonConfig {
             notifications: NotificationConfig::default(),
             active_driver: None,
             active_model: None,
+            active_driver_reason: None,
             effective_config_summary: None,
             effective_config_env_file_overrides: Vec::new(),
         }

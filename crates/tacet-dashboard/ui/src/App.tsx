@@ -172,6 +172,9 @@ export function App() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [activeDriver, setActiveDriver] = useState<string | null>(null);
   const [activeModel, setActiveModel] = useState<string | null>(null);
+  const [activeDriverReason, setActiveDriverReason] = useState<string | null>(
+    null,
+  );
 
   const [sessions, setSessions] = useState<SessionListItemView[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(
@@ -348,6 +351,7 @@ export function App() {
         const parsed = extractActiveDriverFromSettings(settingsRes.value);
         setActiveDriver(parsed.active);
         setActiveModel(parsed.model);
+        setActiveDriverReason(parsed.reason);
       }
       if (tasksRes.status === "fulfilled") {
         const list = Array.isArray(tasksRes.value.tasks)
@@ -1424,6 +1428,7 @@ export function App() {
               drivers={drivers}
               activeDriver={activeDriver}
               activeModel={activeModel}
+              activeDriverReason={activeDriverReason}
               devMode={devMode}
               theme={themePreference}
               pairedSessions={pairedSessions}
@@ -1445,6 +1450,7 @@ export function App() {
                 const parsed = extractActiveDriverFromSettings(res);
                 setActiveDriver(parsed.active ?? driver);
                 setActiveModel(parsed.model);
+                setActiveDriverReason(parsed.reason);
                 pushToast(
                   "success",
                   `Driver actif mis à jour : ${parsed.active ?? driver}.`,

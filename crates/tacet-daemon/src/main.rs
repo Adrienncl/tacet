@@ -6,20 +6,21 @@ use std::time::Duration;
 use serde_json::json;
 use tacet_core::llm::LlmProvider;
 use tacet_core::openai::OpenAiCompatibleClient;
+use tacet_core::permissions::ToolPermissionGate;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
-    load_dotenv_from_env, parse_api_bind, parse_approval_timeout, parse_session_ttl_secs,
-    resolve_driver_config_with_transport, resolve_notification_config, Daemon, DaemonConfig,
-    DaemonPermissionGateSlot, DriverLlmProvider, NotificationConfigStatus, SessionLimits,
-    SharedDriverState, DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES,
-    DEFAULT_API_TASK_TIMEOUT, DEFAULT_BROWSER_NETWORK_POLICY_PATH, DEFAULT_BROWSER_PROFILES_DIR,
-    DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH,
-    DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY,
-    DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT,
-    DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
+    build_driver_provider, load_dotenv_from_env, parse_api_bind, parse_approval_timeout,
+    parse_session_ttl_secs, resolve_driver_selection_with_transport, resolve_notification_config,
+    Daemon, DaemonConfig, DaemonPermissionGateSlot, DriverSelectionReason,
+    NotificationConfigStatus, SessionLimits, SharedDriverState, DEFAULT_API_MAX_ACTIVE_TURNS,
+    DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_BROWSER_NETWORK_POLICY_PATH,
+    DEFAULT_BROWSER_PROFILES_DIR, DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH,
+    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
+    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
+    DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
     DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
-use tacet_drivers::{build_driver_with_transport_and_gate, ApiDriver, DriverKind, DriverTransport};
+use tacet_drivers::{DriverKind, DriverTransport};
 
 #[tokio::main]
 async fn main() {
@@ -33,70 +34,66 @@ async fn main() {
     let drivers_config_path = env_path("TACET_DRIVERS_CONFIG", ".tacet/drivers.json");
     let driver_state = SharedDriverState::from_config_path(&drivers_config_path);
     let permission_gate_slot = DaemonPermissionGateSlot::new();
+    let driver_gate: Arc<dyn ToolPermissionGate> = Arc::new(permission_gate_slot.clone());
     let workdir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let driver_model = env::var("TACET_MODEL")
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    let mut active_driver = "api".to_string();
-    let mut active_model = Some(model.clone());
-    let provider: Arc<dyn LlmProvider> = match resolve_driver_config_with_transport(
-        explicit_driver.as_deref(),
-        &drivers_config_path,
-        driver_model.clone(),
-    ) {
-        Ok(Some((name, config, _transport))) if config.kind == DriverKind::Api => {
-            let driver = match ApiDriver::from_config(&config) {
-                Ok(driver) => driver,
-                Err(err) => {
-                    log_failure_with_reason("invalid_driver", &err.to_string());
-                    std::process::exit(1);
-                }
-            };
-            driver_state.set_active(&name, DriverKind::Api, DriverTransport::Cli);
-            active_driver = name;
-            active_model = Some(driver.model().to_string());
-            Arc::new(driver)
-        }
-        Ok(Some((name, config, transport))) => {
-            let gate: Arc<dyn tacet_core::permissions::ToolPermissionGate> =
-                Arc::new(permission_gate_slot.clone());
-            let driver = match build_driver_with_transport_and_gate(&config, transport, Some(gate))
-            {
-                Ok(driver) => driver,
-                Err(err) => {
-                    log_failure_with_reason("invalid_driver", &err.to_string());
-                    std::process::exit(1);
-                }
-            };
-            let resolved_transport = driver.transport();
-            driver_state.set_active(&name, config.kind, resolved_transport);
-            active_driver = name.clone();
-            active_model = driver_model.clone();
-            Arc::new(
-                DriverLlmProvider::new(Arc::from(driver), workdir, driver_model)
-                    .with_driver_state(name, driver_state.clone()),
-            )
-        }
-        Ok(None) => match env::var("TACET_API_KEY") {
-            Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {
-                driver_state.set_active("api", DriverKind::Api, DriverTransport::Cli);
-                Arc::new(OpenAiCompatibleClient::new(base_url, key, model))
+    let (provider, active_driver, active_model, active_reason) =
+        match resolve_driver_selection_with_transport(
+            explicit_driver.as_deref(),
+            &drivers_config_path,
+            driver_model.clone(),
+        ) {
+            Ok(Some(selection)) => {
+                let built = match build_driver_provider(
+                    &selection.name,
+                    &selection.config,
+                    selection.transport,
+                    workdir.clone(),
+                    driver_state.clone(),
+                    Some(Arc::clone(&driver_gate)),
+                ) {
+                    Ok(built) => built,
+                    Err(err) => {
+                        log_failure_with_reason("invalid_driver", &err);
+                        std::process::exit(1);
+                    }
+                };
+                driver_state.set_active(&selection.name, selection.config.kind, built.transport);
+                (
+                    built.provider,
+                    selection.name,
+                    built.model.or(driver_model),
+                    selection.reason,
+                )
             }
-            _ => {
-                log_failure_with_reason(
-                    "missing_driver",
-                    "no authenticated subscription CLI driver found and TACET_API_KEY is unset",
-                );
+            Ok(None) => match env::var("TACET_API_KEY") {
+                Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {
+                    driver_state.set_active("api", DriverKind::Api, DriverTransport::Cli);
+                    (
+                        Arc::new(OpenAiCompatibleClient::new(base_url, key, model.clone()))
+                            as Arc<dyn LlmProvider>,
+                        "api".to_string(),
+                        Some(model),
+                        DriverSelectionReason::ApiKeyFallback,
+                    )
+                }
+                _ => {
+                    log_failure_with_reason(
+                        "missing_driver",
+                        "no authenticated subscription CLI driver found and TACET_API_KEY is unset",
+                    );
+                    std::process::exit(1);
+                }
+            },
+            Err(reason) => {
+                log_failure_with_reason("invalid_driver", &reason);
                 std::process::exit(1);
             }
-        },
-        Err(reason) => {
-            log_failure_with_reason("invalid_driver", &reason);
-            std::process::exit(1);
-        }
-    };
+        };
 
     let engine_config = settings.config.clone();
 
@@ -228,6 +225,7 @@ async fn main() {
         notifications,
         active_driver: Some(active_driver),
         active_model,
+        active_driver_reason: Some(active_reason.as_str().to_string()),
         drivers_config_path,
         effective_config_summary: Some(settings.render_summary_with_env_file(&loaded_env_keys)),
         effective_config_env_file_overrides: settings
@@ -240,7 +238,8 @@ async fn main() {
 
     let daemon = Daemon::new(config, provider)
         .with_permission_gate_slot(permission_gate_slot)
-        .with_driver_state(driver_state);
+        .with_driver_state(driver_state)
+        .with_dynamic_driver_switching();
     if let Err(err) = daemon.run().await {
         match err.reason() {
             Some(reason) => log_failure_with_reason(err.code(), &reason),

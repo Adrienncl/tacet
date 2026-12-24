@@ -79,6 +79,7 @@ fn base_config(dir: &TempDir, engine_config: EngineConfig, grace: Duration) -> D
     config.engine_config = engine_config;
     config.shutdown_grace = grace;
     config.schedules_path = dir.path().join("schedules.json");
+    config.drivers_config_path = dir.path().join("drivers.json");
     config.api_bind = "127.0.0.1:0".parse().unwrap();
     config
 }
@@ -8958,6 +8959,7 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
 async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
     let tmp = TempDir::new("settings_driver");
     let config = auth_config(&tmp, EngineConfig::default());
+    let drivers_path = config.drivers_config_path.clone();
     let daemon = Daemon::new(
         config.clone(),
         StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
@@ -9022,12 +9024,26 @@ async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
     assert_eq!(updated.status, 200, "{}", updated.text());
     assert_eq!(updated.json()["driver"]["active"], "claude");
     assert_eq!(updated.json()["driver"]["model"], "claude-sonnet-4-5");
+    assert_eq!(updated.json()["driver"]["reason"], "settings_selection");
     assert_eq!(updated.json()["restart_required"], false);
+
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert_eq!(persisted["active"], "tacet-settings-selected");
+    assert_eq!(
+        persisted["profiles"]["tacet-settings-selected"]["kind"],
+        "claude"
+    );
+    assert_eq!(
+        persisted["profiles"]["tacet-settings-selected"]["model"],
+        "claude-sonnet-4-5"
+    );
 
     let settings = http_get(addr, "/v1/settings").await;
     assert_eq!(settings.status, 200);
     assert_eq!(settings.json()["driver"]["active"], "claude");
     assert_eq!(settings.json()["driver"]["model"], "claude-sonnet-4-5");
+    assert_eq!(settings.json()["driver"]["reason"], "settings_selection");
 
     let drivers = http_get(addr, "/v1/drivers").await;
     assert_eq!(drivers.status, 200);

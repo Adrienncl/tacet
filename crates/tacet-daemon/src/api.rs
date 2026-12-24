@@ -56,7 +56,10 @@ use crate::daemon::{
     Clock, DeleteSessionOutcome, PrValidationError, RoutineLaunchError, ShutdownPhase,
     State as DaemonState, TaskLaunchError, TurnFailure,
 };
-use crate::driver_provider::parse_driver_kind;
+use crate::driver_provider::{
+    build_driver_provider, parse_driver_kind, resolve_driver_selection_with_transport,
+    DriverSelectionReason,
+};
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
 use crate::team::{bound_label, load_team_profiles, normalize_agent_name};
@@ -4406,13 +4409,14 @@ fn handle_settings<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Resp
     let engine = &config.engine_config;
     let retention = &config.retention_policy;
     let notifications = &config.notifications;
-    let (active_driver, active_model) = state.daemon.active_driver_snapshot();
+    let (active_driver, active_model, active_reason) = state.daemon.active_driver_snapshot();
     let response = SettingsResponse {
         schema_version: API_SCHEMA_VERSION,
         generated_at: (state.daemon.clock)(),
         driver: SettingsDriverJson {
             active: safe_setting_label(active_driver.as_deref(), MAX_PLANNING_LABEL_BYTES),
             model: safe_setting_label(active_model.as_deref(), MAX_PLANNING_LABEL_BYTES),
+            reason: safe_setting_label(active_reason.as_deref(), MAX_PLANNING_LABEL_BYTES),
         },
         engine: SettingsEngineJson {
             context_token_budget: engine.context_token_budget,
@@ -5159,19 +5163,88 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         ));
     };
     let normalized = raw_driver.trim().to_ascii_lowercase();
-    if parse_driver_kind(&normalized).is_none() {
+    let Some(kind) = parse_driver_kind(&normalized) else {
         return failure_response(ApiFailure::bad_request(
             "invalid_driver",
             "unsupported driver; expected one of: claude, codex, agy, opencode, api",
         ));
-    }
+    };
     let model = match validate_model_override(object.get("model")) {
         Ok(model) => model,
         Err(failure) => return failure_response(failure),
     };
+    if persist_driver_selection(
+        &state.daemon.config.drivers_config_path,
+        kind,
+        model.clone(),
+    )
+    .is_err()
+    {
+        log_event(
+            "error",
+            "driver_config_write_failed",
+            json!({"kind": "io_error"}),
+        );
+        return failure_response(ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "driver_persist_failed",
+            "could not persist driver selection",
+        ));
+    }
+    if state.daemon.driver_switching_enabled {
+        let selection = match resolve_driver_selection_with_transport(
+            Some(&normalized),
+            &state.daemon.config.drivers_config_path,
+            model.clone(),
+        ) {
+            Ok(Some(selection)) => selection,
+            Ok(None) | Err(_) => {
+                return failure_response(ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "driver_switch_failed",
+                    "could not resolve the selected driver",
+                ))
+            }
+        };
+        let built = match build_driver_provider(
+            &selection.name,
+            &selection.config,
+            selection.transport,
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            state.daemon.driver_state.clone(),
+            state.daemon.driver_permission_gate.clone(),
+        ) {
+            Ok(built) => built,
+            Err(_) => {
+                log_event(
+                    "error",
+                    "driver_switch_failed",
+                    json!({"kind": "driver_error"}),
+                );
+                return failure_response(ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "driver_switch_failed",
+                    "could not switch the active driver",
+                ));
+            }
+        };
+        *state
+            .daemon
+            .dynamic_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(built.provider);
+        state.daemon.driver_state.set_active(
+            &selection.name,
+            selection.config.kind,
+            built.transport,
+        );
+    }
+    let reason = DriverSelectionReason::SettingsSelection
+        .as_str()
+        .to_string();
     state
         .daemon
-        .set_active_driver(normalized.clone(), model.clone());
+        .set_active_driver(normalized.clone(), model.clone(), Some(reason.clone()));
     let summary = match model.as_deref() {
         Some(model) => format!("active driver updated to {normalized} (model: {model})"),
         None => format!("active driver updated to {normalized}"),
@@ -5187,11 +5260,26 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
             "driver": {
                 "active": normalized,
                 "model": model,
+                "reason": reason,
             },
             "restart_required": false,
         }),
         MAX_SETTINGS_RESPONSE_BYTES,
     )
+}
+
+fn persist_driver_selection(
+    path: &Path,
+    kind: tacet_drivers::DriverKind,
+    model: Option<String>,
+) -> Result<(), String> {
+    let mut config = if path.exists() {
+        tacet_drivers::DriversConfig::load(path).map_err(|err| err.to_string())?
+    } else {
+        tacet_drivers::DriversConfig::default()
+    };
+    config.select_driver(kind, model);
+    config.save(path).map_err(|err| err.to_string())
 }
 
 fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
@@ -5203,7 +5291,7 @@ fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
 }
 
 fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
-    let (active_driver, _) = state.daemon.active_driver_snapshot();
+    let (active_driver, _, _) = state.daemon.active_driver_snapshot();
     let quota_json = |status: &str, resets_at: Option<&str>, message: Option<&str>| {
         json!({
             "status": status,
@@ -6925,6 +7013,7 @@ struct PlanningResponse {
 struct SettingsDriverJson {
     active: Option<String>,
     model: Option<String>,
+    reason: Option<String>,
 }
 
 #[derive(Serialize)]

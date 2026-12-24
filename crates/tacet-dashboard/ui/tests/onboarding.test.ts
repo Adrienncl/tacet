@@ -128,20 +128,27 @@ describe("onboarding & driver switcher helpers", () => {
     );
   });
 
-  it("extracts active driver and model from /v1/settings payload", () => {
+  it("extracts active driver, model and reason from /v1/settings payload", () => {
     assert.deepEqual(
       extractActiveDriverFromSettings({
-        driver: { active: "CLAUDE", model: "claude-sonnet-4-5" },
+        driver: {
+          active: "CLAUDE",
+          model: "claude-sonnet-4-5",
+          reason: "DETECTED_CLI",
+        },
       }),
-      { active: "claude", model: "claude-sonnet-4-5" },
+      { active: "claude", model: "claude-sonnet-4-5", reason: "detected_cli" },
     );
     assert.deepEqual(
-      extractActiveDriverFromSettings({ driver: { active: "agy", model: null } }),
-      { active: "agy", model: null },
+      extractActiveDriverFromSettings({
+        driver: { active: "agy", model: null, reason: null },
+      }),
+      { active: "agy", model: null, reason: null },
     );
     assert.deepEqual(extractActiveDriverFromSettings(null), {
       active: null,
       model: null,
+      reason: null,
     });
   });
 
