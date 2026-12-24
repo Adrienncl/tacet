@@ -2,11 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import {
   Bot,
   Brain,
+  Check,
   CheckCircle2,
   Files,
+  Pencil,
   Plus,
   Search,
   Settings,
+  Trash2,
   X,
 } from "lucide-react";
 import type {
@@ -16,6 +19,7 @@ import type {
 } from "../types";
 import { agentRoleLabel } from "../lib/agents";
 import { AgentAvatar } from "./AgentAvatar";
+import { ConfirmModal } from "./ConfirmModal";
 import { TacetMark } from "./NavRail";
 
 interface WorkspaceSidebarProps {
@@ -36,6 +40,8 @@ interface WorkspaceSidebarProps {
   onSelectAgent: (name: string) => void;
   onAddAgent: () => void;
   onCreateSession: () => void;
+  onRenameSession?: (id: string, title: string) => Promise<void>;
+  onDeleteSession?: (id: string) => Promise<void>;
 }
 
 export function WorkspaceSidebar({
@@ -56,8 +62,15 @@ export function WorkspaceSidebar({
   onSelectAgent,
   onAddAgent,
   onCreateSession,
+  onRenameSession,
+  onDeleteSession,
 }: WorkspaceSidebarProps) {
   const [query, setQuery] = useState("");
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<SessionListItemView | null>(
+    null,
+  );
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -87,7 +100,11 @@ export function WorkspaceSidebar({
   });
   const filteredSessions = sessions.filter((session) => {
     if (!normalized) return true;
-    return session.id.toLowerCase().includes(normalized);
+    const title = session.title ?? "";
+    return (
+      session.id.toLowerCase().includes(normalized) ||
+      title.toLowerCase().includes(normalized)
+    );
   });
 
   const statusDot = emergencyStopped
@@ -342,22 +359,107 @@ export function WorkspaceSidebar({
             filteredSessions.map((session) => {
               const active =
                 section === "chat" && selectedSessionId === session.id;
+              const displayLabel = session.title?.trim() || session.id;
+              const isEditing = editingSessionId === session.id;
+              if (isEditing) {
+                const submitRename = () => {
+                  const trimmed = editingTitle.trim();
+                  setEditingSessionId(null);
+                  if (trimmed && trimmed !== displayLabel) {
+                    void onRenameSession?.(session.id, trimmed);
+                  }
+                };
+                return (
+                  <form
+                    key={session.id}
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      submitRename();
+                    }}
+                    className="flex items-center gap-1 rounded-[9px] border border-accent bg-canvas px-1.5 py-1"
+                  >
+                    <input
+                      type="text"
+                      value={editingTitle}
+                      onChange={(event) => setEditingTitle(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape") {
+                          setEditingSessionId(null);
+                        }
+                      }}
+                      autoFocus
+                      maxLength={120}
+                      aria-label="Nouveau titre de la session"
+                      className="min-w-0 flex-1 bg-transparent text-xs text-ink outline-none"
+                    />
+                    <button
+                      type="submit"
+                      aria-label="Valider le titre"
+                      className="rounded p-0.5 text-accent hover:bg-surface-2"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditingSessionId(null)}
+                      aria-label="Annuler le renommage"
+                      className="rounded p-0.5 text-ink-secondary hover:bg-surface-2 hover:text-ink"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </form>
+                );
+              }
               return (
-                <button
+                <div
                   key={session.id}
-                  type="button"
-                  onClick={() => handleSelectSession(session.id)}
                   className={
                     active
-                      ? "flex w-full items-center gap-1.5 rounded-[9px] bg-canvas px-1.5 py-1.5 text-left text-xs font-medium text-ink shadow-xs"
-                      : "flex w-full items-center gap-1.5 rounded-[9px] px-1.5 py-1.5 text-left text-xs font-medium text-ink transition-colors hover:bg-canvas/60"
+                      ? "group flex w-full items-center gap-1 rounded-[9px] bg-canvas px-1.5 py-1.5 text-xs font-medium text-ink shadow-xs"
+                      : "group flex w-full items-center gap-1 rounded-[9px] px-1.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-canvas/60"
                   }
                 >
-                  <span className="shrink-0 font-semibold text-ink-secondary">
-                    #
-                  </span>
-                  <span className="truncate">{session.id}</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectSession(session.id)}
+                    title={displayLabel}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                  >
+                    <span className="shrink-0 font-semibold text-ink-secondary">
+                      #
+                    </span>
+                    <span className="truncate">{displayLabel}</span>
+                  </button>
+                  {onRenameSession && (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setEditingSessionId(session.id);
+                        setEditingTitle(displayLabel);
+                      }}
+                      aria-label={`Renommer ${displayLabel}`}
+                      title="Renommer la session"
+                      className="shrink-0 rounded p-0.5 text-ink-secondary opacity-0 transition-opacity hover:bg-surface-2 hover:text-ink focus:opacity-100 group-hover:opacity-100"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  )}
+                  {onDeleteSession && (
+                    <button
+                      type="button"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setDeleteTarget(session);
+                      }}
+                      aria-label={`Supprimer ${displayLabel}`}
+                      title="Supprimer la session"
+                      className="shrink-0 rounded p-0.5 text-ink-secondary opacity-0 transition-opacity hover:bg-danger-soft hover:text-danger focus:opacity-100 group-hover:opacity-100"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
               );
             })
           )}
@@ -387,6 +489,25 @@ export function WorkspaceSidebar({
         </div>
       </div>
     </aside>
+      <ConfirmModal
+        open={deleteTarget !== null}
+        title="Supprimer cette session ?"
+        description={
+          deleteTarget
+            ? `La session « ${deleteTarget.title?.trim() || deleteTarget.id} » et tout son historique de messages seront définitivement supprimés.`
+            : ""
+        }
+        confirmLabel="Supprimer"
+        danger
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          const target = deleteTarget;
+          setDeleteTarget(null);
+          if (target) {
+            void onDeleteSession?.(target.id);
+          }
+        }}
+      />
     </>
   );
 }
