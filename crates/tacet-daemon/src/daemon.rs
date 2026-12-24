@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -14,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
@@ -486,20 +489,31 @@ impl<P: LlmProvider + 'static> Daemon<P> {
     /// A second signal forces shutdown without claiming the in-flight turn was
     /// persisted. An expired grace period does the same with a typed error.
     pub async fn run(self) -> Result<(), DaemonError> {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::Running);
+        #[cfg(unix)]
+        let signal_task = {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let mut sigint =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = sigterm.recv() => {}
+                    _ = sigint.recv() => {}
+                }
+                let _ = shutdown_tx.send(ShutdownPhase::Graceful);
+                tokio::select! {
+                    _ = sigterm.recv() => {}
+                    _ = sigint.recv() => {}
+                }
+                let _ = shutdown_tx.send(ShutdownPhase::Force);
+            })
+        };
+        #[cfg(not(unix))]
         let signal_task = tokio::spawn(async move {
-            tokio::select! {
-                _ = sigterm.recv() => {}
-                _ = sigint.recv() => {}
-            }
+            let _ = tokio::signal::ctrl_c().await;
             let _ = shutdown_tx.send(ShutdownPhase::Graceful);
-            tokio::select! {
-                _ = sigterm.recv() => {}
-                _ = sigint.recv() => {}
-            }
+            let _ = tokio::signal::ctrl_c().await;
             let _ = shutdown_tx.send(ShutdownPhase::Force);
         });
 
@@ -565,6 +579,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             ));
         }
         let schedules = scheduler::load_schedules(&config.schedules_path)?;
+        #[cfg(unix)]
         let listener = bind_listener(&config.socket_path)?;
         let api_listener = match TcpListener::bind(config.api_bind).await {
             Ok(listener) => listener,
@@ -857,7 +872,17 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                         Err(_) => watch_open = false,
                     }
                 }
-                accepted = listener.accept() => {
+                accepted = async {
+                    #[cfg(unix)]
+                    {
+                        listener.accept().await
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<std::io::Result<()>>().await
+                    }
+                } => {
+                    #[cfg(unix)]
                     match accepted {
                         Ok((stream, _)) => {
                             let connection_state = Arc::clone(&state);
@@ -871,6 +896,8 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                             log_event("warn", "accept_failed", json!({}));
                         }
                     }
+                    #[cfg(not(unix))]
+                    let _ = accepted;
                 }
                 joined = tasks.join_next(), if !tasks.is_empty() => {
                     if let Some(Err(_)) = joined {
@@ -882,6 +909,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
 
         state.shutting_down.store(true, Ordering::SeqCst);
         state.shutdown_token.cancel();
+        #[cfg(unix)]
         drop(listener);
 
         if forced_phase {
@@ -4619,6 +4647,7 @@ async fn refresh_scheduler_health<P: LlmProvider>(state: &State<P>, jobs: &[Sche
     }
 }
 
+#[cfg(unix)]
 async fn handle_connection<P: LlmProvider + 'static>(
     stream: UnixStream,
     state: Arc<State<P>>,
@@ -4752,6 +4781,7 @@ pub(crate) fn current_shutdown_phase(rx: &watch::Receiver<ShutdownPhase>) -> Opt
     }
 }
 
+#[cfg(unix)]
 fn bind_listener(path: &Path) -> Result<UnixListener, DaemonError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {

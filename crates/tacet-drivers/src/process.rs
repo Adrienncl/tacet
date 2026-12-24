@@ -64,7 +64,7 @@ fn signal_process_tree(pid: u32, signal: libc::c_int) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn signal_process_tree(_pid: u32, _signal: libc::c_int) {}
 
 /// Sends `SIGKILL` to the whole process group led by `pid`.
