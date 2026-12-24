@@ -1,6 +1,5 @@
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +8,7 @@ use tacet_core::llm::LlmProvider;
 use tacet_core::openai::OpenAiCompatibleClient;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
-    parse_api_bind, parse_approval_timeout, parse_session_ttl_secs,
+    load_dotenv_from_env, parse_api_bind, parse_approval_timeout, parse_session_ttl_secs,
     resolve_driver_config_with_transport, resolve_notification_config, Daemon, DaemonConfig,
     DaemonPermissionGateSlot, DriverLlmProvider, NotificationConfigStatus, SessionLimits,
     SharedDriverState, DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES,
@@ -24,7 +23,7 @@ use tacet_drivers::{build_driver_with_transport_and_gate, ApiDriver, DriverKind,
 
 #[tokio::main]
 async fn main() {
-    let loaded_env_keys = load_dotenv();
+    let loaded_env_keys = load_dotenv_from_env();
 
     let base_url =
         env::var("TACET_API_BASE_URL").unwrap_or_else(|_| "https://opencode.ai/zen/go/v1".into());
@@ -304,29 +303,4 @@ fn log_notification_config() {
             "code": NotificationConfigStatus::Invalid.log_code().unwrap_or("invalid_config"),
         })
     );
-}
-
-fn load_dotenv() -> Vec<String> {
-    let mut loaded = Vec::new();
-    let candidates = [Path::new(".env"), Path::new("../../.env")];
-    for path in candidates {
-        if let Ok(content) = fs::read_to_string(path) {
-            for line in content.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((key, value)) = line.split_once('=') {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"').trim_matches('\'');
-                    if env::var(key).is_err() {
-                        env::set_var(key, value);
-                        loaded.push(key.to_string());
-                    }
-                }
-            }
-            break;
-        }
-    }
-    loaded
 }

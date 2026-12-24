@@ -89,7 +89,11 @@ cargo run -p tacet-cli -- archive summary <session-id> --json
 cargo run -p tacet-cli -- restore --backup backup.sqlite --database .tacet/tacet.sqlite
 ```
 
-### 3. Linux VPS / systemd installation
+### 3. Optional API driver and `.env` location
+
+`tacet-daemon` prefers a detected authenticated subscription CLI even when `TACET_API_KEY` is set. To force the built-in OpenAI-compatible `api` driver, add `TACET_DRIVER=api` together with `TACET_API_KEY` (and optional `TACET_API_BASE_URL` / `TACET_MODEL`) to a `.env` file. The daemon reads `.env` files in this order: `./.env` (current working directory), `../../.env` (legacy repository fallback), then the user-home `.env` (`%USERPROFILE%\.env` on Windows, `$HOME/.env` on Unix). Explicit process environment variables win over every file, and the first definition of each key wins. The Tacet desktop app starts the daemon from your home directory, so place desktop-daemon configuration in `%USERPROFILE%\.env` / `~/.env`. Keep the file owner-only and never commit it.
+
+### 4. Linux VPS / systemd installation
 
 For a full Linux setup (install script, `systemd` user service, `tacet update` with rollback, and Tailscale Serve remote access), see:
 - [Installation Guide](docs/INSTALL.md) (includes Windows via WSL2)
