@@ -415,7 +415,187 @@ END:VCALENDAR\r\n",
     let updated = rw_client.call_tool("list_events", json!({})).await.unwrap();
     assert!(updated.contains("Coffee Chat"));
     assert!(updated.contains("evt-3"));
+
+    // UID injection must be refused.
+    let bad_uid = rw_client
+        .call_tool(
+            "create_event",
+            json!({
+                "uid": "evt-bad\r\nSUMMARY:Injected",
+                "summary": "Blocked",
+                "start": "2026-12-24T17:00:00Z",
+                "end": "2026-12-24T17:30:00Z"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(bad_uid.contains("control") || bad_uid.contains("CR"));
+
+    // Append path preserves location and description.
+    rw_client
+        .call_tool(
+            "create_event",
+            json!({
+                "uid": "evt-4",
+                "summary": "Sync",
+                "start": "2026-12-24T18:00:00Z",
+                "end": "2026-12-24T18:30:00Z",
+                "location": "Room 42",
+                "description": "Quarterly planning"
+            }),
+        )
+        .await
+        .unwrap();
+    let updated_with_meta = rw_client.call_tool("list_events", json!({})).await.unwrap();
+    assert!(updated_with_meta.contains("Room 42"));
+    assert!(updated_with_meta.contains("Quarterly planning"));
     rw_client.shutdown().await.unwrap();
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn mcp_files_blocks_sensitive_files_and_dangling_symlinks() {
+    let outer = temp_dir("files_sensitive_outer");
+    let root = outer.join("docs");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join(".tacet")).unwrap();
+    fs::write(root.join(".env"), "API_KEY=synthetic-secret").unwrap();
+    fs::write(root.join(".env.local"), "LOCAL_KEY=synthetic-secret").unwrap();
+    fs::write(root.join(".git/config"), "[core]").unwrap();
+    fs::write(root.join(".tacet/mcp.json"), "{}").unwrap();
+    fs::write(root.join("public.txt"), "visible content").unwrap();
+
+    #[cfg(unix)]
+    {
+        let nonexistent_outside = outer.join("never_existed_dir");
+        std::os::unix::fs::symlink(&nonexistent_outside, root.join("dangling_dir")).unwrap();
+    }
+
+    let mut client = McpClient::connect(server_cfg(
+        vec![
+            "mcp".to_string(),
+            "files".to_string(),
+            "--root".to_string(),
+            root.to_string_lossy().into_owned(),
+        ],
+        BTreeMap::new(),
+    ))
+    .await
+    .unwrap();
+
+    let listed = client.call_tool("list_dir", json!({})).await.unwrap();
+    assert!(listed.contains("public.txt"));
+    assert!(!listed.contains(".env"));
+    assert!(!listed.contains(".git"));
+    assert!(!listed.contains(".tacet"));
+
+    let searched = client
+        .call_tool("search_files", json!({ "query": "synthetic-secret" }))
+        .await
+        .unwrap();
+    assert!(!searched.contains(".env"));
+
+    for bad_path in [".env", ".env.local", ".git/config", ".tacet/mcp.json"] {
+        assert!(
+            client
+                .call_tool("read_file", json!({ "path": bad_path }))
+                .await
+                .is_err(),
+            "expected read_file refusal for {bad_path}"
+        );
+        assert!(
+            client
+                .call_tool("write_file", json!({ "path": bad_path, "content": "x" }))
+                .await
+                .is_err(),
+            "expected write_file refusal for {bad_path}"
+        );
+        assert!(
+            client
+                .call_tool("delete_file", json!({ "path": bad_path }))
+                .await
+                .is_err(),
+            "expected delete_file refusal for {bad_path}"
+        );
+    }
+    assert!(client
+        .call_tool("move_file", json!({ "from": "public.txt", "to": ".env" }))
+        .await
+        .is_err());
+
+    #[cfg(unix)]
+    {
+        let err = client
+            .call_tool(
+                "write_file",
+                json!({ "path": "dangling_dir/escape.txt", "content": "nope" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected dangling symlink refusal, got: {err}"
+        );
+    }
+
+    client.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&outer);
+}
+
+#[tokio::test]
+async fn mcp_email_and_calendar_refuse_remote_plaintext_credentials() {
+    let mut email_client = McpClient::connect(server_cfg(
+        vec![
+            "mcp".to_string(),
+            "email".to_string(),
+            "--imap-host".to_string(),
+            "imap.example.com".to_string(),
+            "--smtp-host".to_string(),
+            "smtp.example.com".to_string(),
+            "--account".to_string(),
+            "assistant@example.com".to_string(),
+        ],
+        BTreeMap::from([(
+            "TACET_EMAIL_TOKEN".to_string(),
+            "synthetic-secret".to_string(),
+        )]),
+    ))
+    .await
+    .unwrap();
+    let imap_err = email_client
+        .call_tool("list_messages", json!({}))
+        .await
+        .unwrap_err();
+    assert!(imap_err.contains("plaintext IMAP"));
+    let smtp_err = email_client
+        .call_tool(
+            "send_message",
+            json!({ "to": "bob@example.com", "subject": "hi", "body": "test" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(smtp_err.contains("plaintext SMTP"));
+    email_client.shutdown().await.unwrap();
+
+    let mut cal_client = McpClient::connect(server_cfg(
+        vec![
+            "mcp".to_string(),
+            "calendar".to_string(),
+            "--caldav-url".to_string(),
+            "http://caldav.example.com/dav/".to_string(),
+        ],
+        BTreeMap::from([(
+            "TACET_CALENDAR_TOKEN".to_string(),
+            "synthetic-secret".to_string(),
+        )]),
+    ))
+    .await
+    .unwrap();
+    let cal_err = cal_client
+        .call_tool("list_events", json!({}))
+        .await
+        .unwrap_err();
+    assert!(cal_err.contains("plaintext HTTP"));
+    cal_client.shutdown().await.unwrap();
 }

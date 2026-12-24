@@ -4,7 +4,8 @@
 //! (`..`) and symlink escapes can never read, list, write, move, or delete
 //! outside the configured directory.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -184,10 +185,30 @@ fn reject_unsafe_relative(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+fn is_sensitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".env" || lower.starts_with(".env.") || lower == ".git" || lower == ".tacet"
+}
+
+fn is_sensitive_rel(rel: &Path) -> bool {
+    rel.components().any(|component| match component {
+        Component::Normal(part) => is_sensitive_name(&part.to_string_lossy()),
+        _ => false,
+    })
+}
+
+fn ensure_not_sensitive(raw: &str, rel: &Path) -> Result<(), String> {
+    if is_sensitive_rel(rel) {
+        return Err(format!("access to sensitive path `{raw}` is not permitted"));
+    }
+    Ok(())
+}
+
 /// Resolves an existing path strictly inside `root`, rejecting symlinks that
-/// point outside `root`.
+/// point outside `root` and blocking sensitive files (`.env`, `.env.*`, `.git`, `.tacet`).
 fn resolve_existing(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let rel = reject_unsafe_relative(raw)?;
+    ensure_not_sensitive(raw, &rel)?;
     let candidate = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
@@ -198,35 +219,55 @@ fn resolve_existing(root: &Path, raw: &str) -> Result<PathBuf, String> {
     if !canon.starts_with(root) {
         return Err("path escapes the configured root directory".to_string());
     }
+    if let Ok(canon_rel) = canon.strip_prefix(root) {
+        ensure_not_sensitive(raw, canon_rel)?;
+    }
     Ok(canon)
 }
 
 /// Resolves a write/move destination strictly inside `root`, refusing
-/// symlink escapes (including dangling symlinks pointing outside `root`).
+/// symlink escapes (including dangling symlinks in intermediate directories)
+/// and blocking sensitive paths (`.env`, `.env.*`, `.git`, `.tacet`).
 fn resolve_destination(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let rel = reject_unsafe_relative(raw)?;
     if rel.as_os_str().is_empty() {
         return Err("destination path must not be the root directory itself".to_string());
     }
+    ensure_not_sensitive(raw, &rel)?;
     let candidate = root.join(&rel);
 
-    // If the destination itself is a symlink, verify its target stays inside root.
+    // If the destination itself is a symlink, refuse to write through it.
     if let Ok(meta) = fs::symlink_metadata(&candidate) {
         if meta.file_type().is_symlink() {
             return Err("refusing to write through a symlink".to_string());
         }
     }
 
-    // Walk up to the deepest existing ancestor and canonicalize it.
+    // Walk up using `symlink_metadata` so dangling symlinks are never skipped.
     let mut existing = candidate.clone();
     let mut missing_parts = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name().map(PathBuf::from) else {
-            return Err("invalid destination path".to_string());
-        };
-        missing_parts.push(name);
-        if !existing.pop() {
-            return Err("destination escapes root".to_string());
+    loop {
+        match fs::symlink_metadata(&existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("refusing to write through a symlink".to_string());
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name().map(PathBuf::from) else {
+                    return Err("invalid destination path".to_string());
+                };
+                missing_parts.push(name);
+                if !existing.pop() {
+                    return Err("destination escapes root".to_string());
+                }
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect parent directory for `{raw}`: {err}"
+                ));
+            }
         }
     }
     let canon_ancestor = fs::canonicalize(&existing)
@@ -241,6 +282,9 @@ fn resolve_destination(root: &Path, raw: &str) -> Result<PathBuf, String> {
     }
     if !result.starts_with(root) {
         return Err("destination escapes the configured root directory".to_string());
+    }
+    if let Ok(result_rel) = result.strip_prefix(root) {
+        ensure_not_sensitive(raw, result_rel)?;
     }
     Ok(result)
 }
@@ -269,6 +313,10 @@ fn handle_list_dir(cfg: &FilesConfig, args: &Value) -> Result<String, String> {
     let mut entries = Vec::new();
     let rd = fs::read_dir(&dir).map_err(|err| format!("failed to read directory: {err}"))?;
     for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if is_sensitive_name(&name) {
+            continue;
+        }
         let path = item.path();
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -282,7 +330,7 @@ fn handle_list_dir(cfg: &FilesConfig, args: &Value) -> Result<String, String> {
             "file"
         };
         entries.push(json!({
-            "name": item.file_name().to_string_lossy(),
+            "name": name,
             "path": rel_display(&cfg.root, &path),
             "type": kind,
             "size": meta.len(),
@@ -320,6 +368,10 @@ fn search_recursive(
     for item in items {
         if results.len() >= max_results {
             break;
+        }
+        let entry_name = item.file_name().to_string_lossy().to_string();
+        if is_sensitive_name(&entry_name) {
+            continue;
         }
         let path = item.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -413,7 +465,7 @@ fn handle_read_file(cfg: &FilesConfig, args: &Value) -> Result<String, String> {
     let offset = args
         .get("offset_bytes")
         .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+        .unwrap_or(0);
     let max_bytes = args
         .get("max_bytes")
         .and_then(Value::as_u64)
@@ -424,23 +476,33 @@ fn handle_read_file(cfg: &FilesConfig, args: &Value) -> Result<String, String> {
     if !target.is_file() {
         return Err(format!("`{raw_path}` is not a regular file"));
     }
-    let bytes = fs::read(&target).map_err(|err| format!("failed to read file: {err}"))?;
-    let total_bytes = bytes.len();
+    let mut file = File::open(&target).map_err(|err| format!("failed to open file: {err}"))?;
+    let total_bytes = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect file: {err}"))?
+        .len();
     if offset >= total_bytes && total_bytes > 0 {
         return Err(format!(
             "offset_bytes ({offset}) exceeds file size ({total_bytes})"
         ));
     }
-    let end = (offset.saturating_add(max_bytes)).min(total_bytes);
-    let slice = &bytes[offset..end];
-    let text = String::from_utf8_lossy(slice);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| format!("failed to seek file: {err}"))?;
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(total_bytes as usize));
+    file.take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read file: {err}"))?;
+    let truncated = offset.saturating_add(buf.len() as u64) < total_bytes;
+    let text = String::from_utf8_lossy(&buf);
 
     serde_json::to_string_pretty(&json!({
         "path": rel_display(&cfg.root, &target),
         "total_bytes": total_bytes,
         "offset_bytes": offset,
-        "returned_bytes": slice.len(),
-        "truncated": end < total_bytes,
+        "returned_bytes": buf.len(),
+        "truncated": truncated,
         "content": text,
     }))
     .map_err(|err| format!("serialization error: {err}"))

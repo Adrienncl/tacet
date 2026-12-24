@@ -9,7 +9,8 @@
 //! variable — passing `--token` on the command line is refused to prevent
 //! secret exposure in process listings (`ps`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 use super::{bounded_arg, output_cap, run_stdio_async, tool_spec};
 
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_ICS_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 200;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -301,23 +303,52 @@ fn parse_ics(raw: &str) -> Vec<CalendarEvent> {
     events
 }
 
+fn read_bounded_ics_file(path: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("failed to inspect ICS file `{}`: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlink `{}`", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
+    let file = File::open(path)
+        .map_err(|err| format!("failed to open ICS file `{}`: {err}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take((MAX_ICS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("failed to read ICS file `{}`: {err}", path.display()))?;
+    if buf.len() > MAX_ICS_BYTES {
+        return Err(format!(
+            "ICS file `{}` exceeds {MAX_ICS_BYTES} bytes limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|err| format!("ICS file `{}` is not valid UTF-8: {err}", path.display()))
+}
+
 fn load_ics_from_path(path: &Path) -> Result<Vec<CalendarEvent>, String> {
-    if path.is_file() {
-        let raw = fs::read_to_string(path)
-            .map_err(|err| format!("failed to read ICS file `{}`: {err}", path.display()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("ICS path `{}` does not exist: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to access symlink `{}`", path.display()));
+    }
+    if meta.is_file() {
+        let raw = read_bounded_ics_file(path)?;
         return Ok(parse_ics(&raw));
     }
-    if path.is_dir() {
+    if meta.is_dir() {
         let mut events = Vec::new();
         let mut entries: Vec<_> = fs::read_dir(path)
             .map_err(|err| format!("failed to read ICS dir `{}`: {err}", path.display()))?
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("ics"))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ics"))
             .collect();
         entries.sort();
         for file in entries {
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Ok(raw) = read_bounded_ics_file(&file) else {
                 continue;
             };
             events.extend(parse_ics(&raw));
@@ -325,6 +356,46 @@ fn load_ics_from_path(path: &Path) -> Result<Vec<CalendarEvent>, String> {
         return Ok(events);
     }
     Err(format!("ICS path `{}` does not exist", path.display()))
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some(host) => {
+            host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+        }
+        None => false,
+    }
+}
+
+fn ensure_caldav_url_safe(raw_url: &str, has_token: bool) -> Result<(), String> {
+    let parsed =
+        reqwest::Url::parse(raw_url).map_err(|err| format!("invalid CalDAV URL: {err}"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if !has_token || is_loopback_url(&parsed) => Ok(()),
+        "http" => Err(
+            "refusing to send TACET_CALENDAR_TOKEN over plaintext HTTP to a non-loopback CalDAV URL"
+                .to_string(),
+        ),
+        other => Err(format!("unsupported CalDAV URL scheme `{other}`")),
+    }
+}
+
+async fn read_bounded_response_text(mut resp: reqwest::Response) -> Result<String, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| "failed to read CalDAV response body".to_string())?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_ICS_BYTES {
+            return Err(format!(
+                "CalDAV response exceeds {MAX_ICS_BYTES} bytes limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "CalDAV response is not valid UTF-8".to_string())
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
@@ -339,6 +410,7 @@ async fn load_caldav_events(cfg: &CalendarConfig) -> Result<Vec<CalendarEvent>, 
         .caldav_url
         .as_deref()
         .ok_or_else(|| "no --ics or --caldav-url configured".to_string())?;
+    ensure_caldav_url_safe(url, cfg.token.is_some())?;
     let client = http_client()?;
     let mut req = client.get(url);
     if let Some(token) = &cfg.token {
@@ -351,10 +423,7 @@ async fn load_caldav_events(cfg: &CalendarConfig) -> Result<Vec<CalendarEvent>, 
     if !resp.status().is_success() {
         return Err(format!("CalDAV server returned HTTP {}", resp.status()));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|_| "failed to read CalDAV response body".to_string())?;
+    let body = read_bounded_response_text(resp).await?;
     Ok(parse_ics(&body))
 }
 
@@ -454,13 +523,21 @@ async fn handle_find_conflicts(cfg: &CalendarConfig, args: &Value) -> Result<Str
     .map_err(|err| format!("serialization error: {err}"))
 }
 
-fn format_vevent(event: &CalendarEvent) -> String {
+fn sanitize_ics_uid(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|ch| ch.is_control() || ch == '\0') {
+        return Err("event UID must not contain CR, LF, or control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("event UID must not be empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_vevent_block(event: &CalendarEvent) -> String {
     let mut lines = vec![
-        "BEGIN:VCALENDAR".to_string(),
-        "VERSION:2.0".to_string(),
-        "PRODID:-//Tacet//Calendar MCP//EN".to_string(),
         "BEGIN:VEVENT".to_string(),
-        format!("UID:{}", event.uid),
+        format!("UID:{}", escape_ics_text(&event.uid)),
         format!("SUMMARY:{}", escape_ics_text(&event.summary)),
         format!("DTSTART:{}", to_ics_timestamp(&event.start)),
         format!("DTEND:{}", to_ics_timestamp(&event.end)),
@@ -473,8 +550,14 @@ fn format_vevent(event: &CalendarEvent) -> String {
     }
     lines.push("STATUS:CONFIRMED".to_string());
     lines.push("END:VEVENT".to_string());
-    lines.push("END:VCALENDAR".to_string());
     lines.join("\r\n") + "\r\n"
+}
+
+fn format_vevent(event: &CalendarEvent) -> String {
+    format!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Tacet//Calendar MCP//EN\r\n{}END:VCALENDAR\r\n",
+        format_vevent_block(event)
+    )
 }
 
 fn sanitize_uid_filename(uid: &str) -> String {
@@ -509,19 +592,16 @@ async fn handle_create_event(cfg: &CalendarConfig, args: &Value) -> Result<Strin
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "create_event requires 'end'".to_string())?;
 
-    let uid = args
-        .get("uid")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
+    let uid = match args.get("uid").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => sanitize_ics_uid(raw)?,
+        _ => {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             format!("tacet-{}-{nanos}", std::process::id())
-        });
+        }
+    };
 
     let event = CalendarEvent {
         uid: uid.clone(),
@@ -547,16 +627,18 @@ async fn handle_create_event(cfg: &CalendarConfig, args: &Value) -> Result<Strin
             fs::write(&target, ics.as_bytes())
                 .map_err(|err| format!("failed to write ICS event: {err}"))?;
         } else {
-            let existing = fs::read_to_string(path).unwrap_or_default();
+            let existing = if path.exists() {
+                read_bounded_ics_file(path)?
+            } else {
+                String::new()
+            };
             let updated = if let Some(pos) = existing.rfind("END:VCALENDAR") {
-                let inner = format!(
-                    "BEGIN:VEVENT\r\nUID:{}\r\nSUMMARY:{}\r\nDTSTART:{}\r\nDTEND:{}\r\nSTATUS:CONFIRMED\r\nEND:VEVENT\r\n",
-                    event.uid,
-                    escape_ics_text(&event.summary),
-                    to_ics_timestamp(&event.start),
-                    to_ics_timestamp(&event.end),
-                );
-                format!("{}{inner}{}", &existing[..pos], &existing[pos..])
+                format!(
+                    "{}{}{}",
+                    &existing[..pos],
+                    format_vevent_block(&event),
+                    &existing[pos..]
+                )
             } else {
                 ics
             };
@@ -575,6 +657,7 @@ async fn handle_create_event(cfg: &CalendarConfig, args: &Value) -> Result<Strin
         .caldav_url
         .as_deref()
         .ok_or_else(|| "create_event requires --ics or --caldav-url".to_string())?;
+    ensure_caldav_url_safe(base_url, cfg.token.is_some())?;
     let target_url = format!(
         "{}/{}.ics",
         base_url.trim_end_matches('/'),
@@ -624,4 +707,44 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_ics_uid_rejects_injection_chars() {
+        assert_eq!(sanitize_ics_uid("evt-123").unwrap(), "evt-123");
+        assert!(sanitize_ics_uid("evt\r\nSUMMARY:injected").is_err());
+        assert!(sanitize_ics_uid("evt\nUID:bad").is_err());
+        assert!(sanitize_ics_uid("evt\0bad").is_err());
+        assert!(sanitize_ics_uid("   ").is_err());
+    }
+
+    #[test]
+    fn caldav_url_safety_blocks_remote_http_with_token() {
+        assert!(ensure_caldav_url_safe("https://caldav.example.com/dav/", true).is_ok());
+        assert!(ensure_caldav_url_safe("http://127.0.0.1:8080/dav/", true).is_ok());
+        assert!(ensure_caldav_url_safe("http://localhost:8080/dav/", true).is_ok());
+        assert!(ensure_caldav_url_safe("http://[::1]:8080/dav/", true).is_ok());
+        assert!(ensure_caldav_url_safe("http://caldav.example.com/dav/", false).is_ok());
+        assert!(ensure_caldav_url_safe("http://caldav.example.com/dav/", true).is_err());
+    }
+
+    #[test]
+    fn format_vevent_block_preserves_location_and_description() {
+        let evt = CalendarEvent {
+            uid: "evt-9".to_string(),
+            summary: "Demo".to_string(),
+            start: "2026-12-24T10:00:00Z".to_string(),
+            end: "2026-12-24T11:00:00Z".to_string(),
+            location: Some("Room B".to_string()),
+            description: Some("Notes, line 1\nline 2".to_string()),
+            status: Some("CONFIRMED".to_string()),
+        };
+        let block = format_vevent_block(&evt);
+        assert!(block.contains("LOCATION:Room B\r\n"));
+        assert!(block.contains("DESCRIPTION:Notes\\, line 1\\nline 2\r\n"));
+    }
 }

@@ -9,7 +9,8 @@
 //! variable — passing `--token` on the command line is refused to prevent
 //! secret exposure in process listings (`ps`).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -286,6 +287,66 @@ fn parse_rfc5322(id: String, folder: String, raw: &str) -> EmailMessage {
     }
 }
 
+const MAX_MAILDIR_FILE_BYTES: u64 = 512 * 1024;
+
+fn read_bounded_maildir_file(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MAILDIR_FILE_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_MAILDIR_FILE_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let stripped = host.trim();
+    let host_only = if stripped.starts_with('[') {
+        stripped
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        stripped.split(':').next().unwrap_or("")
+    };
+    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1" || host_only == "::1"
+}
+
+fn escape_imap_quoted(label: &str, value: &str) -> Result<String, String> {
+    if value.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
+        return Err(format!(
+            "IMAP {label} must not contain CR, LF, or NUL characters"
+        ));
+    }
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    Ok(escaped)
+}
+
+fn smtp_dot_stuff(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len() + 16);
+    for (idx, line) in normalized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        if line.starts_with('.') {
+            out.push('.');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 fn load_maildir_messages(
     maildir: &Path,
     folder_filter: Option<&str>,
@@ -318,10 +379,7 @@ fn load_maildir_messages(
         let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         files.sort();
         for file in files {
-            if !file.is_file() {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Some(raw) = read_bounded_maildir_file(&file) else {
                 continue;
             };
             let stem = file
@@ -360,7 +418,7 @@ fn load_maildir_messages(
                 if !matches!(ext, "eml" | "json") {
                     continue;
                 }
-                let Ok(raw) = fs::read_to_string(&file) else {
+                let Some(raw) = read_bounded_maildir_file(&file) else {
                     continue;
                 };
                 let stem = file
@@ -448,6 +506,13 @@ async fn imap_fetch_messages(cfg: &EmailConfig, limit: usize) -> Result<Vec<Emai
         .as_deref()
         .ok_or_else(|| "IMAP mode requires TACET_EMAIL_TOKEN environment variable".to_string())?;
 
+    if !is_loopback_host(host) {
+        return Err(
+            "refusing plaintext IMAP connection to non-loopback host; use --maildir or wait for TLS support"
+                .to_string(),
+        );
+    }
+
     let addr = host_with_default_port(host, 143);
     let stream = timeout(NET_TIMEOUT, TcpStream::connect(&addr))
         .await
@@ -464,12 +529,10 @@ async fn imap_fetch_messages(cfg: &EmailConfig, limit: usize) -> Result<Vec<Emai
         .map_err(|_| "IMAP greeting timed out".to_string())?
         .map_err(|err| format!("IMAP greeting failed: {err}"))?;
 
-    // Login (never include token in errors)
-    let login_cmd = format!(
-        "A1 LOGIN \"{}\" \"{}\"\r\n",
-        account.replace('"', ""),
-        token.replace('"', "")
-    );
+    // Login (reject CR/LF/NUL, escape backslash and double quote; never include token in errors)
+    let escaped_account = escape_imap_quoted("account", account)?;
+    let escaped_token = escape_imap_quoted("token", token)?;
+    let login_cmd = format!("A1 LOGIN \"{escaped_account}\" \"{escaped_token}\"\r\n");
     write_half
         .write_all(login_cmd.as_bytes())
         .await
@@ -562,6 +625,13 @@ async fn smtp_send(
         .as_deref()
         .ok_or_else(|| "no --smtp-host configured".to_string())?;
     let from = cfg.account.as_deref().unwrap_or("assistant@example.com");
+    if !is_loopback_host(host) {
+        return Err(
+            "refusing plaintext SMTP connection to non-loopback host; use --maildir or wait for TLS support"
+                .to_string(),
+        );
+    }
+
     let addr = host_with_default_port(host, 25);
 
     let stream = timeout(NET_TIMEOUT, TcpStream::connect(&addr))
@@ -615,10 +685,8 @@ async fn smtp_send(
     }
 
     let msg_id = generate_id("sent");
-    let payload = format!(
-        "{}\r\n.\r\n",
-        format_rfc5322(from, to, subject, &msg_id, body)
-    );
+    let message = format_rfc5322(from, to, subject, &msg_id, body);
+    let payload = format!("{}\r\n.\r\n", smtp_dot_stuff(&message));
     write_half
         .write_all(payload.as_bytes())
         .await
@@ -862,4 +930,36 @@ pub(crate) async fn run(args: &[String]) -> Result<(), String> {
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imap_quoted_escapes_and_rejects_control_chars() {
+        assert_eq!(
+            escape_imap_quoted("token", r#"a\b"c"#).unwrap(),
+            r#"a\\b\"c"#
+        );
+        assert!(escape_imap_quoted("account", "user\r\nA2 LOGOUT").is_err());
+        assert!(escape_imap_quoted("token", "tok\nen").is_err());
+        assert!(escape_imap_quoted("token", "tok\0en").is_err());
+    }
+
+    #[test]
+    fn smtp_dot_stuff_normalizes_crlf_and_doubles_leading_dots() {
+        let raw = "line1\n.\n.hidden\r\n..double\rend";
+        let stuffed = smtp_dot_stuff(raw);
+        assert_eq!(stuffed, "line1\r\n..\r\n..hidden\r\n...double\r\nend");
+    }
+
+    #[test]
+    fn loopback_host_detection_distinguishes_remote_hosts() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1:1143"));
+        assert!(is_loopback_host("[::1]:1025"));
+        assert!(!is_loopback_host("imap.example.com"));
+        assert!(!is_loopback_host("smtp.example.com:25"));
+    }
 }

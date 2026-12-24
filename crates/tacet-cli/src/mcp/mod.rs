@@ -171,6 +171,21 @@ pub(crate) fn read_bounded_line(
         }
         let len = available.len();
         if total + len > max_bytes {
+            reader.consume(len);
+            // Drain through the next newline so the remainder of the oversized
+            // line is never parsed as a subsequent JSON-RPC request.
+            loop {
+                let rest = reader.fill_buf()?;
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let rlen = rest.len();
+                reader.consume(rlen);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "JSON-RPC request line exceeds maximum allowed size",
