@@ -165,6 +165,11 @@ async fn main() {
         ),
         triggers_rules_path: env_path("TACET_TRIGGERS_RULES_PATH", ".tacet/triggers.json"),
         triggers_state_path: env_path("TACET_TRIGGERS_STATE_PATH", ".tacet/triggers-state.json"),
+        triggers_poll_interval: tacet_daemon::parse_triggers_poll_interval(
+            env::var("TACET_TRIGGERS_POLL_INTERVAL_SECS")
+                .ok()
+                .as_deref(),
+        ),
         engine_config,
         retention_policy: tacet_store::RetentionPolicy::default(),
         session_limits: SessionLimits {

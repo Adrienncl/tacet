@@ -33,6 +33,7 @@ import type {
   TaskItem,
   TeamAgent,
   ToastMessage,
+  TriggerStatusView,
 } from "./types";
 import { api, listenLiveUpdates } from "./lib/tauri";
 import {
@@ -178,6 +179,7 @@ export function App() {
   const [planning, setPlanning] = useState<Record<string, unknown> | null>(
     null,
   );
+  const [triggers, setTriggers] = useState<TriggerStatusView | null>(null);
   const [memoryEntries, setMemoryEntries] = useState<MemoryEntry[]>([]);
   const [filesCount, setFilesCount] = useState(0);
   const [drivers, setDrivers] = useState<DriverInfo[]>([]);
@@ -341,11 +343,13 @@ export function App() {
 
   const refreshTasks = useCallback(async () => {
     try {
-      const [tasksRes, planRes, routinesRes] = await Promise.allSettled([
-        api.fetchTasks(30),
-        api.fetchPlanning(),
-        api.fetchRoutines(50),
-      ]);
+      const [tasksRes, planRes, routinesRes, triggersRes] =
+        await Promise.allSettled([
+          api.fetchTasks(30),
+          api.fetchPlanning(),
+          api.fetchRoutines(50),
+          api.fetchTriggers(),
+        ]);
       if (tasksRes.status === "fulfilled") {
         const list = Array.isArray(tasksRes.value.tasks)
           ? (tasksRes.value.tasks as TaskItem[])
@@ -360,6 +364,9 @@ export function App() {
           ? (routinesRes.value.routines as RoutineItem[])
           : [];
         setRoutines(list);
+      }
+      if (triggersRes.status === "fulfilled") {
+        setTriggers(triggersRes.value as unknown as TriggerStatusView);
       }
     } catch (err) {
       pushToast("error", String(err));
@@ -1112,10 +1119,30 @@ export function App() {
             <TasksView
               tasks={tasks}
               routines={routines}
+              triggers={triggers}
               planning={planning}
               agents={agents}
               devMode={devMode}
               onRefresh={refreshTasks}
+              onPollTriggers={async () => {
+                try {
+                  const res = await api.pollTriggers();
+                  if (res && typeof res === "object" && "triggers" in res) {
+                    setTriggers(
+                      (res as { triggers: TriggerStatusView }).triggers,
+                    );
+                  }
+                  const enqueued = Number(res?.enqueued ?? 0);
+                  pushToast(
+                    "success",
+                    enqueued > 0
+                      ? `Vérification terminée : ${enqueued} événement(s) détecté(s).`
+                      : "Vérification terminée : aucun nouvel événement.",
+                  );
+                } catch (err) {
+                  pushToast("error", String(err));
+                }
+              }}
               onLaunchTask={async (input, options) => {
                 try {
                   await api.launchTask(input, options);

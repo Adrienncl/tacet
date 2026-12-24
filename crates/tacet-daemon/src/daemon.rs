@@ -762,6 +762,7 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             task_handles: StdMutex::new(Vec::new()),
             active_tasks,
             launch_gate: AsyncMutex::new(()),
+            trigger_poll_lock: AsyncMutex::new(()),
         });
         let api_state = ApiState::new(
             Arc::new(StdMutex::new(api_store)),
@@ -818,6 +819,13 @@ impl<P: LlmProvider + 'static> Daemon<P> {
             let mut scheduler_shutdown = shutdown_rx.clone();
             tasks.spawn(async move {
                 run_scheduler(scheduler_state, scheduler_jobs, &mut scheduler_shutdown).await;
+            });
+        }
+        if let Some(poll_interval) = state.config.triggers_poll_interval {
+            let poller_state = Arc::clone(&state);
+            let mut poller_shutdown = shutdown_rx.clone();
+            tasks.spawn(async move {
+                run_trigger_poller(poller_state, poll_interval, &mut poller_shutdown).await;
             });
         }
         {
@@ -980,6 +988,7 @@ pub(crate) struct State<P: LlmProvider> {
     task_handles: StdMutex<Vec<JoinHandle<()>>>,
     active_tasks: Arc<StdMutex<HashMap<String, ActiveTaskEntry>>>,
     launch_gate: AsyncMutex<()>,
+    trigger_poll_lock: AsyncMutex<()>,
 }
 
 pub(crate) struct EmergencyStopOutcome {
@@ -1003,6 +1012,49 @@ enum StopScope<'a> {
 impl<P: LlmProvider + 'static> State<P> {
     pub(crate) fn emergency_stop_active(&self) -> bool {
         self.emergency_stopped.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn poll_triggers_once(
+        &self,
+        actor: &str,
+    ) -> Result<crate::triggers::TriggerPollSummary, String> {
+        let _guard = self.trigger_poll_lock.lock().await;
+        let now = (self.clock)();
+        if self.emergency_stop_active() || self.shutting_down.load(Ordering::SeqCst) {
+            return Ok(crate::triggers::TriggerPollSummary::skipped(
+                now,
+                if self.emergency_stop_active() {
+                    "emergency_stop_active"
+                } else {
+                    "shutting_down"
+                },
+            ));
+        }
+        let summary = crate::triggers::poll_all_once(
+            &self.config.triggers_rules_path,
+            &self.config.triggers_state_path,
+            &self.config.agents_dir,
+            &self.config.browser_network_policy_path,
+            self.config.task_cli_path.as_deref(),
+            self.config.api_task_timeout,
+            now,
+        )
+        .await?;
+        if !summary.audit_events.is_empty() {
+            let mut store = self.store.lock().await;
+            for event in &summary.audit_events {
+                let _ = store.append_audit_event(&AuditEventInput {
+                    timestamp: now,
+                    actor,
+                    action: event.action,
+                    session_id: event.session_id.as_deref(),
+                    task_id: None,
+                    outcome: &event.outcome,
+                    summary: &event.summary,
+                });
+            }
+        }
+        Ok(summary)
     }
 
     pub(crate) fn emergency_stop_timestamp(&self) -> Option<i64> {
@@ -4049,6 +4101,67 @@ async fn observe_notifications<P: LlmProvider + 'static>(
                         );
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn run_trigger_poller<P: LlmProvider + 'static>(
+    state: Arc<State<P>>,
+    interval_duration: Duration,
+    shutdown_rx: &mut watch::Receiver<ShutdownPhase>,
+) {
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + interval_duration,
+        interval_duration,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if current_shutdown_phase(shutdown_rx).is_some() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || current_shutdown_phase(shutdown_rx).is_some() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if current_shutdown_phase(shutdown_rx).is_some() {
+                    break;
+                }
+                if state.emergency_stop_active() {
+                    continue;
+                }
+                if !state.config.triggers_rules_path.exists() {
+                    continue;
+                }
+                match state.poll_triggers_once("daemon").await {
+                    Ok(summary) => {
+                        if summary.enqueued > 0 || summary.dispatched > 0 {
+                            log_event(
+                                "info",
+                                "triggers_polled",
+                                json!({
+                                    "events": summary.events,
+                                    "enqueued": summary.enqueued,
+                                    "duplicate": summary.duplicate,
+                                    "dispatched": summary.dispatched,
+                                    "succeeded": summary.succeeded,
+                                    "failed": summary.failed,
+                                }),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        log_event(
+                            "warn",
+                            "triggers_poll_failed",
+                            json!({ "error": err }),
+                        );
+                    }
                 }
             }
         }

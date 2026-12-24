@@ -692,6 +692,7 @@ async fn handle_request<P: LlmProvider + 'static>(
                 | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
                 | ["", "v1", "auth", "sessions", "revoke"]
                 | ["", "v1", "approvals", _, "approve" | "deny"]
+                | ["", "v1", "triggers", "poll"]
         ) {
             return post_only_response();
         }
@@ -756,6 +757,7 @@ async fn handle_request<P: LlmProvider + 'static>(
                 | ["", "v1", "auth", "pair" | "logout" | "pairing-codes"]
                 | ["", "v1", "auth", "sessions", "revoke"]
                 | ["", "v1", "approvals", _, "approve" | "deny"]
+                | ["", "v1", "triggers", "poll"]
         ) {
             return post_only_response();
         }
@@ -805,6 +807,9 @@ async fn handle_request<P: LlmProvider + 'static>(
             }
             ["", "v1", "emergency-stop", "reset"] => {
                 return handle_post_emergency_reset(state, request).await;
+            }
+            ["", "v1", "triggers", "poll"] => {
+                return handle_post_triggers_poll(state, request).await;
             }
             ["", "v1", "auth", "pair"] => return handle_post_auth_pair(state, request).await,
             ["", "v1", "auth", "logout"] => return handle_post_auth_logout(state, request).await,
@@ -935,6 +940,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "auth", "pair" | "logout" | "pairing-codes"] => Ok(post_only_response()),
         ["", "v1", "auth", "sessions", "revoke"] => Ok(post_only_response()),
         ["", "v1", "approvals", _, "approve" | "deny"] => Ok(post_only_response()),
+        ["", "v1", "triggers", "poll"] => Ok(post_only_response()),
         ["", "v1", "routines", _, "run"] => Ok(post_only_response()),
         ["", "v1", "routines"] => handle_routines(&state, &params),
         ["", "v1", "routines", raw_id] => {
@@ -4017,7 +4023,7 @@ fn read_trigger_status_json(path: &Path, label: &str) -> Result<Option<Value>, A
     })
 }
 
-fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+fn build_triggers_status_json<P: LlmProvider>(state: &ApiState<P>) -> Result<Value, ApiFailure> {
     let config = &state.daemon.config;
     let rules_value = read_trigger_status_json(&config.triggers_rules_path, "trigger rules")?;
     let state_value = read_trigger_status_json(&config.triggers_state_path, "trigger state")?;
@@ -4086,7 +4092,7 @@ fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             "detail": if configured { "configured" } else { "not configured" },
         }));
     }
-    let response = json!({
+    Ok(json!({
         "schema_version": API_SCHEMA_VERSION,
         "generated_at": (state.daemon.clock)(),
         "rules_path": ".tacet/triggers.json",
@@ -4100,12 +4106,66 @@ fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiF
             .and_then(Value::as_u64)
             .unwrap_or(0),
         "observed_count": observed.map_or(0, |map| map.len()),
-    });
+    }))
+}
+
+fn handle_triggers<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
+    let response = build_triggers_status_json(state)?;
     Ok(respond_json(
         StatusCode::OK,
         &response,
         MAX_TRIGGERS_RESPONSE_BYTES,
     ))
+}
+
+async fn handle_post_triggers_poll<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+) -> Response {
+    if let Err(response) = write_prelude(&state, request.headers(), request.uri().query()).await {
+        return response;
+    }
+    if state.daemon.emergency_stop_active() {
+        return error_response(
+            StatusCode::CONFLICT,
+            "emergency_stop_active",
+            "emergency stop is active; trigger polling is paused",
+        );
+    }
+    let summary = match state.daemon.poll_triggers_once("api").await {
+        Ok(summary) => summary,
+        Err(err) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "trigger_poll_failed",
+                err,
+            );
+        }
+    };
+    let triggers = match build_triggers_status_json(&state) {
+        Ok(value) => value,
+        Err(failure) => return failure_response(failure),
+    };
+    let response = json!({
+        "schema_version": API_SCHEMA_VERSION,
+        "generated_at": (state.daemon.clock)(),
+        "status": summary.status,
+        "polled_at": summary.polled_at,
+        "sources_polled": summary.sources_polled,
+        "events": summary.events,
+        "enqueued": summary.enqueued,
+        "duplicate": summary.duplicate,
+        "queue_len": summary.queue_len,
+        "seen_count": summary.seen_count,
+        "audit_len": summary.audit_len,
+        "dropped_overflow": summary.dropped_overflow,
+        "observed_count": summary.observed_count,
+        "dispatched": summary.dispatched,
+        "succeeded": summary.succeeded,
+        "failed": summary.failed,
+        "triggers": triggers,
+    });
+    respond_json(StatusCode::OK, &response, MAX_TRIGGERS_RESPONSE_BYTES)
 }
 
 fn handle_settings<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {

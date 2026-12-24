@@ -269,6 +269,14 @@ impl DashboardBackend {
         self.client.list_routine_runs(id, limit).await
     }
 
+    pub async fn get_triggers(&self) -> Result<Value, DashboardError> {
+        self.client.get_triggers().await
+    }
+
+    pub async fn poll_triggers(&self) -> Result<Value, DashboardError> {
+        self.client.poll_triggers().await
+    }
+
     pub async fn get_task(&self, task_id: &str) -> Result<Value, DashboardError> {
         self.client.get_task(task_id).await
     }

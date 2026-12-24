@@ -1122,6 +1122,12 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
       );
     },
 
+    fetchTriggers: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("GET", "/v1/triggers"),
+
+    pollTriggers: (): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>("POST", "/v1/triggers/poll", {}),
+
     launchTask: (
       input: string,
       options?: { push?: boolean; pr?: boolean; agent?: string },
