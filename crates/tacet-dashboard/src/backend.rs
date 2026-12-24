@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::client::{ApiClient, AuthStatus};
-use crate::config::ApiConfig;
+use crate::config::{ApiConfig, LocalIpcEndpoint};
 use crate::error::DashboardError;
 use crate::sse::{spawn_live_stream, LiveControl, LiveOptions, LiveSink};
 use crate::view::{
@@ -107,6 +107,16 @@ impl DashboardBackend {
     /// Current base URL label.
     pub fn api_url(&self) -> &str {
         self.config.base_url()
+    }
+
+    /// Returns `true` when the backend uses the local OS IPC transport.
+    pub fn is_local_ipc(&self) -> bool {
+        self.client.is_local_ipc()
+    }
+
+    /// Returns the configured local OS IPC endpoint, if active.
+    pub fn ipc_endpoint(&self) -> Option<&LocalIpcEndpoint> {
+        self.client.ipc_endpoint()
     }
 
     pub fn auth_status(&self) -> AuthStatus {
