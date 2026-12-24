@@ -8954,6 +8954,139 @@ async fn http_browser_workspace_isolates_profiles_enforces_permissions_takeover_
     handle.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn http_turn_attachments_validate_bounds_types_filenames_and_redact_secrets() {
+    let tmp = TempDir::new("turn_attachments");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let daemon = Daemon::new(config.clone(), StubProvider::new(Arc::clone(&prompts)));
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let session_id = "attach-session";
+
+    // 1. Valid text attachment + image metadata summary (with secret redaction).
+    let synthetic_secret = ["sk", "1234567890abcdef1234567890abcdef"].join("-");
+    let ok_resp = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({
+            "prompt": "Summarize these files",
+            "attachments": [
+                {
+                    "name": "notes.md",
+                    "mime_type": "text/markdown; charset=utf-8",
+                    "text": format!("# Summary\nAPI_KEY={synthetic_secret}\nAll clear.")
+                },
+                {
+                    "name": "diagram.png",
+                    "mime_type": "image/png",
+                    "size_bytes": 4096
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ok_resp.status, 200, "{}", ok_resp.text());
+    let recorded = prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(prompt, _)| prompt.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        recorded.contains("[Attached file: notes.md (text/markdown"),
+        "{recorded}"
+    );
+    assert!(recorded.contains("All clear."), "{recorded}");
+    assert!(
+        !recorded.contains(&synthetic_secret),
+        "secret leaked: {recorded}"
+    );
+    assert!(
+        recorded.contains("[Attached image: diagram.png (image/png, 4096 bytes)"),
+        "{recorded}"
+    );
+
+    // 2. Oversized single attachment rejected with 413.
+    let huge_text = "x".repeat(16 * 1024 + 1);
+    let oversized = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({
+            "prompt": "Read this",
+            "attachments": [{
+                "name": "big.txt",
+                "mime_type": "text/plain",
+                "text": huge_text
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(oversized.status, 413, "{}", oversized.text());
+    assert_eq!(oversized.json()["error"]["code"], "attachment_too_large");
+
+    // 3. Traversal filename rejected with 400.
+    for bad_name in ["../etc/passwd", "sub/file.txt", "a\\b.txt", "..", ""] {
+        let bad = http_post_json(
+            addr,
+            &format!("/v1/sessions/{session_id}/turns"),
+            Some(TEST_API_TOKEN),
+            &json!({
+                "prompt": "Read this",
+                "attachments": [{
+                    "name": bad_name,
+                    "mime_type": "text/plain",
+                    "text": "hello"
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(bad.status, 400, "bad_name={bad_name}: {}", bad.text());
+        assert_eq!(bad.json()["error"]["code"], "invalid_attachment_name");
+    }
+
+    // 4. Too many attachments rejected with 400.
+    let five: Vec<_> = (0..5)
+        .map(|i| json!({ "name": format!("f{i}.txt"), "mime_type": "text/plain", "text": "ok" }))
+        .collect();
+    let too_many = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({ "prompt": "Too many", "attachments": five }),
+    )
+    .await;
+    assert_eq!(too_many.status, 400, "{}", too_many.text());
+    assert_eq!(too_many.json()["error"]["code"], "too_many_attachments");
+
+    // 5. Disallowed MIME type rejected with 400.
+    let bad_mime = http_post_json(
+        addr,
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(TEST_API_TOKEN),
+        &json!({
+            "prompt": "Run this",
+            "attachments": [{
+                "name": "payload.exe",
+                "mime_type": "application/x-msdownload",
+                "size_bytes": 128
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(bad_mime.status, 400, "{}", bad_mime.text());
+    assert_eq!(
+        bad_mime.json()["error"]["code"],
+        "unsupported_attachment_type"
+    );
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
 struct StreamingProvider {
     chunks: Vec<&'static str>,
 }

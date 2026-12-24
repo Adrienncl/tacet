@@ -631,12 +631,16 @@ impl ApiClient {
         session_id: &str,
         prompt: &str,
         agent: Option<&str>,
+        attachments: Option<&[Value]>,
     ) -> Result<Value, DashboardError> {
         let segment = encode_session_id(session_id)?;
         let path = format!("/v1/sessions/{segment}/turns");
         let mut payload = json!({ "prompt": prompt });
         if let Some(agent) = agent.map(str::trim).filter(|value| !value.is_empty()) {
             payload["agent"] = json!(agent);
+        }
+        if let Some(attachments) = attachments.filter(|items| !items.is_empty()) {
+            payload["attachments"] = json!(attachments);
         }
         self.post_long_json_value(&path, Some(&payload)).await
     }

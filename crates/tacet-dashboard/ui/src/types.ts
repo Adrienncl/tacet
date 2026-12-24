@@ -65,6 +65,13 @@ export interface MessageView {
   created_at: string;
 }
 
+export interface TurnAttachment {
+  name: string;
+  mime_type: string;
+  text?: string;
+  size_bytes?: number;
+}
+
 export interface SessionDetailView {
   id: string;
   title?: string | null;

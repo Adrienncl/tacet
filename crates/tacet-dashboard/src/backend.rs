@@ -170,8 +170,11 @@ impl DashboardBackend {
         session_id: &str,
         prompt: &str,
         agent: Option<&str>,
+        attachments: Option<&[Value]>,
     ) -> Result<Value, DashboardError> {
-        self.client.send_turn(session_id, prompt, agent).await
+        self.client
+            .send_turn(session_id, prompt, agent, attachments)
+            .await
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> Result<Value, DashboardError> {
