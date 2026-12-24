@@ -15,6 +15,7 @@ mod daemon;
 mod driver_provider;
 mod error;
 mod health;
+mod memory_tools;
 mod notifications;
 mod protocol;
 mod scheduler;

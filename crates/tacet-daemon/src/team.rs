@@ -73,7 +73,7 @@ fn role_label(role: AgentRole) -> &'static str {
     role.as_str()
 }
 
-fn driver_label(driver: DriverKind) -> &'static str {
+pub(crate) fn driver_label(driver: DriverKind) -> &'static str {
     match driver {
         DriverKind::Claude => "claude",
         DriverKind::Codex => "codex",
@@ -171,11 +171,6 @@ fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
         memory_scope,
         permissions: profile.permissions,
     })
-}
-
-/// Returns the configured role label for an agent profile name, if present.
-pub(crate) fn load_agent_role(dir: &Path, name: &str) -> Option<String> {
-    load_agent_profile(dir, name).map(|profile| profile.role.as_str().to_string())
 }
 
 /// Loads one raw validated profile from `dir`, if present.
