@@ -9081,6 +9081,54 @@ async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
     handle.await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_put_failed_switch_preserves_persisted_selection() {
+    struct ApiKeyEnvGuard(Option<std::ffi::OsString>);
+
+    impl Drop for ApiKeyEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("TACET_API_KEY", value),
+                None => std::env::remove_var("TACET_API_KEY"),
+            }
+        }
+    }
+
+    let previous_api_key = std::env::var_os("TACET_API_KEY");
+    std::env::remove_var("TACET_API_KEY");
+    let _guard = ApiKeyEnvGuard(previous_api_key);
+
+    let tmp = TempDir::new("settings_driver_failed_switch");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let drivers_path = config.drivers_config_path.clone();
+    let original = r#"{"profiles":{"claude-main":{"kind":"claude"}}}"#;
+    fs::write(&drivers_path, original).unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_dynamic_driver_switching();
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let failed = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "api"}),
+    )
+    .await;
+    assert_eq!(failed.status, 500, "{}", failed.text());
+    assert_eq!(failed.json()["error"]["code"], "driver_switch_failed");
+    assert_eq!(fs::read_to_string(&drivers_path).unwrap(), original);
+
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert!(settings.json()["driver"]["active"].is_null());
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn http_turn_attachments_validate_bounds_types_filenames_and_redact_secrets() {
     let tmp = TempDir::new("turn_attachments");

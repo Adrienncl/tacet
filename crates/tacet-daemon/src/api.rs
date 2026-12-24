@@ -57,7 +57,7 @@ use crate::daemon::{
     State as DaemonState, TaskLaunchError, TurnFailure,
 };
 use crate::driver_provider::{
-    build_driver_provider, parse_driver_kind, resolve_driver_selection_with_transport,
+    build_driver_provider, driver_kind_name, parse_driver_kind, profile_driver_config,
     DriverSelectionReason,
 };
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
@@ -5173,43 +5173,62 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         Ok(model) => model,
         Err(failure) => return failure_response(failure),
     };
-    if persist_driver_selection(
-        &state.daemon.config.drivers_config_path,
-        kind,
-        model.clone(),
-    )
-    .is_err()
+    let config_path = &state.daemon.config.drivers_config_path;
+    let mut candidate = if config_path.exists() {
+        match tacet_drivers::DriversConfig::load(config_path) {
+            Ok(config) => config,
+            Err(_) => {
+                log_event(
+                    "error",
+                    "driver_config_write_failed",
+                    json!({"kind": "io_error"}),
+                );
+                return failure_response(ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "driver_persist_failed",
+                    "could not persist driver selection",
+                ));
+            }
+        }
+    } else {
+        tacet_drivers::DriversConfig::default()
+    };
+    candidate.select_driver(kind, model.clone());
+    let selected_profile = match candidate
+        .profiles
+        .get(tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME)
     {
-        log_event(
-            "error",
-            "driver_config_write_failed",
-            json!({"kind": "io_error"}),
-        );
-        return failure_response(ApiFailure::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "driver_persist_failed",
-            "could not persist driver selection",
-        ));
-    }
+        Some(profile) => profile.clone(),
+        None => {
+            return failure_response(ApiFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "driver_switch_failed",
+                "could not resolve the selected driver",
+            ))
+        }
+    };
+
+    let mut pending_switch = None;
     if state.daemon.driver_switching_enabled {
-        let selection = match resolve_driver_selection_with_transport(
-            Some(&normalized),
-            &state.daemon.config.drivers_config_path,
-            model.clone(),
-        ) {
-            Ok(Some(selection)) => selection,
-            Ok(None) | Err(_) => {
+        let driver_config = match profile_driver_config(&selected_profile, None) {
+            Ok(config) => config,
+            Err(_) => {
+                log_event(
+                    "error",
+                    "driver_switch_failed",
+                    json!({"kind": "driver_error"}),
+                );
                 return failure_response(ApiFailure::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "driver_switch_failed",
-                    "could not resolve the selected driver",
-                ))
+                    "could not switch the active driver",
+                ));
             }
         };
         let built = match build_driver_provider(
-            &selection.name,
-            &selection.config,
-            selection.transport,
+            driver_kind_name(kind),
+            &driver_config,
+            selected_profile.transport,
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             state.daemon.driver_state.clone(),
             state.daemon.driver_permission_gate.clone(),
@@ -5228,14 +5247,30 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
                 ));
             }
         };
+        pending_switch = Some((driver_config.kind, built));
+    }
+
+    if candidate.save(config_path).is_err() {
+        log_event(
+            "error",
+            "driver_config_write_failed",
+            json!({"kind": "io_error"}),
+        );
+        return failure_response(ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "driver_persist_failed",
+            "could not persist driver selection",
+        ));
+    }
+    if let Some((switched_kind, built)) = pending_switch {
         *state
             .daemon
             .dynamic_provider
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(built.provider);
         state.daemon.driver_state.set_active(
-            &selection.name,
-            selection.config.kind,
+            driver_kind_name(switched_kind),
+            switched_kind,
             built.transport,
         );
     }
@@ -5266,20 +5301,6 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         }),
         MAX_SETTINGS_RESPONSE_BYTES,
     )
-}
-
-fn persist_driver_selection(
-    path: &Path,
-    kind: tacet_drivers::DriverKind,
-    model: Option<String>,
-) -> Result<(), String> {
-    let mut config = if path.exists() {
-        tacet_drivers::DriversConfig::load(path).map_err(|err| err.to_string())?
-    } else {
-        tacet_drivers::DriversConfig::default()
-    };
-    config.select_driver(kind, model);
-    config.save(path).map_err(|err| err.to_string())
 }
 
 fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
