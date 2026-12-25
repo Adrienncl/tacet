@@ -9268,7 +9268,10 @@ async fn http_settings_driver_default_model_preserves_active_named_profile() {
     let persisted: Value =
         serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
     assert_eq!(persisted["active"], "claude-main");
-    assert!(persisted["profiles"]["claude-main"].get("model").is_none());
+    assert_eq!(
+        persisted["profiles"]["claude-main"]["model"], "claude-haiku",
+        "explicit named-profile model must be preserved"
+    );
     assert_eq!(
         persisted["profiles"]["claude-main"]["executable"],
         "custom-claude"
@@ -9287,7 +9290,7 @@ async fn http_settings_driver_default_model_preserves_active_named_profile() {
     let settings = http_get(addr, "/v1/settings").await;
     assert_eq!(settings.status, 200);
     assert_eq!(settings.json()["driver"]["active"], "claude-main");
-    assert_eq!(settings.json()["driver"]["model"], "claude-sonnet");
+    assert_eq!(settings.json()["driver"]["model"], "claude-haiku");
     assert_eq!(settings.json()["driver"]["reason"], "profile");
 
     let cleared = http_put_json(
@@ -9299,9 +9302,60 @@ async fn http_settings_driver_default_model_preserves_active_named_profile() {
     .await;
     assert_eq!(cleared.status, 200, "{}", cleared.text());
     assert_eq!(cleared.json()["default_model"], Value::Null);
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert_eq!(
+        persisted["profiles"]["claude-main"]["model"],
+        "claude-haiku"
+    );
     let settings = http_get(addr, "/v1/settings").await;
     assert_eq!(settings.status, 200);
     assert_eq!(settings.json()["driver"]["active"], "claude-main");
+    assert_eq!(settings.json()["driver"]["model"], "claude-haiku");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_default_model_applies_to_named_profile_without_model() {
+    let tmp = TempDir::new("settings_driver_default_model_inherited_profile");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.active_driver = Some("claude-main".to_string());
+    config.active_driver_reason = Some("profile".to_string());
+    let drivers_path = config.drivers_config_path.clone();
+    fs::write(
+        &drivers_path,
+        r#"{"active":"claude-main","profiles":{"claude-main":{"kind":"claude","executable":"custom-claude","transport":"cli"}}}"#,
+    )
+    .unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_dynamic_driver_switching();
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let saved = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": "claude-sonnet"}),
+    )
+    .await;
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.json()["driver"]["model"], "claude-sonnet");
+
+    let cleared = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": null}),
+    )
+    .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
+    let settings = http_get(addr, "/v1/settings").await;
     assert!(settings.json()["driver"]["model"].is_null());
 
     shutdown_tx.send(()).unwrap();

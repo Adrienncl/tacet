@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -101,6 +102,8 @@ pub struct DriversConfig {
     pub default_models: BTreeMap<String, String>,
 }
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 impl DriversConfig {
     /// Parses a JSON config document describing all named subscriptions.
     pub fn from_json(json: &str) -> Result<Self, DriverError> {
@@ -134,7 +137,11 @@ impl DriversConfig {
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or_else(|| DriverError::Io("drivers config path has no file name".to_string()))?;
-        let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+        let tmp_nonce = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{tmp_nonce}",
+            std::process::id()
+        ));
         let write_result = (|| -> std::io::Result<()> {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);

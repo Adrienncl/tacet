@@ -313,6 +313,8 @@ pub(crate) struct ApiState<P: LlmProvider> {
     api_public_url: Option<ApiPublicUrl>,
     auth: Arc<StdMutex<AuthState>>,
     model_catalog: Arc<StdMutex<ModelCatalogCache>>,
+    model_probe_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    driver_config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 const MODEL_CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -494,6 +496,8 @@ impl<P: LlmProvider> Clone for ApiState<P> {
             api_public_url: self.api_public_url.clone(),
             auth: Arc::clone(&self.auth),
             model_catalog: Arc::clone(&self.model_catalog),
+            model_probe_locks: Arc::clone(&self.model_probe_locks),
+            driver_config_lock: Arc::clone(&self.driver_config_lock),
         }
     }
 }
@@ -520,6 +524,8 @@ impl<P: LlmProvider> ApiState<P> {
             api_public_url,
             auth: Arc::new(StdMutex::new(AuthState::default())),
             model_catalog: Arc::new(StdMutex::new(ModelCatalogCache::default())),
+            model_probe_locks: Arc::new(StdMutex::new(HashMap::new())),
+            driver_config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -5216,6 +5222,7 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         Ok(model) => model,
         Err(failure) => return failure_response(failure),
     };
+    let config_guard = state.driver_config_lock.lock().await;
     let config_path = &state.daemon.config.drivers_config_path;
     let mut candidate = if config_path.exists() {
         match tacet_drivers::DriversConfig::load(config_path) {
@@ -5329,6 +5336,7 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         effective_model.clone(),
         Some(reason.clone()),
     );
+    drop(config_guard);
     let summary = match effective_model.as_deref() {
         Some(model) => format!("active driver updated to {normalized} (model: {model})"),
         None => format!("active driver updated to {normalized}"),
@@ -5388,6 +5396,7 @@ async fn handle_put_settings_driver_default_model<P: LlmProvider + 'static>(
         Ok(model) => model,
         Err(failure) => return failure_response(failure),
     };
+    let config_guard = state.driver_config_lock.lock().await;
     let config_path = &state.daemon.config.drivers_config_path;
     let mut candidate = if config_path.exists() {
         match tacet_drivers::DriversConfig::load(config_path) {
@@ -5458,10 +5467,28 @@ async fn handle_put_settings_driver_default_model<P: LlmProvider + 'static>(
         None
     };
     if let Some(name) = &active_profile_name {
-        if let Some(profile) = candidate.profiles.get_mut(name) {
-            profile.model = None;
+        if name == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
+            if let Some(profile) = candidate.profiles.get_mut(name) {
+                profile.model = None;
+            }
         }
     }
+    // Resolution precedence is explicit named-profile model > provider default
+    // > CLI automatic. Only the Settings-managed reserved profile has its model
+    // cleared above; a user-managed profile keeps its explicit model.
+    let preserved_profile_model = if is_active {
+        active_profile_name
+            .as_deref()
+            .filter(|name| *name != tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME)
+            .and_then(|name| candidate.profiles.get(name))
+            .and_then(|profile| profile.model.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let effective_active_model = preserved_profile_model.clone().or_else(|| model.clone());
     let mut pending_switch = None;
     if is_active && state.daemon.driver_switching_enabled {
         let profile = active_profile_name
@@ -5476,7 +5503,12 @@ async fn handle_put_settings_driver_default_model<P: LlmProvider + 'static>(
                 env: std::collections::BTreeMap::new(),
                 transport: tacet_drivers::DriverTransport::Auto,
             });
-        let driver_config = match profile_driver_config(&profile, model.clone()) {
+        let model_override = if preserved_profile_model.is_some() {
+            None
+        } else {
+            model.clone()
+        };
+        let driver_config = match profile_driver_config(&profile, model_override) {
             Ok(config) => config,
             Err(_) => {
                 log_event(
@@ -5547,8 +5579,9 @@ async fn handle_put_settings_driver_default_model<P: LlmProvider + 'static>(
             .unwrap_or_else(|| driver_kind_name(kind).to_string());
         state
             .daemon
-            .set_active_driver(display_name, model.clone(), active_reason);
+            .set_active_driver(display_name, effective_active_model, active_reason);
     }
+    drop(config_guard);
     let summary = match model.as_deref() {
         Some(model) => format!(
             "default model updated for {} (model: {model})",
@@ -5603,6 +5636,33 @@ async fn models_for_driver<P: LlmProvider + 'static>(
     if !detected || kind == tacet_drivers::DriverKind::Api {
         return (fallback, "fallback");
     }
+    let cached = {
+        let cache = state
+            .model_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.fresh(kind_name)
+    };
+    if let Some(models) = cached {
+        return match models {
+            Some(models) if !models.is_empty() => (models, "detected"),
+            _ => (fallback, "fallback"),
+        };
+    }
+    // Coalesce concurrent cold-cache probes per driver kind so a burst of
+    // unauthenticated GET /v1/drivers requests spawns at most one CLI probe.
+    let probe_lock = {
+        let mut locks = state
+            .model_probe_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(kind_name.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _probe_guard = probe_lock.lock().await;
     let cached = {
         let cache = state
             .model_catalog

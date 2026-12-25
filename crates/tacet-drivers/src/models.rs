@@ -244,6 +244,90 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn discovery_falls_back_on_invalid_output_or_failed_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-model-discovery-invalid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("tacet-fake-claude-invalid");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nprintf 'Usage:\\n  claude models\\n'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let discovered = discover_models(DriverKind::Claude, binary.to_str().unwrap(), None).await;
+        assert_eq!(discovered, None);
+
+        std::fs::write(&binary, "#!/bin/sh\nprintf 'valid-model\\n'\nexit 1\n").unwrap();
+        let discovered = discover_models(DriverKind::Claude, binary.to_str().unwrap(), None).await;
+        assert_eq!(discovered, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_times_out_and_returns_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-model-discovery-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("tacet-fake-claude-timeout");
+        std::fs::write(&binary, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let discovered = discover_models(DriverKind::Claude, binary.to_str().unwrap(), None).await;
+        assert_eq!(discovered, None);
+        assert!(started.elapsed() >= MODEL_DISCOVERY_TIMEOUT);
+        assert!(started.elapsed() < MODEL_DISCOVERY_TIMEOUT + std::time::Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn discovery_refuses_sandbox_exposing_ssh_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-model-discovery-sandbox-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let worktree = dir.join("worktree");
+        let ssh_dir = dir.join(".ssh");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        let credential = ssh_dir.join("id_rsa");
+        std::fs::write(&credential, "synthetic-key-material").unwrap();
+        let sandbox = crate::sandbox::DriverSandboxConfig::new(
+            &worktree,
+            &credential,
+            std::path::PathBuf::from(".ssh/id_rsa"),
+        );
+
+        let discovered = discover_models(DriverKind::Claude, "claude", Some(&sandbox)).await;
+        assert_eq!(discovered, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn discovery_never_inherits_host_secret_environment() {
         use std::os::unix::fs::PermissionsExt;
 

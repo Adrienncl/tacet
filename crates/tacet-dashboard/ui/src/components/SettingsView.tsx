@@ -806,7 +806,7 @@ export function SettingsView({
               />
               <span>
                 <strong className="font-semibold">
-                  Driver forcé par {activeReasonLabel || "l'environnement"}.
+                  {activeReasonLabel || "Driver forcé par l'environnement"}.
                 </strong>{" "}
                 La sélection ci-dessous est enregistrée comme préférence, mais
                 reste surchargée par l'environnement tant que la variable est

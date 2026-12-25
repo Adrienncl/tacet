@@ -61,9 +61,15 @@ export function driverCardQuotaSummary(driver: DriverInfo): string | undefined {
   return driverQuotaSummary(driver);
 }
 
+/** Provider default model from the backend, or null for automatic. */
+export function driverDefaultModel(driver: DriverInfo): string | null {
+  const model = driver.default_model?.trim();
+  return model || null;
+}
+
 /** Label for the configured default model of a provider. */
 export function driverDefaultModelLabel(driver: DriverInfo): string {
-  return driver.default_model?.trim() || "Automatique";
+  return driverDefaultModel(driver) || "Automatique";
 }
 
 /**
