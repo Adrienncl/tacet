@@ -197,6 +197,53 @@ describe("bot templates", () => {
     );
   });
 
+  it("carries an optional model at creation and clears it back to inherit on update", () => {
+    const created = buildBotProfilePayload(
+      {
+        templateId: "research",
+        name: "Nora",
+        mission: "Veille",
+        driver: "opencode",
+        model: " deepseek-v4 ",
+      },
+      "Nora",
+    );
+    assert.equal(created.model, "deepseek-v4");
+
+    const inherited = buildBotProfilePayload(
+      {
+        templateId: "research",
+        name: "Nora",
+        mission: "Veille",
+        driver: "opencode",
+        model: null,
+      },
+      "Nora",
+    );
+    assert.equal("model" in inherited, false);
+
+    const cleared = buildAgentUpdatePayload(
+      {
+        name: "Nora",
+        role: "research",
+        driver: "opencode",
+        model: "deepseek-v4",
+      },
+      { model: null },
+    );
+    assert.equal("model" in cleared, false);
+
+    const overridden = buildAgentUpdatePayload(
+      {
+        name: "Nora",
+        role: "research",
+        driver: "opencode",
+      },
+      { model: " deepseek-v4.1-flash " },
+    );
+    assert.equal(overridden.model, "deepseek-v4.1-flash");
+  });
+
   it("builds a valid create profile and truncates long missions to 512 UTF-8 bytes", () => {
     const payload = buildBotProfilePayload(
       {

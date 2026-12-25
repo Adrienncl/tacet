@@ -943,6 +943,7 @@ export function App() {
           typeof payload.role === "string" ? payload.role : template.role,
         driver:
           typeof payload.driver === "string" ? payload.driver : input.driver,
+        model: typeof payload.model === "string" ? payload.model : undefined,
         description:
           typeof payload.description === "string"
             ? payload.description

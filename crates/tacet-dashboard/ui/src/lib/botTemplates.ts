@@ -40,6 +40,8 @@ export interface CreateBotInput {
   name: string;
   mission: string;
   driver: string;
+  /** Explicit model override; null/empty inherits the provider default. */
+  model?: string | null;
 }
 
 export interface AgentProfilePatch {
@@ -318,6 +320,8 @@ export function buildBotProfilePayload(
     allowed_tools: allowedToolsForApps(template.apps),
   };
   if (mission) payload.description = mission;
+  const model = input.model?.trim();
+  if (model) payload.model = model;
   return payload;
 }
 

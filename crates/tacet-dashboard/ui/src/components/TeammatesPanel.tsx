@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { Pencil, Plus, RefreshCw, Trash2, UserPlus, Users, X } from "lucide-react";
-import type { GeneralistPreset, TeammateProfile } from "../types";
+import type { DriverInfo, GeneralistPreset, TeammateProfile } from "../types";
 import { api } from "../lib/tauri";
+import { AgentModelSelector } from "./AgentModelSelector";
 import {
   Badge,
   Button,
@@ -28,6 +29,7 @@ const DRIVER_OPTIONS = ["opencode", "agy", "claude", "codex", "api"];
 
 interface TeammatesPanelProps {
   open: boolean;
+  drivers?: DriverInfo[];
   onClose: () => void;
   onChanged: () => Promise<void> | void;
 }
@@ -75,6 +77,7 @@ function formFromProfile(profile: TeammateProfile): FormState {
 
 export function TeammatesPanel({
   open,
+  drivers = [],
   onClose,
   onChanged,
 }: TeammatesPanelProps) {
@@ -352,13 +355,17 @@ export function TeammatesPanel({
               </div>
               <div className="grid grid-cols-2 gap-2">
                 <label className="block text-xs font-medium text-ink-secondary">
-                  Modèle (optionnel)
-                  <Input
-                    value={form.model}
-                    onChange={(e) => update("model", e.target.value)}
-                    placeholder="ex. gemini-2.5-pro"
-                    className="mt-1 w-full"
-                  />
+                  Modèle
+                  <div className="mt-1">
+                    <AgentModelSelector
+                      id="teammate-model-select"
+                      driver={form.driver}
+                      drivers={drivers}
+                      value={form.model.trim() || null}
+                      onChange={(next) => update("model", next ?? "")}
+                      ariaLabel="Modèle du coéquipier"
+                    />
+                  </div>
                 </label>
                 <label className="block text-xs font-medium text-ink-secondary">
                   Mémoire dédiée
