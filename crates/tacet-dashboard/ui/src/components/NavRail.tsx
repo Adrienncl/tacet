@@ -1,4 +1,11 @@
-import { Bot, CheckCircle2, Files, Home, Settings } from "lucide-react";
+import {
+  Bot,
+  Brain,
+  CheckCircle2,
+  Files,
+  Home,
+  Settings,
+} from "lucide-react";
 import type { PrimaryNavTarget } from "../types";
 
 export function TacetMark({ className = "h-4 w-4" }: { className?: string }) {
@@ -25,14 +32,16 @@ type IconComponent = React.ComponentType<{ className?: string }>;
 interface RailItem {
   id: PrimaryNavTarget;
   label: string;
+  shortLabel?: string;
   icon: IconComponent;
 }
 
 const TOP_ITEMS: RailItem[] = [
   { id: "chat", label: "Accueil", icon: Home },
   { id: "agents", label: "Agents", icon: Bot },
-  { id: "tasks", label: "Tâches & Approbations", icon: CheckCircle2 },
+  { id: "tasks", label: "Tâches & Approbations", shortLabel: "Tâches", icon: CheckCircle2 },
   { id: "files", label: "Fichiers", icon: Files },
+  { id: "memory", label: "Mémoire & Outils", shortLabel: "Mémoire", icon: Brain },
 ];
 
 const SETTINGS_ITEM: RailItem = {
@@ -68,15 +77,18 @@ function RailButton({
       onClick={onClick}
       className={
         active
-          ? "relative flex h-9 w-9 items-center justify-center rounded-[10px] bg-canvas text-accent shadow-xs transition-colors"
-          : "relative flex h-9 w-9 items-center justify-center rounded-[10px] text-ink-secondary transition-colors hover:bg-surface-3 hover:text-ink"
+          ? "relative flex h-[54px] w-[70px] flex-col items-center justify-center gap-1 rounded-[11px] bg-accent-soft px-2 text-accent transition-colors"
+          : "relative flex h-[54px] w-[70px] flex-col items-center justify-center gap-1 rounded-[11px] px-2 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
       }
     >
-      <Icon className="h-[17px] w-[17px]" />
+      <Icon className="h-[18px] w-[18px] shrink-0" />
+      <span className="max-w-full truncate text-[10.5px] leading-none font-medium tracking-[0.01em]">
+        {item.shortLabel ?? item.label}
+      </span>
       {dot && (
         <span
           aria-hidden="true"
-          className="absolute top-1 right-1 h-[7px] w-[7px] rounded-full bg-warning ring-2 ring-rail"
+          className="absolute top-1.5 right-2 h-[7px] w-[7px] rounded-full bg-warning ring-2 ring-rail"
         />
       )}
     </button>
@@ -87,10 +99,10 @@ export function NavRail({ active, pendingCount, onNavigate }: NavRailProps) {
   return (
     <nav
       aria-label="Navigation principale"
-      className="hidden w-[52px] shrink-0 flex-col items-center gap-1.5 border-r border-border bg-rail py-3 md:flex"
+      className="hidden w-[82px] shrink-0 flex-col items-center gap-0.5 border-r border-border-subtle bg-rail py-3.5 md:flex"
     >
       <div
-        className="mb-2 flex h-[30px] w-[30px] items-center justify-center rounded-[9px] bg-ink text-canvas"
+        className="mb-3 flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[9px] bg-ink text-canvas"
         title="Tacet"
       >
         <TacetMark className="h-[17px] w-[17px]" />
