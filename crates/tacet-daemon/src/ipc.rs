@@ -299,6 +299,20 @@ pub(crate) async fn serve_api_ipc(
             .create(path)
     }
 
+    fn replenish_listener(
+        listeners: &mut JoinSet<(NamedPipeServer, std::io::Result<()>)>,
+        path: &Path,
+    ) {
+        match create_listener(path) {
+            Ok(replacement) => {
+                listeners.spawn(connect_client(replacement));
+            }
+            Err(_) => {
+                log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
+            }
+        }
+    }
+
     let ApiIpcListener { servers, path } = ipc;
     let mut listeners: JoinSet<(NamedPipeServer, std::io::Result<()>)> = JoinSet::new();
     for server in servers {
@@ -330,22 +344,22 @@ pub(crate) async fn serve_api_ipc(
                     Ok(pair) => pair,
                     Err(_) => {
                         log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
+                        replenish_listener(&mut listeners, &path);
                         continue;
                     }
                 };
                 if connected.is_err() {
                     log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
-                    if let Ok(replacement) = create_listener(&path) {
-                        listeners.spawn(connect_client(replacement));
-                    }
+                    // Release the failed instance before refilling the pool so
+                    // the process stays within the pipe `max_instances` limit.
+                    drop(server);
+                    replenish_listener(&mut listeners, &path);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
-                if let Ok(replacement) = create_listener(&path) {
-                    listeners.spawn(connect_client(replacement));
-                } else {
-                    log_event("warn", "api_ipc_accept_failed", serde_json::json!({}));
-                }
+                // A connected server still occupies one of the bounded pipe
+                // instances. Serve it without creating a replacement yet; the
+                // slot is refilled once its connection task finishes.
                 let connection_app = app.clone();
                 let connection_shutdown = shutdown.clone();
                 connections.spawn(async move {
@@ -356,6 +370,7 @@ pub(crate) async fn serve_api_ipc(
                 if let Some(Err(_)) = joined {
                     log_event("warn", "api_ipc_connection_task_failed", serde_json::json!({}));
                 }
+                replenish_listener(&mut listeners, &path);
             }
         }
     }
@@ -458,6 +473,73 @@ mod tests {
             );
             assert!(response.contains("ok"), "missing response body: {response}");
         }
+
+        let _ = shutdown_tx.send(ShutdownPhase::Graceful);
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("pipe server shutdown timed out")
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_pool_replenishes_after_concurrent_connections() {
+        use super::{bind_api_ipc_listener, serve_api_ipc, API_IPC_PIPE_INSTANCES};
+        use crate::daemon::ShutdownPhase;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::watch;
+
+        let pipe_name = format!(
+            r"\\.\pipe\tacet-ipc-replenish-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let listener = bind_api_ipc_listener(Path::new(&pipe_name)).expect("bind named pipe pool");
+        let app = axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" }));
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownPhase::Running);
+        let server = tokio::spawn(serve_api_ipc(listener, app, shutdown_rx));
+
+        // Hold every pipe instance open at once so any replacement attempt
+        // while connected servers still occupy their slots hits max_instances.
+        let mut active_connections = Vec::with_capacity(API_IPC_PIPE_INSTANCES);
+        for _ in 0..API_IPC_PIPE_INSTANCES {
+            let stream = tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&pipe_name)
+                .expect("pool must accept every concurrent connection");
+            active_connections.push(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(active_connections);
+
+        // Once the held connections close, the pool must refill its slots.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name) {
+                Ok(stream) => break stream,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => panic!("pipe pool was not replenished: {err}"),
+            }
+        };
+        let request = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .expect("request after pool replenish timed out")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "unexpected pipe response: {response}"
+        );
+        assert!(response.contains("ok"), "missing response body: {response}");
 
         let _ = shutdown_tx.send(ShutdownPhase::Graceful);
         tokio::time::timeout(Duration::from_secs(5), server)
