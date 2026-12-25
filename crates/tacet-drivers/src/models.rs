@@ -38,7 +38,7 @@ pub fn fallback_models(kind: DriverKind) -> &'static [&'static str] {
             "gemini-2.5-pro",
             "gemini-2.5-flash-lite",
         ],
-        DriverKind::Opencode => &["deepseek-v4", "deepseek-v4.1-flash", "gemini-2.5-pro"],
+        DriverKind::Opencode => &["deepseek-v4.1-flash", "deepseek-v4", "gemini-2.5-pro"],
         DriverKind::Api => &["deepseek-v4.1-flash"],
     }
 }
@@ -158,9 +158,10 @@ fn is_valid_model_id(candidate: &str) -> bool {
     if candidate.ends_with(':') || candidate.eq_ignore_ascii_case("usage") {
         return false;
     }
-    candidate.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'@')
-    })
+    candidate.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        && candidate.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'@')
+        })
 }
 
 #[cfg(test)]
@@ -181,12 +182,16 @@ mod tests {
             assert!(models.iter().all(|model| is_valid_model_id(model)));
         }
         assert_eq!(fallback_models(DriverKind::Claude)[0], "claude-sonnet");
+        assert_eq!(
+            fallback_models(DriverKind::Opencode)[0],
+            "deepseek-v4.1-flash"
+        );
     }
 
     #[test]
     fn parses_clean_model_lines_and_ignores_usage_or_invalid_output() {
         let parsed = parse_model_lines(
-            "Usage:\n  opencode models\n\nopencode/deepseek-v4\nopencode/deepseek-v4.1-flash\nopencode/deepseek-v4\nbad model with spaces\n",
+            "Usage:\n  opencode models\n-----\n...\n///\n\nopencode/deepseek-v4\nopencode/deepseek-v4.1-flash\nopencode/deepseek-v4\nbad model with spaces\n",
         );
         assert_eq!(
             parsed,

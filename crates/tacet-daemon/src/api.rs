@@ -5261,8 +5261,11 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         }
     };
 
+    let (current_active, current_model, current_reason) = state.daemon.active_driver_snapshot();
+    let env_overridden =
+        current_reason.as_deref() == Some(DriverSelectionReason::EnvOverride.as_str());
     let mut pending_switch = None;
-    if state.daemon.driver_switching_enabled {
+    if !env_overridden && state.daemon.driver_switching_enabled {
         let driver_config = match profile_driver_config(&selected_profile, effective_model.clone())
         {
             Ok(config) => config,
@@ -5316,31 +5319,49 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
             "could not persist driver selection",
         ));
     }
-    if let Some((switched_kind, built)) = pending_switch {
-        *state
-            .daemon
-            .dynamic_provider
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(built.provider);
-        state.daemon.driver_state.set_active(
-            driver_kind_name(switched_kind),
-            switched_kind,
-            built.transport,
+    let (response_active, response_model, response_reason, summary) = if env_overridden {
+        let summary = match effective_model.as_deref() {
+            Some(model) => format!(
+                "preferred driver saved as {normalized} (model: {model}), active driver remains overridden by environment"
+            ),
+            None => format!(
+                "preferred driver saved as {normalized}, active driver remains overridden by environment"
+            ),
+        };
+        (
+            current_active.unwrap_or_else(|| normalized.clone()),
+            current_model,
+            DriverSelectionReason::EnvOverride.as_str().to_string(),
+            summary,
+        )
+    } else {
+        if let Some((switched_kind, built)) = pending_switch {
+            *state
+                .daemon
+                .dynamic_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(built.provider);
+            state.daemon.driver_state.set_active(
+                driver_kind_name(switched_kind),
+                switched_kind,
+                built.transport,
+            );
+        }
+        let reason = DriverSelectionReason::SettingsSelection
+            .as_str()
+            .to_string();
+        state.daemon.set_active_driver(
+            normalized.clone(),
+            effective_model.clone(),
+            Some(reason.clone()),
         );
-    }
-    let reason = DriverSelectionReason::SettingsSelection
-        .as_str()
-        .to_string();
-    state.daemon.set_active_driver(
-        normalized.clone(),
-        effective_model.clone(),
-        Some(reason.clone()),
-    );
-    drop(config_guard);
-    let summary = match effective_model.as_deref() {
-        Some(model) => format!("active driver updated to {normalized} (model: {model})"),
-        None => format!("active driver updated to {normalized}"),
+        let summary = match effective_model.as_deref() {
+            Some(model) => format!("active driver updated to {normalized} (model: {model})"),
+            None => format!("active driver updated to {normalized}"),
+        };
+        (normalized.clone(), effective_model.clone(), reason, summary)
     };
+    drop(config_guard);
     state
         .daemon
         .audit("api", "settings.driver.updated", "ok", None, None, &summary)
@@ -5350,9 +5371,9 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         &json!({
             "schema_version": API_SCHEMA_VERSION,
             "driver": {
-                "active": normalized,
-                "model": effective_model,
-                "reason": reason,
+                "active": response_active,
+                "model": response_model,
+                "reason": response_reason,
             },
             "restart_required": false,
         }),

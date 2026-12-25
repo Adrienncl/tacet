@@ -9410,6 +9410,58 @@ async fn http_settings_driver_put_failed_switch_preserves_persisted_selection() 
     handle.await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_put_preserves_env_override_at_runtime() {
+    let tmp = TempDir::new("settings_driver_env_override");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.active_driver = Some("codex".to_string());
+    config.active_model = Some("gpt-5".to_string());
+    config.active_driver_reason = Some("env_override".to_string());
+    let drivers_path = config.drivers_config_path.clone();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_dynamic_driver_switching();
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let updated = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "claude", "model": "claude-sonnet-4-5"}),
+    )
+    .await;
+    assert_eq!(updated.status, 200, "{}", updated.text());
+    assert_eq!(updated.json()["driver"]["active"], "codex");
+    assert_eq!(updated.json()["driver"]["model"], "gpt-5");
+    assert_eq!(updated.json()["driver"]["reason"], "env_override");
+    assert_eq!(updated.json()["restart_required"], false);
+
+    // Preference is still persisted to disk for when TACET_DRIVER is unset.
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert_eq!(persisted["active"], "tacet-settings-selected");
+    assert_eq!(
+        persisted["profiles"]["tacet-settings-selected"]["kind"],
+        "claude"
+    );
+    assert_eq!(
+        persisted["profiles"]["tacet-settings-selected"]["model"],
+        "claude-sonnet-4-5"
+    );
+
+    // Live daemon remains overridden by the environment.
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert_eq!(settings.json()["driver"]["active"], "codex");
+    assert_eq!(settings.json()["driver"]["model"], "gpt-5");
+    assert_eq!(settings.json()["driver"]["reason"], "env_override");
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn http_turn_attachments_validate_bounds_types_filenames_and_redact_secrets() {
     let tmp = TempDir::new("turn_attachments");
