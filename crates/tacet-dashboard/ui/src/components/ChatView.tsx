@@ -26,6 +26,8 @@ import type {
   TurnAttachment,
 } from "../types";
 import { isLocalAuthMode, isRemoteAuthRequired } from "../lib/auth";
+import { agentRoleLabel } from "../lib/agents";
+import { formatMessageTime } from "../lib/time";
 
 const MAX_ATTACHMENTS = 4;
 const MAX_ATTACHMENT_BYTES = 16 * 1024;
@@ -101,6 +103,7 @@ import {
   isTerminalTaskStatus,
 } from "../lib/workflow";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { AgentAvatar } from "./AgentAvatar";
 import { BrowserPanel } from "./BrowserPanel";
 import { InlineApprovalCard } from "./chat/InlineApprovalCard";
 import { InlineFileCard } from "./chat/InlineFileCard";
@@ -209,6 +212,8 @@ export function ChatView({
   const activeTasks = tasks.filter(
     (task) => !isTerminalTaskStatus(task.status),
   );
+
+  const recipientName = selectedAgent || preselectedAgent || "";
 
   const workflowSteps = deriveWorkflowSteps({
     sending,
@@ -446,44 +451,49 @@ export function ChatView({
                       className={isUser ? "flex justify-end" : "flex justify-start"}
                     >
                       {isUser ? (
-                        <div className="max-w-[84%] rounded-2xl rounded-br-md bg-accent px-4 py-2.5 text-[14px] leading-relaxed text-accent-ink shadow-xs">
+                        <div className="max-w-[78%] rounded-[18px] rounded-br-md bg-accent px-4 py-2.5 text-[15px] leading-relaxed text-accent-ink shadow-xs">
                           <p className="whitespace-pre-wrap">{msg.content}</p>
                         </div>
                       ) : (
-                        <article className="w-full rounded-2xl border border-border-subtle bg-surface-1/70 px-5 py-4">
-                          <div className="mb-2.5 flex items-center justify-between gap-2 text-xs">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="flex h-5 w-5 items-center justify-center rounded-md border border-accent-border bg-accent-soft text-[10px] font-bold uppercase text-accent">
-                                {responder ? responder.slice(0, 1) : "T"}
-                              </span>
-                              <span className="font-medium text-ink">
+                        <article className="flex w-full items-start gap-3">
+                          <AgentAvatar
+                            name={responder ?? "Tacet"}
+                            memoryScope={teammate?.memory_scope}
+                            size="md"
+                            className="mt-0.5"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                              <span className="font-semibold text-ink">
                                 {responder ?? "Tacet"}
                               </span>
-                              {responder && (
-                                <Badge tone="accent">@{responder}</Badge>
-                              )}
                               {teammate?.role && (
-                                <Badge tone="neutral">{teammate.role}</Badge>
+                                <span className="rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary">
+                                  {agentRoleLabel(teammate.role)}
+                                </span>
                               )}
+                              <span
+                                className="tabular-nums text-[11px] text-ink-muted"
+                                title={msg.created_at}
+                              >
+                                {formatMessageTime(msg.created_at)}
+                              </span>
                             </div>
-                            <span className="tabular-nums text-[11px] text-ink-muted">
-                              {msg.created_at}
-                            </span>
+                            <MarkdownMessage content={msg.content} />
+                            {fileReferences.length > 0 && (
+                              <div className="mt-3 flex flex-col gap-2">
+                                {fileReferences.map((reference) => (
+                                  <InlineFileCard
+                                    key={reference.name}
+                                    name={reference.name}
+                                    meta={`${reference.extension.toUpperCase()} · Référencé dans la réponse`}
+                                    content={msg.content}
+                                    fileName={reference.name}
+                                  />
+                                ))}
+                              </div>
+                            )}
                           </div>
-                          <MarkdownMessage content={msg.content} />
-                          {fileReferences.length > 0 && (
-                            <div className="mt-3 flex flex-col gap-2">
-                              {fileReferences.map((reference) => (
-                                <InlineFileCard
-                                  key={reference.name}
-                                  name={reference.name}
-                                  meta={`${reference.extension.toUpperCase()} · Référencé dans la réponse`}
-                                  content={msg.content}
-                                  fileName={reference.name}
-                                />
-                              ))}
-                            </div>
-                          )}
                         </article>
                       )}
                     </div>
@@ -650,10 +660,10 @@ export function ChatView({
             className="mx-auto max-w-3xl"
           >
             <div
-              className={`rounded-2xl border bg-surface-2 p-2.5 shadow-sm transition-colors ${
+              className={`rounded-[20px] border bg-surface-1 p-2 shadow-sm transition-colors ${
                 draggingFiles
                   ? "border-accent ring-2 ring-accent/25"
-                  : "border-border-strong focus-within:border-accent-border"
+                  : "border-border focus-within:border-border-strong"
               }`}
               onDragOver={(e) => {
                 e.preventDefault();
@@ -715,8 +725,13 @@ export function ChatView({
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Écrivez un message à Tacet ou mentionnez @coéquipier…"
-                className="w-full resize-none bg-transparent px-2 py-1 text-sm leading-relaxed text-ink placeholder:text-ink-muted outline-none"
+                placeholder={
+                  recipientName
+                    ? `Écrivez à ${recipientName}…`
+                    : "Écrivez un message à Tacet…"
+                }
+                title="Entrée pour envoyer · Maj+Entrée nouvelle ligne"
+                className="w-full resize-none bg-transparent px-2.5 py-1.5 text-[15px] leading-relaxed text-ink placeholder:text-ink-muted outline-none"
               />
               {attachments.length > 0 && (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1">
@@ -764,9 +779,9 @@ export function ChatView({
                     disabled={sending || attachments.length >= MAX_ATTACHMENTS}
                     title={`Joindre un fichier (max ${MAX_ATTACHMENTS}, ${formatBytes(MAX_ATTACHMENT_BYTES)}/fichier)`}
                     aria-label="Joindre un fichier"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface-3 text-ink-secondary transition-colors hover:border-accent-border hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <Paperclip className="h-3.5 w-3.5" />
+                    <Paperclip className="h-4 w-4" />
                   </button>
                   {agents.length > 1 && (
                     <Select
@@ -784,9 +799,6 @@ export function ChatView({
                       ))}
                     </Select>
                   )}
-                  <span className="hidden text-[11px] text-ink-muted sm:inline">
-                    Entrée pour envoyer · Maj+Entrée nouvelle ligne
-                  </span>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -801,16 +813,15 @@ export function ChatView({
                       Arrêter
                     </Button>
                   ) : (
-                    <Button
+                    <button
                       type="submit"
-                      variant="primary"
-                      size="sm"
                       disabled={!draft.trim()}
-                      className="min-h-[36px] md:min-h-0"
+                      title="Envoyer (Entrée)"
+                      aria-label="Envoyer"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-accent text-accent-ink transition-colors hover:bg-accent-hover disabled:cursor-default disabled:bg-surface-3 disabled:text-ink-muted"
                     >
-                      <ArrowUp className="h-3.5 w-3.5" />
-                      Envoyer
-                    </Button>
+                      <ArrowUp className="h-4 w-4" />
+                    </button>
                   )}
                 </div>
               </div>
