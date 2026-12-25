@@ -19,6 +19,8 @@ import type {
 } from "../types";
 import { api } from "../lib/tauri";
 import { AgentAvatar } from "./AgentAvatar";
+import { AgentModelSelector } from "./AgentModelSelector";
+import { effectiveAgentModelLabel } from "../lib/modelCatalog";
 import {
   AVATAR_PRESET_COLORS,
   AVATAR_PRESET_EMOJIS,
@@ -170,6 +172,7 @@ export function BotProfileView({
 
   const handleChangeDriver = async (nextDriver: string) => {
     if (driverBusy || nextDriver === (profile.driver ?? "")) return;
+    const hadExplicitModel = Boolean(profile.model?.trim());
     setDriverBusy(true);
     try {
       await api.updateAgent(
@@ -186,13 +189,40 @@ export function BotProfileView({
       }));
       onToast(
         "info",
-        `${profile.name} utilise maintenant ${driverLabelForKind(nextDriver, drivers)}.`,
+        `${profile.name} utilise maintenant ${driverLabelForKind(nextDriver, drivers)}.${
+          hadExplicitModel
+            ? " Le modèle a été réinitialisé sur le défaut du fournisseur."
+            : ""
+        }`,
       );
       await onAgentsChanged();
     } catch (err) {
       onToast("error", String(err));
     } finally {
       setDriverBusy(false);
+    }
+  };
+
+  const handleChangeModel = async (nextModel: string | null) => {
+    try {
+      await api.updateAgent(
+        profile.name,
+        buildAgentUpdatePayload(profile, { model: nextModel }),
+      );
+      setProfile((current) => ({
+        ...current,
+        model: nextModel ?? undefined,
+      }));
+      onToast(
+        "success",
+        nextModel
+          ? `Modèle enregistré pour ${profile.name} : ${nextModel}.`
+          : `Le modèle de ${profile.name} suit désormais le fournisseur.`,
+      );
+      await onAgentsChanged();
+    } catch (err) {
+      onToast("error", String(err));
+      throw err;
     }
   };
 
@@ -312,7 +342,11 @@ export function BotProfileView({
               }
               dot
             >
-              {driverLabelForKind(profile.driver ?? "opencode", drivers)}
+              {driverLabelForKind(profile.driver ?? "opencode", drivers)} ·{" "}
+              {effectiveAgentModelLabel(
+                { driver: profile.driver, model: profile.model },
+                drivers,
+              )}
             </Badge>
             <Button
               variant="primary"
@@ -630,6 +664,32 @@ export function BotProfileView({
                   </option>
                 ))}
               </Select>
+            </div>
+
+            <div className="flex flex-wrap items-start justify-between gap-3 border-t border-border-subtle pt-3.5">
+              <div>
+                <label
+                  htmlFor="agent-profile-model"
+                  className="text-xs font-semibold text-ink"
+                >
+                  Modèle
+                </label>
+                <p className="mt-0.5 text-[11px] text-ink-secondary">
+                  S'applique à ce coéquipier uniquement. Hérite du fournisseur
+                  par défaut si aucun modèle n'est fixé.
+                </p>
+              </div>
+              <div className="w-full max-w-[240px]">
+                <AgentModelSelector
+                  id="agent-profile-model"
+                  driver={profile.driver ?? "opencode"}
+                  drivers={drivers}
+                  value={profile.model ?? null}
+                  onChange={handleChangeModel}
+                  disabled={driverBusy}
+                  ariaLabel="Modèle de l'agent"
+                />
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3.5">

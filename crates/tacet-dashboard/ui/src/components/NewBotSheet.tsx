@@ -7,6 +7,7 @@ import {
   type BotTemplate,
   type CreateBotInput,
 } from "../lib/botTemplates";
+import { AgentModelSelector } from "./AgentModelSelector";
 import { Button, Input, Textarea } from "./ui";
 
 interface NewBotSheetProps {
@@ -32,6 +33,7 @@ export function NewBotSheet({
     detected[0]?.kind ?? subscriptions[0]?.kind ?? "opencode";
 
   const [driver, setDriver] = useState(defaultDriver);
+  const [model, setModel] = useState<string | null>(null);
   const [customName, setCustomName] = useState("");
   const [customMission, setCustomMission] = useState("");
   const [creatingId, setCreatingId] = useState<string | null>(null);
@@ -41,6 +43,7 @@ export function NewBotSheet({
   useEffect(() => {
     if (open && !wasOpen.current) {
       setDriver(defaultDriver);
+      setModel(null);
       setCustomName("");
       setCustomMission("");
       setError(null);
@@ -70,6 +73,7 @@ export function NewBotSheet({
         name: customName.trim() || template.defaultName,
         mission: customMission.trim() || template.mission,
         driver,
+        model,
       });
       if (result.ok) {
         onClose();
@@ -139,7 +143,10 @@ export function NewBotSheet({
                       type="button"
                       role="radio"
                       aria-checked={selected}
-                      onClick={() => setDriver(subscription.kind)}
+                      onClick={() => {
+                        setDriver(subscription.kind);
+                        setModel(null);
+                      }}
                       className={
                         selected
                           ? "inline-flex items-center gap-1.5 rounded-full border border-accent-border bg-accent-soft px-2.5 py-1 text-[11px] font-medium text-accent"
@@ -166,6 +173,30 @@ export function NewBotSheet({
                   : "Serveur hors ligne : tes abonnements existants seront détectés dès la reconnexion."}
               </p>
             )}
+          </div>
+
+          <div className="rounded-xl border border-border-subtle bg-surface-1 p-3">
+            <label
+              htmlFor="new-bot-model"
+              className="text-[10px] font-semibold tracking-[0.04em] text-ink-secondary uppercase"
+            >
+              Modèle
+            </label>
+            <div className="mt-2">
+              <AgentModelSelector
+                id="new-bot-model"
+                driver={driver}
+                drivers={drivers}
+                value={model}
+                onChange={(next) => setModel(next)}
+                disabled={Boolean(creatingId)}
+                ariaLabel="Modèle de l'assistant"
+              />
+            </div>
+            <p className="mt-1.5 text-[10px] leading-relaxed text-ink-muted">
+              Prérempli avec le modèle par défaut de ton abonnement. Modifiable
+              à tout moment dans les options avancées.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

@@ -8273,6 +8273,42 @@ async fn http_agent_profiles_mentions_handoffs_and_scoped_memory() {
     .await;
     assert_eq!(updated.status, 200, "update: {}", updated.text());
     assert_eq!(updated.json()["agent"]["description"], "Updated briefs");
+    assert!(updated.json()["agent"]["model"].is_null());
+
+    let model_updated = http_put_json(
+        addr,
+        "/v1/agents/research",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "role": "research",
+            "driver": "opencode",
+            "model": "deepseek-v4.1-flash",
+            "description": "Updated briefs",
+        }),
+    )
+    .await;
+    assert_eq!(model_updated.status, 200, "{}", model_updated.text());
+    assert_eq!(
+        model_updated.json()["agent"]["model"],
+        "deepseek-v4.1-flash"
+    );
+    let inherit_again = http_put_json(
+        addr,
+        "/v1/agents/research",
+        Some(TEST_API_TOKEN),
+        &json!({
+            "role": "research",
+            "driver": "opencode",
+            "description": "Updated briefs",
+        }),
+    )
+    .await;
+    assert_eq!(inherit_again.status, 200, "{}", inherit_again.text());
+    assert!(inherit_again.json()["agent"]["model"].is_null());
+    assert_eq!(
+        http_get(addr, "/v1/agents/research").await.json()["agent"]["model"],
+        serde_json::Value::Null
+    );
     assert_eq!(
         http_put_json(
             addr,

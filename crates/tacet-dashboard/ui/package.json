@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --test tests/time.test.ts tests/connection.test.ts tests/auth.test.ts tests/httpTransport.test.ts tests/theme.test.ts tests/botTemplates.test.ts tests/drivers.test.ts tests/files.test.ts tests/workflow.test.ts tests/onboarding.test.ts tests/notifications.test.ts tests/tauri.test.ts tests/coreRefresh.test.ts"
+    "test": "node --test tests/time.test.ts tests/connection.test.ts tests/auth.test.ts tests/httpTransport.test.ts tests/theme.test.ts tests/botTemplates.test.ts tests/drivers.test.ts tests/modelCatalog.test.ts tests/files.test.ts tests/workflow.test.ts tests/onboarding.test.ts tests/notifications.test.ts tests/tauri.test.ts tests/coreRefresh.test.ts"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
