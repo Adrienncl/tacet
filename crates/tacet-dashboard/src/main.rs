@@ -12,8 +12,8 @@ use tacet_dashboard::client::{
     DEFAULT_METRICS_LIMIT, DEFAULT_SESSIONS_LIMIT,
 };
 use tacet_dashboard::local_daemon::{
-    ensure_local_daemon_serialized, should_auto_start_local_daemon, stop_owned_daemon,
-    LocalDaemonStartResult,
+    ensure_local_daemon_serialized, should_auto_start_local_daemon, stop_local_daemon_processes,
+    stop_owned_daemon, LocalDaemonStartResult,
 };
 use tacet_dashboard::sse::{LiveControl, LiveOptions, LiveSink};
 use tacet_dashboard::view::{
@@ -63,7 +63,7 @@ async fn check_desktop_update(app: AppHandle) -> Result<DesktopUpdateView, Strin
 }
 
 #[tauri::command]
-async fn install_desktop_update(app: AppHandle) -> Result<(), String> {
+async fn install_desktop_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let update = app
         .updater()
         .map_err(|error| error.to_string())?
@@ -71,10 +71,18 @@ async fn install_desktop_update(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "Aucune mise à jour disponible.".to_string())?;
-    update
-        .download_and_install(|_, _| {}, || {})
+    // Download and verify before stopping the daemon so a network failure does
+    // not interrupt the local server.
+    let bytes = update
+        .download(|_, _| {}, || {})
         .await
         .map_err(|error| error.to_string())?;
+    state.live_generation.fetch_add(1, Ordering::SeqCst);
+    state.stop_live();
+    // Release tacet-daemon.exe before the installer replaces the sidecar; the
+    // NSIS pre-install hook repeats this for manual installer launches.
+    stop_local_daemon_processes(&state.owned_daemon);
+    update.install(&bytes).map_err(|error| error.to_string())?;
     #[cfg(not(target_os = "windows"))]
     {
         app.restart()

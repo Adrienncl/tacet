@@ -116,6 +116,16 @@ fn tauri_config_has_strict_csp_and_minimal_capabilities() {
     assert_eq!(config["bundle"]["active"], true);
     assert_eq!(config["bundle"]["targets"], "all");
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hooks = config["bundle"]["windows"]["nsis"]["installerHooks"]
+        .as_str()
+        .expect("NSIS installer hooks must be configured to stop tacet-daemon");
+    assert_eq!(hooks, "nsis/installer-hooks.nsh");
+    let hooks_source = std::fs::read_to_string(manifest_dir.join(hooks))
+        .expect("configured NSIS installer hooks file must exist");
+    assert!(hooks_source.contains("NSIS_HOOK_PREINSTALL"));
+    assert!(hooks_source.contains("NSIS_HOOK_PREUNINSTALL"));
+    assert!(hooks_source.contains("taskkill"));
+    assert!(hooks_source.contains("tacet-daemon.exe"));
     let icons = config["bundle"]["icon"]
         .as_array()
         .expect("bundle.icon must be an array");

@@ -229,6 +229,32 @@ pub fn stop_owned_daemon(slot: &Mutex<Option<Child>>) {
     }
 }
 
+/// Stops the local daemon before an update replaces its executable.
+///
+/// A daemon left running from a previous app session would keep
+/// `tacet-daemon.exe` locked while NSIS installs the new version. On Windows
+/// this also terminates any untracked `tacet-daemon.exe` tree (the NSIS
+/// pre-install hook repeats the same stop as a fallback for manual installs).
+pub fn stop_local_daemon_processes(slot: &Mutex<Option<Child>>) {
+    stop_owned_daemon(slot);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Keep the updater path windowless like every other daemon helper.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new("taskkill");
+        command
+            .args(["/F", "/T", "/IM", DAEMON_BINARY_NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(mut child) = command.spawn() {
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Returns `true` only when the configured daemon URL targets the local
 /// loopback interface, which is the only case where the desktop app may
 /// auto-start `tacet-daemon`. Remote HTTPS targets are never started locally.
@@ -578,6 +604,28 @@ mod tests {
         let other = last_daemon_failure(&log).expect("other failure should parse");
         assert!(!is_daemon_already_running(&other));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_local_daemon_processes_reaps_tracked_child() {
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .expect("fake daemon should spawn");
+        let pid = child.id();
+        let slot = Mutex::new(Some(child));
+        stop_local_daemon_processes(&slot);
+        assert!(slot.lock().unwrap().is_none());
+        let status = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("kill probe should run");
+        assert!(!status.success(), "tracked daemon child is still running");
     }
 
     #[cfg(unix)]
