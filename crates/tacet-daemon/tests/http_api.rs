@@ -9082,6 +9082,125 @@ async fn http_settings_driver_put_validates_auth_and_updates_atomically() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_default_model_round_trip_and_driver_metadata() {
+    let tmp = TempDir::new("settings_driver_default_model");
+    let config = auth_config(&tmp, EngineConfig::default());
+    let drivers_path = config.drivers_config_path.clone();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let drivers = http_get(addr, "/v1/drivers").await;
+    assert_eq!(drivers.status, 200);
+    let list = drivers.json()["drivers"].as_array().unwrap().clone();
+    for entry in &list {
+        let models = entry["models"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing models array for {entry}"));
+        assert!(!models.is_empty(), "empty models for {entry}");
+        assert!(
+            matches!(
+                entry["models_source"].as_str(),
+                Some("detected" | "fallback")
+            ),
+            "unexpected models_source for {entry}"
+        );
+        assert!(entry.get("default_model").is_some());
+    }
+    assert!(list.iter().all(|entry| entry["default_model"].is_null()));
+
+    let get_resp = http_get(addr, "/v1/settings/drivers/claude/default-model").await;
+    assert_eq!(get_resp.status, 405);
+
+    let unauth = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        None,
+        &json!({"model": "claude-sonnet"}),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+
+    let unknown_driver = http_put_json(
+        addr,
+        "/v1/settings/drivers/unknown/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": "claude-sonnet"}),
+    )
+    .await;
+    assert_eq!(unknown_driver.status, 400);
+    assert_eq!(unknown_driver.json()["error"]["code"], "invalid_driver");
+
+    let bad_model = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": "bad; rm -rf /"}),
+    )
+    .await;
+    assert_eq!(bad_model.status, 400);
+    assert_eq!(bad_model.json()["error"]["code"], "invalid_model");
+
+    let saved = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": " claude-sonnet "}),
+    )
+    .await;
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    assert_eq!(saved.json()["driver"], "claude");
+    assert_eq!(saved.json()["default_model"], "claude-sonnet");
+
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert_eq!(persisted["default_models"]["claude"], "claude-sonnet");
+
+    let drivers = http_get(addr, "/v1/drivers").await.json();
+    let claude = drivers["drivers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(claude["default_model"], "claude-sonnet");
+
+    // Selecting a driver without an explicit model inherits its provider default.
+    let switched = http_put_json(
+        addr,
+        "/v1/settings/driver",
+        Some(TEST_API_TOKEN),
+        &json!({"driver": "claude", "model": null}),
+    )
+    .await;
+    assert_eq!(switched.status, 200, "{}", switched.text());
+    assert_eq!(switched.json()["driver"]["model"], "claude-sonnet");
+
+    // Clearing the default model returns the provider to automatic mode.
+    let cleared = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": null}),
+    )
+    .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
+    assert!(cleared.json()["default_model"].is_null());
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert!(persisted
+        .get("default_models")
+        .and_then(|map| map.get("claude"))
+        .is_none());
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_settings_driver_put_failed_switch_preserves_persisted_selection() {
     struct ApiKeyEnvGuard(Option<std::ffi::OsString>);
 

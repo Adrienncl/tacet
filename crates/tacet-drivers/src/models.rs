@@ -1,0 +1,192 @@
+//! Best-effort per-driver model discovery with a curated fallback catalog.
+//!
+//! Settings and agent forms need a usable model list even when a CLI does not
+//! expose a model-listing command (or when that command fails or times out).
+//! Detection is therefore strictly additive: a detected list replaces the
+//! fallback catalog, while any failure silently keeps the fallback list.
+
+use std::ffi::OsString;
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::{command_for, DriverKind};
+
+/// Upper bound for one model-listing probe.
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum number of models kept from one CLI listing.
+pub const MAX_DISCOVERED_MODELS: usize = 32;
+/// Maximum accepted length of one model identifier.
+pub const MAX_MODEL_ID_BYTES: usize = 128;
+
+/// Curated, balanced model suggestions used when live detection is unavailable.
+///
+/// The first entry is the suggested balanced default for that provider; it is
+/// never forced automatically unless the user saves it as the provider default.
+pub fn fallback_models(kind: DriverKind) -> &'static [&'static str] {
+    match kind {
+        DriverKind::Claude => &["claude-sonnet", "claude-opus", "claude-haiku"],
+        DriverKind::Codex => &["gpt-5", "gpt-5-codex", "gpt-5-mini"],
+        DriverKind::Agy => &[
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.5-flash-lite",
+        ],
+        DriverKind::Opencode => &["deepseek-v4", "deepseek-v4.1-flash", "gemini-2.5-pro"],
+        DriverKind::Api => &["deepseek-v4.1-flash"],
+    }
+}
+
+/// Returns the fallback list as owned strings for JSON responses.
+pub fn fallback_models_owned(kind: DriverKind) -> Vec<String> {
+    fallback_models(kind)
+        .iter()
+        .map(|model| (*model).to_string())
+        .collect()
+}
+
+/// Command arguments attempted to list models for a driver kind.
+///
+/// Only CLI subscription drivers are probed; the API driver has no CLI.
+pub fn discovery_args(kind: DriverKind) -> Option<&'static [&'static str]> {
+    match kind {
+        DriverKind::Claude | DriverKind::Codex | DriverKind::Agy | DriverKind::Opencode => {
+            Some(&["models"])
+        }
+        DriverKind::Api => None,
+    }
+}
+
+/// Probes `binary models` with a short timeout and parses one model per line.
+///
+/// Returns `None` when the driver has no probe, the executable is missing, the
+/// command fails/times out, or no valid model identifier is printed.
+pub async fn discover_models(kind: DriverKind, binary: &str) -> Option<Vec<String>> {
+    let args = discovery_args(kind)?;
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let mut command = command_for(binary.as_ref(), &os_args);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let models = parse_model_lines(&stdout);
+    if models.is_empty() {
+        None
+    } else {
+        Some(models)
+    }
+}
+
+/// Parses newline-separated model identifiers, discarding banners, usage text
+/// and duplicates while preserving order.
+pub fn parse_model_lines(raw: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in raw.lines() {
+        let candidate = line.trim();
+        if !is_valid_model_id(candidate) {
+            continue;
+        }
+        if !models.iter().any(|existing| existing == candidate) {
+            models.push(candidate.to_string());
+        }
+        if models.len() >= MAX_DISCOVERED_MODELS {
+            break;
+        }
+    }
+    models
+}
+
+fn is_valid_model_id(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > MAX_MODEL_ID_BYTES {
+        return false;
+    }
+    if candidate.ends_with(':') || candidate.eq_ignore_ascii_case("usage") {
+        return false;
+    }
+    candidate.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'/' | b'@')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_catalog_covers_every_driver_with_a_balanced_first_entry() {
+        for kind in [
+            DriverKind::Claude,
+            DriverKind::Codex,
+            DriverKind::Agy,
+            DriverKind::Opencode,
+            DriverKind::Api,
+        ] {
+            let models = fallback_models(kind);
+            assert!(!models.is_empty(), "missing fallback models for {kind:?}");
+            assert!(models.iter().all(|model| is_valid_model_id(model)));
+        }
+        assert_eq!(fallback_models(DriverKind::Claude)[0], "claude-sonnet");
+    }
+
+    #[test]
+    fn parses_clean_model_lines_and_ignores_usage_or_invalid_output() {
+        let parsed = parse_model_lines(
+            "Usage:\n  opencode models\n\nopencode/deepseek-v4\nopencode/deepseek-v4.1-flash\nopencode/deepseek-v4\nbad model with spaces\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                "opencode/deepseek-v4".to_string(),
+                "opencode/deepseek-v4.1-flash".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_when_binary_is_missing() {
+        let discovered =
+            discover_models(DriverKind::Claude, "tacet-missing-cli-binary-for-tests").await;
+        assert!(discovered.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_reads_model_lines_from_an_installed_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-model-discovery-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("tacet-fake-opencode");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\n  printf 'opencode/deepseek-v4\\nopencode/deepseek-v4.1-flash\\n'\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let discovered = discover_models(DriverKind::Opencode, binary.to_str().unwrap()).await;
+        assert_eq!(
+            discovered,
+            Some(vec![
+                "opencode/deepseek-v4".to_string(),
+                "opencode/deepseek-v4.1-flash".to_string(),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

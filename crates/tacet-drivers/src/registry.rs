@@ -30,6 +30,16 @@ fn default_executable(kind: DriverKind) -> &'static str {
     }
 }
 
+fn driver_kind_key(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::Claude => "claude",
+        DriverKind::Codex => "codex",
+        DriverKind::Agy => "agy",
+        DriverKind::Opencode => "opencode",
+        DriverKind::Api => "api",
+    }
+}
+
 /// One named subscription profile (one CLI backend plus optional overrides).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverProfile {
@@ -85,6 +95,10 @@ pub struct DriversConfig {
     /// Settings selection profile). Must reference one of `profiles`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// Optional default model per driver kind (`claude`, `codex`, `agy`,
+    /// `opencode`, `api`). Absent means the driver CLI chooses automatically.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_models: BTreeMap<String, String>,
 }
 
 impl DriversConfig {
@@ -148,6 +162,33 @@ impl DriversConfig {
         }
         write_result
             .map_err(|error| DriverError::Io(format!("failed to save drivers config: {error}")))
+    }
+
+    /// Returns the configured default model for `kind`, if one is saved.
+    pub fn default_model_for(&self, kind: DriverKind) -> Option<&str> {
+        self.default_models
+            .get(driver_kind_key(kind))
+            .map(|model| model.trim())
+            .filter(|model| !model.is_empty())
+    }
+
+    /// Saves (`Some`) or clears (`None`, meaning automatic) the default model
+    /// for `kind` and returns the stored value.
+    pub fn set_default_model(&mut self, kind: DriverKind, model: Option<String>) -> Option<String> {
+        let key = driver_kind_key(kind).to_string();
+        match model
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(model) => {
+                self.default_models.insert(key, model.clone());
+                Some(model)
+            }
+            None => {
+                self.default_models.remove(&key);
+                None
+            }
+        }
     }
 
     /// Creates or replaces the reserved Settings selection profile and points
@@ -612,6 +653,33 @@ mod tests {
             }
         );
         assert_eq!(DriverQuotaStatus::from_driver_error(&non_quota), None);
+    }
+
+    #[test]
+    fn default_models_round_trip_and_clear_to_automatic() {
+        let mut config = DriversConfig::default();
+        assert_eq!(config.default_model_for(DriverKind::Claude), None);
+        assert_eq!(
+            config.set_default_model(DriverKind::Claude, Some(" claude-sonnet ".to_string())),
+            Some("claude-sonnet".to_string())
+        );
+        assert_eq!(
+            config.default_model_for(DriverKind::Claude),
+            Some("claude-sonnet")
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        let reloaded = DriversConfig::from_json(&json).unwrap();
+        assert_eq!(
+            reloaded.default_model_for(DriverKind::Claude),
+            Some("claude-sonnet")
+        );
+        assert_eq!(reloaded.default_model_for(DriverKind::Agy), None);
+        let mut reloaded = reloaded;
+        assert_eq!(reloaded.set_default_model(DriverKind::Claude, None), None);
+        assert_eq!(reloaded.default_model_for(DriverKind::Claude), None);
+        assert!(!serde_json::to_string(&reloaded)
+            .unwrap()
+            .contains("default_models"));
     }
 
     #[test]

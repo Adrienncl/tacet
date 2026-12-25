@@ -176,7 +176,6 @@ export function App() {
   const [initialLoadDone, setInitialLoadDone] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [activeDriver, setActiveDriver] = useState<string | null>(null);
-  const [activeModel, setActiveModel] = useState<string | null>(null);
   const [activeDriverReason, setActiveDriverReason] = useState<string | null>(
     null,
   );
@@ -387,7 +386,6 @@ export function App() {
       if (values.settings !== undefined) {
         const parsed = extractActiveDriverFromSettings(values.settings);
         setActiveDriver(parsed.active);
-        setActiveModel(parsed.model);
         setActiveDriverReason(parsed.reason);
       }
       if (values.tasks !== undefined) {
@@ -1517,7 +1515,6 @@ export function App() {
               health={health}
               drivers={drivers}
               activeDriver={activeDriver}
-              activeModel={activeModel}
               activeDriverReason={activeDriverReason}
               devMode={devMode}
               theme={themePreference}
@@ -1539,11 +1536,20 @@ export function App() {
                 const res = await api.saveActiveDriver(driver, model);
                 const parsed = extractActiveDriverFromSettings(res);
                 setActiveDriver(parsed.active ?? driver);
-                setActiveModel(parsed.model);
                 setActiveDriverReason(parsed.reason);
                 pushToast(
                   "success",
                   `Driver actif mis à jour : ${parsed.active ?? driver}.`,
+                );
+                await refreshCore();
+              }}
+              onSaveDriverDefaultModel={async (kind, model) => {
+                await api.saveDriverDefaultModel(kind, model);
+                pushToast(
+                  "success",
+                  model
+                    ? `Modèle par défaut enregistré pour ${kind} : ${model}.`
+                    : `Modèle par défaut de ${kind} : automatique.`,
                 );
                 await refreshCore();
               }}

@@ -47,10 +47,16 @@ import {
   validateDriverSelection,
 } from "../lib/onboarding";
 import {
+  AUTOMATIC_MODEL_VALUE,
+  CUSTOM_MODEL_VALUE,
+  driverCardQuotaSummary,
+  driverDefaultModelLabel,
+  driverInstallHint,
   driverIsAvailable,
   driverKind,
   driverLabel,
-  driverQuotaSummary,
+  driverModels,
+  driverModelsFallbackNote,
   driverSelectionReasonLabel,
 } from "../lib/drivers";
 import {
@@ -81,7 +87,6 @@ interface SettingsViewProps {
   health: HealthView | null;
   drivers: DriverInfo[];
   activeDriver: string | null;
-  activeModel: string | null;
   activeDriverReason: string | null;
   devMode: boolean;
   theme: ThemePreference;
@@ -93,12 +98,133 @@ interface SettingsViewProps {
   onOpenDevMode: () => void;
   onConnectDaemon: (url: string) => Promise<void>;
   onSaveActiveDriver: (driver: string, model: string | null) => Promise<void>;
+  onSaveDriverDefaultModel: (
+    kind: string,
+    model: string | null,
+  ) => Promise<void>;
   onPairWithCode: (code: string) => Promise<void>;
   onMintPairingCode: () => Promise<MintedPairingCode | null>;
   onSetBearerToken: (token: string) => Promise<void>;
   onLogout: () => Promise<void>;
   onRefreshPairedSessions: () => Promise<void>;
   onRevokePairedSession: (id: string, isCurrent: boolean) => void;
+}
+
+function DriverDefaultModelControl({
+  driver,
+  driverName,
+  onSave,
+}: {
+  driver: DriverInfo;
+  driverName: string;
+  onSave: (kind: string, model: string | null) => Promise<void>;
+}) {
+  const kind = driverKind(driver);
+  const models = driverModels(driver);
+  const savedModel = driver.default_model?.trim() ?? "";
+  const [selected, setSelected] = useState(savedModel || AUTOMATIC_MODEL_VALUE);
+  const [customModel, setCustomModel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelected(savedModel || AUTOMATIC_MODEL_VALUE);
+    setCustomModel("");
+    setError(null);
+  }, [savedModel, kind]);
+
+  const isCustom = selected === CUSTOM_MODEL_VALUE;
+  const pendingModel = isCustom
+    ? customModel.trim()
+    : selected === AUTOMATIC_MODEL_VALUE
+      ? null
+      : selected;
+  const dirty = isCustom
+    ? customModel.trim().length > 0
+    : selected !== (savedModel || AUTOMATIC_MODEL_VALUE);
+  const fallbackNote = driverModelsFallbackNote(driver);
+
+  const handleSave = async () => {
+    if (busy) return;
+    const validationError = validateDriverSelection(kind, pendingModel);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await onSave(kind, pendingModel);
+      setSelected(pendingModel || AUTOMATIC_MODEL_VALUE);
+      setCustomModel("");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-3 space-y-1.5 border-t border-border-subtle pt-3">
+      <label
+        htmlFor={`driver-default-model-${kind}`}
+        className="block text-[11px] font-medium text-ink-secondary"
+      >
+        Modèle par défaut
+      </label>
+      <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+        <select
+          id={`driver-default-model-${kind}`}
+          value={selected}
+          disabled={busy}
+          onChange={(e) => {
+            setSelected(e.target.value);
+            setError(null);
+          }}
+          className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-canvas px-2 text-[11px] text-ink outline-none focus:border-accent disabled:opacity-60"
+        >
+          <option value={AUTOMATIC_MODEL_VALUE}>Automatique (recommandé)</option>
+          {models.map((model) => (
+            <option key={model} value={model}>
+              {model}
+            </option>
+          ))}
+          <option value={CUSTOM_MODEL_VALUE}>Autre modèle…</option>
+        </select>
+        <Button
+          type="button"
+          variant="secondary"
+          size="xs"
+          loading={busy}
+          disabled={!dirty || busy}
+          onClick={() => void handleSave()}
+        >
+          Enregistrer
+        </Button>
+      </div>
+      {isCustom && (
+        <Input
+          type="text"
+          value={customModel}
+          onChange={(e) => setCustomModel(e.target.value)}
+          placeholder="ex. claude-sonnet-4-5"
+          aria-label={`Modèle personnalisé pour ${driverName}`}
+          className="h-8 font-mono text-[11px]"
+        />
+      )}
+      <p className="text-[10px] leading-relaxed text-ink-muted">
+        {savedModel
+          ? `Modèle par défaut actuel : ${savedModel}`
+          : "Automatique : le CLI choisit son modèle par défaut."}
+      </p>
+      {fallbackNote && (
+        <p className="text-[10px] leading-relaxed text-ink-muted">
+          {fallbackNote}
+        </p>
+      )}
+      {error && <p className="text-[10px] text-danger">{error}</p>}
+    </div>
+  );
 }
 
 export function SettingsView({
@@ -108,7 +234,6 @@ export function SettingsView({
   health,
   drivers,
   activeDriver,
-  activeModel,
   activeDriverReason,
   devMode,
   theme,
@@ -120,6 +245,7 @@ export function SettingsView({
   onOpenDevMode,
   onConnectDaemon,
   onSaveActiveDriver,
+  onSaveDriverDefaultModel,
   onPairWithCode,
   onMintPairingCode,
   onSetBearerToken,
@@ -133,7 +259,6 @@ export function SettingsView({
   const [selectedDriver, setSelectedDriver] = useState(
     activeDriver || "claude",
   );
-  const [modelOverride, setModelOverride] = useState(activeModel || "");
   const activeReasonLabel = driverSelectionReasonLabel(
     activeDriver,
     activeDriverReason,
@@ -297,17 +422,13 @@ export function SettingsView({
     }
   }, [activeDriver]);
 
-  useEffect(() => {
-    setModelOverride(activeModel || "");
-  }, [activeModel]);
+  const driverSelectionDirty =
+    !activeDriver || selectedDriver !== activeDriver;
 
   const handleSaveDriver = async (e: React.FormEvent) => {
     e.preventDefault();
     if (driverBusy) return;
-    const validationError = validateDriverSelection(
-      selectedDriver,
-      modelOverride,
-    );
+    const validationError = validateDriverSelection(selectedDriver, null);
     if (validationError) {
       setDriverError(validationError);
       setDriverSaved(false);
@@ -317,10 +438,7 @@ export function SettingsView({
     setDriverError(null);
     setDriverSaved(false);
     try {
-      await onSaveActiveDriver(
-        selectedDriver,
-        modelOverride.trim() ? modelOverride.trim() : null,
-      );
+      await onSaveActiveDriver(selectedDriver, null);
       setDriverSaved(true);
       window.setTimeout(() => setDriverSaved(false), 2500);
     } catch (err) {
@@ -678,9 +796,26 @@ export function SettingsView({
             description="Choisissez votre abonnement IA par défaut et suivez l'état des CLI détectés, sans clé API obligatoire."
           />
 
+          {activeDriverReason === "env_override" && (
+            <div className="flex items-start gap-2 rounded-xl border border-warning-border bg-warning-soft px-3.5 py-2.5 text-[11px] leading-relaxed text-ink">
+              <span
+                aria-hidden="true"
+                className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-warning"
+              />
+              <span>
+                <strong className="font-semibold">
+                  Driver forcé par {activeReasonLabel || "l'environnement"}.
+                </strong>{" "}
+                La sélection ci-dessous est enregistrée comme préférence, mais
+                reste surchargée par l'environnement tant que la variable est
+                définie.
+              </span>
+            </div>
+          )}
+
           <form
             onSubmit={(e) => void handleSaveDriver(e)}
-            className="grid grid-cols-1 gap-3 rounded-xl border border-border-subtle bg-canvas/70 p-3.5 sm:grid-cols-[1fr_1fr_auto] sm:items-end"
+            className="grid grid-cols-1 gap-3 rounded-xl border border-border-subtle bg-canvas/70 p-3.5 sm:grid-cols-[1fr_auto] sm:items-end"
           >
             <div className="space-y-1">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -724,27 +859,12 @@ export function SettingsView({
                 })}
               </select>
             </div>
-            <div className="space-y-1">
-              <label
-                htmlFor="active-model-input"
-                className="block text-[11.5px] font-medium text-ink"
-              >
-                Modèle (optionnel)
-              </label>
-              <Input
-                id="active-model-input"
-                type="text"
-                value={modelOverride}
-                onChange={(e) => setModelOverride(e.target.value)}
-                placeholder="Défaut du driver"
-                className="h-9 font-mono text-xs"
-              />
-            </div>
             <Button
               type="submit"
               variant="primary"
               size="md"
               loading={driverBusy}
+              disabled={!driverSelectionDirty || driverBusy}
             >
               {driverSaved ? (
                 <>
@@ -779,14 +899,17 @@ export function SettingsView({
           ) : (
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {drivers.map((drv, idx) => {
+                const kind = driverKind(drv, idx);
                 const name = driverLabel(drv, idx);
                 const available = driverIsAvailable(drv);
                 const exhausted = drv.quota?.status === "exhausted";
                 const badgeTone = exhausted
                   ? "warning"
-                  : available
-                    ? "success"
-                    : "neutral";
+                  : drv.active
+                    ? "accent"
+                    : available
+                      ? "success"
+                      : "neutral";
                 const badgeLabel = exhausted
                   ? "Quota épuisé"
                   : drv.active
@@ -795,13 +918,24 @@ export function SettingsView({
                       ? "Détecté"
                       : available
                         ? "Configuré"
-                        : "Inactif";
-                const quotaSummary = driverQuotaSummary(drv);
+                        : "Non détecté";
+                const quotaSummary = driverCardQuotaSummary(drv);
+                const installHint = driverInstallHint(drv);
                 const resetsAt = drv.quota?.resets_at;
+                const transport = drv.transport
+                  ? drv.transport.toUpperCase()
+                  : null;
+                const defaultLabel = driverDefaultModelLabel(drv);
+                const canConfigureModel =
+                  drv.detected || available || kind === "api";
                 return (
                   <div
-                    key={driverKind(drv, idx)}
-                    className="rounded-xl border border-border-subtle bg-canvas/75 p-3.5"
+                    key={kind}
+                    className={`rounded-xl border p-3.5 ${
+                      drv.active
+                        ? "border-accent-border bg-accent-soft/20"
+                        : "border-border-subtle bg-canvas/75"
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-semibold text-ink">
@@ -816,6 +950,15 @@ export function SettingsView({
                         {quotaSummary}
                       </p>
                     )}
+                    <p className="mt-1 text-[11px] text-ink-muted">
+                      {transport ? `Transport ${transport} · ` : ""}
+                      Modèle : {defaultLabel}
+                    </p>
+                    {installHint && (
+                      <p className="mt-1 text-[11px] text-ink-muted">
+                        {installHint}
+                      </p>
+                    )}
                     {drv.active && activeReasonLabel && (
                       <p className="mt-1 text-[11px] text-ink-muted">
                         {activeReasonLabel}
@@ -825,6 +968,13 @@ export function SettingsView({
                       <p className="tabular-nums mt-1 text-[11px] text-ink-muted">
                         Reset : {resetsAt}
                       </p>
+                    )}
+                    {canConfigureModel && (
+                      <DriverDefaultModelControl
+                        driver={drv}
+                        driverName={name}
+                        onSave={onSaveDriverDefaultModel}
+                      />
                     )}
                   </div>
                 );
