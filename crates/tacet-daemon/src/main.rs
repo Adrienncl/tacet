@@ -10,15 +10,15 @@ use tacet_core::permissions::ToolPermissionGate;
 use tacet_core::startup::EffectiveSettings;
 use tacet_daemon::{
     build_driver_provider, load_dotenv_from_env, parse_api_bind, parse_approval_timeout,
-    parse_session_ttl_secs, resolve_driver_selection_with_transport, resolve_notification_config,
-    Daemon, DaemonConfig, DaemonPermissionGateSlot, DriverSelectionReason,
-    NotificationConfigStatus, SessionLimits, SharedDriverState, DEFAULT_API_MAX_ACTIVE_TURNS,
-    DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT, DEFAULT_BROWSER_NETWORK_POLICY_PATH,
-    DEFAULT_BROWSER_PROFILES_DIR, DEFAULT_DAEMON_API_BIND, DEFAULT_DAEMON_API_TOKEN_PATH,
-    DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH, DEFAULT_SCHEDULES_PATH,
-    DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY, DEFAULT_SHUTDOWN_GRACE,
-    DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_DAY,
-    DEFAULT_TASK_MAX_TOKENS_PER_TASK,
+    parse_session_ttl_secs, resolve_api_fallback_model, resolve_driver_selection_with_transport,
+    resolve_notification_config, Daemon, DaemonConfig, DaemonPermissionGateSlot,
+    DriverSelectionReason, NotificationConfigStatus, SessionLimits, SharedDriverState,
+    DEFAULT_API_MAX_ACTIVE_TURNS, DEFAULT_API_MAX_TASK_PROCESSES, DEFAULT_API_TASK_TIMEOUT,
+    DEFAULT_BROWSER_NETWORK_POLICY_PATH, DEFAULT_BROWSER_PROFILES_DIR, DEFAULT_DAEMON_API_BIND,
+    DEFAULT_DAEMON_API_TOKEN_PATH, DEFAULT_DAEMON_HEALTH_PATH, DEFAULT_DAEMON_SOCKET_PATH,
+    DEFAULT_SCHEDULES_PATH, DEFAULT_SESSION_MAX_TOKENS_PER_DAY, DEFAULT_SESSION_MAX_TURNS_PER_DAY,
+    DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
+    DEFAULT_TASK_MAX_TOKENS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
 use tacet_drivers::{DriverKind, DriverTransport};
 
@@ -72,12 +72,20 @@ async fn main() {
             }
             Ok(None) => match env::var("TACET_API_KEY") {
                 Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {
+                    let fallback_model = resolve_api_fallback_model(
+                        &drivers_config_path,
+                        driver_model.clone(),
+                        &model,
+                    );
                     driver_state.set_active("api", DriverKind::Api, DriverTransport::Cli);
                     (
-                        Arc::new(OpenAiCompatibleClient::new(base_url, key, model.clone()))
-                            as Arc<dyn LlmProvider>,
+                        Arc::new(OpenAiCompatibleClient::new(
+                            base_url,
+                            key,
+                            fallback_model.clone(),
+                        )) as Arc<dyn LlmProvider>,
                         "api".to_string(),
-                        Some(model),
+                        Some(fallback_model),
                         DriverSelectionReason::ApiKeyFallback,
                     )
                 }

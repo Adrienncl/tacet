@@ -61,9 +61,25 @@ export function driverCardQuotaSummary(driver: DriverInfo): string | undefined {
   return driverQuotaSummary(driver);
 }
 
-/** Label for the active model of a provider (configured default or automatic). */
+/** Label for the configured default model of a provider. */
 export function driverDefaultModelLabel(driver: DriverInfo): string {
   return driver.default_model?.trim() || "Automatique";
+}
+
+/**
+ * Card model line: show the effective model for the active driver (which may
+ * come from an explicit override or profile) and the configured default for
+ * the other providers.
+ */
+export function driverModelSummary(
+  driver: DriverInfo,
+  activeModel?: string | null,
+): string {
+  if (driver.active) {
+    const effective = activeModel?.trim();
+    return `Modèle effectif : ${effective || "Automatique"}`;
+  }
+  return `Modèle par défaut : ${driverDefaultModelLabel(driver)}`;
 }
 
 /** Returns the normalized driver kind, falling back to an index-based key. */

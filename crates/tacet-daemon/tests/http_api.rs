@@ -9237,6 +9237,78 @@ async fn http_settings_driver_default_model_round_trip_and_driver_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_settings_driver_default_model_preserves_active_named_profile() {
+    let tmp = TempDir::new("settings_driver_default_model_named_profile");
+    let mut config = auth_config(&tmp, EngineConfig::default());
+    config.active_driver = Some("claude-main".to_string());
+    config.active_model = Some("claude-haiku".to_string());
+    config.active_driver_reason = Some("profile".to_string());
+    let drivers_path = config.drivers_config_path.clone();
+    fs::write(
+        &drivers_path,
+        r#"{"active":"claude-main","profiles":{"claude-main":{"kind":"claude","executable":"custom-claude","model":"claude-haiku","extra_args":["--flag"],"env":{"CUSTOM_ENV":"1"},"transport":"cli"}}}"#,
+    )
+    .unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        StubProvider::new(Arc::new(Mutex::new(Vec::new()))),
+    )
+    .with_dynamic_driver_switching();
+    let (addr, shutdown_tx, handle) = start_api_daemon(config, daemon).await;
+
+    let saved = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": "claude-sonnet"}),
+    )
+    .await;
+    assert_eq!(saved.status, 200, "{}", saved.text());
+
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(&drivers_path).unwrap()).unwrap();
+    assert_eq!(persisted["active"], "claude-main");
+    assert!(persisted["profiles"]["claude-main"].get("model").is_none());
+    assert_eq!(
+        persisted["profiles"]["claude-main"]["executable"],
+        "custom-claude"
+    );
+    assert_eq!(
+        persisted["profiles"]["claude-main"]["extra_args"][0],
+        "--flag"
+    );
+    assert_eq!(
+        persisted["profiles"]["claude-main"]["env"]["CUSTOM_ENV"],
+        "1"
+    );
+    assert_eq!(persisted["profiles"]["claude-main"]["transport"], "cli");
+    assert_eq!(persisted["default_models"]["claude"], "claude-sonnet");
+
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert_eq!(settings.json()["driver"]["active"], "claude-main");
+    assert_eq!(settings.json()["driver"]["model"], "claude-sonnet");
+    assert_eq!(settings.json()["driver"]["reason"], "profile");
+
+    let cleared = http_put_json(
+        addr,
+        "/v1/settings/drivers/claude/default-model",
+        Some(TEST_API_TOKEN),
+        &json!({"model": null}),
+    )
+    .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
+    assert_eq!(cleared.json()["default_model"], Value::Null);
+    let settings = http_get(addr, "/v1/settings").await;
+    assert_eq!(settings.status, 200);
+    assert_eq!(settings.json()["driver"]["active"], "claude-main");
+    assert!(settings.json()["driver"]["model"].is_null());
+
+    shutdown_tx.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_settings_driver_put_failed_switch_preserves_persisted_selection() {
     struct ApiKeyEnvGuard(Option<std::ffi::OsString>);
 

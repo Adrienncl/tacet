@@ -50,11 +50,11 @@ import {
   AUTOMATIC_MODEL_VALUE,
   CUSTOM_MODEL_VALUE,
   driverCardQuotaSummary,
-  driverDefaultModelLabel,
   driverInstallHint,
   driverIsAvailable,
   driverKind,
   driverLabel,
+  driverModelSummary,
   driverModels,
   driverModelsFallbackNote,
   driverSelectionReasonLabel,
@@ -87,6 +87,7 @@ interface SettingsViewProps {
   health: HealthView | null;
   drivers: DriverInfo[];
   activeDriver: string | null;
+  activeModel: string | null;
   activeDriverReason: string | null;
   devMode: boolean;
   theme: ThemePreference;
@@ -234,6 +235,7 @@ export function SettingsView({
   health,
   drivers,
   activeDriver,
+  activeModel,
   activeDriverReason,
   devMode,
   theme,
@@ -925,7 +927,7 @@ export function SettingsView({
                 const transport = drv.transport
                   ? drv.transport.toUpperCase()
                   : null;
-                const defaultLabel = driverDefaultModelLabel(drv);
+                const modelSummary = driverModelSummary(drv, activeModel);
                 const canConfigureModel =
                   drv.detected || available || kind === "api";
                 return (
@@ -952,7 +954,7 @@ export function SettingsView({
                     )}
                     <p className="mt-1 text-[11px] text-ink-muted">
                       {transport ? `Transport ${transport} · ` : ""}
-                      Modèle : {defaultLabel}
+                      {modelSummary}
                     </p>
                     {installHint && (
                       <p className="mt-1 text-[11px] text-ink-muted">

@@ -11,6 +11,7 @@ import {
   driverIsUsable,
   driverKind,
   driverLabel,
+  driverModelSummary,
   driverModels,
   driverModelsFallbackNote,
   driverQuotaSummary,
@@ -162,6 +163,24 @@ describe("driver presentation helpers", () => {
     assert.equal(
       driverDefaultModelLabel(driver({ default_model: "deepseek-v4" })),
       "deepseek-v4",
+    );
+    assert.equal(
+      driverModelSummary(
+        driver({ active: true, default_model: "deepseek-v4" }),
+        "claude-haiku",
+      ),
+      "Modèle effectif : claude-haiku",
+    );
+    assert.equal(
+      driverModelSummary(driver({ active: true }), null),
+      "Modèle effectif : Automatique",
+    );
+    assert.equal(
+      driverModelSummary(
+        driver({ active: false, default_model: "deepseek-v4" }),
+        "claude-haiku",
+      ),
+      "Modèle par défaut : deepseek-v4",
     );
   });
 

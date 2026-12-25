@@ -5,14 +5,21 @@
 //! Detection is therefore strictly additive: a detected list replaces the
 //! fallback catalog, while any failure silently keeps the fallback list.
 
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
+
+use crate::process::{configure_process_group, hide_console_window, terminate_child};
+use crate::sandbox::{build_driver_bwrap_command, sanitized_driver_env, DriverSandboxConfig};
 use crate::{command_for, DriverKind};
 
 /// Upper bound for one model-listing probe.
 pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum bytes captured from one model-listing probe.
+pub const MAX_DISCOVERY_STDOUT_BYTES: usize = 64 * 1024;
 /// Maximum number of models kept from one CLI listing.
 pub const MAX_DISCOVERED_MODELS: usize = 32;
 /// Maximum accepted length of one model identifier.
@@ -58,25 +65,65 @@ pub fn discovery_args(kind: DriverKind) -> Option<&'static [&'static str]> {
 
 /// Probes `binary models` with a short timeout and parses one model per line.
 ///
+/// On Linux the probe runs through the same `bwrap` sandbox as driver runs so
+/// the CLI never inherits daemon secrets or the real `$HOME`. On platforms
+/// without `bwrap`, it falls back to the sanitized driver environment.
+///
 /// Returns `None` when the driver has no probe, the executable is missing, the
-/// command fails/times out, or no valid model identifier is printed.
-pub async fn discover_models(kind: DriverKind, binary: &str) -> Option<Vec<String>> {
+/// sandbox cannot be built, the command fails/times out, or no valid model
+/// identifier is printed.
+pub async fn discover_models(
+    kind: DriverKind,
+    binary: &str,
+    sandbox: Option<&DriverSandboxConfig>,
+) -> Option<Vec<String>> {
     let args = discovery_args(kind)?;
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let mut command = command_for(binary.as_ref(), &os_args);
+    let mut command = match sandbox {
+        Some(sandbox) => {
+            let mut command =
+                build_driver_bwrap_command(sandbox, OsStr::new(binary), &os_args).ok()?;
+            command.current_dir(&sandbox.worktree);
+            command
+        }
+        None => {
+            let mut command = command_for(binary.as_ref(), &os_args);
+            command
+                .env_clear()
+                .envs(sanitized_driver_env(&BTreeMap::new()));
+            command
+        }
+    };
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, command.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
+    hide_console_window(&mut command);
+    configure_process_group(&mut command);
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut bytes = Vec::new();
+    let probe = async {
+        (&mut reader)
+            .take((MAX_DISCOVERY_STDOUT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        child.wait().await.ok()
+    };
+    let status = match tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, probe).await {
+        Ok(Some(status)) => status,
+        _ => {
+            let _ = terminate_child(&mut child).await;
+            return None;
+        }
+    };
+    if !status.success() || bytes.len() > MAX_DISCOVERY_STDOUT_BYTES {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&bytes);
     let models = parse_model_lines(&stdout);
     if models.is_empty() {
         None
@@ -152,8 +199,12 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_falls_back_when_binary_is_missing() {
-        let discovered =
-            discover_models(DriverKind::Claude, "tacet-missing-cli-binary-for-tests").await;
+        let discovered = discover_models(
+            DriverKind::Claude,
+            "tacet-missing-cli-binary-for-tests",
+            None,
+        )
+        .await;
         assert!(discovered.is_none());
     }
 
@@ -179,7 +230,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let discovered = discover_models(DriverKind::Opencode, binary.to_str().unwrap()).await;
+        let discovered =
+            discover_models(DriverKind::Opencode, binary.to_str().unwrap(), None).await;
         assert_eq!(
             discovered,
             Some(vec![
@@ -187,6 +239,53 @@ mod tests {
                 "opencode/deepseek-v4.1-flash".to_string(),
             ])
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discovery_never_inherits_host_secret_environment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+
+        let previous = vec![
+            ("TACET_API_KEY", std::env::var_os("TACET_API_KEY")),
+            ("GITHUB_TOKEN", std::env::var_os("GITHUB_TOKEN")),
+        ];
+        let _restore = EnvRestore(previous);
+        std::env::set_var("TACET_API_KEY", "synthetic-api-key");
+        std::env::set_var("GITHUB_TOKEN", "synthetic-github-token");
+
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-model-discovery-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("tacet-fake-claude");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\nif [ -n \"${TACET_API_KEY:-}\" ] || [ -n \"${GITHUB_TOKEN:-}\" ]; then\n  printf 'leaked-secret-model\\n'\nelse\n  printf 'safe-model\\n'\nfi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let discovered = discover_models(DriverKind::Claude, binary.to_str().unwrap(), None).await;
+        assert_eq!(discovered, Some(vec!["safe-model".to_string()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

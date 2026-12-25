@@ -466,7 +466,7 @@ impl Drop for CancelOnDrop {
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
+pub(crate) fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
     if kind == DriverKind::Api {
         return Ok(None);
     }
@@ -491,7 +491,7 @@ fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, S
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sandbox_config_for(_kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
+pub(crate) fn sandbox_config_for(_kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
     // `bwrap` sandboxing is Linux-only. On Windows and macOS, fall back to the
     // driver runner's sanitized environment so the desktop daemon can start.
     Ok(None)
@@ -579,6 +579,27 @@ pub struct ResolvedDriverSelection {
     pub config: DriverConfig,
     pub transport: DriverTransport,
     pub reason: DriverSelectionReason,
+}
+
+/// Resolves the effective model for the automatic API-key fallback:
+/// explicit model (`TACET_MODEL`) > provider default > engine default.
+pub fn resolve_api_fallback_model(
+    drivers_config_path: &Path,
+    explicit_model: Option<String>,
+    settings_model: &str,
+) -> String {
+    explicit_model
+        .or_else(|| {
+            DriverRegistry::load(drivers_config_path)
+                .ok()
+                .and_then(|registry| {
+                    registry
+                        .config()
+                        .default_model_for(DriverKind::Api)
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_else(|| settings_model.to_string())
 }
 
 /// Resolves one driver configuration and its requested transport policy from an
@@ -1369,6 +1390,41 @@ mod tests {
             .unwrap()
             .expect("explicit api should resolve");
         assert_eq!(api_without_default.config.model, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_fallback_model_uses_provider_default_below_explicit_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-daemon-api-fallback-models-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drivers.json");
+        std::fs::write(&path, r#"{"default_models":{"api":"deepseek-v4"}}"#).unwrap();
+
+        assert_eq!(
+            resolve_api_fallback_model(&path, None, "settings-default"),
+            "deepseek-v4"
+        );
+        assert_eq!(
+            resolve_api_fallback_model(
+                &path,
+                Some("explicit-model".to_string()),
+                "settings-default",
+            ),
+            "explicit-model"
+        );
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            resolve_api_fallback_model(&missing, None, "settings-default"),
+            "settings-default"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
