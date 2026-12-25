@@ -16,6 +16,7 @@ mod cli_runner;
 pub mod codex;
 pub mod error;
 pub mod executable;
+pub mod models;
 pub mod opencode;
 pub mod process;
 pub mod registry;
@@ -51,6 +52,7 @@ pub use executable::{
     command_for, executable_on_path, resolve_executable, resolve_explicit_executable,
     std_command_for,
 };
+pub use models::{discover_models, fallback_models, fallback_models_owned, parse_model_lines};
 pub use opencode::OpencodeDriver;
 pub use process::{
     configure_process_group, hide_console_window, hide_console_window_std, kill_process_group,

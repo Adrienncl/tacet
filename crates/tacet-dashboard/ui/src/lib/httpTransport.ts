@@ -1332,6 +1332,18 @@ export function createHttpTransport(deps: HttpTransportDeps = {}) {
         model: model && model.trim() ? model.trim() : null,
       }),
 
+    saveDriverDefaultModel: (
+      kind: string,
+      model?: string | null,
+    ): Promise<Record<string, unknown>> =>
+      requestJson<Record<string, unknown>>(
+        "PUT",
+        `/v1/settings/drivers/${encodeURIComponent(kind.trim().toLowerCase())}/default-model`,
+        {
+          model: model && model.trim() ? model.trim() : null,
+        },
+      ),
+
     fetchPermissions: (): Promise<Record<string, unknown>> =>
       requestJson<Record<string, unknown>>("GET", "/v1/permissions"),
 

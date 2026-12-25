@@ -73,7 +73,10 @@ import { NavRail } from "./components/NavRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { DetailsDrawer } from "./components/DetailsDrawer";
 import { AgentAvatar } from "./components/AgentAvatar";
-import { deriveBotAvatarState } from "./lib/botAvatar";
+import {
+  deriveBotAvatarState,
+  hasPendingApprovalForSession,
+} from "./lib/botAvatar";
 import { agentRoleLabel } from "./lib/agents";
 import { BotsView } from "./components/BotsView";
 import { BotProfileView } from "./components/BotProfileView";
@@ -1122,11 +1125,9 @@ export function App() {
   const activeAgentRole = activeAgent?.role
     ? agentRoleLabel(activeAgent.role)
     : "";
-  const activeSessionHasApproval = approvals.some(
-    (approval) =>
-      !selectedSessionId ||
-      !approval.session_id ||
-      approval.session_id === selectedSessionId,
+  const activeSessionHasApproval = hasPendingApprovalForSession(
+    approvals,
+    selectedSessionId,
   );
   const activeSessionAvatarState = deriveBotAvatarState({
     events: liveEvents,
@@ -1630,6 +1631,16 @@ export function App() {
                 pushToast(
                   "success",
                   `Driver actif mis à jour : ${parsed.active ?? driver}.`,
+                );
+                await refreshCore();
+              }}
+              onSaveDriverDefaultModel={async (kind, model) => {
+                await api.saveDriverDefaultModel(kind, model);
+                pushToast(
+                  "success",
+                  model
+                    ? `Modèle par défaut enregistré pour ${kind} : ${model}.`
+                    : `Modèle par défaut de ${kind} : automatique.`,
                 );
                 await refreshCore();
               }}

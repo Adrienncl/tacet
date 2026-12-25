@@ -371,6 +371,8 @@ export interface DriverQuotaInfo {
 }
 
 /** Mirrors one entry of the `GET /v1/drivers` response (`drivers[]`). */
+export type DriverModelSource = "detected" | "fallback";
+
 export interface DriverInfo {
   kind: string;
   label: string;
@@ -380,6 +382,12 @@ export interface DriverInfo {
   active: boolean;
   transport: DriverTransport | null;
   quota: DriverQuotaInfo;
+  /** Auto-detected models, or curated fallback suggestions when unavailable. */
+  models?: string[];
+  /** Where `models` came from: live CLI detection or Tacet's fallback list. */
+  models_source?: DriverModelSource;
+  /** Saved default model for this provider; null/absent means automatic. */
+  default_model?: string | null;
 }
 
 export type BotAvatarShape =

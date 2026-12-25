@@ -104,7 +104,10 @@ import {
 } from "../lib/workflow";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { AgentAvatar } from "./AgentAvatar";
-import { deriveBotAvatarState } from "../lib/botAvatar";
+import {
+  deriveBotAvatarState,
+  hasPendingApprovalForSession,
+} from "../lib/botAvatar";
 import { BrowserPanel } from "./BrowserPanel";
 import { InlineApprovalCard } from "./chat/InlineApprovalCard";
 import { InlineFileCard } from "./chat/InlineFileCard";
@@ -220,11 +223,9 @@ export function ChatView({
   const activeResponderAgent = recipientName
     ? (agents.find((agent) => agent.name === recipientName) ?? null)
     : null;
-  const sessionHasApproval = approvals.some(
-    (approval) =>
-      !selectedSessionId ||
-      !approval.session_id ||
-      approval.session_id === selectedSessionId,
+  const sessionHasApproval = hasPendingApprovalForSession(
+    approvals,
+    selectedSessionId,
   );
   const sessionAvatarState = deriveBotAvatarState({
     events: activeSessionEvents,

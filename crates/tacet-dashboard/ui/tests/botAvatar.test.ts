@@ -11,8 +11,8 @@ import {
   deriveBotAvatarSpec,
   deriveBotAvatarState,
   deriveEyeTokens,
-  deriveYarnTokens,
   fnv1a32Domain,
+  hasPendingApprovalForSession,
   normalizeBotAvatarState,
   resolveBotAvatarSpec,
   shadeHex,
@@ -35,6 +35,10 @@ describe("botAvatar deterministic spec", () => {
     assert.ok(BOT_AVATAR_SHAPES.includes(a.shape));
     assert.ok(BOT_AVATAR_YARN_PALETTE.includes(a.yarn_color));
     assert.ok(BOT_AVATAR_EYE_PALETTE.includes(a.eye_color));
+    assert.deepEqual(
+      deriveBotAvatarSpec("Étude"),
+      deriveBotAvatarSpec("étude"),
+    );
   });
 
   it("covers all 5 shapes across a small set of bot names", () => {
@@ -178,6 +182,16 @@ describe("botAvatar gaze, blink, and shading helpers", () => {
     assert.ok(upLeft.y < 0 && upLeft.y >= -1.9);
   });
 
+  it("scopes pending approvals to the selected session without leaking across sessions", () => {
+    const scoped = [{ session_id: "s-other" }];
+    assert.equal(hasPendingApprovalForSession(scoped, ""), false);
+    assert.equal(hasPendingApprovalForSession(scoped, null), false);
+    assert.equal(hasPendingApprovalForSession(scoped, "s-current"), false);
+    assert.equal(hasPendingApprovalForSession(scoped, "s-other"), true);
+    assert.equal(hasPendingApprovalForSession([{ session_id: undefined }], ""), true);
+    assert.equal(hasPendingApprovalForSession([{}], "s-current"), true);
+  });
+
   it("generates bounded deterministic blink schedules and valid shade tokens", () => {
     const initial = blinkInitialDelayMs("research");
     assert.ok(initial >= 1600 && initial < 4400);
@@ -186,9 +200,7 @@ describe("botAvatar gaze, blink, and shading helpers", () => {
 
     assert.match(shadeHex("#4a647c", 0.2), /^#[0-9a-f]{6}$/);
     assert.match(shadeHex("#4a647c", -0.4), /^#[0-9a-f]{6}$/);
-    const yarn = deriveYarnTokens("#4a647c");
     const eye = deriveEyeTokens("#5ce8ff");
-    assert.equal(yarn.base, "#4a647c");
     assert.equal(eye.base, "#5ce8ff");
   });
 });

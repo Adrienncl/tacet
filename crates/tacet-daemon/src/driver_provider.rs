@@ -466,7 +466,7 @@ impl Drop for CancelOnDrop {
 }
 
 #[cfg(target_os = "linux")]
-fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
+pub(crate) fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
     if kind == DriverKind::Api {
         return Ok(None);
     }
@@ -491,7 +491,7 @@ fn sandbox_config_for(kind: DriverKind) -> Result<Option<DriverSandboxConfig>, S
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sandbox_config_for(_kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
+pub(crate) fn sandbox_config_for(_kind: DriverKind) -> Result<Option<DriverSandboxConfig>, String> {
     // `bwrap` sandboxing is Linux-only. On Windows and macOS, fall back to the
     // driver runner's sanitized environment so the desktop daemon can start.
     Ok(None)
@@ -581,6 +581,27 @@ pub struct ResolvedDriverSelection {
     pub reason: DriverSelectionReason,
 }
 
+/// Resolves the effective model for the automatic API-key fallback:
+/// explicit model (`TACET_MODEL`) > provider default > engine default.
+pub fn resolve_api_fallback_model(
+    drivers_config_path: &Path,
+    explicit_model: Option<String>,
+    settings_model: &str,
+) -> String {
+    explicit_model
+        .or_else(|| {
+            DriverRegistry::load(drivers_config_path)
+                .ok()
+                .and_then(|registry| {
+                    registry
+                        .config()
+                        .default_model_for(DriverKind::Api)
+                        .map(str::to_string)
+                })
+        })
+        .unwrap_or_else(|| settings_model.to_string())
+}
+
 /// Resolves one driver configuration and its requested transport policy from an
 /// explicit name, a configured profile (`.tacet/drivers.json`), or the first
 /// supported CLI on `PATH`.
@@ -593,9 +614,22 @@ pub fn resolve_driver_selection_with_transport(
     drivers_config_path: &Path,
     model_override: Option<String>,
 ) -> Result<Option<ResolvedDriverSelection>, String> {
+    let loaded_config = drivers_config_path
+        .exists()
+        .then(|| DriverRegistry::load(drivers_config_path).ok())
+        .flatten();
+    let default_model_for = |kind: DriverKind| -> Option<String> {
+        loaded_config
+            .as_ref()
+            .and_then(|registry| registry.config().default_model_for(kind))
+            .map(str::to_string)
+    };
     let config_from_profile =
         |name: &str, profile: &tacet_drivers::DriverProfile, reason: DriverSelectionReason| {
-            let config = profile_driver_config(profile, model_override.clone())?;
+            let mut config = profile_driver_config(profile, model_override.clone())?;
+            if config.model.is_none() {
+                config.model = default_model_for(config.kind);
+            }
             let active_name = if reason == DriverSelectionReason::SavedSelection {
                 driver_kind_name(config.kind)
             } else {
@@ -609,7 +643,7 @@ pub fn resolve_driver_selection_with_transport(
             })
         };
     if let Some(name) = explicit_driver.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
+        if let Some(registry) = loaded_config.as_ref() {
             if let Some(profile) = registry.config().profiles.get(name) {
                 return config_from_profile(name, profile, DriverSelectionReason::EnvOverride)
                     .map(Some);
@@ -620,7 +654,7 @@ pub fn resolve_driver_selection_with_transport(
         let config = DriverConfig {
             kind,
             executable: default_executable(kind).to_string(),
-            model: model_override,
+            model: model_override.or_else(|| default_model_for(kind)),
             extra_args: Vec::new(),
             env: BTreeMap::new(),
             sandbox: sandbox_config_for(kind)?,
@@ -633,35 +667,32 @@ pub fn resolve_driver_selection_with_transport(
         }));
     }
 
-    if drivers_config_path.exists() {
-        if let Ok(registry) = DriverRegistry::load(drivers_config_path) {
-            let profiles = &registry.config().profiles;
-            if let Some(active) = registry
-                .config()
-                .active
-                .as_deref()
-                .filter(|name| profiles.contains_key(*name))
-            {
-                let reason = if active == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
-                    DriverSelectionReason::SavedSelection
-                } else {
-                    DriverSelectionReason::Profile
-                };
-                return config_from_profile(active, &profiles[active], reason).map(Some);
-            }
-            let selected = profiles
-                .iter()
-                .find(|(_, profile)| profile.kind != DriverKind::Api)
-                .or_else(|| profiles.iter().next());
-            if let Some((profile_name, profile)) = selected {
-                let reason =
-                    if profile_name.as_str() == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
-                        DriverSelectionReason::SavedSelection
-                    } else {
-                        DriverSelectionReason::Profile
-                    };
-                return config_from_profile(profile_name, profile, reason).map(Some);
-            }
+    if let Some(registry) = loaded_config.as_ref() {
+        let profiles = &registry.config().profiles;
+        if let Some(active) = registry
+            .config()
+            .active
+            .as_deref()
+            .filter(|name| profiles.contains_key(*name))
+        {
+            let reason = if active == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
+                DriverSelectionReason::SavedSelection
+            } else {
+                DriverSelectionReason::Profile
+            };
+            return config_from_profile(active, &profiles[active], reason).map(Some);
+        }
+        let selected = profiles
+            .iter()
+            .find(|(_, profile)| profile.kind != DriverKind::Api)
+            .or_else(|| profiles.iter().next());
+        if let Some((profile_name, profile)) = selected {
+            let reason = if profile_name.as_str() == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
+                DriverSelectionReason::SavedSelection
+            } else {
+                DriverSelectionReason::Profile
+            };
+            return config_from_profile(profile_name, profile, reason).map(Some);
         }
     }
 
@@ -676,7 +707,7 @@ pub fn resolve_driver_selection_with_transport(
             let config = DriverConfig {
                 kind,
                 executable: exe.to_string(),
-                model: model_override.clone(),
+                model: model_override.clone().or_else(|| default_model_for(kind)),
                 extra_args: Vec::new(),
                 env: BTreeMap::new(),
                 sandbox: sandbox_config_for(kind)?,
@@ -1313,6 +1344,87 @@ mod tests {
         assert_eq!(saved_cli.name, "claude");
         assert_eq!(saved_cli.config.kind, DriverKind::Claude);
         assert_eq!(saved_cli.reason, DriverSelectionReason::SavedSelection);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_default_model_applies_below_explicit_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-daemon-default-models-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drivers.json");
+        std::fs::write(
+            &path,
+            r#"{"default_models":{"claude":"claude-sonnet","opencode":"deepseek-v4"},"profiles":{"claude-main":{"kind":"claude"}}}"#,
+        )
+        .unwrap();
+
+        let inherited = resolve_driver_selection_with_transport(None, &path, None)
+            .unwrap()
+            .expect("profile should resolve");
+        assert_eq!(inherited.name, "claude-main");
+        assert_eq!(inherited.config.model.as_deref(), Some("claude-sonnet"));
+
+        let explicit_kind = resolve_driver_selection_with_transport(Some("claude"), &path, None)
+            .unwrap()
+            .expect("explicit claude should resolve");
+        assert_eq!(explicit_kind.config.model.as_deref(), Some("claude-sonnet"));
+
+        let explicit_model = resolve_driver_selection_with_transport(
+            Some("claude"),
+            &path,
+            Some("claude-haiku".into()),
+        )
+        .unwrap()
+        .expect("explicit claude with model should resolve");
+        assert_eq!(explicit_model.config.model.as_deref(), Some("claude-haiku"));
+
+        let api_without_default = resolve_driver_selection_with_transport(Some("api"), &path, None)
+            .unwrap()
+            .expect("explicit api should resolve");
+        assert_eq!(api_without_default.config.model, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_fallback_model_uses_provider_default_below_explicit_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "tacet-daemon-api-fallback-models-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drivers.json");
+        std::fs::write(&path, r#"{"default_models":{"api":"deepseek-v4"}}"#).unwrap();
+
+        assert_eq!(
+            resolve_api_fallback_model(&path, None, "settings-default"),
+            "deepseek-v4"
+        );
+        assert_eq!(
+            resolve_api_fallback_model(
+                &path,
+                Some("explicit-model".to_string()),
+                "settings-default",
+            ),
+            "explicit-model"
+        );
+        let missing = dir.join("missing.json");
+        assert_eq!(
+            resolve_api_fallback_model(&missing, None, "settings-default"),
+            "settings-default"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

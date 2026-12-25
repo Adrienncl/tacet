@@ -744,6 +744,19 @@ async fn save_active_driver(
 }
 
 #[tauri::command]
+async fn save_driver_default_model(
+    state: State<'_, AppState>,
+    kind: String,
+    model: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend()?;
+    backend
+        .save_driver_default_model(&kind, model.as_deref())
+        .await
+        .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn fetch_permissions(state: State<'_, AppState>) -> Result<Value, String> {
     let backend = state.backend()?;
     backend.permissions().await.map_err(|error| error.message)
@@ -1067,6 +1080,7 @@ fn main() {
             fetch_planning,
             fetch_settings,
             save_active_driver,
+            save_driver_default_model,
             fetch_permissions,
             save_permissions,
             fetch_team,

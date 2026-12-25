@@ -78,12 +78,13 @@ pub struct BotAvatarSpec {
 impl BotAvatarSpec {
     /// Generates a deterministic [`BotAvatarSpec`] from the bot's name.
     ///
-    /// Normalization trims surrounding whitespace and lowercases ASCII
-    /// characters so `"Tacet"` and `" tacet "` always resolve identically.
+    /// Normalization trims surrounding whitespace and lowercases Unicode
+    /// characters so `"Tacet"`, `" tacet "`, and `"Étude"` / `"étude"` always
+    /// match the frontend TypeScript implementation.
     /// The `"tacet"` flagship identity resolves to the signature slate-blue
     /// squircle with cyan pill eyes.
     pub fn from_name(name: &str) -> Self {
-        let normalized = name.trim().to_ascii_lowercase();
+        let normalized = name.trim().to_lowercase();
         if normalized == "tacet" {
             return Self {
                 shape: BotAvatarShape::Squircle,
@@ -157,6 +158,10 @@ mod tests {
         let b = BotAvatarSpec::from_name("  research  ");
         assert_eq!(a, b);
         assert!(a.validate().is_ok());
+        assert_eq!(
+            BotAvatarSpec::from_name("Étude"),
+            BotAvatarSpec::from_name("étude")
+        );
     }
 
     #[test]

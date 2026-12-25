@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,16 @@ use crate::{
 };
 
 fn default_executable(kind: DriverKind) -> &'static str {
+    match kind {
+        DriverKind::Claude => "claude",
+        DriverKind::Codex => "codex",
+        DriverKind::Agy => "agy",
+        DriverKind::Opencode => "opencode",
+        DriverKind::Api => "api",
+    }
+}
+
+fn driver_kind_key(kind: DriverKind) -> &'static str {
     match kind {
         DriverKind::Claude => "claude",
         DriverKind::Codex => "codex",
@@ -85,7 +96,13 @@ pub struct DriversConfig {
     /// Settings selection profile). Must reference one of `profiles`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
+    /// Optional default model per driver kind (`claude`, `codex`, `agy`,
+    /// `opencode`, `api`). Absent means the driver CLI chooses automatically.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_models: BTreeMap<String, String>,
 }
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl DriversConfig {
     /// Parses a JSON config document describing all named subscriptions.
@@ -120,7 +137,11 @@ impl DriversConfig {
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or_else(|| DriverError::Io("drivers config path has no file name".to_string()))?;
-        let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+        let tmp_nonce = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{tmp_nonce}",
+            std::process::id()
+        ));
         let write_result = (|| -> std::io::Result<()> {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
@@ -148,6 +169,33 @@ impl DriversConfig {
         }
         write_result
             .map_err(|error| DriverError::Io(format!("failed to save drivers config: {error}")))
+    }
+
+    /// Returns the configured default model for `kind`, if one is saved.
+    pub fn default_model_for(&self, kind: DriverKind) -> Option<&str> {
+        self.default_models
+            .get(driver_kind_key(kind))
+            .map(|model| model.trim())
+            .filter(|model| !model.is_empty())
+    }
+
+    /// Saves (`Some`) or clears (`None`, meaning automatic) the default model
+    /// for `kind` and returns the stored value.
+    pub fn set_default_model(&mut self, kind: DriverKind, model: Option<String>) -> Option<String> {
+        let key = driver_kind_key(kind).to_string();
+        match model
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(model) => {
+                self.default_models.insert(key, model.clone());
+                Some(model)
+            }
+            None => {
+                self.default_models.remove(&key);
+                None
+            }
+        }
     }
 
     /// Creates or replaces the reserved Settings selection profile and points
@@ -612,6 +660,33 @@ mod tests {
             }
         );
         assert_eq!(DriverQuotaStatus::from_driver_error(&non_quota), None);
+    }
+
+    #[test]
+    fn default_models_round_trip_and_clear_to_automatic() {
+        let mut config = DriversConfig::default();
+        assert_eq!(config.default_model_for(DriverKind::Claude), None);
+        assert_eq!(
+            config.set_default_model(DriverKind::Claude, Some(" claude-sonnet ".to_string())),
+            Some("claude-sonnet".to_string())
+        );
+        assert_eq!(
+            config.default_model_for(DriverKind::Claude),
+            Some("claude-sonnet")
+        );
+        let json = serde_json::to_string(&config).unwrap();
+        let reloaded = DriversConfig::from_json(&json).unwrap();
+        assert_eq!(
+            reloaded.default_model_for(DriverKind::Claude),
+            Some("claude-sonnet")
+        );
+        assert_eq!(reloaded.default_model_for(DriverKind::Agy), None);
+        let mut reloaded = reloaded;
+        assert_eq!(reloaded.set_default_model(DriverKind::Claude, None), None);
+        assert_eq!(reloaded.default_model_for(DriverKind::Claude), None);
+        assert!(!serde_json::to_string(&reloaded)
+            .unwrap()
+            .contains("default_models"));
     }
 
     #[test]

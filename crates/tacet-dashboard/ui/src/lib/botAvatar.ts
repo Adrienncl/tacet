@@ -198,29 +198,6 @@ export function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${a})`;
 }
 
-export interface YarnPaletteTokens {
-  base: string;
-  light: string;
-  highlight: string;
-  deep: string;
-  shadow: string;
-  groove: string;
-  rimLight: string;
-}
-
-/** Computes volumetric knit shading tokens from a single merino yarn base hex. */
-export function deriveYarnTokens(yarnColor: string): YarnPaletteTokens {
-  return {
-    base: yarnColor,
-    light: shadeHex(yarnColor, 0.2),
-    highlight: shadeHex(yarnColor, 0.36),
-    deep: shadeHex(yarnColor, -0.26),
-    shadow: shadeHex(yarnColor, -0.48),
-    groove: shadeHex(yarnColor, -0.64),
-    rimLight: hexToRgba(shadeHex(yarnColor, 0.55), 0.34),
-  };
-}
-
 export interface EyePaletteTokens {
   base: string;
   core: string;
@@ -349,7 +326,23 @@ export interface AvatarRect {
 }
 
 /**
- * Computes a bounded, smooth eye-gaze offset in SVG viewBox units toward a
+ * Returns `true` when any pending approval applies to `sessionId` (or is
+ * unscoped). When no session is selected, approvals belonging to other
+ * sessions are ignored so they do not light up the active bot avatar.
+ */
+export function hasPendingApprovalForSession(
+  approvals: ReadonlyArray<{ session_id?: string | null }>,
+  sessionId?: string | null,
+): boolean {
+  return approvals.some((approval) =>
+    sessionId
+      ? !approval.session_id || approval.session_id === sessionId
+      : !approval.session_id,
+  );
+}
+
+/**
+ * Computes a bounded, smooth eye-gaze offset in percentage units toward a
  * pointer coordinate. Pure math for easy unit testing.
  */
 export function computeEyeGazeOffset(
