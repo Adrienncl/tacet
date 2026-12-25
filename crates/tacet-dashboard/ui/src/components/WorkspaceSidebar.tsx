@@ -9,6 +9,8 @@ import {
   Plus,
   Search,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
@@ -107,15 +109,10 @@ export function WorkspaceSidebar({
     );
   });
 
-  const statusDot = emergencyStopped
-    ? "bg-danger"
-    : connected
-      ? "bg-success"
-      : "bg-warning";
   const statusLabel = emergencyStopped
     ? "Arrêt d'urgence actif"
     : connected
-      ? "Privé · Sur cet appareil"
+      ? "Privé · sur cet appareil"
       : "Hors ligne · Privé";
 
   const handleNavigate = (target: PrimaryNavTarget) => {
@@ -157,10 +154,15 @@ export function WorkspaceSidebar({
         aria-label="Espace de travail"
         className={
           mobileOpen
-            ? "safe-top safe-bottom fixed inset-y-0 left-0 z-30 flex w-[272px] max-w-[85vw] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 shadow-2xl md:static md:z-auto md:w-[212px] md:max-w-none md:shadow-none"
-            : "hidden w-[212px] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 md:flex"
+            ? "safe-top safe-bottom fixed inset-y-0 left-0 z-30 flex w-[272px] max-w-[85vw] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 shadow-2xl md:static md:z-auto md:w-[240px] md:max-w-none md:shadow-none"
+            : "hidden w-[240px] shrink-0 flex-col gap-2.5 overflow-y-auto border-r border-border bg-surface-1 px-2.5 py-3 md:flex"
         }
       >
+        <div className="hidden items-center px-1.5 pt-0.5 pb-0.5 md:flex">
+          <span className="text-[15px] font-semibold tracking-tight text-ink">
+            Tacet
+          </span>
+        </div>
         <div className="flex items-center justify-between gap-2 px-1 pb-1 md:hidden">
           <div className="flex items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-[9px] bg-ink text-canvas">
@@ -179,23 +181,33 @@ export function WorkspaceSidebar({
             <X className="h-4 w-4" />
           </button>
         </div>
-      <div className="flex items-center gap-1.5 rounded-[9px] border border-border bg-canvas px-2 py-1.5 transition-colors focus-within:border-accent">
-        <Search className="h-3 w-3 shrink-0 text-ink-secondary" />
+
+      <button
+        type="button"
+        onClick={handleCreateSession}
+        className="flex w-full items-center gap-2 rounded-[10px] border border-border-subtle bg-surface-2 px-3 py-2 text-left text-[13px] font-medium text-ink transition-colors hover:border-border hover:bg-surface-3"
+      >
+        <Plus className="h-4 w-4 shrink-0 text-ink-secondary" />
+        Nouvelle conversation
+      </button>
+
+      <div className="flex items-center gap-1.5 rounded-[9px] border border-transparent px-2 py-1.5 transition-colors focus-within:border-border focus-within:bg-canvas">
+        <Search className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
         <input
           ref={searchRef}
           type="search"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           aria-label="Rechercher un bot ou une session"
-          placeholder="Rechercher…"
-          className="w-full min-w-0 border-none bg-transparent text-[11.5px] text-ink outline-none placeholder:text-ink-secondary"
+          placeholder="Rechercher"
+          className="w-full min-w-0 border-none bg-transparent text-xs text-ink outline-none placeholder:text-ink-muted"
         />
         <kbd className="shrink-0 whitespace-nowrap rounded bg-surface-2 px-1 py-0.5 text-[9.5px] text-ink-secondary">
           ⌘K
         </kbd>
       </div>
 
-      <section className="flex flex-col gap-0.5">
+      <section className="flex flex-col gap-0.5 md:hidden">
         <div className="px-1.5 pb-0.5 text-[10px] font-semibold tracking-[0.04em] text-ink-secondary uppercase">
           À suivre
         </div>
@@ -211,11 +223,13 @@ export function WorkspaceSidebar({
         >
           <span className="flex min-w-0 items-center gap-2">
             <Bot className="h-[13px] w-[13px] shrink-0 text-accent" />
-            <span className="truncate">Bots</span>
+            <span className="truncate">Agents</span>
           </span>
-          <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
-            {agents.length}
-          </span>
+          {agents.length > 0 && (
+            <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
+              {agents.length}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -231,15 +245,11 @@ export function WorkspaceSidebar({
             <CheckCircle2 className="h-[13px] w-[13px] shrink-0 text-accent" />
             <span className="truncate">Mes tâches</span>
           </span>
-          <span
-            className={
-              openTasksCount > 0
-                ? "tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-warning px-1.5 text-[10px] font-semibold text-white"
-                : "tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary"
-            }
-          >
-            {openTasksCount}
-          </span>
+          {openTasksCount > 0 && (
+            <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-warning px-1.5 text-[10px] font-semibold text-white">
+              {openTasksCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -255,9 +265,11 @@ export function WorkspaceSidebar({
             <Files className="h-[13px] w-[13px] shrink-0 text-accent" />
             <span className="truncate">Fichiers</span>
           </span>
-          <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
-            {filesCount}
-          </span>
+          {filesCount > 0 && (
+            <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
+              {filesCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -273,9 +285,11 @@ export function WorkspaceSidebar({
             <Brain className="h-[13px] w-[13px] shrink-0 text-ink-secondary" />
             <span className="truncate">Mémoire &amp; outils</span>
           </span>
-          <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
-            {memoryCount}
-          </span>
+          {memoryCount > 0 && (
+            <span className="tabular-nums inline-grid h-[17px] min-w-[17px] place-items-center rounded-full bg-surface-2 px-1.5 text-[10px] font-semibold text-ink-secondary">
+              {memoryCount}
+            </span>
+          )}
         </button>
       </section>
 
@@ -336,24 +350,17 @@ export function WorkspaceSidebar({
       </section>
 
       <section className="flex flex-col gap-0.5">
-        <div className="flex items-center justify-between px-1.5 pb-0.5">
+        <div className="px-1.5 pb-0.5">
           <span className="text-[10px] font-semibold tracking-[0.04em] text-ink-secondary uppercase">
-            Espaces
+            Conversations
           </span>
-          <button
-            type="button"
-            onClick={handleCreateSession}
-            title="Nouvelle session"
-            aria-label="Nouvelle session"
-            className="rounded-md px-1 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
         </div>
         <div className="space-y-0.5">
           {filteredSessions.length === 0 ? (
             <p className="px-1.5 py-1 text-[11px] text-ink-secondary">
-              {normalized ? "Aucun espace trouvé." : "Aucune session."}
+              {normalized
+                ? "Aucune conversation trouvée."
+                : "Aucune conversation."}
             </p>
           ) : (
             filteredSessions.map((session) => {
@@ -480,11 +487,14 @@ export function WorkspaceSidebar({
           <Settings className="h-[13px] w-[13px] shrink-0 text-ink-secondary" />
           <span className="truncate">Réglages</span>
         </button>
-        <div className="flex items-center gap-1.5 px-1.5 text-[10px] text-ink-secondary">
-          <span
-            aria-hidden="true"
-            className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot}`}
-          />
+        <div className="flex items-center gap-1.5 px-1.5 text-[11px] text-ink-muted">
+          {emergencyStopped ? (
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-danger" />
+          ) : connected ? (
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-warning" />
+          )}
           <span className="truncate">{statusLabel}</span>
         </div>
       </div>

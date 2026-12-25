@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Info,
   Menu,
+  MoreHorizontal,
   PanelRight,
   X,
 } from "lucide-react";
@@ -71,6 +72,8 @@ import { ConfirmModal } from "./components/ConfirmModal";
 import { NavRail } from "./components/NavRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { DetailsDrawer } from "./components/DetailsDrawer";
+import { AgentAvatar } from "./components/AgentAvatar";
+import { agentRoleLabel } from "./lib/agents";
 import { BotsView } from "./components/BotsView";
 import { BotProfileView } from "./components/BotProfileView";
 import { NewBotSheet } from "./components/NewBotSheet";
@@ -161,6 +164,7 @@ export function App() {
     () => readStoredTheme(),
   );
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [preferredAgent, setPreferredAgent] = useState("");
@@ -228,6 +232,7 @@ export function App() {
     useState<ConfirmDialogState | null>(null);
   const desktop = isTauriRuntime();
   const toastSeq = useRef(1);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const selectedSessionRef = useRef<string | null>(null);
   selectedSessionRef.current = selectedSessionId;
   const reconnectAttemptRef = useRef(0);
@@ -826,6 +831,7 @@ export function App() {
     setPreferredAgent("");
     setProfileAgentName(null);
     setSection("chat");
+    setHeaderMenuOpen(false);
     void loadSessionDetail(id);
   };
 
@@ -833,6 +839,7 @@ export function App() {
     setPreferredAgent(name);
     setProfileAgentName(null);
     setSection("chat");
+    setHeaderMenuOpen(false);
   };
 
   const handleNavigate = (target: PrimaryNavTarget) => {
@@ -843,6 +850,7 @@ export function App() {
       setPreferredAgent("");
     }
     setSection(target);
+    setHeaderMenuOpen(false);
   };
 
   const handleCreateSession = async () => {
@@ -941,6 +949,7 @@ export function App() {
           typeof payload.role === "string" ? payload.role : template.role,
         driver:
           typeof payload.driver === "string" ? payload.driver : input.driver,
+        model: typeof payload.model === "string" ? payload.model : undefined,
         description:
           typeof payload.description === "string"
             ? payload.description
@@ -1085,6 +1094,32 @@ export function App() {
     });
   };
 
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (!headerMenuRef.current?.contains(event.target as Node)) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setHeaderMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [headerMenuOpen]);
+
+  const activeAgent = preferredAgent
+    ? (agents.find((agent) => agent.name === preferredAgent) ?? null)
+    : null;
+  const activeAgentName = activeAgent?.name ?? (preferredAgent || "Tacet");
+  const activeAgentRole = activeAgent?.role
+    ? agentRoleLabel(activeAgent.role)
+    : "";
+
   const pendingTaskCount = tasks.filter(
     (task) => !isTerminalTaskStatus(task.status),
   ).length;
@@ -1131,7 +1166,7 @@ export function App() {
       {/* Main content column */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* Unified top header (mobile + desktop) */}
-        <header className="safe-top safe-x flex h-14 shrink-0 items-center justify-between gap-2.5 border-b border-border bg-canvas/90 px-3 backdrop-blur-xl md:gap-3 md:px-5">
+        <header className="safe-top safe-x flex h-14 shrink-0 items-center justify-between gap-2.5 border-b border-border-subtle bg-canvas/90 px-3 backdrop-blur-xl md:gap-3 md:px-5">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <button
               type="button"
@@ -1144,91 +1179,120 @@ export function App() {
             </button>
             <div className="min-w-0 flex-1 md:hidden">
               <div className="truncate text-sm font-semibold tracking-tight text-ink">
-                {section === "chat" && selectedSessionId
-                  ? selectedSessionId
+                {section === "chat"
+                  ? activeAgentName
                   : SECTION_TITLES[section]}
               </div>
               {section === "chat" && (
                 <div className="truncate text-[11px] text-ink-secondary">
-                  {preferredAgent ? `@${preferredAgent}` : "Tacet"}
+                  {activeAgentRole || "Assistant personnel"}
                 </div>
               )}
             </div>
-            <div className="hidden min-w-0 md:block">
-              <h2 className="truncate text-sm font-semibold tracking-tight text-ink">
-                {SECTION_TITLES[section]}
-              </h2>
-              <p className="truncate text-[11px] text-ink-secondary">
-                {SECTION_SUBTITLES[section]}
-              </p>
+            <div className="hidden min-w-0 items-center gap-2.5 md:flex">
+              {section === "chat" ? (
+                <>
+                  <AgentAvatar
+                    name={activeAgentName}
+                    memoryScope={activeAgent?.memory_scope}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h2 className="truncate text-sm font-semibold tracking-tight text-ink">
+                        {activeAgentName}
+                      </h2>
+                      {activeAgentRole && (
+                        <span className="rounded-full border border-border-subtle bg-surface-2 px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary">
+                          {activeAgentRole}
+                        </span>
+                      )}
+                    </div>
+                    <p className="truncate text-[11px] text-ink-secondary">
+                      Assistant personnel
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <div className="min-w-0">
+                  <h2 className="truncate text-sm font-semibold tracking-tight text-ink">
+                    {SECTION_TITLES[section]}
+                  </h2>
+                  <p className="truncate text-[11px] text-ink-secondary">
+                    {SECTION_SUBTITLES[section]}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={handleStatusBadgeClick}
-              title={
-                connected
-                  ? getHeaderAuthStatusText(authStatus, connected, isLocal)
-                  : "Serveur hors ligne — cliquez pour réessayer"
-              }
-              className="hidden h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink sm:inline-flex"
-            >
-              <span
+            {!connected && (
+              <button
+                type="button"
+                onClick={handleStatusBadgeClick}
+                title="Serveur hors ligne — cliquez pour réessayer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-warning" />
+                <span>{getHeaderAuthStatusText(authStatus, connected, isLocal)}</span>
+              </button>
+            )}
+
+            <div className="relative" ref={headerMenuRef}>
+              <button
+                type="button"
+                onClick={() => setHeaderMenuOpen((open) => !open)}
+                aria-label="Plus d'options"
+                aria-haspopup="menu"
+                aria-expanded={headerMenuOpen}
                 className={
-                  connected
-                    ? "h-1.5 w-1.5 rounded-full bg-success"
-                    : "h-1.5 w-1.5 rounded-full bg-warning"
+                  headerMenuOpen
+                    ? "inline-flex h-8 w-8 items-center justify-center rounded-lg bg-surface-2 text-ink transition-colors"
+                    : "inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink"
                 }
-              />
-              <span>
-                {getHeaderAuthStatusText(authStatus, connected, isLocal)}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setDetailsOpen((open) => !open)}
-              aria-expanded={detailsOpen}
-              className={
-                detailsOpen
-                  ? "inline-flex h-8 items-center gap-1.5 rounded-full border border-transparent bg-accent px-3 text-[11.5px] font-medium text-accent-ink transition-colors"
-                  : "inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-3 text-[11.5px] font-medium text-ink transition-colors hover:bg-surface-2"
-              }
-            >
-              <PanelRight className="h-3.5 w-3.5" />
-              <span>Détails</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={
-                emergencyStopped ? requestEmergencyReset : requestEmergencyStop
-              }
-              title={
-                emergencyStopped
-                  ? "Réinitialiser l'arrêt d'urgence"
-                  : "Activer l'arrêt d'urgence"
-              }
-              aria-label={
-                emergencyStopped
-                  ? "Arrêt d'urgence actif, réinitialiser"
-                  : "Arrêt d'urgence"
-              }
-              className={
-                emergencyStopped
-                  ? "inline-flex h-8 items-center gap-1.5 rounded-full border border-danger-border bg-danger-soft px-2.5 text-[11px] font-semibold text-danger transition-colors"
-                  : "inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-danger-border hover:bg-danger-soft hover:text-danger"
-              }
-            >
-              <AlertOctagon className="h-3.5 w-3.5" />
-              <span className={emergencyStopped ? "inline" : "hidden sm:inline"}>
-                {emergencyStopped
-                  ? "Arrêt d'urgence actif"
-                  : "Arrêt d'urgence"}
-              </span>
-            </button>
+              >
+                <MoreHorizontal className="h-4 w-4" />
+              </button>
+              {headerMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Options"
+                  className="absolute top-full right-0 z-30 mt-2 w-60 rounded-xl border border-border bg-surface-1 p-1.5 shadow-2xl"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setDetailsOpen((open) => !open);
+                      setHeaderMenuOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-ink transition-colors hover:bg-surface-2"
+                  >
+                    <PanelRight className="h-3.5 w-3.5 text-ink-secondary" />
+                    <span>Détails</span>
+                  </button>
+                  <div className="my-1 h-px bg-border-subtle" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      if (emergencyStopped) requestEmergencyReset();
+                      else requestEmergencyStop();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-danger transition-colors hover:bg-danger-soft"
+                  >
+                    <AlertOctagon className="h-3.5 w-3.5" />
+                    <span>
+                      {emergencyStopped
+                        ? "Réinitialiser l'arrêt d'urgence"
+                        : "Arrêt d'urgence"}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
