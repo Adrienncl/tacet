@@ -8,6 +8,86 @@ export const DRIVER_LABELS: Record<string, string> = {
   api: "API key (optional)",
 };
 
+/** Mirrors the daemon fallback catalog for older daemons without `models`. */
+export const FALLBACK_DRIVER_MODELS: Record<string, string[]> = {
+  claude: ["claude-sonnet", "claude-opus", "claude-haiku"],
+  codex: ["gpt-5", "gpt-5-codex", "gpt-5-mini"],
+  agy: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
+  opencode: ["deepseek-v4", "deepseek-v4.1-flash", "gemini-2.5-pro"],
+  api: ["deepseek-v4.1-flash"],
+};
+
+export const AUTOMATIC_MODEL_VALUE = "__automatic__";
+export const CUSTOM_MODEL_VALUE = "__custom__";
+
+/** Model choices for a driver, preferring live/backend data then fallback. */
+export function driverModels(driver: DriverInfo): string[] {
+  const kind = driverKind(driver);
+  const fromBackend = Array.isArray(driver.models)
+    ? driver.models.map((model) => model.trim()).filter(Boolean)
+    : [];
+  const base =
+    fromBackend.length > 0 ? fromBackend : (FALLBACK_DRIVER_MODELS[kind] ?? []);
+  const defaultModel = driver.default_model?.trim();
+  if (defaultModel && !base.includes(defaultModel)) {
+    return [defaultModel, ...base];
+  }
+  return base;
+}
+
+/** Discreet note shown when the live model list could not be detected. */
+export function driverModelsFallbackNote(driver: DriverInfo): string | null {
+  if (driver.detected && driver.models_source === "fallback") {
+    return "Liste automatique indisponible — modèles suggérés par Tacet.";
+  }
+  return null;
+}
+
+/** Hint shown instead of a quota line for CLIs that are not installed. */
+export function driverInstallHint(driver: DriverInfo): string | null {
+  if (driverKind(driver) === "api" || driver.detected) return null;
+  const binary = driver.binary?.trim() || driverKind(driver);
+  return `Installe le CLI « ${binary} » pour l'utiliser.`;
+}
+
+/** Card quota line: hide unknown quotas on undetected drivers. */
+export function driverCardQuotaSummary(driver: DriverInfo): string | undefined {
+  if (driverKind(driver) !== "api" && !driverIsAvailable(driver)) {
+    return undefined;
+  }
+  if (driver.quota?.status === "unknown") {
+    return driver.detected ? "Quota indisponible" : undefined;
+  }
+  return driverQuotaSummary(driver);
+}
+
+/** Provider default model from the backend, or null for automatic. */
+export function driverDefaultModel(driver: DriverInfo): string | null {
+  const model = driver.default_model?.trim();
+  return model || null;
+}
+
+/** Label for the configured default model of a provider. */
+export function driverDefaultModelLabel(driver: DriverInfo): string {
+  return driverDefaultModel(driver) || "Automatique";
+}
+
+/**
+ * Card model line: show the effective model for the active driver (which may
+ * come from an explicit override or profile) and the configured default for
+ * the other providers.
+ */
+export function driverModelSummary(
+  driver: DriverInfo,
+  activeModel?: string | null,
+): string {
+  if (driver.active) {
+    const effective = activeModel?.trim();
+    return `Modèle effectif : ${effective || "Automatique"}`;
+  }
+  return `Modèle par défaut : ${driverDefaultModelLabel(driver)}`;
+}
+
 /** Returns the normalized driver kind, falling back to an index-based key. */
 export function driverKind(driver: DriverInfo, index = 0): string {
   const kind = driver.kind?.trim().toLowerCase();

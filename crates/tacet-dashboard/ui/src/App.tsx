@@ -1611,6 +1611,16 @@ export function App() {
                 );
                 await refreshCore();
               }}
+              onSaveDriverDefaultModel={async (kind, model) => {
+                await api.saveDriverDefaultModel(kind, model);
+                pushToast(
+                  "success",
+                  model
+                    ? `Modèle par défaut enregistré pour ${kind} : ${model}.`
+                    : `Modèle par défaut de ${kind} : automatique.`,
+                );
+                await refreshCore();
+              }}
               onConnectDaemon={async (url) => {
                 try {
                   const next = await api.connectDaemon(url);

@@ -517,6 +517,13 @@ export const api = {
           model: model && model.trim() ? model.trim() : null,
         })
       : httpTransport.api.saveActiveDriver(driver, model),
+  saveDriverDefaultModel: (kind: string, model?: string | null) =>
+    isTauriRuntime()
+      ? invoke<Record<string, unknown>>("save_driver_default_model", {
+          kind,
+          model: model && model.trim() ? model.trim() : null,
+        })
+      : httpTransport.api.saveDriverDefaultModel(kind, model),
   fetchPermissions: () =>
     isTauriRuntime()
       ? invoke<Record<string, unknown>>("fetch_permissions")

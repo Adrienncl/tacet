@@ -1,57 +1,36 @@
 import type { DriverInfo } from "../types.ts";
-import { driverKind } from "./drivers.ts";
+import {
+  FALLBACK_DRIVER_MODELS,
+  driverDefaultModel,
+  driverKind,
+  driverModels,
+} from "./drivers.ts";
 import { validateDriverSelection } from "./onboarding.ts";
 
 export const AGENT_INHERIT_MODEL_VALUE = "__provider_default__";
 export const AGENT_CUSTOM_MODEL_VALUE = "__custom__";
 
 /**
- * Mirrors Tacet's curated provider catalog so agent forms stay usable on
- * daemons that do not yet expose per-driver `models` / `default_model`.
+ * Shared curated provider catalog so agent forms and Settings stay usable on
+ * daemons that do not expose per-driver `models` / `default_model`.
  */
-export const FALLBACK_PROVIDER_MODELS: Record<string, string[]> = {
-  claude: ["claude-sonnet", "claude-opus", "claude-haiku"],
-  codex: ["gpt-5", "gpt-5-codex", "gpt-5-mini"],
-  agy: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
-  opencode: ["deepseek-v4", "deepseek-v4.1-flash", "gemini-2.5-pro"],
-  api: ["deepseek-v4.1-flash"],
-};
-
-interface DriverModelFields {
-  models?: string[];
-  default_model?: string | null;
-}
+export const FALLBACK_PROVIDER_MODELS = FALLBACK_DRIVER_MODELS;
 
 /** Models proposed for a provider (detected list, fallback, plus custom default). */
 export function providerModels(
   driver: DriverInfo | undefined,
   kind: string,
 ): string[] {
-  const normalizedKind = driver
-    ? driverKind(driver)
-    : kind.trim().toLowerCase() || "opencode";
-  const raw = (driver as (DriverInfo & DriverModelFields) | undefined)?.models;
-  const detected = Array.isArray(raw)
-    ? raw.map((model) => model.trim()).filter(Boolean)
-    : [];
-  const base =
-    detected.length > 0
-      ? detected
-      : (FALLBACK_PROVIDER_MODELS[normalizedKind] ?? []);
-  const defaultModel = providerDefaultModel(driver);
-  if (defaultModel && !base.includes(defaultModel)) {
-    return [defaultModel, ...base];
-  }
-  return base;
+  if (driver) return driverModels(driver);
+  const normalizedKind = kind.trim().toLowerCase() || "opencode";
+  return FALLBACK_DRIVER_MODELS[normalizedKind] ?? [];
 }
 
 /** Provider default model configured in Settings, or null for automatic. */
 export function providerDefaultModel(
   driver: DriverInfo | undefined,
 ): string | null {
-  const raw = (driver as (DriverInfo & DriverModelFields) | undefined)
-    ?.default_model;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  return driver ? driverDefaultModel(driver) : null;
 }
 
 export function findDriverByKind(

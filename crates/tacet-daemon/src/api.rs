@@ -8,20 +8,21 @@
 //! subscribers are disconnected with an explicit error instead of blocking
 //! turns or buffering without bound.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::Router;
+use futures_util::future::join_all;
 use futures_util::stream::{self, Stream};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -58,7 +59,7 @@ use crate::daemon::{
 };
 use crate::driver_provider::{
     build_driver_provider, driver_kind_name, parse_driver_kind, profile_driver_config,
-    DriverSelectionReason,
+    sandbox_config_for, DriverSelectionReason,
 };
 use crate::health::{EmergencyStopHealth, HealthManager, HealthSnapshot, TaskBudgetHealth};
 use crate::protocol::{EventRecord, MetricsSummary};
@@ -154,6 +155,8 @@ pub const MAX_AUDIT_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/health`.
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
+/// Maximum serialized response bytes for `GET /v1/drivers`.
+pub const MAX_DRIVERS_RESPONSE_BYTES: usize = 64 * 1024;
 /// Maximum serialized response bytes for `GET /v1/team`.
 pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
 /// Default page size for `GET /v1/sessions/{id}/handoffs`.
@@ -309,6 +312,42 @@ pub(crate) struct ApiState<P: LlmProvider> {
     api_token: ApiToken,
     api_public_url: Option<ApiPublicUrl>,
     auth: Arc<StdMutex<AuthState>>,
+    model_catalog: Arc<StdMutex<ModelCatalogCache>>,
+    model_probe_locks: Arc<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    driver_config_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+const MODEL_CATALOG_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct ModelCatalogCache {
+    entries: HashMap<String, CachedModelList>,
+}
+
+struct CachedModelList {
+    fetched_at: Instant,
+    models: Option<Vec<String>>,
+}
+
+impl ModelCatalogCache {
+    fn fresh(&self, kind: &str) -> Option<Option<Vec<String>>> {
+        let entry = self.entries.get(kind)?;
+        if entry.fetched_at.elapsed() < MODEL_CATALOG_TTL {
+            Some(entry.models.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store(&mut self, kind: String, models: Option<Vec<String>>) {
+        self.entries.insert(
+            kind,
+            CachedModelList {
+                fetched_at: Instant::now(),
+                models,
+            },
+        );
+    }
 }
 
 const AUTH_MAX_FAILED_ATTEMPTS: u32 = 5;
@@ -456,6 +495,9 @@ impl<P: LlmProvider> Clone for ApiState<P> {
             api_token: self.api_token.clone(),
             api_public_url: self.api_public_url.clone(),
             auth: Arc::clone(&self.auth),
+            model_catalog: Arc::clone(&self.model_catalog),
+            model_probe_locks: Arc::clone(&self.model_probe_locks),
+            driver_config_lock: Arc::clone(&self.driver_config_lock),
         }
     }
 }
@@ -481,6 +523,9 @@ impl<P: LlmProvider> ApiState<P> {
             api_token,
             api_public_url,
             auth: Arc::new(StdMutex::new(AuthState::default())),
+            model_catalog: Arc::new(StdMutex::new(ModelCatalogCache::default())),
+            model_probe_locks: Arc::new(StdMutex::new(HashMap::new())),
+            driver_config_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -717,6 +762,9 @@ async fn handle_request<P: LlmProvider + 'static>(
         if matches!(segments.as_slice(), ["", "v1", "settings", "driver"]) {
             return handle_put_settings_driver(state, request).await;
         }
+        if let ["", "v1", "settings", "drivers", raw_kind, "default-model"] = segments.as_slice() {
+            return handle_put_settings_driver_default_model(state, request, raw_kind).await;
+        }
         if let ["", "v1", "memory", raw_id] = segments.as_slice() {
             return handle_put_memory(state, request, raw_id).await;
         }
@@ -934,7 +982,7 @@ async fn handle_request<P: LlmProvider + 'static>(
     let result = match segments.as_slice() {
         ["", "v1", "health"] => handle_health(&state),
         ["", "v1", "permissions"] => handle_permissions(&state),
-        ["", "v1", "drivers"] => Ok(handle_drivers(&state)),
+        ["", "v1", "drivers"] => handle_drivers(&state).await,
         ["", "v1", "sessions"] => handle_sessions(&state, &params),
         ["", "v1", "sessions", raw_id] => {
             decode_segment(raw_id).and_then(|id| handle_session_detail(&state, &id))
@@ -969,6 +1017,7 @@ async fn handle_request<P: LlmProvider + 'static>(
         ["", "v1", "planning"] => handle_planning(&state),
         ["", "v1", "settings"] => handle_settings(&state),
         ["", "v1", "settings", "driver"] => Ok(put_only_response()),
+        ["", "v1", "settings", "drivers", _, "default-model"] => Ok(put_only_response()),
         ["", "v1", "triggers"] => handle_triggers(&state),
         ["", "v1", "approvals"] => handle_approvals(&state).await,
         ["", "v1", "browser", "sessions"] => handle_browser_sessions(&state),
@@ -5173,6 +5222,7 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         Ok(model) => model,
         Err(failure) => return failure_response(failure),
     };
+    let config_guard = state.driver_config_lock.lock().await;
     let config_path = &state.daemon.config.drivers_config_path;
     let mut candidate = if config_path.exists() {
         match tacet_drivers::DriversConfig::load(config_path) {
@@ -5194,6 +5244,9 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         tacet_drivers::DriversConfig::default()
     };
     candidate.select_driver(kind, model.clone());
+    let effective_model = model
+        .clone()
+        .or_else(|| candidate.default_model_for(kind).map(str::to_string));
     let selected_profile = match candidate
         .profiles
         .get(tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME)
@@ -5208,9 +5261,13 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
         }
     };
 
+    let (current_active, current_model, current_reason) = state.daemon.active_driver_snapshot();
+    let env_overridden =
+        current_reason.as_deref() == Some(DriverSelectionReason::EnvOverride.as_str());
     let mut pending_switch = None;
-    if state.daemon.driver_switching_enabled {
-        let driver_config = match profile_driver_config(&selected_profile, None) {
+    if !env_overridden && state.daemon.driver_switching_enabled {
+        let driver_config = match profile_driver_config(&selected_profile, effective_model.clone())
+        {
             Ok(config) => config,
             Err(_) => {
                 log_event(
@@ -5262,6 +5319,267 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
             "could not persist driver selection",
         ));
     }
+    let (response_active, response_model, response_reason, summary) = if env_overridden {
+        let summary = match effective_model.as_deref() {
+            Some(model) => format!(
+                "preferred driver saved as {normalized} (model: {model}), active driver remains overridden by environment"
+            ),
+            None => format!(
+                "preferred driver saved as {normalized}, active driver remains overridden by environment"
+            ),
+        };
+        (
+            current_active.unwrap_or_else(|| normalized.clone()),
+            current_model,
+            DriverSelectionReason::EnvOverride.as_str().to_string(),
+            summary,
+        )
+    } else {
+        if let Some((switched_kind, built)) = pending_switch {
+            *state
+                .daemon
+                .dynamic_provider
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(built.provider);
+            state.daemon.driver_state.set_active(
+                driver_kind_name(switched_kind),
+                switched_kind,
+                built.transport,
+            );
+        }
+        let reason = DriverSelectionReason::SettingsSelection
+            .as_str()
+            .to_string();
+        state.daemon.set_active_driver(
+            normalized.clone(),
+            effective_model.clone(),
+            Some(reason.clone()),
+        );
+        let summary = match effective_model.as_deref() {
+            Some(model) => format!("active driver updated to {normalized} (model: {model})"),
+            None => format!("active driver updated to {normalized}"),
+        };
+        (normalized.clone(), effective_model.clone(), reason, summary)
+    };
+    drop(config_guard);
+    state
+        .daemon
+        .audit("api", "settings.driver.updated", "ok", None, None, &summary)
+        .await;
+    respond_json(
+        StatusCode::OK,
+        &json!({
+            "schema_version": API_SCHEMA_VERSION,
+            "driver": {
+                "active": response_active,
+                "model": response_model,
+                "reason": response_reason,
+            },
+            "restart_required": false,
+        }),
+        MAX_SETTINGS_RESPONSE_BYTES,
+    )
+}
+
+async fn handle_put_settings_driver_default_model<P: LlmProvider + 'static>(
+    state: ApiState<P>,
+    request: Request,
+    raw_kind: &str,
+) -> Response {
+    if let Err(response) = write_prelude(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        is_local_ipc(request.extensions()),
+    )
+    .await
+    {
+        return response;
+    }
+    let normalized = raw_kind.trim().to_ascii_lowercase();
+    let Some(kind) = parse_driver_kind(&normalized) else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_driver",
+            "unsupported driver; expected one of: claude, codex, agy, opencode, api",
+        ));
+    };
+    let body = match read_json_body(request).await {
+        Ok(body) => body,
+        Err(failure) => return failure_response(failure),
+    };
+    let Some(object) = body.as_object() else {
+        return failure_response(ApiFailure::bad_request(
+            "invalid_model",
+            "expected a JSON object with a model field",
+        ));
+    };
+    let model = match validate_model_override(object.get("model")) {
+        Ok(model) => model,
+        Err(failure) => return failure_response(failure),
+    };
+    let config_guard = state.driver_config_lock.lock().await;
+    let config_path = &state.daemon.config.drivers_config_path;
+    let mut candidate = if config_path.exists() {
+        match tacet_drivers::DriversConfig::load(config_path) {
+            Ok(config) => config,
+            Err(_) => {
+                log_event(
+                    "error",
+                    "driver_config_write_failed",
+                    json!({"kind": "io_error"}),
+                );
+                return failure_response(ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "driver_persist_failed",
+                    "could not persist driver selection",
+                ));
+            }
+        }
+    } else {
+        tacet_drivers::DriversConfig::default()
+    };
+    candidate.set_default_model(kind, model.clone());
+    let (active_driver, _, active_reason) = state.daemon.active_driver_snapshot();
+    let is_active = match active_driver.as_deref() {
+        Some(name) => candidate
+            .profiles
+            .get(name)
+            .map(|profile| profile.kind == kind)
+            .unwrap_or_else(|| parse_driver_kind(name) == Some(kind)),
+        None => false,
+    };
+    let settings_selection = matches!(
+        active_reason.as_deref(),
+        Some("settings_selection" | "saved_selection")
+    );
+    let active_profile_name = if is_active {
+        if settings_selection {
+            candidate
+                .active
+                .as_deref()
+                .filter(|name| {
+                    candidate
+                        .profiles
+                        .get(*name)
+                        .map(|profile| profile.kind == kind)
+                        .unwrap_or(false)
+                })
+                .map(str::to_string)
+                .or_else(|| {
+                    candidate
+                        .profiles
+                        .get(tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME)
+                        .filter(|profile| profile.kind == kind)
+                        .map(|_| tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME.to_string())
+                })
+        } else {
+            active_driver
+                .as_deref()
+                .filter(|name| {
+                    candidate
+                        .profiles
+                        .get(*name)
+                        .map(|profile| profile.kind == kind)
+                        .unwrap_or(false)
+                })
+                .map(str::to_string)
+        }
+    } else {
+        None
+    };
+    if let Some(name) = &active_profile_name {
+        if name == tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME {
+            if let Some(profile) = candidate.profiles.get_mut(name) {
+                profile.model = None;
+            }
+        }
+    }
+    // Resolution precedence is explicit named-profile model > provider default
+    // > CLI automatic. Only the Settings-managed reserved profile has its model
+    // cleared above; a user-managed profile keeps its explicit model.
+    let preserved_profile_model = if is_active {
+        active_profile_name
+            .as_deref()
+            .filter(|name| *name != tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME)
+            .and_then(|name| candidate.profiles.get(name))
+            .and_then(|profile| profile.model.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let effective_active_model = preserved_profile_model.clone().or_else(|| model.clone());
+    let mut pending_switch = None;
+    if is_active && state.daemon.driver_switching_enabled {
+        let profile = active_profile_name
+            .as_ref()
+            .and_then(|name| candidate.profiles.get(name))
+            .cloned()
+            .unwrap_or_else(|| tacet_drivers::DriverProfile {
+                kind,
+                executable: None,
+                model: None,
+                extra_args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                transport: tacet_drivers::DriverTransport::Auto,
+            });
+        let model_override = if preserved_profile_model.is_some() {
+            None
+        } else {
+            model.clone()
+        };
+        let driver_config = match profile_driver_config(&profile, model_override) {
+            Ok(config) => config,
+            Err(_) => {
+                log_event(
+                    "error",
+                    "driver_switch_failed",
+                    json!({"kind": "driver_error"}),
+                );
+                return failure_response(ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "driver_switch_failed",
+                    "could not switch the active driver",
+                ));
+            }
+        };
+        let built = match build_driver_provider(
+            driver_kind_name(kind),
+            &driver_config,
+            profile.transport,
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            state.daemon.driver_state.clone(),
+            state.daemon.driver_permission_gate.clone(),
+        ) {
+            Ok(built) => built,
+            Err(_) => {
+                log_event(
+                    "error",
+                    "driver_switch_failed",
+                    json!({"kind": "driver_error"}),
+                );
+                return failure_response(ApiFailure::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "driver_switch_failed",
+                    "could not switch the active driver",
+                ));
+            }
+        };
+        pending_switch = Some((driver_config.kind, built));
+    }
+    if candidate.save(config_path).is_err() {
+        log_event(
+            "error",
+            "driver_config_write_failed",
+            json!({"kind": "io_error"}),
+        );
+        return failure_response(ApiFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "driver_persist_failed",
+            "could not persist driver selection",
+        ));
+    }
     if let Some((switched_kind, built)) = pending_switch {
         *state
             .daemon
@@ -5274,29 +5592,44 @@ async fn handle_put_settings_driver<P: LlmProvider + 'static>(
             built.transport,
         );
     }
-    let reason = DriverSelectionReason::SettingsSelection
-        .as_str()
-        .to_string();
-    state
-        .daemon
-        .set_active_driver(normalized.clone(), model.clone(), Some(reason.clone()));
+    if is_active {
+        let display_name = active_profile_name
+            .as_deref()
+            .filter(|name| *name != tacet_drivers::SETTINGS_SELECTED_PROFILE_NAME)
+            .map(str::to_string)
+            .unwrap_or_else(|| driver_kind_name(kind).to_string());
+        state
+            .daemon
+            .set_active_driver(display_name, effective_active_model, active_reason);
+    }
+    drop(config_guard);
     let summary = match model.as_deref() {
-        Some(model) => format!("active driver updated to {normalized} (model: {model})"),
-        None => format!("active driver updated to {normalized}"),
+        Some(model) => format!(
+            "default model updated for {} (model: {model})",
+            driver_kind_name(kind)
+        ),
+        None => format!(
+            "default model cleared for {} (automatic)",
+            driver_kind_name(kind)
+        ),
     };
     state
         .daemon
-        .audit("api", "settings.driver.updated", "ok", None, None, &summary)
+        .audit(
+            "api",
+            "settings.driver_default_model.updated",
+            "ok",
+            None,
+            None,
+            &summary,
+        )
         .await;
     respond_json(
         StatusCode::OK,
         &json!({
             "schema_version": API_SCHEMA_VERSION,
-            "driver": {
-                "active": normalized,
-                "model": model,
-                "reason": reason,
-            },
+            "driver": driver_kind_name(kind),
+            "default_model": model,
             "restart_required": false,
         }),
         MAX_SETTINGS_RESPONSE_BYTES,
@@ -5311,8 +5644,90 @@ fn transport_label(transport: tacet_drivers::DriverTransport) -> &'static str {
     }
 }
 
-fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
+const MAX_DRIVER_MODELS: usize = 32;
+
+async fn models_for_driver<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+    kind: tacet_drivers::DriverKind,
+    kind_name: &str,
+    binary: &str,
+    detected: bool,
+) -> (Vec<String>, &'static str) {
+    let fallback = tacet_drivers::fallback_models_owned(kind);
+    if !detected || kind == tacet_drivers::DriverKind::Api {
+        return (fallback, "fallback");
+    }
+    let cached = {
+        let cache = state
+            .model_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.fresh(kind_name)
+    };
+    if let Some(models) = cached {
+        return match models {
+            Some(models) if !models.is_empty() => (models, "detected"),
+            _ => (fallback, "fallback"),
+        };
+    }
+    // Coalesce concurrent cold-cache probes per driver kind so a burst of
+    // unauthenticated GET /v1/drivers requests spawns at most one CLI probe.
+    let probe_lock = {
+        let mut locks = state
+            .model_probe_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(kind_name.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _probe_guard = probe_lock.lock().await;
+    let cached = {
+        let cache = state
+            .model_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.fresh(kind_name)
+    };
+    if let Some(models) = cached {
+        return match models {
+            Some(models) if !models.is_empty() => (models, "detected"),
+            _ => (fallback, "fallback"),
+        };
+    }
+    let sandbox = match sandbox_config_for(kind) {
+        Ok(sandbox) => sandbox,
+        Err(_) => return (fallback, "fallback"),
+    };
+    let discovered = tacet_drivers::discover_models(kind, binary, sandbox.as_ref())
+        .await
+        .map(|mut models| {
+            models.truncate(MAX_DRIVER_MODELS);
+            models
+        })
+        .filter(|models| !models.is_empty());
+    {
+        let mut cache = state
+            .model_catalog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.store(kind_name.to_string(), discovered.clone());
+    }
+    match discovered {
+        Some(models) => (models, "detected"),
+        None => (fallback, "fallback"),
+    }
+}
+
+async fn handle_drivers<P: LlmProvider + 'static>(
+    state: &ApiState<P>,
+) -> Result<Response, ApiFailure> {
     let (active_driver, _, _) = state.daemon.active_driver_snapshot();
+    let drivers_config =
+        tacet_drivers::DriversConfig::load(&state.daemon.config.drivers_config_path)
+            .unwrap_or_default();
     let quota_json = |status: &str, resets_at: Option<&str>, message: Option<&str>| {
         json!({
             "status": status,
@@ -5321,33 +5736,52 @@ fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
             "message": message,
         })
     };
-    let mut drivers: Vec<Value> = DRIVER_CATALOG
-        .iter()
-        .map(|(kind, label, binary)| {
-            let driver_kind = crate::driver_provider::parse_driver_kind(kind)
-                .unwrap_or(tacet_drivers::DriverKind::Api);
-            let snap = state.daemon.driver_state.status_for_kind(driver_kind);
-            let quota = match snap.quota {
-                Some(tacet_drivers::DriverQuotaStatus::Available) => {
-                    quota_json("available", None, None)
-                }
-                Some(tacet_drivers::DriverQuotaStatus::Exhausted { reset_at, message }) => {
-                    quota_json("exhausted", reset_at.as_deref(), Some(message.as_str()))
-                }
-                None => quota_json("unknown", None, None),
-            };
-            json!({
-                "kind": kind,
-                "label": label,
-                "binary": binary,
-                "detected": executable_on_path(binary),
-                "configured": snap.configured || active_driver.as_deref() == Some(*kind),
-                "active": snap.active || active_driver.as_deref() == Some(*kind),
-                "transport": snap.transport.map(transport_label),
-                "quota": quota,
-            })
-        })
-        .collect();
+    let model_catalog = join_all(DRIVER_CATALOG.iter().map(|(kind, _, binary)| {
+        let kind = *kind;
+        let binary = *binary;
+        let driver_kind = parse_driver_kind(kind).unwrap_or(tacet_drivers::DriverKind::Api);
+        let detected = executable_on_path(binary);
+        async move {
+            let models = models_for_driver(state, driver_kind, kind, binary, detected).await;
+            (detected, models)
+        }
+    }))
+    .await;
+    let mut drivers: Vec<Value> = Vec::with_capacity(DRIVER_CATALOG.len() + 1);
+    for ((kind, label, binary), (detected, (models, models_source))) in
+        DRIVER_CATALOG.iter().zip(model_catalog)
+    {
+        let kind = *kind;
+        let label = *label;
+        let binary = *binary;
+        let driver_kind = parse_driver_kind(kind).unwrap_or(tacet_drivers::DriverKind::Api);
+        let snap = state.daemon.driver_state.status_for_kind(driver_kind);
+        let quota = match snap.quota {
+            Some(tacet_drivers::DriverQuotaStatus::Available) => {
+                quota_json("available", None, None)
+            }
+            Some(tacet_drivers::DriverQuotaStatus::Exhausted { reset_at, message }) => {
+                quota_json("exhausted", reset_at.as_deref(), Some(message.as_str()))
+            }
+            None => quota_json("unknown", None, None),
+        };
+        let default_model = drivers_config
+            .default_model_for(driver_kind)
+            .map(str::to_string);
+        drivers.push(json!({
+            "kind": kind,
+            "label": label,
+            "binary": binary,
+            "detected": detected,
+            "configured": snap.configured || active_driver.as_deref() == Some(kind),
+            "active": snap.active || active_driver.as_deref() == Some(kind),
+            "transport": snap.transport.map(transport_label),
+            "quota": quota,
+            "models": models,
+            "models_source": models_source,
+            "default_model": default_model,
+        }));
+    }
     let api_snap = state
         .daemon
         .driver_state
@@ -5360,12 +5794,17 @@ fn handle_drivers<P: LlmProvider + 'static>(state: &ApiState<P>) -> Response {
         "active": api_snap.active || active_driver.as_deref() == Some("api"),
         "transport": null,
         "quota": quota_json("not_applicable", None, None),
+        "models": tacet_drivers::fallback_models_owned(tacet_drivers::DriverKind::Api),
+        "models_source": "fallback",
+        "default_model": drivers_config
+            .default_model_for(tacet_drivers::DriverKind::Api)
+            .map(str::to_string),
     }));
-    respond_json(
+    Ok(respond_json(
         StatusCode::OK,
         &json!({"drivers": drivers}),
-        MAX_HEALTH_RESPONSE_BYTES,
-    )
+        MAX_DRIVERS_RESPONSE_BYTES,
+    ))
 }
 
 fn profile_failure(error: ProfileError) -> ApiFailure {
@@ -7612,6 +8051,50 @@ mod tests {
         drop(slow);
         drop(fast);
         assert_eq!(hub.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn drivers_response_budget_covers_maximum_model_catalog() {
+        let max_model = "m".repeat(tacet_drivers::models::MAX_MODEL_ID_BYTES);
+        let models: Vec<Value> = (0..tacet_drivers::models::MAX_DISCOVERED_MODELS)
+            .map(|_| Value::String(max_model.clone()))
+            .collect();
+        let mut drivers: Vec<Value> = (0..4)
+            .map(|index| {
+                json!({
+                    "kind": format!("driver{index}"),
+                    "label": "label",
+                    "binary": "binary",
+                    "detected": true,
+                    "configured": true,
+                    "active": index == 0,
+                    "transport": "auto",
+                    "quota": {"status": "available", "remaining_percent": null, "resets_at": null, "message": null},
+                    "models": models.clone(),
+                    "models_source": "detected",
+                    "default_model": max_model.clone(),
+                })
+            })
+            .collect();
+        drivers.push(json!({
+            "kind": "api",
+            "label": "API key (optional)",
+            "detected": false,
+            "configured": false,
+            "active": false,
+            "transport": null,
+            "quota": {"status": "not_applicable", "remaining_percent": null, "resets_at": null, "message": null},
+            "models": tacet_drivers::fallback_models_owned(tacet_drivers::DriverKind::Api),
+            "models_source": "fallback",
+            "default_model": max_model.clone(),
+        }));
+        let bytes = serde_json::to_vec(&json!({"drivers": drivers})).unwrap();
+        assert!(
+            bytes.len() <= MAX_DRIVERS_RESPONSE_BYTES,
+            "drivers response {} exceeds {}",
+            bytes.len(),
+            MAX_DRIVERS_RESPONSE_BYTES
+        );
     }
 
     #[test]

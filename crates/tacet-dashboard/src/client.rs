@@ -1176,6 +1176,25 @@ impl ApiClient {
         self.put_json_value("/v1/settings/driver", &payload).await
     }
 
+    /// Updates one provider's default model via
+    /// `PUT /v1/settings/drivers/{kind}/default-model`.
+    pub async fn save_driver_default_model(
+        &self,
+        kind: &str,
+        model: Option<&str>,
+    ) -> Result<Value, DashboardError> {
+        let mut payload = json!({ "model": Value::Null });
+        if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            payload["model"] = json!(model);
+        }
+        let kind = kind.trim().to_ascii_lowercase();
+        self.put_json_value(
+            &format!("/v1/settings/drivers/{kind}/default-model"),
+            &payload,
+        )
+        .await
+    }
+
     /// Fetches `GET /v1/permissions`.
     pub async fn permissions(&self) -> Result<Value, DashboardError> {
         self.get_json_value("/v1/permissions").await
