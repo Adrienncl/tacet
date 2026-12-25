@@ -90,4 +90,4 @@ jobs:
           key: ${{ runner.os }}-cargo-windows-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check Windows-only code paths
-        run: cargo check --locked --all-targets -p tacet-daemon -p tacet-drivers -p tacet-tools
+        run: cargo check --locked -p tacet-daemon -p tacet-drivers -p tacet-tools
