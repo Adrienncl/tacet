@@ -5349,6 +5349,7 @@ done
             description: Some("Clear prose writer".to_string()),
             memory_scope: Some("writing".to_string()),
             permissions: None,
+            avatar: None,
         };
         let missing_cfg = PathBuf::from("/nonexistent/drivers.toml");
 

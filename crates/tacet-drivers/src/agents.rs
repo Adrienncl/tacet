@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tacet_core::permissions::{AgentPermissionRules, PermissionRulesConfig};
 
-use crate::{DriverError, DriverKind};
+use crate::{BotAvatarSpec, DriverError, DriverKind};
 
 /// Maximum UTF-8 byte length of an agent profile description.
 pub const MAX_AGENT_DESCRIPTION_BYTES: usize = 512;
@@ -224,6 +224,10 @@ pub struct AgentProfile {
     /// rules in `.tacet/permissions.json` keep precedence when both exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<AgentPermissionRules>,
+    /// Procedural 2.5D merino-knit avatar specification. Defaults to a
+    /// deterministic [`BotAvatarSpec::from_name`] when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<BotAvatarSpec>,
 }
 
 impl AgentProfile {
@@ -289,7 +293,32 @@ impl AgentProfile {
                 }
             }
         }
+        if let Some(avatar) = self.avatar.as_ref() {
+            avatar.validate().map_err(|error| {
+                DriverError::Io(format!(
+                    "agent profile '{}' has an invalid avatar: {error}",
+                    self.name
+                ))
+            })?;
+        }
         Ok(())
+    }
+
+    /// Returns the explicit avatar specification or generates the deterministic
+    /// 2.5D merino-knit avatar derived from the profile name.
+    pub fn effective_avatar(&self) -> BotAvatarSpec {
+        self.avatar
+            .clone()
+            .unwrap_or_else(|| BotAvatarSpec::from_name(&self.name))
+    }
+
+    /// Returns a copy of this profile with `avatar` populated using
+    /// [`Self::effective_avatar`].
+    pub fn with_resolved_avatar(mut self) -> Self {
+        if self.avatar.is_none() {
+            self.avatar = Some(BotAvatarSpec::from_name(&self.name));
+        }
+        self
     }
 
     /// Returns the dedicated long-term memory scope, defaulting to the profile

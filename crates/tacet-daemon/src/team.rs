@@ -9,7 +9,7 @@ use std::path::Path;
 
 use tacet_core::permissions::AgentPermissionRules;
 use tacet_drivers::agents::{AgentProfile, AgentRole};
-use tacet_drivers::DriverKind;
+use tacet_drivers::{BotAvatarSpec, DriverKind};
 
 use crate::config::MAX_AGENT_NAME_BYTES;
 
@@ -32,6 +32,7 @@ pub(crate) struct TeamProfile {
     pub description: Option<String>,
     pub memory_scope: Option<String>,
     pub permissions: Option<AgentPermissionRules>,
+    pub avatar: BotAvatarSpec,
 }
 
 /// Result of scanning an agents directory, including how many files were skipped.
@@ -160,6 +161,7 @@ fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
         Some(description) => Some(clean_text(description, MAX_AGENT_DESCRIPTION_BYTES)?),
     };
     let memory_scope = Some(profile.effective_memory_scope());
+    let avatar = profile.effective_avatar();
     Some(TeamProfile {
         name,
         role: role_label(profile.role),
@@ -170,6 +172,7 @@ fn project_profile(profile: AgentProfile) -> Option<TeamProfile> {
         description,
         memory_scope,
         permissions: profile.permissions,
+        avatar,
     })
 }
 

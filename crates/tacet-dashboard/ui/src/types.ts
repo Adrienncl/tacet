@@ -382,6 +382,26 @@ export interface DriverInfo {
   quota: DriverQuotaInfo;
 }
 
+export type BotAvatarShape =
+  | "squircle"
+  | "beanie"
+  | "pebble"
+  | "dome"
+  | "capsule";
+
+export interface BotAvatarSpec {
+  shape: BotAvatarShape;
+  yarn_color: string;
+  eye_color: string;
+}
+
+export type BotAvatarState =
+  | "idle"
+  | "thinking"
+  | "approval"
+  | "approval_required"
+  | "stopped";
+
 export interface TeamAgent {
   name: string;
   role?: string;
@@ -392,6 +412,7 @@ export interface TeamAgent {
   description?: string;
   memory_scope?: string;
   permissions?: TeammatePermissionsView;
+  avatar?: BotAvatarSpec;
   active?: boolean;
   status?: string;
   usage?: {
@@ -421,6 +442,7 @@ export interface TeammateProfile {
   description?: string;
   memory_scope?: string;
   permissions?: TeammatePermissionsView;
+  avatar?: BotAvatarSpec;
 }
 
 export interface GeneralistPreset {

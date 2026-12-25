@@ -9,6 +9,7 @@ pub mod acp;
 pub mod agents;
 pub mod agy;
 pub mod api;
+pub mod avatar;
 pub mod claude;
 mod cli;
 mod cli_runner;
@@ -24,6 +25,7 @@ pub mod sandbox;
 pub use acp::AcpDriver;
 pub use agy::AgyDriver;
 pub use api::ApiDriver;
+pub use avatar::{BotAvatarShape, BotAvatarSpec, BOT_AVATAR_EYE_PALETTE, BOT_AVATAR_YARN_PALETTE};
 pub use codex::CodexDriver;
 pub use registry::{
     build_driver, build_driver_with_transport, build_driver_with_transport_and_gate,

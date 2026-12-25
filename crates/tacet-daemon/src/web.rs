@@ -82,6 +82,36 @@ const SERVICE_WORKER_JS: WebAsset = WebAsset {
     cache_control: "no-cache",
 };
 
+const AVATAR_SQUIRCLE_WEBP: WebAsset = WebAsset {
+    bytes: include_bytes!("../../tacet-dashboard/frontend/avatars/squircle.webp"),
+    content_type: "image/webp",
+    cache_control: "public, max-age=86400",
+};
+
+const AVATAR_BEANIE_WEBP: WebAsset = WebAsset {
+    bytes: include_bytes!("../../tacet-dashboard/frontend/avatars/beanie.webp"),
+    content_type: "image/webp",
+    cache_control: "public, max-age=86400",
+};
+
+const AVATAR_PEBBLE_WEBP: WebAsset = WebAsset {
+    bytes: include_bytes!("../../tacet-dashboard/frontend/avatars/pebble.webp"),
+    content_type: "image/webp",
+    cache_control: "public, max-age=86400",
+};
+
+const AVATAR_DOME_WEBP: WebAsset = WebAsset {
+    bytes: include_bytes!("../../tacet-dashboard/frontend/avatars/dome.webp"),
+    content_type: "image/webp",
+    cache_control: "public, max-age=86400",
+};
+
+const AVATAR_CAPSULE_WEBP: WebAsset = WebAsset {
+    bytes: include_bytes!("../../tacet-dashboard/frontend/avatars/capsule.webp"),
+    content_type: "image/webp",
+    cache_control: "public, max-age=86400",
+};
+
 /// Outcome of resolving a GET path against the embedded web assets.
 enum WebRoute {
     Asset(WebAsset),
@@ -133,6 +163,16 @@ pub(crate) fn is_known_asset_path(path: &str) -> bool {
             | "/assets/index.css"
             | "/app/assets/app.js"
             | "/app/assets/index.css"
+            | "/avatars/squircle.webp"
+            | "/avatars/beanie.webp"
+            | "/avatars/pebble.webp"
+            | "/avatars/dome.webp"
+            | "/avatars/capsule.webp"
+            | "/app/avatars/squircle.webp"
+            | "/app/avatars/beanie.webp"
+            | "/app/avatars/pebble.webp"
+            | "/app/avatars/dome.webp"
+            | "/app/avatars/capsule.webp"
             | "/manifest.webmanifest"
             | "/icon.svg"
             | "/icon-192.png"
@@ -150,6 +190,7 @@ pub(crate) fn is_web_route(path: &str) -> bool {
         || path == "/app"
         || path.starts_with("/app/")
         || path.starts_with("/assets/")
+        || path.starts_with("/avatars/")
         || matches!(
             path,
             "/manifest.webmanifest"
@@ -167,6 +208,11 @@ fn asset_for_path(path: &str) -> Option<WebAsset> {
         "/" | "/app" | "/app/" | "/app/index.html" => Some(INDEX_HTML),
         "/assets/index.css" | "/app/assets/index.css" => Some(STYLES_CSS),
         "/assets/app.js" | "/app/assets/app.js" => Some(APP_JS),
+        "/avatars/squircle.webp" | "/app/avatars/squircle.webp" => Some(AVATAR_SQUIRCLE_WEBP),
+        "/avatars/beanie.webp" | "/app/avatars/beanie.webp" => Some(AVATAR_BEANIE_WEBP),
+        "/avatars/pebble.webp" | "/app/avatars/pebble.webp" => Some(AVATAR_PEBBLE_WEBP),
+        "/avatars/dome.webp" | "/app/avatars/dome.webp" => Some(AVATAR_DOME_WEBP),
+        "/avatars/capsule.webp" | "/app/avatars/capsule.webp" => Some(AVATAR_CAPSULE_WEBP),
         "/manifest.webmanifest" => Some(MANIFEST),
         "/icon.svg" => Some(ICON_SVG),
         "/icon-192.png" => Some(ICON_192_PNG),
@@ -221,6 +267,7 @@ fn has_traversal_segment(path: &str) -> bool {
     let Some(rest) = path
         .strip_prefix("/app/")
         .or_else(|| path.strip_prefix("/assets/"))
+        .or_else(|| path.strip_prefix("/avatars/"))
     else {
         return false;
     };
