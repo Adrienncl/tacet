@@ -154,9 +154,8 @@ pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, Daemo
 #[cfg(windows)]
 pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, DaemonError> {
     use tokio::net::windows::named_pipe::ServerOptions;
-    let instance_limit = API_IPC_PIPE_INSTANCES as u8;
     let first_server = ServerOptions::new()
-        .instance_limit(instance_limit)
+        .max_instances(API_IPC_PIPE_INSTANCES)
         .first_pipe_instance(true)
         .reject_remote_clients(true)
         .create(path)
@@ -171,7 +170,7 @@ pub(crate) fn bind_api_ipc_listener(path: &Path) -> Result<ApiIpcListener, Daemo
     servers.push(first_server);
     while servers.len() < API_IPC_PIPE_INSTANCES {
         let server = ServerOptions::new()
-            .instance_limit(instance_limit)
+            .max_instances(API_IPC_PIPE_INSTANCES)
             .reject_remote_clients(true)
             .create(path)
             .map_err(DaemonError::ApiBind)?;
@@ -288,14 +287,14 @@ pub(crate) async fn serve_api_ipc(
 ) {
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
-    async fn connect_client(mut server: NamedPipeServer) -> (NamedPipeServer, std::io::Result<()>) {
+    async fn connect_client(server: NamedPipeServer) -> (NamedPipeServer, std::io::Result<()>) {
         let result = server.connect().await;
         (server, result)
     }
 
     fn create_listener(path: &Path) -> std::io::Result<NamedPipeServer> {
         ServerOptions::new()
-            .instance_limit(API_IPC_PIPE_INSTANCES as u8)
+            .max_instances(API_IPC_PIPE_INSTANCES)
             .reject_remote_clients(true)
             .create(path)
     }
