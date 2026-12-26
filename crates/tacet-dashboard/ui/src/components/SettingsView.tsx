@@ -41,7 +41,7 @@ import {
   setNotificationsEnabled,
   type NotificationPermissionState,
 } from "../lib/notifications";
-import { formatTimestamp } from "../lib/httpTransport";
+import { formatLocalDateTime } from "../lib/time";
 import {
   DEFAULT_DRIVER_OPTIONS,
   validateDriverSelection,
@@ -58,6 +58,7 @@ import {
   driverModels,
   driverModelsFallbackNote,
   driverSelectionReasonLabel,
+  driverStatusLabel,
 } from "../lib/drivers";
 import {
   localDaemonResultKind,
@@ -827,7 +828,7 @@ export function SettingsView({
                 >
                   Driver actif
                 </label>
-                {activeReasonLabel && (
+                {activeReasonLabel && activeDriverReason !== "env_override" && (
                   <span
                     className="inline-flex items-center rounded-full border border-accent-border bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent"
                     title="Raison de la sélection du driver actif"
@@ -881,15 +882,6 @@ export function SettingsView({
           {driverError && (
             <p className="text-xs text-danger">{driverError}</p>
           )}
-          {!driverError && activeReasonLabel && (
-            <p className="text-[11px] leading-relaxed text-ink-secondary">
-              Driver actif :{" "}
-              <span className="font-medium text-ink">
-                {activeDriver || "auto"}
-              </span>{" "}
-              — {activeReasonLabel}
-            </p>
-          )}
 
           {drivers.length === 0 ? (
             <EmptyState
@@ -912,15 +904,7 @@ export function SettingsView({
                     : available
                       ? "success"
                       : "neutral";
-                const badgeLabel = exhausted
-                  ? "Quota épuisé"
-                  : drv.active
-                    ? "Actif"
-                    : drv.detected
-                      ? "Détecté"
-                      : available
-                        ? "Configuré"
-                        : "Non détecté";
+                const badgeLabel = driverStatusLabel(drv);
                 const quotaSummary = driverCardQuotaSummary(drv);
                 const installHint = driverInstallHint(drv);
                 const resetsAt = drv.quota?.resets_at;
@@ -959,11 +943,6 @@ export function SettingsView({
                     {installHint && (
                       <p className="mt-1 text-[11px] text-ink-muted">
                         {installHint}
-                      </p>
-                    )}
-                    {drv.active && activeReasonLabel && (
-                      <p className="mt-1 text-[11px] text-ink-muted">
-                        {activeReasonLabel}
                       </p>
                     )}
                     {resetsAt && (
@@ -1260,9 +1239,9 @@ export function SettingsView({
                           )}
                         </div>
                         <div className="tabular-nums text-[11px] text-ink-muted">
-                          Créée : {formatTimestamp(sess.created_at)} · Dernière
-                          activité : {formatTimestamp(sess.last_seen_at)} ·
-                          Expire : {formatTimestamp(sess.expires_at)}
+                          Créée : {formatLocalDateTime(sess.created_at)} · Dernière
+                          activité : {formatLocalDateTime(sess.last_seen_at)} ·
+                          Expire : {formatLocalDateTime(sess.expires_at)}
                         </div>
                       </div>
                       <Button
