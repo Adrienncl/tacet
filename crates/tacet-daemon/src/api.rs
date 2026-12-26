@@ -156,7 +156,7 @@ pub const MAX_LIST_RESPONSE_BYTES: usize = 256 * 1024;
 /// Maximum serialized response bytes for `GET /v1/health`.
 pub const MAX_HEALTH_RESPONSE_BYTES: usize = 16 * 1024;
 /// Maximum serialized response bytes for `GET /v1/drivers`.
-pub const MAX_DRIVERS_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_DRIVERS_RESPONSE_BYTES: usize = 128 * 1024;
 /// Maximum serialized response bytes for `GET /v1/team`.
 pub const MAX_TEAM_RESPONSE_BYTES: usize = 256 * 1024;
 /// Default page size for `GET /v1/sessions/{id}/handoffs`.

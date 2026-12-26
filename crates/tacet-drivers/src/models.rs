@@ -17,11 +17,11 @@ use crate::sandbox::{build_driver_bwrap_command, sanitized_driver_env, DriverSan
 use crate::{command_for, DriverKind};
 
 /// Upper bound for one model-listing probe.
-pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum bytes captured from one model-listing probe.
 pub const MAX_DISCOVERY_STDOUT_BYTES: usize = 64 * 1024;
 /// Maximum number of models kept from one CLI listing.
-pub const MAX_DISCOVERED_MODELS: usize = 32;
+pub const MAX_DISCOVERED_MODELS: usize = 128;
 /// Maximum accepted length of one model identifier.
 pub const MAX_MODEL_ID_BYTES: usize = 128;
 
@@ -38,7 +38,11 @@ pub fn fallback_models(kind: DriverKind) -> &'static [&'static str] {
             "gemini-2.5-pro",
             "gemini-2.5-flash-lite",
         ],
-        DriverKind::Opencode => &["deepseek-v4.1-flash", "deepseek-v4", "gemini-2.5-pro"],
+        DriverKind::Opencode => &[
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/deepseek-v4-pro",
+            "opencode-go/gemini-4-argon",
+        ],
         DriverKind::Api => &["deepseek-v4.1-flash"],
     }
 }
@@ -184,7 +188,25 @@ mod tests {
         assert_eq!(fallback_models(DriverKind::Claude)[0], "claude-sonnet");
         assert_eq!(
             fallback_models(DriverKind::Opencode)[0],
-            "deepseek-v4.1-flash"
+            "opencode-go/deepseek-v4.1-flash"
+        );
+    }
+
+    #[test]
+    fn parses_more_than_32_models_without_truncating_early() {
+        let lines = (1..=45)
+            .map(|i| format!("opencode-go/model-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed = parse_model_lines(&lines);
+        assert_eq!(parsed.len(), 45);
+        assert_eq!(
+            parsed.first().map(String::as_str),
+            Some("opencode-go/model-01")
+        );
+        assert_eq!(
+            parsed.last().map(String::as_str),
+            Some("opencode-go/model-45")
         );
     }
 
