@@ -23,6 +23,15 @@ use crate::{
 const DEFAULT_API_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 const DEFAULT_API_MODEL: &str = "deepseek-v4.1-flash";
 
+/// Returns `true` when `value` is a non-empty API key and not a known template
+/// placeholder (`colle_ta_cle`, `your_api_key_here`).
+pub fn is_configured_api_key(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains("colle_ta_cle")
+        && !trimmed.contains("your_api_key_here")
+}
+
 #[derive(Debug, Default)]
 struct ApiRunState {
     cancelled: AtomicBool,
@@ -79,10 +88,10 @@ impl ApiDriver {
                 .filter(|value| !value.is_empty())
         };
         let api_key = lookup("TACET_API_KEY")
-            .filter(|value| !value.contains("colle_ta_cle") && !value.contains("your_api_key_here"))
+            .filter(|value| is_configured_api_key(value))
             .ok_or_else(|| DriverError::Spawn {
                 command: "api".to_string(),
-                message: "TACET_API_KEY is not configured".to_string(),
+                message: "TACET_API_KEY is not configured or contains a placeholder".to_string(),
             })?;
         let base_url =
             lookup("TACET_API_BASE_URL").unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string());

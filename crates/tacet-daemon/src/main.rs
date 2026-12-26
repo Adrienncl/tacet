@@ -20,7 +20,7 @@ use tacet_daemon::{
     DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
     DEFAULT_TASK_MAX_TOKENS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
-use tacet_drivers::{DriverKind, DriverTransport};
+use tacet_drivers::{is_configured_api_key, DriverKind, DriverTransport};
 
 #[tokio::main]
 async fn main() {
@@ -302,13 +302,6 @@ fn log_failure_with_reason(code: &str, reason: &str) {
     );
 }
 
-fn is_configured_api_key(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty()
-        && !trimmed.contains("colle_ta_cle")
-        && !trimmed.contains("your_api_key_here")
-}
-
 fn missing_driver_reason(effective_path: &str) -> String {
     let display_path = if effective_path.trim().is_empty() {
         "<unset>"
@@ -316,7 +309,7 @@ fn missing_driver_reason(effective_path: &str) -> String {
         effective_path
     };
     format!(
-        "no authenticated subscription CLI driver (claude, codex, agy, opencode) found on PATH ({display_path}) and TACET_API_KEY is unset; under systemd, ensure Environment=\"PATH=...\" includes ~/.local/bin and ~/.opencode/bin"
+        "no authenticated subscription CLI driver (claude, codex, agy, opencode) found on PATH ({display_path}) and TACET_API_KEY is unset or contains a placeholder; under systemd, ensure Environment=\"PATH=...\" includes ~/.local/bin and ~/.opencode/bin"
     )
 }
 
@@ -348,6 +341,7 @@ mod tests {
     fn missing_driver_reason_mentions_path_and_user_cli_hint() {
         let reason = missing_driver_reason("/usr/bin:/bin");
         assert!(reason.contains("/usr/bin:/bin"));
+        assert!(reason.contains("unset or contains a placeholder"));
         assert!(reason.contains("~/.opencode/bin"));
         assert!(reason.contains("~/.local/bin"));
         assert!(reason.contains("systemd"));

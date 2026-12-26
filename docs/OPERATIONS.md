@@ -376,7 +376,7 @@ TACET_SESSION_MAX_TURNS_PER_DAY=100
 TACET_SESSION_MAX_TOKENS_PER_DAY=1000000
 ```
 
-`systemd` reads `EnvironmentFile` as root before dropping privileges. The file still contains a secret: keep it `0600` and outside Git. A placeholder is not a working key; `.env.example`'s placeholder is rejected at startup, while another placeholder can pass startup and fail later with a provider error.
+`systemd` reads `EnvironmentFile` as root before dropping privileges. The file still contains a secret: keep it `0600` and outside Git. A placeholder is not a working key; template placeholders (`colle_ta_cle` and `your_api_key_here`) are rejected at startup, while any other invalid key fails later with a provider error.
 
 ### systemd unit template
 
