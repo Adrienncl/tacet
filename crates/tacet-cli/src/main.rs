@@ -290,7 +290,13 @@ async fn main() {
         })
         .unwrap_or(model);
     let api_key = match env::var("TACET_API_KEY") {
-        Ok(k) if !k.trim().is_empty() && !k.contains("colle_ta_cle") => k,
+        Ok(k)
+            if !k.trim().is_empty()
+                && !k.contains("colle_ta_cle")
+                && !k.contains("your_api_key_here") =>
+        {
+            k
+        }
         _ => {
             if let Some(options) = task_options.as_ref().filter(|options| options.json) {
                 let code = task::report_preflight_failure(

@@ -79,7 +79,7 @@ impl ApiDriver {
                 .filter(|value| !value.is_empty())
         };
         let api_key = lookup("TACET_API_KEY")
-            .filter(|value| !value.contains("colle_ta_cle"))
+            .filter(|value| !value.contains("colle_ta_cle") && !value.contains("your_api_key_here"))
             .ok_or_else(|| DriverError::Spawn {
                 command: "api".to_string(),
                 message: "TACET_API_KEY is not configured".to_string(),
@@ -473,5 +473,19 @@ mod tests {
         let driver = ApiDriver::from_config(&configured).unwrap();
         assert_eq!(driver.model(), "stub-model");
         assert_eq!(driver.kind(), DriverKind::Api);
+
+        for placeholder in ["colle_ta_cle_ici", "your_api_key_here"] {
+            let rejected = DriverConfig {
+                env: std::collections::BTreeMap::from([(
+                    "TACET_API_KEY".to_string(),
+                    placeholder.to_string(),
+                )]),
+                ..configured.clone()
+            };
+            assert!(
+                ApiDriver::from_config(&rejected).is_err(),
+                "placeholder {placeholder} should be rejected"
+            );
+        }
     }
 }

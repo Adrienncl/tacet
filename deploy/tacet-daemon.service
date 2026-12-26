@@ -5,6 +5,7 @@ Documentation=https://github.com/Adrienncl/tacet/blob/main/docs/INSTALL.md
 [Service]
 Type=simple
 WorkingDirectory=%h
+Environment="PATH=%h/.local/bin:%h/.opencode/bin:%h/.cargo/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
 EnvironmentFile=%h/.config/tacet/tacet.env
 ExecStart=%h/.local/bin/tacet-daemon
 Restart=on-failure

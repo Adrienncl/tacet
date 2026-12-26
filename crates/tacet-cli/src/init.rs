@@ -301,10 +301,16 @@ fn llm_report(
         .filter(|value| !value.is_empty())
         .unwrap_or(DEFAULT_MODEL);
     match api_key {
-        Some(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => CheckReport::ok(
-            "llm_config",
-            format!("TACET_API_KEY configurée (base: {base_url}, modèle: {model}, clé masquée)."),
-        ),
+        Some(key)
+            if !key.trim().is_empty()
+                && !key.contains("colle_ta_cle")
+                && !key.contains("your_api_key_here") =>
+        {
+            CheckReport::ok(
+                "llm_config",
+                format!("TACET_API_KEY configurée (base: {base_url}, modèle: {model}, clé masquée)."),
+            )
+        }
         _ if has_subscription => CheckReport::warning(
             "llm_config",
             "TACET_API_KEY absente ; un abonnement CLI authentifié est détecté (chemin secondaire API non configuré).",

@@ -268,6 +268,9 @@ fn systemd_unit_and_env_template_are_safe_and_unit_verifies_when_available() {
     assert!(unit.contains("ExecStart=%h/.local/bin/tacet-daemon"));
     assert!(unit.contains("Restart=on-failure"));
     assert!(unit.contains("WorkingDirectory=%h"));
+    assert!(unit.contains(
+        "Environment=\"PATH=%h/.local/bin:%h/.opencode/bin:%h/.cargo/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin\""
+    ));
     for text in [&unit, &env_example] {
         assert!(!text.contains("TACET_API_KEY=sk-"));
         assert!(!text.contains("/home/"));
