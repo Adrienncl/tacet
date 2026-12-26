@@ -24,12 +24,13 @@ import type {
   SessionSummaryView,
   TeamAgent,
 } from "../types";
-import { formatTimestamp } from "../lib/httpTransport";
+import { formatLocalDateTime } from "../lib/time";
 import {
+  driverCardQuotaSummary,
   driverIsAvailable,
   driverKind,
   driverLabel,
-  driverQuotaSummary,
+  driverStatusLabel,
 } from "../lib/drivers";
 import {
   Badge,
@@ -414,7 +415,8 @@ export function MemoryToolsView({
                     const name = driverLabel(drv, idx);
                     const available = driverIsAvailable(drv);
                     const exhausted = drv.quota?.status === "exhausted";
-                    const quotaSummary = driverQuotaSummary(drv);
+                    const quotaSummary = driverCardQuotaSummary(drv);
+                    const statusLabel = driverStatusLabel(drv);
                     const resetsAt = drv.quota?.resets_at;
                     return (
                       <Card key={driverKind(drv, idx)} padding="sm">
@@ -428,20 +430,18 @@ export function MemoryToolsView({
                             tone={
                               exhausted
                                 ? "warning"
-                                : available
-                                  ? "success"
-                                  : "neutral"
+                                : drv.active
+                                  ? "accent"
+                                  : available
+                                    ? "success"
+                                    : "neutral"
                             }
                             dot
                           >
                             {available && !exhausted && (
                               <CheckCircle2 className="h-3 w-3" />
                             )}
-                            {exhausted
-                              ? "Quota épuisé"
-                              : available
-                                ? "Disponible"
-                                : "Non disponible"}
+                            {statusLabel}
                           </Badge>
                         </div>
                         {quotaSummary && (
@@ -1037,7 +1037,7 @@ export function MemoryToolsView({
                               Tour #{hit.turn_index}
                             </Badge>
                             <span className="tabular-nums text-[11px] text-ink-muted">
-                              {formatTimestamp(hit.created_at)}
+                              {formatLocalDateTime(hit.created_at)}
                             </span>
                           </div>
                           <Button

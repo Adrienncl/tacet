@@ -64,3 +64,48 @@ export function formatMessageTime(
   }
   return `${day}/${month}/${date.getUTCFullYear()}`;
 }
+
+/**
+ * Formats a Unix timestamp (seconds), UTC transport label, or ISO-8601 string
+ * in the user's local timezone as `DD/MM/YYYY HH:MM`.
+ */
+export function formatLocalDateTime(
+  value: string | number | null | undefined,
+  locale = "fr-FR",
+): string {
+  let ms: number | null = null;
+  if (typeof value === "number") {
+    ms = Number.isFinite(value) && value > 0 ? value * 1000 : null;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return "—";
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      ms = Number.isFinite(numeric) && numeric > 0 ? numeric * 1000 : null;
+    } else {
+      ms = parseTimestampMs(trimmed);
+      if (ms === null) return trimmed;
+    }
+  }
+  if (ms === null) return "—";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "—";
+  try {
+    return date
+      .toLocaleString(locale, {
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+      .replace(",", "");
+  } catch {
+    const dd = String(date.getDate()).padStart(2, "0");
+    const mm = String(date.getMonth() + 1).padStart(2, "0");
+    const yyyy = date.getFullYear();
+    const hh = String(date.getHours()).padStart(2, "0");
+    const min = String(date.getMinutes()).padStart(2, "0");
+    return `${dd}/${mm}/${yyyy} ${hh}:${min}`;
+  }
+}

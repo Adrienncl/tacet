@@ -6,6 +6,8 @@ import type {
   SessionSummaryView,
 } from "../types";
 
+import { formatLocalDateTime } from "./time.ts";
+
 export type FileLibraryKind = "artifact" | "summary" | "note" | "archive";
 
 export interface FileReference {
@@ -91,17 +93,7 @@ export function slugify(value: string): string {
 }
 
 export function formatDateLabel(unixSeconds?: number): string {
-  if (typeof unixSeconds !== "number" || !Number.isFinite(unixSeconds) || unixSeconds <= 0) {
-    return "—";
-  }
-  const date = new Date(unixSeconds * 1000);
-  if (Number.isNaN(date.getTime())) return "—";
-  const yyyy = date.getUTCFullYear();
-  const mm = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(date.getUTCDate()).padStart(2, "0");
-  const hh = String(date.getUTCHours()).padStart(2, "0");
-  const min = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd} ${hh}:${min} UTC`;
+  return formatLocalDateTime(unixSeconds);
 }
 
 function parseFormattedDate(label: string): number {
@@ -173,7 +165,7 @@ export function buildFileLibrary(input: FileLibraryInput): FileLibraryItem[] {
       kind: "summary",
       kindLabel: "Résumé de session",
       author: "Tacet",
-      dateLabel: session?.updated_at ?? "—",
+      dateLabel: session?.updated_at ? formatLocalDateTime(session.updated_at) : "—",
       dateValue,
       sizeLabel: formatFileSize(byteLength(preview)),
       preview,

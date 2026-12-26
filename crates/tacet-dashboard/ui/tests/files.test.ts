@@ -121,6 +121,10 @@ describe("file library helpers", () => {
       items.every((item) => !item.name.includes("drafts/")),
       "artifact names must not expose directory paths",
     );
+    assert.ok(
+      items.every((item) => !item.dateLabel.includes("UTC")),
+      "file library dates must be formatted in local time without UTC suffix",
+    );
 
     assert.equal(filterFileItems(items, "brief", "all").length, 1);
     assert.equal(filterFileItems(items, "", "note").length, 1);

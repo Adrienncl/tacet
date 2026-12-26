@@ -16,6 +16,7 @@ import {
   driverModelsFallbackNote,
   driverQuotaSummary,
   driverSelectionReasonLabel,
+  driverStatusLabel,
 } from "../src/lib/drivers.ts";
 
 function driver(overrides: Partial<DriverInfo> = {}): DriverInfo {
@@ -288,6 +289,42 @@ describe("driver presentation helpers", () => {
         }),
       ),
       "Quota non applicable",
+    );
+  });
+
+  it("returns consistent status badge labels for Settings and Memory & Tools", () => {
+    assert.equal(
+      driverStatusLabel(
+        driver({
+          active: false,
+          detected: false,
+          configured: false,
+          quota: {
+            status: "exhausted",
+            remaining_percent: null,
+            resets_at: null,
+            message: null,
+          },
+        }),
+      ),
+      "Quota épuisé",
+    );
+    assert.equal(driverStatusLabel(driver({ active: true })), "Actif");
+    assert.equal(
+      driverStatusLabel(driver({ active: false, detected: true })),
+      "Détecté",
+    );
+    assert.equal(
+      driverStatusLabel(
+        driver({ active: false, detected: false, configured: true }),
+      ),
+      "Configuré",
+    );
+    assert.equal(
+      driverStatusLabel(
+        driver({ active: false, detected: false, configured: false }),
+      ),
+      "Non détecté",
     );
   });
 });

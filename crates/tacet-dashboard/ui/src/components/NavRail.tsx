@@ -39,7 +39,7 @@ interface RailItem {
 const TOP_ITEMS: RailItem[] = [
   { id: "chat", label: "Accueil", icon: Home },
   { id: "agents", label: "Agents", icon: Bot },
-  { id: "tasks", label: "Tâches & Approbations", shortLabel: "Tâches", icon: CheckCircle2 },
+  { id: "tasks", label: "Tâches & Routines", shortLabel: "Tâches", icon: CheckCircle2 },
   { id: "files", label: "Fichiers", icon: Files },
   { id: "memory", label: "Mémoire & Outils", shortLabel: "Mémoire", icon: Brain },
 ];

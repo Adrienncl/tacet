@@ -119,6 +119,15 @@ export function driverIsUsable(driver: DriverInfo): boolean {
   return driverIsAvailable(driver) && driver.quota?.status !== "exhausted";
 }
 
+/** Consistent badge label shared between Settings and Memory & Tools cards. */
+export function driverStatusLabel(driver: DriverInfo): string {
+  if (driver.quota?.status === "exhausted") return "Quota épuisé";
+  if (driver.active) return "Actif";
+  if (driver.detected) return "Détecté";
+  if (driverIsAvailable(driver)) return "Configuré";
+  return "Non détecté";
+}
+
 /**
  * Formats why the daemon selected its active driver for the Settings view.
  * Returns `null` for unknown/absent codes so the UI hides the reason row.

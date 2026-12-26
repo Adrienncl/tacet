@@ -19,11 +19,17 @@ import type {
   SessionListItemView,
   TeamAgent,
 } from "../types";
-import { agentRoleLabel } from "../lib/agents";
+import { botEverydayRole } from "../lib/botTemplates";
 import { AgentAvatar } from "./AgentAvatar";
 import { deriveBotAvatarState } from "../lib/botAvatar";
 import { ConfirmModal } from "./ConfirmModal";
 import { TacetMark } from "./NavRail";
+
+const UNTITLED_SESSION_LABEL = "Nouvelle conversation";
+
+function sessionDisplayLabel(session: SessionListItemView): string {
+  return session.title?.trim() || UNTITLED_SESSION_LABEL;
+}
 
 interface WorkspaceSidebarProps {
   section: PrimaryNavTarget;
@@ -98,7 +104,7 @@ export function WorkspaceSidebar({
       agent.name.toLowerCase().includes(normalized) ||
       (agent.role ?? "").toLowerCase().includes(normalized) ||
       (agent.description ?? "").toLowerCase().includes(normalized) ||
-      agentRoleLabel(agent.role).toLowerCase().includes(normalized)
+      botEverydayRole(agent).toLowerCase().includes(normalized)
     );
   });
   const filteredSessions = sessions.filter((session) => {
@@ -106,7 +112,8 @@ export function WorkspaceSidebar({
     const title = session.title ?? "";
     return (
       session.id.toLowerCase().includes(normalized) ||
-      title.toLowerCase().includes(normalized)
+      title.toLowerCase().includes(normalized) ||
+      sessionDisplayLabel(session).toLowerCase().includes(normalized)
     );
   });
 
@@ -323,7 +330,7 @@ export function WorkspaceSidebar({
                   key={agent.name}
                   type="button"
                   onClick={() => handleSelectAgent(agent.name)}
-                  title={agent.description || agentRoleLabel(agent.role)}
+                  title={agent.description || botEverydayRole(agent)}
                   className={
                     active
                       ? "flex w-full items-center gap-2 rounded-[9px] bg-canvas px-1.5 py-1.5 text-left shadow-xs"
@@ -345,7 +352,7 @@ export function WorkspaceSidebar({
                       {agent.name}
                     </span>
                     <span className="block truncate text-[10px] text-ink-secondary">
-                      {agentRoleLabel(agent.role)}
+                      {botEverydayRole(agent)}
                     </span>
                   </span>
                 </button>
@@ -372,13 +379,13 @@ export function WorkspaceSidebar({
             filteredSessions.map((session) => {
               const active =
                 section === "chat" && selectedSessionId === session.id;
-              const displayLabel = session.title?.trim() || session.id;
+              const displayLabel = sessionDisplayLabel(session);
               const isEditing = editingSessionId === session.id;
               if (isEditing) {
                 const submitRename = () => {
                   const trimmed = editingTitle.trim();
                   setEditingSessionId(null);
-                  if (trimmed && trimmed !== displayLabel) {
+                  if (trimmed && trimmed !== (session.title?.trim() || "")) {
                     void onRenameSession?.(session.id, trimmed);
                   }
                 };
@@ -449,7 +456,7 @@ export function WorkspaceSidebar({
                       onClick={(event) => {
                         event.stopPropagation();
                         setEditingSessionId(session.id);
-                        setEditingTitle(displayLabel);
+                        setEditingTitle(session.title?.trim() || "");
                       }}
                       aria-label={`Renommer ${displayLabel}`}
                       title="Renommer la session"
@@ -510,7 +517,7 @@ export function WorkspaceSidebar({
         title="Supprimer cette session ?"
         description={
           deleteTarget
-            ? `La session « ${deleteTarget.title?.trim() || deleteTarget.id} » et tout son historique de messages seront définitivement supprimés.`
+            ? `La session « ${sessionDisplayLabel(deleteTarget)} » et tout son historique de messages seront définitivement supprimés.`
             : ""
         }
         confirmLabel="Supprimer"
