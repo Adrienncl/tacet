@@ -289,8 +289,12 @@ impl ApiClient {
             )
             .await?;
             if !response.status.is_success() {
-                let code = parse_error_code_from_bytes(&response.body);
-                return Err(error_for_status(response.status, code.as_deref()));
+                let err = parse_error_from_bytes(&response.body);
+                return Err(error_for_status(
+                    response.status,
+                    err.code.as_deref(),
+                    err.message.as_deref(),
+                ));
             }
             return Ok(response.body);
         }
@@ -357,8 +361,12 @@ impl ApiClient {
             )
             .await?;
             if !response.status.is_success() {
-                let code = parse_error_code_from_bytes(&response.body);
-                return Err(error_for_status(response.status, code.as_deref()));
+                let err = parse_error_from_bytes(&response.body);
+                return Err(error_for_status(
+                    response.status,
+                    err.code.as_deref(),
+                    err.message.as_deref(),
+                ));
             }
             let set_cookies = response
                 .headers
@@ -1341,8 +1349,8 @@ impl ApiClient {
     }
 
     async fn response_error(&self, status: StatusCode, response: Response) -> DashboardError {
-        let code = read_error_code(response, self.limits.max_error_body_bytes).await;
-        error_for_status(status, code.as_deref())
+        let err = read_error_details(response, self.limits.max_error_body_bytes).await;
+        error_for_status(status, err.code.as_deref(), err.message.as_deref())
     }
 
     async fn get_json<T: DeserializeOwned>(
@@ -1729,31 +1737,47 @@ async fn read_bounded(
     Ok(body)
 }
 
-async fn read_error_code(response: Response, max_bytes: usize) -> Option<String> {
-    let body = read_bounded(response, max_bytes, "").await.ok()?;
-    parse_error_code_from_bytes(&body)
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedErrorEnvelope {
+    code: Option<String>,
+    message: Option<String>,
 }
 
-fn parse_error_code_from_bytes(body: &[u8]) -> Option<String> {
+async fn read_error_details(response: Response, max_bytes: usize) -> ParsedErrorEnvelope {
+    let Ok(body) = read_bounded(response, max_bytes, "").await else {
+        return ParsedErrorEnvelope::default();
+    };
+    parse_error_from_bytes(&body)
+}
+
+fn parse_error_from_bytes(body: &[u8]) -> ParsedErrorEnvelope {
     #[derive(Deserialize)]
     struct ErrorEnvelope {
         error: ErrorDetail,
     }
     #[derive(Deserialize)]
     struct ErrorDetail {
-        code: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
     }
-    let envelope: ErrorEnvelope = serde_json::from_slice(body).ok()?;
-    let code = envelope.error.code;
-    if code.is_empty()
-        || code.len() > 48
-        || !code
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return None;
-    }
-    Some(code)
+    let Ok(envelope) = serde_json::from_slice::<ErrorEnvelope>(body) else {
+        return ParsedErrorEnvelope::default();
+    };
+    let code = envelope.error.code.filter(|code| {
+        !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    });
+    let message = envelope
+        .error
+        .message
+        .map(|msg| msg.trim().to_string())
+        .filter(|msg| !msg.is_empty());
+    ParsedErrorEnvelope { code, message }
 }
 
 fn response_too_large(max_bytes: usize) -> DashboardError {
@@ -1794,7 +1818,11 @@ fn map_transport_error(base_url: &str, err: &reqwest::Error) -> DashboardError {
     }
 }
 
-fn error_for_status(status: StatusCode, code: Option<&str>) -> DashboardError {
+fn error_for_status(
+    status: StatusCode,
+    code: Option<&str>,
+    detail_message: Option<&str>,
+) -> DashboardError {
     let suffix = code.map(|code| format!(", {code}")).unwrap_or_default();
     let code_num = status.as_u16();
     match code_num {
@@ -1835,10 +1863,16 @@ fn error_for_status(status: StatusCode, code: Option<&str>) -> DashboardError {
             ErrorKind::PayloadTooLarge,
             format!("Réponse trop volumineuse refusée par le daemon (413{suffix})."),
         ),
-        500..=599 => DashboardError::new(
-            ErrorKind::ServerError,
-            format!("Erreur interne du daemon ({code_num}{suffix}). Réessayez plus tard."),
-        ),
+        500..=599 => {
+            let message = detail_message
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    format!("Erreur interne du daemon ({code_num}{suffix}). Réessayez plus tard.")
+                });
+            DashboardError::new(ErrorKind::ServerError, message)
+        }
         _ => DashboardError::new(
             ErrorKind::UnexpectedStatus,
             format!("Réponse inattendue du daemon ({code_num}{suffix})."),
@@ -1900,13 +1934,40 @@ mod tests {
 
     #[test]
     fn error_for_status_maps_unauthorized_and_rate_limit() {
-        let unauth = error_for_status(StatusCode::UNAUTHORIZED, Some("unauthorized"));
+        let unauth = error_for_status(StatusCode::UNAUTHORIZED, Some("unauthorized"), None);
         assert_eq!(unauth.kind, ErrorKind::Unauthorized);
         assert!(unauth.message.contains("401"));
 
-        let limited = error_for_status(StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts"));
+        let limited = error_for_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("too_many_attempts"),
+            None,
+        );
         assert_eq!(limited.kind, ErrorKind::TooManyRequests);
         assert!(limited.message.contains("429"));
+    }
+
+    #[test]
+    fn error_for_status_surfaces_server_error_message_when_present() {
+        let body = br#"{"error":{"code":"provider_error","message":"CLI exited with status 1"}}"#;
+        let parsed = parse_error_from_bytes(body);
+        assert_eq!(parsed.code.as_deref(), Some("provider_error"));
+        assert_eq!(parsed.message.as_deref(), Some("CLI exited with status 1"));
+
+        let err = error_for_status(
+            StatusCode::BAD_GATEWAY,
+            parsed.code.as_deref(),
+            parsed.message.as_deref(),
+        );
+        assert_eq!(err.kind, ErrorKind::ServerError);
+        assert_eq!(err.message, "CLI exited with status 1");
+
+        let fallback = error_for_status(StatusCode::BAD_GATEWAY, Some("provider_error"), None);
+        assert_eq!(fallback.kind, ErrorKind::ServerError);
+        assert_eq!(
+            fallback.message,
+            "Erreur interne du daemon (502, provider_error). Réessayez plus tard."
+        );
     }
 
     #[test]

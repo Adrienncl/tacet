@@ -8,6 +8,7 @@ import {
   Loader2,
   Plus,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
@@ -45,6 +46,14 @@ import {
 } from "../lib/botTemplates";
 import { Badge, Button, Card, EmptyState, Input, Select } from "./ui";
 import { ConfirmModal } from "./ConfirmModal";
+
+// Best-effort check of the UI client OS; does not detect the remote daemon OS.
+function isWindowsClient(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const platform = navigator.platform ?? "";
+  const userAgent = navigator.userAgent ?? "";
+  return /^win/i.test(platform) || /windows/i.test(userAgent);
+}
 
 interface BotProfileViewProps {
   agent: TeamAgent;
@@ -303,6 +312,7 @@ export function BotProfileView({
     (subscription) =>
       subscription.active && subscription.kind !== currentDriver,
   );
+  const windowsClient = isWindowsClient();
 
   return (
     <div className="h-full overflow-y-auto px-5 py-6 sm:px-8 lg:px-10">
@@ -714,15 +724,36 @@ export function BotProfileView({
                   Isolation locale
                 </h3>
                 <p className="mt-0.5 text-[11px] text-ink-secondary">
-                  Aucun accès à tes fichiers privés ni à tes mots de passe.
+                  {windowsClient
+                    ? "Sandbox bwrap non disponible sur Windows."
+                    : "Aucun accès à tes fichiers privés ni à tes mots de passe."}
                 </p>
                 <p className="mt-1 font-mono text-[10px] text-ink-muted">
-                  Sandbox bwrap · réseau contrôlé · aucun secret exposé
+                  {windowsClient
+                    ? "Isolation limitée · pas de sandbox bwrap · validations manuelles"
+                    : "Sandbox bwrap · réseau contrôlé · aucun secret exposé"}
                 </p>
               </div>
-              <Badge tone={connected ? "success" : "neutral"} dot>
-                <ShieldCheck className="h-3 w-3" />
-                {connected ? "Protégé" : "Hors ligne"}
+              <Badge
+                tone={
+                  !connected
+                    ? "neutral"
+                    : windowsClient
+                      ? "warning"
+                      : "success"
+                }
+                dot
+              >
+                {windowsClient && connected ? (
+                  <ShieldAlert className="h-3 w-3" />
+                ) : (
+                  <ShieldCheck className="h-3 w-3" />
+                )}
+                {!connected
+                  ? "Hors ligne"
+                  : windowsClient
+                    ? "Sans bwrap"
+                    : "Protégé"}
               </Badge>
             </div>
           </Card>

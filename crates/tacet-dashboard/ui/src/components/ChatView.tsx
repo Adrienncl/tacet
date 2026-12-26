@@ -163,7 +163,7 @@ interface ChatViewProps {
     prompt: string,
     agent?: string,
     attachments?: TurnAttachment[],
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onStopTurn: () => Promise<void>;
   onDecideApproval: (id: string, approve: boolean) => Promise<void>;
   onOpenSettings: () => void;
@@ -314,15 +314,27 @@ export function ChatView({
     e?.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
+    const previousDraft = draft;
     const toSend = attachments;
     setDraft("");
     setAttachments([]);
     setAttachmentError(null);
-    await onSendMessage(
-      trimmed,
-      selectedAgent || undefined,
-      toSend.length > 0 ? toSend : undefined,
-    );
+    let sent = false;
+    try {
+      sent = await onSendMessage(
+        trimmed,
+        selectedAgent || undefined,
+        toSend.length > 0 ? toSend : undefined,
+      );
+    } catch {
+      sent = false;
+    }
+    if (!sent) {
+      setDraft((current) =>
+        current.trim().length === 0 ? previousDraft : current,
+      );
+      setAttachments((current) => (current.length === 0 ? toSend : current));
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {

@@ -302,12 +302,11 @@ async fn http_errors_map_to_readable_french_states() {
 
     let server_error = client.session_detail("server").await.unwrap_err();
     assert_eq!(server_error.kind, ErrorKind::ServerError);
-    assert!(server_error.message.contains("Erreur interne du daemon"));
-    assert!(server_error.message.contains("500"));
+    assert_eq!(server_error.message, "could not read store");
 
     let unavailable = client.session_detail("unavailable").await.unwrap_err();
     assert_eq!(unavailable.kind, ErrorKind::ServerError);
-    assert!(unavailable.message.contains("503"));
+    assert_eq!(unavailable.message, "temporarily unavailable");
 
     let bad_request = client.session_detail("badreq").await.unwrap_err();
     assert_eq!(bad_request.kind, ErrorKind::BadRequest);
