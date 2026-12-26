@@ -1020,6 +1020,7 @@ export function App() {
     attachments?: import("./types").TurnAttachment[],
   ) => {
     setSending(true);
+    let turnSent = false;
     try {
       let targetSession = selectedSessionId;
       if (!targetSession) {
@@ -1032,6 +1033,7 @@ export function App() {
         setSelectedSessionId(targetSession);
       }
       await api.sendTurn(targetSession, prompt, agent, attachments);
+      turnSent = true;
       await loadSessionDetail(targetSession);
       setStreamingBySession((prev) => {
         if (!targetSession || !(targetSession in prev)) return prev;
@@ -1044,7 +1046,7 @@ export function App() {
       return true;
     } catch (err) {
       pushToast("error", String(err));
-      return false;
+      return turnSent;
     } finally {
       setSending(false);
     }

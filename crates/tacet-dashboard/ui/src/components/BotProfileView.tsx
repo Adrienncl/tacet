@@ -47,11 +47,12 @@ import {
 import { Badge, Button, Card, EmptyState, Input, Select } from "./ui";
 import { ConfirmModal } from "./ConfirmModal";
 
+// Best-effort check of the UI client OS; does not detect the remote daemon OS.
 function isWindowsClient(): boolean {
   if (typeof navigator === "undefined") return false;
   const platform = navigator.platform ?? "";
   const userAgent = navigator.userAgent ?? "";
-  return /win/i.test(platform) || /windows/i.test(userAgent);
+  return /^win/i.test(platform) || /windows/i.test(userAgent);
 }
 
 interface BotProfileViewProps {
