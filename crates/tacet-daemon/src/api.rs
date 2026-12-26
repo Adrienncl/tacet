@@ -4065,6 +4065,7 @@ fn handle_team<P: LlmProvider + 'static>(state: &ApiState<P>) -> Result<Response
                     .permissions
                     .as_ref()
                     .and_then(|value| serde_json::to_value(value).ok()),
+                avatar: profile.avatar.clone(),
                 status,
                 usage: TeamAgentUsageJson {
                     day: task_budget.day.clone(),
@@ -5888,7 +5889,10 @@ fn parse_agent_profile(body: Value, forced_name: Option<&str>) -> Result<AgentPr
 }
 
 fn handle_agents_list<P: LlmProvider>(state: &ApiState<P>) -> Result<Response, ApiFailure> {
-    let agents = list_profiles(&state.daemon.config.agents_dir);
+    let agents: Vec<AgentProfile> = list_profiles(&state.daemon.config.agents_dir)
+        .into_iter()
+        .map(AgentProfile::with_resolved_avatar)
+        .collect();
     respond_agent_json(
         StatusCode::OK,
         &AgentsResponse {
@@ -5916,7 +5920,8 @@ fn handle_agent_detail<P: LlmProvider>(
         .map_err(|message| ApiFailure::bad_request("invalid_agent", message))?;
     let profile = get_profile(&state.daemon.config.agents_dir, &name)
         .map_err(profile_failure)?
-        .ok_or_else(|| profile_failure(ProfileError::NotFound))?;
+        .ok_or_else(|| profile_failure(ProfileError::NotFound))?
+        .with_resolved_avatar();
     respond_agent_json(
         StatusCode::OK,
         &AgentResponse {
@@ -5983,7 +5988,7 @@ async fn handle_post_agent<P: LlmProvider + 'static>(
         StatusCode::CREATED,
         &AgentResponse {
             schema_version: API_SCHEMA_VERSION,
-            agent: created,
+            agent: created.with_resolved_avatar(),
         },
         MAX_WRITE_RESPONSE_BYTES,
     )
@@ -6035,7 +6040,7 @@ async fn handle_put_agent<P: LlmProvider + 'static>(
         StatusCode::OK,
         &AgentResponse {
             schema_version: API_SCHEMA_VERSION,
-            agent: updated,
+            agent: updated.with_resolved_avatar(),
         },
         MAX_WRITE_RESPONSE_BYTES,
     )
@@ -7363,6 +7368,7 @@ struct TeamAgentJson {
     memory_scope: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     permissions: Option<serde_json::Value>,
+    avatar: tacet_drivers::BotAvatarSpec,
     status: &'static str,
     usage: TeamAgentUsageJson,
     active_turns: Vec<TeamTurnJson>,

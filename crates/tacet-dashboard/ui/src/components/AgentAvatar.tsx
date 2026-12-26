@@ -1,29 +1,34 @@
 import { useEffect, useState } from "react";
-import { agentInitials } from "../lib/agents";
 import {
   readAgentAvatar,
   subscribeAgentAvatars,
   type AgentAvatarConfig,
 } from "../lib/avatars";
-import { botGradient } from "../lib/botTemplates";
+import type { BotAvatarSpec, BotAvatarState } from "../types";
+import { BotAvatar } from "./BotAvatar";
 
 interface AgentAvatarProps {
   name: string;
   memoryScope?: string;
+  avatar?: Partial<BotAvatarSpec> | null;
+  state?: BotAvatarState;
   size?: "sm" | "md" | "lg";
+  trackCursor?: boolean;
   className?: string;
 }
 
 const SIZE_CLASSES: Record<NonNullable<AgentAvatarProps["size"]>, string> = {
-  sm: "h-6 w-6 rounded-[7px] text-[10px]",
-  md: "h-8 w-8 rounded-[9px] text-xs",
-  lg: "h-12 w-12 rounded-2xl text-base",
+  sm: "h-[26px] w-[26px] rounded-[7px] text-[10px]",
+  md: "h-[34px] w-[34px] rounded-[9px] text-xs",
+  lg: "h-[50px] w-[50px] rounded-2xl text-base",
 };
 
 export function AgentAvatar({
   name,
-  memoryScope,
+  avatar,
+  state = "idle",
   size = "sm",
+  trackCursor = true,
   className = "",
 }: AgentAvatarProps) {
   const [config, setConfig] = useState<AgentAvatarConfig | null>(() =>
@@ -60,25 +65,21 @@ export function AgentAvatar({
     );
   }
 
-  if (config?.kind === "color") {
-    return (
-      <span
-        className={base}
-        style={{ backgroundColor: config.value }}
-        aria-hidden="true"
-      >
-        {agentInitials(name)}
-      </span>
-    );
-  }
+  // A custom color override recolors the merino yarn while keeping the
+  // procedural 2.5D silhouette, acoustic visor, eyes, and SSE animations.
+  const effectiveSpec: Partial<BotAvatarSpec> | null | undefined =
+    config?.kind === "color"
+      ? { ...(avatar ?? {}), yarn_color: config.value }
+      : avatar;
 
   return (
-    <span
-      className={base}
-      style={{ background: botGradient({ name, memory_scope: memoryScope }) }}
-      aria-hidden="true"
-    >
-      {agentInitials(name)}
-    </span>
+    <BotAvatar
+      name={name}
+      spec={effectiveSpec}
+      state={state}
+      size={size}
+      trackCursor={trackCursor}
+      className={className}
+    />
   );
 }

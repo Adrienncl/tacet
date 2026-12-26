@@ -104,6 +104,10 @@ import {
 } from "../lib/workflow";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { AgentAvatar } from "./AgentAvatar";
+import {
+  deriveBotAvatarState,
+  hasPendingApprovalForSession,
+} from "../lib/botAvatar";
 import { BrowserPanel } from "./BrowserPanel";
 import { InlineApprovalCard } from "./chat/InlineApprovalCard";
 import { InlineFileCard } from "./chat/InlineFileCard";
@@ -151,6 +155,7 @@ interface ChatViewProps {
   handoffs: HandoffView[];
   authStatus: AuthStatus;
   isLocal?: boolean;
+  emergencyStopped?: boolean;
   preselectedAgent?: string;
   browserOpen: boolean;
   onCloseBrowser: () => void;
@@ -177,6 +182,7 @@ export function ChatView({
   handoffs,
   authStatus,
   isLocal,
+  emergencyStopped = false,
   preselectedAgent,
   browserOpen,
   onCloseBrowser,
@@ -214,6 +220,22 @@ export function ChatView({
   );
 
   const recipientName = selectedAgent || preselectedAgent || "";
+  const activeResponderAgent = recipientName
+    ? (agents.find((agent) => agent.name === recipientName) ?? null)
+    : null;
+  const sessionHasApproval = hasPendingApprovalForSession(
+    approvals,
+    selectedSessionId,
+  );
+  const sessionAvatarState = deriveBotAvatarState({
+    events: activeSessionEvents,
+    sessionId: selectedSessionId,
+    sending,
+    hasStreamingText: Boolean(streamingText),
+    hasPendingApproval: sessionHasApproval,
+    emergencyStopped,
+    agentStatus: activeResponderAgent?.status,
+  });
 
   const workflowSteps = deriveWorkflowSteps({
     sending,
@@ -459,7 +481,10 @@ export function ChatView({
                           <AgentAvatar
                             name={responder ?? "Tacet"}
                             memoryScope={teammate?.memory_scope}
+                            avatar={teammate?.avatar}
+                            state={emergencyStopped ? "stopped" : "idle"}
                             size="md"
+                            trackCursor={false}
                             className="mt-0.5"
                           />
                           <div className="min-w-0 flex-1">
@@ -559,30 +584,52 @@ export function ChatView({
                     {streamingText ? (
                       <article
                         aria-live="polite"
-                        className="flex flex-col gap-1.5"
+                        className="flex items-start gap-3"
                       >
-                        <div className="flex items-center gap-2 text-[11px] font-medium text-ink-secondary">
-                          <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                          <span>Réponse en cours…</span>
-                        </div>
-                        <div className="max-w-[85%] rounded-2xl rounded-tl-md border border-border-subtle bg-surface-1 px-4 py-3 text-sm text-ink shadow-xs">
-                          <MarkdownMessage content={streamingText} />
-                          <span
-                            aria-hidden="true"
-                            className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-accent align-middle"
-                          />
+                        <AgentAvatar
+                          name={recipientName || "Tacet"}
+                          memoryScope={activeResponderAgent?.memory_scope}
+                          avatar={activeResponderAgent?.avatar}
+                          state={sessionAvatarState}
+                          size="md"
+                          className="mt-0.5"
+                        />
+                        <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                          <div className="flex items-center gap-2 text-[11px] font-medium text-ink-secondary">
+                            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                            <span>Réponse en cours…</span>
+                          </div>
+                          <div className="max-w-[85%] rounded-2xl rounded-tl-md border border-border-subtle bg-surface-1 px-4 py-3 text-sm text-ink shadow-xs">
+                            <MarkdownMessage content={streamingText} />
+                            <span
+                              aria-hidden="true"
+                              className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-accent align-middle"
+                            />
+                          </div>
                         </div>
                       </article>
                     ) : (
-                      <InlineProgressCard
-                        title={
-                          activeSessionEvents[0]?.event_label ??
-                          "Tacet prépare sa réponse…"
-                        }
-                        percent={computeTurnProgress(activeSessionEvents.length)}
-                        status="En cours"
-                        detail={activeSessionEvents[0]?.summary || undefined}
-                      />
+                      <div className="flex items-start gap-3">
+                        <AgentAvatar
+                          name={recipientName || "Tacet"}
+                          memoryScope={activeResponderAgent?.memory_scope}
+                          avatar={activeResponderAgent?.avatar}
+                          state={sessionAvatarState}
+                          size="md"
+                          className="mt-1"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <InlineProgressCard
+                            title={
+                              activeSessionEvents[0]?.event_label ??
+                              "Tacet prépare sa réponse…"
+                            }
+                            percent={computeTurnProgress(activeSessionEvents.length)}
+                            status="En cours"
+                            detail={activeSessionEvents[0]?.summary || undefined}
+                          />
+                        </div>
+                      </div>
                     )}
                     {activeSessionEvents.length > 0 && (
                       <div className="max-w-[360px]">

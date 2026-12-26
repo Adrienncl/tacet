@@ -2,18 +2,19 @@ import { Bot, Plus, RefreshCw } from "lucide-react";
 import type { DriverInfo, TeamAgent } from "../types";
 import {
   botEverydayRole,
-  botGradient,
   driverLabelForKind,
   isDriverActive,
 } from "../lib/botTemplates";
-import { agentInitials } from "../lib/agents";
+import { deriveBotAvatarState } from "../lib/botAvatar";
 import { effectiveAgentModelLabel } from "../lib/modelCatalog";
+import { AgentAvatar } from "./AgentAvatar";
 import { Badge, Button, EmptyState, PageHeader } from "./ui";
 
 interface BotsViewProps {
   agents: TeamAgent[];
   drivers: DriverInfo[];
   connected: boolean;
+  emergencyStopped?: boolean;
   onAddBot: () => void;
   onRefresh: () => void;
   onOpenBot: (name: string) => void;
@@ -24,6 +25,7 @@ export function BotsView({
   agents,
   drivers,
   connected,
+  emergencyStopped = false,
   onAddBot,
   onRefresh,
   onOpenBot,
@@ -79,13 +81,16 @@ export function BotsView({
                   className="flex flex-col justify-between gap-4 rounded-2xl border border-border bg-surface-2/80 p-4 transition-colors hover:border-border-strong"
                 >
                   <div className="flex items-start gap-3">
-                    <span
-                      aria-hidden="true"
-                      className="grid h-11 w-11 shrink-0 place-items-center rounded-[14px] text-xs font-semibold text-white shadow-xs"
-                      style={{ background: botGradient(agent) }}
-                    >
-                      {agentInitials(agent.name)}
-                    </span>
+                    <AgentAvatar
+                      name={agent.name}
+                      memoryScope={agent.memory_scope}
+                      avatar={agent.avatar}
+                      state={deriveBotAvatarState({
+                        agentStatus: agent.status,
+                        emergencyStopped,
+                      })}
+                      size="lg"
+                    />
                     <div className="min-w-0 flex-1">
                       <h3 className="truncate text-sm font-semibold tracking-tight text-ink">
                         {agent.name}

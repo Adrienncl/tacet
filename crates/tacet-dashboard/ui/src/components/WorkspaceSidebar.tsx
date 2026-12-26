@@ -21,6 +21,7 @@ import type {
 } from "../types";
 import { agentRoleLabel } from "../lib/agents";
 import { AgentAvatar } from "./AgentAvatar";
+import { deriveBotAvatarState } from "../lib/botAvatar";
 import { ConfirmModal } from "./ConfirmModal";
 import { TacetMark } from "./NavRail";
 
@@ -332,6 +333,11 @@ export function WorkspaceSidebar({
                   <AgentAvatar
                     name={agent.name}
                     memoryScope={agent.memory_scope}
+                    avatar={agent.avatar}
+                    state={deriveBotAvatarState({
+                      agentStatus: agent.status,
+                      emergencyStopped,
+                    })}
                     size="sm"
                   />
                   <span className="min-w-0">

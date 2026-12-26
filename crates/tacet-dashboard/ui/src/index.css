@@ -243,3 +243,139 @@
 ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--tacet-ink-muted) 48%, transparent);
 }
+
+/* 2.5D merino WebP BotAvatar + pure CSS/HTML LED eye SSE animations */
+@keyframes tacet-avatar-breathe {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-1.5px);
+  }
+}
+
+@keyframes tacet-avatar-think-bob {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  30% {
+    transform: translateY(-2px) rotate(-1.4deg);
+  }
+  70% {
+    transform: translateY(-1.4px) rotate(1.4deg);
+  }
+}
+
+@keyframes tacet-avatar-think-scan {
+  0%,
+  100% {
+    opacity: 1;
+    transform: translateX(0px) scaleY(1);
+  }
+  25% {
+    opacity: 0.72;
+    transform: translateX(-1.8px) scaleY(0.88);
+  }
+  50% {
+    opacity: 1;
+    transform: translateX(0px) scaleY(1.06);
+  }
+  75% {
+    opacity: 0.72;
+    transform: translateX(1.8px) scaleY(0.88);
+  }
+}
+
+@keyframes tacet-avatar-approval-nudge {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  20% {
+    transform: translateY(-1.8px) rotate(-2.2deg);
+  }
+  40% {
+    transform: translateY(-1.1px) rotate(2deg);
+  }
+  60% {
+    transform: translateY(-0.5px) rotate(-0.8deg);
+  }
+  80% {
+    transform: translateY(0px) rotate(0deg);
+  }
+}
+
+@keyframes tacet-avatar-approval-visor {
+  0%,
+  100% {
+    box-shadow: inset 0 0 0 1px rgba(255, 190, 85, 0.32), 0 0 4px rgba(255, 190, 85, 0.25);
+  }
+  50% {
+    box-shadow: inset 0 0 0 1.5px rgba(255, 190, 85, 0.92), 0 0 10px rgba(255, 190, 85, 0.65);
+  }
+}
+
+.tacet-bot-avatar__body {
+  isolation: isolate;
+  transform-origin: center bottom;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.28));
+}
+
+.tacet-bot-avatar__gaze {
+  transition: transform 120ms ease-out;
+}
+
+.tacet-bot-avatar__eye-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+}
+
+.tacet-bot-avatar__eye {
+  display: block;
+  min-width: 2px;
+  min-height: 2px;
+  border-radius: 9999px;
+  transform-origin: center;
+  transition: transform 95ms cubic-bezier(0.4, 0, 0.2, 1), opacity 160ms ease;
+}
+
+.tacet-bot-avatar--idle .tacet-bot-avatar__body {
+  animation: tacet-avatar-breathe 3.8s ease-in-out infinite;
+}
+
+.tacet-bot-avatar--thinking .tacet-bot-avatar__body {
+  animation: tacet-avatar-think-bob 1.5s ease-in-out infinite;
+}
+
+.tacet-bot-avatar--thinking .tacet-bot-avatar__eye-slot--left {
+  animation: tacet-avatar-think-scan 1.35s ease-in-out infinite;
+}
+
+.tacet-bot-avatar--thinking .tacet-bot-avatar__eye-slot--right {
+  animation: tacet-avatar-think-scan 1.35s ease-in-out infinite 0.16s;
+}
+
+.tacet-bot-avatar--approval .tacet-bot-avatar__body {
+  animation: tacet-avatar-approval-nudge 2.1s ease-in-out infinite;
+}
+
+.tacet-bot-avatar--approval .tacet-bot-avatar__visor {
+  animation: tacet-avatar-approval-visor 1.2s ease-in-out infinite;
+}
+
+.tacet-bot-avatar--stopped .tacet-bot-avatar__body {
+  filter: saturate(0.38) brightness(0.82) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.2));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tacet-bot-avatar__body,
+  .tacet-bot-avatar__eye-slot--left,
+  .tacet-bot-avatar__eye-slot--right,
+  .tacet-bot-avatar__visor {
+    animation: none !important;
+  }
+}

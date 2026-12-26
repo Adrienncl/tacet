@@ -8262,7 +8262,11 @@ async fn http_agent_profiles_mentions_handoffs_and_scoped_memory() {
     assert_eq!(listed["agents"].as_array().unwrap().len(), 2);
     let detail = http_get(addr, "/v1/agents/research").await;
     assert_eq!(detail.status, 200);
-    assert_eq!(detail.json()["agent"]["model"], "deepseek-v4");
+    let detail_json = detail.json();
+    assert_eq!(detail_json["agent"]["model"], "deepseek-v4");
+    assert_eq!(detail_json["agent"]["avatar"]["shape"], "squircle");
+    assert_eq!(detail_json["agent"]["avatar"]["yarn_color"], "#4a647c");
+    assert_eq!(detail_json["agent"]["avatar"]["eye_color"], "#4ef2d8");
 
     let updated = http_put_json(
         addr,

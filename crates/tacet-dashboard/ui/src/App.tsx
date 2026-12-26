@@ -73,6 +73,10 @@ import { NavRail } from "./components/NavRail";
 import { WorkspaceSidebar } from "./components/WorkspaceSidebar";
 import { DetailsDrawer } from "./components/DetailsDrawer";
 import { AgentAvatar } from "./components/AgentAvatar";
+import {
+  deriveBotAvatarState,
+  hasPendingApprovalForSession,
+} from "./lib/botAvatar";
 import { agentRoleLabel } from "./lib/agents";
 import { BotsView } from "./components/BotsView";
 import { BotProfileView } from "./components/BotProfileView";
@@ -1121,6 +1125,21 @@ export function App() {
   const activeAgentRole = activeAgent?.role
     ? agentRoleLabel(activeAgent.role)
     : "";
+  const activeSessionHasApproval = hasPendingApprovalForSession(
+    approvals,
+    selectedSessionId,
+  );
+  const activeSessionAvatarState = deriveBotAvatarState({
+    events: liveEvents,
+    sessionId: selectedSessionId,
+    sending,
+    hasStreamingText: Boolean(
+      selectedSessionId ? streamingBySession[selectedSessionId] : "",
+    ),
+    hasPendingApproval: activeSessionHasApproval,
+    emergencyStopped,
+    agentStatus: activeAgent?.status,
+  });
 
   const pendingTaskCount = tasks.filter(
     (task) => !isTerminalTaskStatus(task.status),
@@ -1197,6 +1216,8 @@ export function App() {
                   <AgentAvatar
                     name={activeAgentName}
                     memoryScope={activeAgent?.memory_scope}
+                    avatar={activeAgent?.avatar}
+                    state={activeSessionAvatarState}
                     size="md"
                   />
                   <div className="min-w-0">
@@ -1335,6 +1356,7 @@ export function App() {
               handoffs={handoffs}
               authStatus={authStatus}
               isLocal={isLocal}
+              emergencyStopped={emergencyStopped}
               preselectedAgent={preferredAgent}
               browserOpen={browserOpen}
               onCloseBrowser={() => setBrowserOpen(false)}
@@ -1363,6 +1385,7 @@ export function App() {
                 agents={agents}
                 drivers={drivers}
                 connected={connected}
+                emergencyStopped={emergencyStopped}
                 onAddBot={() => setNewBotOpen(true)}
                 onRefresh={() => void refreshAgents()}
                 onOpenBot={handleSelectAgent}

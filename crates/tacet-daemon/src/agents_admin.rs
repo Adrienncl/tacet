@@ -294,6 +294,7 @@ mod tests {
             description: Some("Everyday teammate".to_string()),
             memory_scope: Some(format!("scope-{name}")),
             permissions: None,
+            avatar: None,
         }
     }
 

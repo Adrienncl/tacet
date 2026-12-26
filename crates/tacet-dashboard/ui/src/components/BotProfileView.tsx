@@ -323,8 +323,8 @@ export function BotProfileView({
             <AgentAvatar
               name={profile.name}
               memoryScope={profile.memory_scope}
+              avatar={profile.avatar}
               size="lg"
-              className="shadow-xs"
             />
             <div className="min-w-0">
               <h1 className="truncate text-base font-semibold tracking-tight text-ink">

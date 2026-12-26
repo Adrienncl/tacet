@@ -428,6 +428,7 @@ mod tests {
             description: Some("Focus on verified facts.".to_string()),
             memory_scope: Some("research".to_string()),
             permissions: None,
+            avatar: None,
         };
         let scoped = vec![MemoryEntry {
             id: 1,
