@@ -200,8 +200,14 @@ mod tests {
             .join("\n");
         let parsed = parse_model_lines(&lines);
         assert_eq!(parsed.len(), 45);
-        assert_eq!(parsed.first().map(String::as_str), Some("opencode-go/model-01"));
-        assert_eq!(parsed.last().map(String::as_str), Some("opencode-go/model-45"));
+        assert_eq!(
+            parsed.first().map(String::as_str),
+            Some("opencode-go/model-01")
+        );
+        assert_eq!(
+            parsed.last().map(String::as_str),
+            Some("opencode-go/model-45")
+        );
     }
 
     #[test]
