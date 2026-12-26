@@ -125,9 +125,9 @@ describe("driver presentation helpers", () => {
     assert.equal(AUTOMATIC_MODEL_VALUE, "__automatic__");
     assert.equal(CUSTOM_MODEL_VALUE, "__custom__");
     assert.deepEqual(driverModels(driver({ models: [] })), [
-      "deepseek-v4",
-      "deepseek-v4.1-flash",
-      "gemini-2.5-pro",
+      "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/deepseek-v4-pro",
+      "opencode-go/gemini-4-argon",
     ]);
     assert.deepEqual(
       driverModels(

@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 pub(crate) type DriverFuture<'a> =
@@ -105,8 +105,23 @@ pub(crate) async fn run_cli(
     events: DriverEventSender,
     parse_line: LineParser,
 ) -> Result<(), DriverError> {
+    run_cli_with_stdin(config, request, args, None, state, events, parse_line).await
+}
+
+pub(crate) async fn run_cli_with_stdin(
+    config: &DriverConfig,
+    request: DriverRunRequest,
+    args: Vec<String>,
+    stdin_payload: Option<String>,
+    state: &RunState,
+    events: DriverEventSender,
+    parse_line: LineParser,
+) -> Result<(), DriverError> {
     state.cancelled.store(false, Ordering::SeqCst);
     let mut command = build_driver_command(config, &args, &request)?;
+    if stdin_payload.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command.spawn();
     for _ in 0..5 {
         if !matches!(&child, Err(err) if err.raw_os_error() == Some(26)) {
@@ -127,6 +142,14 @@ pub(crate) async fn run_cli(
         let _ = terminate_child(&mut child).await;
         return Err(DriverError::Cancelled);
     }
+    let stdin_task = stdin_payload.and_then(|payload| {
+        child.stdin.take().map(|mut stdin| {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.flush().await;
+            })
+        })
+    });
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let stderr_task = tokio::spawn(async move {
@@ -165,12 +188,18 @@ pub(crate) async fn run_cli(
         }
     };
     if let Err(err) = read_failure {
+        if let Some(task) = stdin_task {
+            task.abort();
+        }
         let _ = terminate_child(&mut child).await;
         let _ = stderr_task.await;
         if !matches!(err, DriverError::Cancelled) {
             send_failed(&events, err.to_string()).await;
         }
         return Err(err);
+    }
+    if let Some(task) = stdin_task {
+        let _ = task.await;
     }
     let waited = child.wait().await;
     group.kill();

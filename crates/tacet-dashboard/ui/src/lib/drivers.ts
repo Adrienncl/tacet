@@ -13,7 +13,11 @@ export const FALLBACK_DRIVER_MODELS: Record<string, string[]> = {
   claude: ["claude-sonnet", "claude-opus", "claude-haiku"],
   codex: ["gpt-5", "gpt-5-codex", "gpt-5-mini"],
   agy: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"],
-  opencode: ["deepseek-v4", "deepseek-v4.1-flash", "gemini-2.5-pro"],
+  opencode: [
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/deepseek-v4-pro",
+    "opencode-go/gemini-4-argon",
+  ],
   api: ["deepseek-v4.1-flash"],
 };
 
