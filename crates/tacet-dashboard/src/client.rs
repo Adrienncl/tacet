@@ -1938,8 +1938,11 @@ mod tests {
         assert_eq!(unauth.kind, ErrorKind::Unauthorized);
         assert!(unauth.message.contains("401"));
 
-        let limited =
-            error_for_status(StatusCode::TOO_MANY_REQUESTS, Some("too_many_attempts"), None);
+        let limited = error_for_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some("too_many_attempts"),
+            None,
+        );
         assert_eq!(limited.kind, ErrorKind::TooManyRequests);
         assert!(limited.message.contains("429"));
     }

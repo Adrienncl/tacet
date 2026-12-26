@@ -392,7 +392,7 @@ async fn reconnect_is_bounded_with_capped_exponential_backoff() {
         .contains("arrêté après 4"));
     assert!(notices(&updates)
         .iter()
-        .any(|notice| notice.contains("Erreur interne du daemon")));
+        .any(|notice| notice.contains("temporarily unavailable")));
 }
 
 #[tokio::test]
