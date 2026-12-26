@@ -74,7 +74,6 @@ async fn main() {
                 let effective_path = env::var("PATH").unwrap_or_default();
                 match env::var("TACET_API_KEY") {
                     Ok(key) if is_configured_api_key(&key) => {
-                        log_no_subscription_cli_warning(&effective_path);
                         let fallback_model = resolve_api_fallback_model(
                             &drivers_config_path,
                             driver_model.clone(),
@@ -319,23 +318,6 @@ fn missing_driver_reason(effective_path: &str) -> String {
     format!(
         "no authenticated subscription CLI driver (claude, codex, agy, opencode) found on PATH ({display_path}) and TACET_API_KEY is unset; under systemd, ensure Environment=\"PATH=...\" includes ~/.local/bin and ~/.opencode/bin"
     )
-}
-
-fn log_no_subscription_cli_warning(effective_path: &str) {
-    let display_path = if effective_path.trim().is_empty() {
-        "<unset>"
-    } else {
-        effective_path
-    };
-    eprintln!(
-        "{}",
-        json!({
-            "level": "warn",
-            "event": "no_subscription_cli_found",
-            "path": display_path,
-            "hint": "no subscription CLI (claude, codex, agy, opencode) was resolved on PATH; falling back to TACET_API_KEY. Under systemd, ensure Environment=\"PATH=...\" includes ~/.local/bin and ~/.opencode/bin",
-        })
-    );
 }
 
 fn log_notification_config() {

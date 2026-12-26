@@ -851,6 +851,24 @@ impl<P: LlmProvider + 'static> Daemon<P> {
                 "api_addr": bound_api_addr.to_string(),
             }),
         );
+        if config.active_driver_reason.as_deref()
+            == Some(crate::DriverSelectionReason::ApiKeyFallback.as_str())
+        {
+            let effective_path = std::env::var("PATH").unwrap_or_default();
+            let display_path = if effective_path.trim().is_empty() {
+                "<unset>"
+            } else {
+                effective_path.as_str()
+            };
+            log_event(
+                "warn",
+                "no_subscription_cli_found",
+                json!({
+                    "path": display_path,
+                    "hint": "no subscription CLI (claude, codex, agy, opencode) was resolved on PATH; falling back to TACET_API_KEY. Under systemd, ensure Environment=\"PATH=...\" includes ~/.local/bin and ~/.opencode/bin",
+                }),
+            );
+        }
 
         let mut tasks = JoinSet::new();
         if !state.config.notifications.is_disabled() {
