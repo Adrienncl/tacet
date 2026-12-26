@@ -1041,8 +1041,10 @@ export function App() {
       });
       const list = await api.fetchSessions(50);
       setSessions(list.sessions);
+      return true;
     } catch (err) {
       pushToast("error", String(err));
+      return false;
     } finally {
       setSending(false);
     }
