@@ -273,3 +273,151 @@ async fn daemon_exposes_saved_settings_selection_as_driver_kind_after_restart() 
         let _ = child.wait();
     }
 }
+
+#[test]
+fn daemon_reports_missing_driver_with_path_hint_for_placeholder_api_key() {
+    let tmp = TempDir::new("missing_driver_placeholder");
+    let home = tmp.path().join("home");
+    let empty_bin = tmp.path().join("empty-bin");
+    let workdir = tmp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&empty_bin).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+
+    let socket = tmp.path().join("daemon.sock");
+    let health = tmp.path().join("daemon-health.json");
+    let database = tmp.path().join("sessions.sqlite");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tacet-daemon"));
+    command
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &empty_bin)
+        .env("TACET_API_KEY", "your_api_key_here")
+        .env("TACET_DAEMON_SOCKET", &socket)
+        .env("TACET_DAEMON_HEALTH", &health)
+        .env("TACET_DB_PATH", &database)
+        .current_dir(&workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in ISOLATED_ENV_KEYS {
+        if *key != "TACET_API_KEY" {
+            command.env_remove(key);
+        }
+    }
+
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let first_line = stderr.lines().find(|line| !line.trim().is_empty()).unwrap();
+    let entry: Value = serde_json::from_str(first_line).unwrap();
+    assert_eq!(entry["event"], "daemon_failed");
+    assert_eq!(entry["code"], "missing_driver");
+    let reason = entry["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(&empty_bin.display().to_string()),
+        "reason should include effective PATH: {reason}"
+    );
+    assert!(
+        reason.contains("unset or contains a placeholder"),
+        "{reason}"
+    );
+    assert!(reason.contains("~/.local/bin"), "{reason}");
+    assert!(reason.contains("~/.opencode/bin"), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_warns_after_ready_when_no_subscription_cli_found_on_path() {
+    let tmp = TempDir::new("fallback_warning");
+    let home = tmp.path().join("home");
+    let empty_bin = tmp.path().join("empty-bin");
+    let workdir = tmp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&empty_bin).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+
+    let socket = tmp.path().join("daemon.sock");
+    let health = tmp.path().join("daemon-health.json");
+    let database = tmp.path().join("sessions.sqlite");
+    let log_path = tmp.path().join("daemon-stderr.log");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tacet-daemon"));
+    command
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PATH", &empty_bin)
+        .env("TACET_API_KEY", "synthetic-fallback-key-for-warning-test")
+        .env("TACET_API_BASE_URL", "http://127.0.0.1:1/v1")
+        .env("TACET_MODEL", "stub-model")
+        .env("TACET_DAEMON_SOCKET", &socket)
+        .env("TACET_DAEMON_HEALTH", &health)
+        .env("TACET_DB_PATH", &database)
+        .env("TACET_DAEMON_API_BIND", api_addr.to_string())
+        .env("TACET_DAEMON_SHUTDOWN_GRACE_SECS", "2")
+        .current_dir(&workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(fs::File::create(&log_path).unwrap()));
+    for key in ISOLATED_ENV_KEYS {
+        if !matches!(*key, "TACET_API_KEY" | "TACET_API_BASE_URL" | "TACET_MODEL") {
+            command.env_remove(key);
+        }
+    }
+
+    let child = command.spawn().unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(content) = fs::read_to_string(&health) {
+            if let Ok(value) = serde_json::from_str::<Value>(&content) {
+                if value["state"] == "ready" {
+                    break;
+                }
+            }
+        }
+        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+            let log = fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("daemon exited before becoming ready ({status}): {log}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not become ready: {}",
+            fs::read_to_string(&log_path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    let events: Vec<Value> = log
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let ready_idx = events
+        .iter()
+        .position(|entry| entry["event"] == "daemon_ready")
+        .expect("daemon_ready event");
+    let warn_idx = events
+        .iter()
+        .position(|entry| entry["event"] == "no_subscription_cli_found")
+        .expect("no_subscription_cli_found warning");
+    assert!(
+        warn_idx > ready_idx,
+        "no_subscription_cli_found must be emitted after daemon_ready: {log}"
+    );
+    assert_eq!(events[warn_idx]["level"], "warn");
+    assert_eq!(
+        events[warn_idx]["path"].as_str(),
+        Some(empty_bin.to_string_lossy().as_ref())
+    );
+
+    if let Some(mut child) = guard.0.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}

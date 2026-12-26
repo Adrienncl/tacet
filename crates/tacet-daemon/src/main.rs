@@ -20,7 +20,7 @@ use tacet_daemon::{
     DEFAULT_SHUTDOWN_GRACE, DEFAULT_SYSTEM_PROMPT, DEFAULT_TASK_MAX_RUNS_PER_DAY,
     DEFAULT_TASK_MAX_TOKENS_PER_DAY, DEFAULT_TASK_MAX_TOKENS_PER_TASK,
 };
-use tacet_drivers::{DriverKind, DriverTransport};
+use tacet_drivers::{is_configured_api_key, DriverKind, DriverTransport};
 
 #[tokio::main]
 async fn main() {
@@ -70,33 +70,34 @@ async fn main() {
                     selection.reason,
                 )
             }
-            Ok(None) => match env::var("TACET_API_KEY") {
-                Ok(key) if !key.trim().is_empty() && !key.contains("colle_ta_cle") => {
-                    let fallback_model = resolve_api_fallback_model(
-                        &drivers_config_path,
-                        driver_model.clone(),
-                        &model,
-                    );
-                    driver_state.set_active("api", DriverKind::Api, DriverTransport::Cli);
-                    (
-                        Arc::new(OpenAiCompatibleClient::new(
-                            base_url,
-                            key,
-                            fallback_model.clone(),
-                        )) as Arc<dyn LlmProvider>,
-                        "api".to_string(),
-                        Some(fallback_model),
-                        DriverSelectionReason::ApiKeyFallback,
-                    )
+            Ok(None) => {
+                let effective_path = env::var("PATH").unwrap_or_default();
+                match env::var("TACET_API_KEY") {
+                    Ok(key) if is_configured_api_key(&key) => {
+                        let fallback_model = resolve_api_fallback_model(
+                            &drivers_config_path,
+                            driver_model.clone(),
+                            &model,
+                        );
+                        driver_state.set_active("api", DriverKind::Api, DriverTransport::Cli);
+                        (
+                            Arc::new(OpenAiCompatibleClient::new(
+                                base_url,
+                                key,
+                                fallback_model.clone(),
+                            )) as Arc<dyn LlmProvider>,
+                            "api".to_string(),
+                            Some(fallback_model),
+                            DriverSelectionReason::ApiKeyFallback,
+                        )
+                    }
+                    _ => {
+                        let reason = missing_driver_reason(&effective_path);
+                        log_failure_with_reason("missing_driver", &reason);
+                        std::process::exit(1);
+                    }
                 }
-                _ => {
-                    log_failure_with_reason(
-                        "missing_driver",
-                        "no authenticated subscription CLI driver found and TACET_API_KEY is unset",
-                    );
-                    std::process::exit(1);
-                }
-            },
+            }
             Err(reason) => {
                 log_failure_with_reason("invalid_driver", &reason);
                 std::process::exit(1);
@@ -301,6 +302,17 @@ fn log_failure_with_reason(code: &str, reason: &str) {
     );
 }
 
+fn missing_driver_reason(effective_path: &str) -> String {
+    let display_path = if effective_path.trim().is_empty() {
+        "<unset>"
+    } else {
+        effective_path
+    };
+    format!(
+        "no authenticated subscription CLI driver (claude, codex, agy, opencode) found on PATH ({display_path}) and TACET_API_KEY is unset or contains a placeholder; under systemd, ensure Environment=\"PATH=...\" includes ~/.local/bin and ~/.opencode/bin"
+    )
+}
+
 fn log_notification_config() {
     eprintln!(
         "{}",
@@ -310,4 +322,31 @@ fn log_notification_config() {
             "code": NotificationConfigStatus::Invalid.log_code().unwrap_or("invalid_config"),
         })
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_configured_api_key, missing_driver_reason};
+
+    #[test]
+    fn api_key_validation_rejects_empty_and_placeholders() {
+        assert!(!is_configured_api_key(""));
+        assert!(!is_configured_api_key("   "));
+        assert!(!is_configured_api_key("colle_ta_cle_ici"));
+        assert!(!is_configured_api_key("your_api_key_here"));
+        assert!(is_configured_api_key("synthetic-token-value"));
+    }
+
+    #[test]
+    fn missing_driver_reason_mentions_path_and_user_cli_hint() {
+        let reason = missing_driver_reason("/usr/bin:/bin");
+        assert!(reason.contains("/usr/bin:/bin"));
+        assert!(reason.contains("unset or contains a placeholder"));
+        assert!(reason.contains("~/.opencode/bin"));
+        assert!(reason.contains("~/.local/bin"));
+        assert!(reason.contains("systemd"));
+
+        let unset_reason = missing_driver_reason("");
+        assert!(unset_reason.contains("<unset>"));
+    }
 }

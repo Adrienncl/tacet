@@ -264,10 +264,17 @@ fn systemd_unit_and_env_template_are_safe_and_unit_verifies_when_available() {
     let root = repo_root();
     let unit = fs::read_to_string(root.join("deploy/tacet-daemon.service")).unwrap();
     let env_example = fs::read_to_string(root.join("deploy/tacet.env.example")).unwrap();
-    assert!(unit.contains("EnvironmentFile=%h/.config/tacet/tacet.env"));
+    let path_line = "Environment=\"PATH=%h/.local/bin:%h/.opencode/bin:%h/.cargo/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin\"";
+    let env_file_line = "EnvironmentFile=%h/.config/tacet/tacet.env";
+    assert!(unit.contains(env_file_line));
     assert!(unit.contains("ExecStart=%h/.local/bin/tacet-daemon"));
     assert!(unit.contains("Restart=on-failure"));
     assert!(unit.contains("WorkingDirectory=%h"));
+    assert!(unit.contains(path_line));
+    assert!(
+        unit.find(path_line).unwrap() < unit.find(env_file_line).unwrap(),
+        "Environment=PATH must appear before EnvironmentFile so tacet.env overrides win"
+    );
     for text in [&unit, &env_example] {
         assert!(!text.contains("TACET_API_KEY=sk-"));
         assert!(!text.contains("/home/"));

@@ -46,6 +46,7 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use api::is_configured_api_key;
 pub use claude::ClaudeDriver;
 pub use error::{is_quota_limit_message, parse_quota_error, DriverError};
 pub use executable::{
